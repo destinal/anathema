@@ -13,7 +13,8 @@
 #include <vector>
 
 enum { VA = 0x10000, PAGES = 8, SPACE = 9 * HP_CHUNK, GG = 0x20000000 };
-struct Client {                                             // PAGES of memory at VA; seed: changes its memory after each page the parser takes
+struct Client {
+	bool compute = true;                                             // PAGES of memory at VA; seed: changes its memory after each page the parser takes
 	std::vector<uint32_t> mem = std::vector<uint32_t>(PAGES * 1024);
 	std::vector<std::unique_ptr<uint32_t[]>> chunk{9};
 	std::unique_ptr<uint32_t[]> prog{new uint32_t[HP_PROG_MAX]}, page{new uint32_t[1024]};
@@ -36,7 +37,7 @@ struct Client {                                             // PAGES of memory a
 		p.chunk = [](void *c, uint32_t n) -> uint32_t * { Client *k = (Client *)c; if (n >= k->chunk.size() || (k->poor && n)) return nullptr; if (!k->chunk[n]) k->chunk[n].reset(new uint32_t[HP_CHUNK]); return k->chunk[n].get(); };
 	}
 	uint32_t out(uint32_t i) { return chunk.at(i / HP_CHUNK)[i % HP_CHUNK]; }
-	int run(uint32_t va = VA, uint32_t bytes = PAGES * 4096) { hgtParseBegin(&p); int e = hgtParseBatch(&p, va, bytes); return e ? e : hgtParseEnd(&p); }
+	int run(uint32_t va = VA, uint32_t bytes = PAGES * 4096) { p.compute = compute; hgtParseBegin(&p); int e = hgtParseBatch(&p, va, bytes); return e ? e : hgtParseEnd(&p); }
 	int run(std::initializer_list<uint32_t> l) { std::fill(mem.begin(), mem.end(), 0xffffffff); uint32_t i = 0; for (uint32_t v : l) mem[i++] = v; mem[i] = MI(OP_BATCH_END, 0); return run(); }
 };
 
@@ -132,6 +133,7 @@ int main(int argc, char **argv)
 	NO(MI(0x16, 1), 0, 0); NO(MI(0x21, 1), 0, 0); NO(MI(OP_USER_INTERRUPT, 0)); NO(MI(7, 0)); NO(MI(0x28, 1), A, 0); NO(MI(0x26, 1), 0, 0); NO(MI(4, 0)); NO(MI(0, 1 << 22 | 5));
 	for (uint32_t bit : {23, 21, 8, 24, 18, 19, 26, 31}) NO(PIPE_CONTROL, 1u << 14 | 1u << bit | PC_CS_STALL, A, 1);
 	NO(PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL, A | 4, 1); NO(PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL, 0x80000000, 1); NO(PIPE_CONTROL, PC_CS_STALL, A, 1);
+	NO(MEDIA_VFE_STATE | 6, 0, 0, 0, 0, 0, 0, 0); NO(PIPELINE_SELECT | 1); c.compute = false; NO(GPGPU_WALKER | 9, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0); YES(MEDIA_VFE_STATE | 6, 0, 1 << 2, 0, 0, 0, 0, 0, GPGPU_WALKER | 9, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0); c.compute = true;      // no media pipeline, no dispatch before the compute one is set up
 	NO(MEDIA_VFE_STATE | 6, 0, 1 << 3, 0, 0, 0, 0, 0); NO(MEDIA_VFE_STATE | 6, 0, 1 << 4, 0, 0, 0, 0, 0); NO(MEDIA_VFE_STATE | 5, 0, 0, 0, 0, 0, 0);
 	for (uint32_t r : {(uint32_t)GTIMR, (uint32_t)PP_DIR_BASE, 0x44040u, 0x60000u, 0x70008u, (uint32_t)L3SQCREG1, (uint32_t)L3CNTLREG2, (uint32_t)SCRATCH1, (uint32_t)ROW_CHICKEN3, 0x2214u, 0x2601u, 0x2680u, 0x9000u, (uint32_t)RPNSWREQ}) { NO(MI(OP_SRM, 1), r, A); NO(MI(OP_LRI, 1), r, 0); NO(MI(OP_LRM, 1), r, A); NO(MI(0x2a, 1), r, 0x2600); NO(MI(0x2a, 1), 0x2600, r); NO(MI(OP_LRI, 3), 0x2600, 0, r, 0); }
 	NO(MI(OP_LRI, 1), 0x2358, 0); NO(MI(OP_LRI, 1) | 1 << 8, 0x2600, 0); NO(MI(OP_LRI, 2), 0x2600, 0, 0); NO(MI(OP_LRM, 1), 0x2430, A | 1); NO(MI(OP_LRM, 1), 0x2430, 0x80000000); NO(MI(OP_LRM, 2), 0x2430, A, 0);

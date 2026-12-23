@@ -90,7 +90,7 @@ uint32_t renderLen(uint32_t h, uint32_t *low)
 	uint32_t c = h >> 16, n = (h & 0xff) + 2;
 	*low = 0xff;
 	switch (c) {
-	case PIPELINE_SELECT >> 16: *low = 3; return (h & 3) == 3 ? 0 : 1;
+	case PIPELINE_SELECT >> 16: *low = 3; return (h & 3) == 1 || (h & 3) == 3 ? 0 : 1;      // not the media pipeline
 	case 0x680b: *low = 1; return 1;                        // 3DSTATE_VF_STATISTICS
 	case STATE_BASE_ADDRESS >> 16: return 10;
 	case MEDIA_VFE_STATE >> 16: return 8;
@@ -197,8 +197,8 @@ int hgtParseBatch(HgtParse *p, uint32_t va, uint32_t bytes)
 			if (d[1] & ~PC_OK) return no(p, from, h, "PIPE_CONTROL: flags not allowed");
 			if (d[1] >> 14 & 3 ? (d[2] & 7 || !address(d[2])) : d[2] != 0) return no(p, from, h, "PIPE_CONTROL: address");
 			break;
-		case GPGPU_WALKER >> 16: if (!(h & 1 << 10) && (!d[4] || !d[6] || !d[8])) return no(p, from, h, "a dispatch of nothing hangs the engine"); break;
-		case MEDIA_VFE_STATE >> 16: if (d[2] & 3 << 3) return no(p, from, h, "shaders with access to registers"); if (!(d[2] & 1 << 2)) return no(p, from, h, "the media pipeline, where shaders start others"); break;
+		case GPGPU_WALKER >> 16: if (!(h & 1 << 10) && (!d[4] || !d[6] || !d[8])) return no(p, from, h, "a dispatch of nothing hangs the engine"); if (!p->compute) return no(p, from, h, "a dispatch before MEDIA_VFE_STATE"); break;
+		case MEDIA_VFE_STATE >> 16: if (d[2] & 3 << 3) return no(p, from, h, "shaders with access to registers"); if (!(d[2] & 1 << 2)) return no(p, from, h, "the media pipeline, where shaders start others"); p->compute = true; break;
 		}
 		if (p->out && p->at / HP_CHUNK == p->outChunk && p->at % HP_CHUNK + n <= HP_CHUNK && p->at + n <= p->limit) {
 			uint32_t *o = p->out + p->at % HP_CHUNK;

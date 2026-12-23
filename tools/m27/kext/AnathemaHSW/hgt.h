@@ -60,9 +60,9 @@ struct HgtProgram {
 	uint32_t refs, jobs, copy, checks;  // connections; jobs waiting or running; pages of copies; batches being checked
 	bool ran;                           // one of its jobs has ended
 	uint64_t used;                      // time on the engine and for checking its batches, to share it out evenly
-	uint64_t longUntil, activeAt;       // until then it counts as one with long jobs; when it last had to do with the engine
+	uint64_t longUntil, endedAt;        // until then it counts as one with long jobs; when its last job ended
 };
-static const uint64_t HGT_LONG_NS = 50000000, HGT_LONG_FOR_NS = 30ull * 1000000000, HGT_ACTIVE_NS = 100000000;      // a long job; so long its program is known for it; so long after its last job a program counts as busy
+static const uint64_t HGT_LONG_NS = 50000000, HGT_LONG_FOR_NS = 30ull * 1000000000, HGT_NEXT_NS = 20000000, HGT_KEEP_NS = 6ull * 1000000000;       // a long job; so long its program is known for it; so soon after a job the next one of its program is expected; so long the engine is kept at most
 
 struct HgtSpace {
 	bool open, dead;                    // dead: it hung the engine; nothing more is taken from it
@@ -76,6 +76,7 @@ struct HgtSpace {
 	uint32_t hangs;
 	HgtOwner owner;
 	HgtProgram *prog;
+	bool compute;                       // it has set up the compute pipeline: from then on it may dispatch
 	bool checking;                      // a job of it is between hgtCheckBegin and hgtCheckEnd
 	uint32_t room;                      // pages that its next copy needs, after it has run out of them
 	uint64_t wantedAt;                  // when it was last turned away because of others: it waits, though it has nothing in the queue
@@ -112,6 +113,7 @@ struct HgtCheck {
 	HgtBatch b[HGT_JOB_BATCHES];
 	uint32_t n, at, pages;              // its part of the copies' memory
 	HgtMem prog, page;                  // the parser's ring part and page
+	bool compute;
 	uint32_t end, progAt, progLen, badVa, badCmd;
 	const char *why;
 	int e;
@@ -124,7 +126,7 @@ struct Hgt {
 	uint32_t checks;
 	HgtCheck check[HGT_CHECKS];
 	HgtProgram program[HGT_SPACES];
-	uint64_t shortUntil;                // the engine has just done a long job: until then those with short ones go first
+	uint64_t shortUntil, strictUntil;   // the engine has done long jobs: until then those with short ones go first; and until then also before programs nobody knows yet
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
 	bool swizzled;                      // TILECTL's swizzle bit was on when we came: put back when we go

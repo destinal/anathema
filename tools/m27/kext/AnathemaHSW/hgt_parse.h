@@ -23,6 +23,7 @@ struct HgtParse {
 	uint32_t base;                      // GGTT address of that space
 	uint32_t *prog;                     // HP_PROG_MAX dwords: what the ring does
 	uint32_t *page;                     // 1024 dwords for one page of the client's
+	bool compute;                       // in: a job of this connection before has set up the compute pipeline. out: also this one
 	// state and result
 	uint32_t at, progLen;               // where the copy goes on; the ring's part
 	uint32_t loads, starts, start;      // start: of the piece that is being written

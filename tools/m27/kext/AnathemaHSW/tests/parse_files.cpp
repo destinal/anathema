@@ -19,7 +19,7 @@ int main(int n, char **v)
 		HgtParse p{};
 		p.fetch = [](void *, uint32_t va, uint32_t *to) { memset(to, 0, 4096); bool any = false; for (uint32_t k = 0; k < 1024; k++) { uint32_t w = (va + k * 4 - base) / 4; if (va + k * 4 >= base && w < file.size()) { to[k] = file[w]; any = true; } } return any; };
 		p.chunk = [](void *, uint32_t c) { return (c + 1) * (size_t)HP_CHUNK <= copy_.size() ? &copy_[c * (size_t)HP_CHUNK] : nullptr; };
-		p.limit = HP_COPY_MAX; p.base = 0x20000000; p.prog = prog.data(); p.page = page.data();
+		p.compute = true; p.limit = HP_COPY_MAX; p.base = 0x20000000; p.prog = prog.data(); p.page = page.data();
 		hgtParseBegin(&p); int e = hgtParseBatch(&p, base, (uint32_t)len); if (!e) e = hgtParseEnd(&p);
 		if (!e) { good++; dwords += p.at; loads += p.loads; continue; }
 		char t[200]; snprintf(t, sizeof t, "%s (command %08x)", p.why ? p.why : "memory", p.badCmd);

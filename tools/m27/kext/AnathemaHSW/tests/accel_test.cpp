@@ -13,6 +13,7 @@ void hswUnlock() { locked--; }
 void hswWork() { if (pump && h) { hswLock(); hgtPump(h); hswUnlock(); } }
 void hswSleepMs(uint32_t) { hswLock(); hgtPump(h); sim->t += 1000000; hswUnlock(); }
 HgtOwner hswSelf() { return {}; }
+static bool killedNow; bool hswKilled() { return killedNow; }
 void *hswAlloc(size_t n) { return calloc(1, n); }
 void hswFree(void *p, size_t) { free(p); }
 
@@ -41,6 +42,7 @@ int main()
 		{ std::vector<std::unique_ptr<Prog>> v; for (int i = 0; i < 6; i++) v.emplace_back(new Prog());
 		  pump = false; for (int i = 0; i < 6; i++) for (int k = 0; k < 3; k++) CHECK(!v[i]->store(100 + i, 512));
 		  pump = true; for (int i = 0; i < 6; i++) { v[i]->wait(); CHECK(v[i]->p()[1024] == 100u + i); } }
+		{ memset(h->copyUsed, 1, sizeof h->copyUsed); killedNow = true; agpu_exec_push x = {0x10000, 24, 0}; uint64_t q; CHECK(nvc_accel_chan_push(a.ch, &x, 1, &q) == AGPU_ENODEV); killedNow = false; memset(h->copyUsed, 0, sizeof h->copyUsed); }     // turned away and killed: it doesn't wait
 		CHECK(nvc_accel_chan_push(a.ch, nullptr, 0, &a.seq) == 0 && nvc_accel_chan_completed(a.ch) == a.seq);
 		// refused: odd and high addresses, kinds, more than the buffer, pages an entry can't name
 		agpu_exec_push bad[] = {{0x10004, 24, 0}, {1ull << 31, 24, 0}, {(1ull << 31) - 8, 24, 0}, {0x100010000ull, 24, 0}};

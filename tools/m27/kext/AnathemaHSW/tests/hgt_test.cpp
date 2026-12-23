@@ -296,7 +296,7 @@ int main(int argc, char **)
 		while (HgtSpace *s = hgtOpen(h, &e, who(100, 501))) all.push_back(s), of++;
 		CHECK(of == HGT_OWN_SPACES && e == HGT_EFULL);
 		for (uint32_t p = 101; p < 200; p++) while (HgtSpace *s = hgtOpen(h, &e, who(p, 501))) all.push_back(s);
-		HgtSpace *desk = hgtOpen(h, &e, who(88, 88)); CHECK(all.size() == HGT_USER_SPACES && desk);
+		HgtSpace *desk = hgtOpen(h, &e, who(88, 88)); CHECK(all.size() > HGT_USER_SPACES * 3 / 4 + 20 && all.size() <= HGT_USER_SPACES && desk);
 		{ Buf v1(r, desk, 0x10000, 1), d(r, desk, 0x400000, 1); std::vector<std::unique_ptr<Buf>> b; uint32_t got = 0, n = 0;
 		  const uint32_t call = 0x31u << 23 | 1 << 22 | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE;
 		  for (HgtSpace *s : all) {                             // 8 MB of copy a job, from 40 KB of the client's
@@ -334,6 +334,21 @@ int main(int argc, char **)
 		  if (v) printf("  beside two programs with jobs of 2.9 s: %lu short jobs in 60 s, the slowest after %lu ms; %lu long ones\n", frames, worst / 1000000, hog);
 		  CHECK(frames > 5000 && worst < 6000000000ull && hog > 8 && !a[0]->dead && !a[1]->dead); r.run(); }
 		for (HgtSpace *s : {a[0], a[1], b}) hgtClose(h, s);
+		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // the engine isn't kept idle for a program that has nothing to run, whatever it sends that is refused; one app's processes don't take a user's last places
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; h->unchecked = false; r.s.verbose = false; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *s = hgtOpen(h, &e, {11, 501, {2}}), *n = hgtOpen(h, &e, {12, 88, {3}});
+		{ Buf ca(r, a, 0x10000, 1), k(r, a, 0x20000, 1), cs(r, s, 0x10000, 1), cn(r, n, 0x10000, 1); cs.store(0x10800, 1); CHECK(!cs.go(&q)); r.run();
+		  for (int round = 0; round < 2; round++) {             // the second time it is one with long jobs that waits: at most 20 ms after the helper's last real job
+			spinPage(k.p(), 9500000); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 200) - ca.p()); CHECK(!ca.go(&q)); r.run();
+			cs.put({MI(3, 0)}); CHECK(cs.go(&q) == HGT_EREFUSED); Buf &c = round ? ca : cn; c.store(0x10800, 7); CHECK(!c.go(&q)); uint64_t t0 = r.s.t;
+			for (int i = 0; i < 3000 && c.p()[512] != 7; i++) { cs.put({MI(3, 0)}); cs.go(&q); hgtPump(h); r.s.t += 1000000; }
+			CHECK(c.p()[512] == 7 && r.s.t - t0 < 30000000);
+			c.p()[512] = 0;
+		  } }
+		std::vector<HgtSpace *> all; for (uint32_t p = 20; p < 40; p++) while (HgtSpace *x = hgtOpen(h, &e, {p, 501, {4}})) all.push_back(x);
+		HgtSpace *app = hgtOpen(h, &e, {50, 501, {5}}); CHECK(app); for (HgtSpace *x : all) hgtClose(h, x);
+		for (HgtSpace *x : {a, s, n, app}) hgtClose(h, x);
 		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // checking outside the lock: a client whose batch is being read keeps its pages, others go on; its time is charged, also when the job is refused

@@ -302,26 +302,30 @@ bool othersWait(Hgt *h)
 	return false;
 }
 
-// Has this program long jobs? One that nobody knows yet may have
-bool isLong(const HgtProgram *p, uint64_t t) { return !p->ran || t < p->longUntil; }
+// Has this program long jobs? Nobody knows of a new one: it goes at once, unless the last new one had
+bool isLong(const Hgt *h, const HgtProgram *p, uint64_t t) { return t < (p->ran ? p->longUntil : h->strictUntil); }
 
 // The chip can't be taken from a running job. So that programs with long ones, however many, get no more than half of its time while others
-// have short ones to do: after a long job the engine is kept for the short ones for as long as it took, unless there are none
+// have short ones to do: after a long job the engine is kept for the short ones for as long as it took, but only while they have some
 void ranFor(Hgt *h, HgtSpace *s, uint64_t t, uint64_t took)
 {
 	if (!s || !s->prog) return;
-	s->prog->used += took;
-	s->prog->activeAt = t;
-	s->prog->ran = true;
+	HgtProgram *p = s->prog;
+	const bool first = !p->ran;
+	p->used += took;
+	p->endedAt = t;
+	p->ran = true;
 	s->jobNs = took > s->jobNs ? took : (s->jobNs * 3 + took) / 4;
 	if (took <= HGT_LONG_NS) return;
-	s->prog->longUntil = t + HGT_LONG_FOR_NS;
-	h->shortUntil = t + took;
+	p->longUntil = t + HGT_LONG_FOR_NS;
+	h->shortUntil = (h->shortUntil > t ? h->shortUntil : t) + took;
+	if (h->shortUntil > t + HGT_KEEP_NS) h->shortUntil = t + HGT_KEEP_NS;
+	if (first) h->strictUntil = h->shortUntil;
 }
 bool keptForShort(Hgt *h, uint64_t t)
 {
 	if (t >= h->shortUntil) return false;
-	for (const HgtProgram &p : h->program) if (p.refs && !isLong(&p, t) && (p.jobs || t - p.activeAt < HGT_ACTIVE_NS)) return true;
+	for (const HgtProgram &p : h->program) if (p.refs && !isLong(h, &p, t) && (p.jobs || (p.ran && t - p.endedAt < HGT_NEXT_NS))) return true;
 	return false;
 }
 
@@ -339,7 +343,7 @@ bool choose(Hgt *h)
 	bool others = false;
 	for (uint32_t i = h->issued; i != h->put; i++) {
 		HgtSpace *s = at(h, i).s;
-		if (!s || (kept && !s->dead && isLong(s->prog, t))) continue;
+		if (!s || (kept && !s->dead && isLong(h, s->prog, t))) continue;
 		if (s == h->cur) { if (mine == h->put) mine = i; } else others = true;
 		if (!s->hold && (best == h->put || s->prog->used < at(h, best).s->prog->used)) best = i;
 	}
@@ -857,7 +861,7 @@ HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner)
 		users += x.refs;
 		if (x.who.pid == owner.pid && !__builtin_memcmp(x.who.code, owner.code, sizeof owner.code)) { p = &x; mine = x.refs; }
 	}
-	if (mine >= HGT_OWN_SPACES || users >= HGT_USER_SPACES) return nullptr;
+	if (mine >= HGT_OWN_SPACES || users >= (mine ? HGT_USER_SPACES * 3 / 4 : HGT_USER_SPACES)) return nullptr;        // the last quarter is for processes that have none
 	if (!p) p = none;
 	if (!p) return nullptr;
 	for (uint32_t i = 1; i < HGT_SPACES; i++) if (!h->space[i].open) {
@@ -973,7 +977,6 @@ int hgtCheckBegin(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, HgtCheck *
 	HgtProgram *p = s->prog, users = {};
 	for (const HgtProgram &x : h->program) if (x.refs && (&x == p || (p->who.pid && x.who.pid && x.who.uid == p->who.uid))) { users.jobs += x.jobs; users.copy += x.copy; users.checks += x.checks; }
 	const uint64_t t = h->ops.now(h->ops.ctx);
-	p->activeAt = t;
 	if (s->checking || s->hold || p->checks || p->jobs >= HGT_OWN_JOBS) return HGT_EFULL;
 	// Room for the copy and what the ring does: first as much as the batches themselves have, and four times as much each time that isn't enough
 	uint32_t pages = s->room ? s->room : bytes / 4096 + 8 < HGT_OWN_COPY ? (uint32_t)(bytes / 4096) + 8 : (uint32_t)HGT_OWN_COPY;
@@ -983,7 +986,7 @@ int hgtCheckBegin(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, HgtCheck *
 	HgtCheck *c = nullptr;
 	for (HgtCheck &x : h->check) if (!x.s) c = &x;
 	if (!c || h->put - h->done + h->checks >= HGT_JOBS) return HGT_EFULL;
-	if (p->who.pid && (users.jobs >= HGT_USER_JOBS || users.checks >= HGT_USER_CHECKS || users.copy + pages > HGT_USER_COPY)) return HGT_EFULL;
+	if (p->who.pid && (users.jobs >= (p->jobs ? HGT_USER_JOBS * 3 / 4 : HGT_USER_JOBS) || users.checks >= HGT_USER_CHECKS || users.copy + pages > (p->copy ? HGT_USER_COPY * 3 / 4 : HGT_USER_COPY))) return HGT_EFULL;
 	uint32_t at = 0;
 	for (uint32_t i = 0, k = 0; k < pages; i++) { if (i == HGT_COPY_PAGES) return HGT_EFULL; k = h->copyUsed[i] ? 0 : k + 1; at = i + 1 - k; }
 	if (!alloc(h, HP_PROG_MAX / 1024, &c->prog) || !alloc(h, 1, &c->page)) return HGT_ENOMEM;
@@ -1014,11 +1017,13 @@ void hgtCheck(Hgt *h, HgtCheck *c)
 	p.base = (h->border + P_COPY) << 12;
 	p.prog = (uint32_t *)c->prog.cpu; p.page = (uint32_t *)c->page.cpu;
 	const uint64_t t = h->ops.now(h->ops.ctx);
+	p.compute = c->s->compute;
 	hgtParseBegin(&p);
 	int e = HP_OK;
 	for (uint32_t i = 0; !e && i < c->n; i++) e = hgtParseBatch(&p, c->b[i].va, c->b[i].bytes);
 	if (!e) e = hgtParseEnd(&p);
 	c->end = p.at;
+	c->compute = p.compute;
 	c->progAt = (p.at + 1023) & ~1023u; c->progLen = p.progLen;
 	const bool most = c->pages == HGT_OWN_COPY;
 	if (!e && c->progAt + c->progLen > (c->at + c->pages) * 1024) e = HP_LONG;
@@ -1052,6 +1057,7 @@ int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq)
 	j.n = c->n;
 	for (uint32_t i = 0; i < c->n; i++) j.b[i] = c->b[i];
 	j.copyPage = c->at; j.copyPages = keep;
+	if (c->pages) s->compute = c->compute;
 	j.progAt = c->progAt; j.progLen = c->progLen; j.progDone = 0;
 	*seq = j.seq = ++s->submitted;
 	p->jobs++;

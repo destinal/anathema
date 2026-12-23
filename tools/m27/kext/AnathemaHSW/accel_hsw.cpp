@@ -166,6 +166,7 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 			HgtCheck *check;
 			if (!(s = space(ch->c))) { e = HGT_ELOST; break; }
 			e = hgtCheckBegin(h, s, b, k, &check);
+			if (e == HGT_EFULL && hswKilled()) { e = HGT_ELOST; break; }        // its connection waits for this call
 			if (e == HGT_EFULL) { hswUnlock(); hswSleepMs(1); hswLock(); continue; }       // too many jobs, its own or others'; every job ends
 			if (e) break;
 			hswUnlock();

@@ -19,6 +19,7 @@
 #include <sys/kauth.h>
 #include <sys/vnode.h>
 #include <sys/random.h>
+#include <sys/signalvar.h>
 #include "hgt.h"
 #include "hgt_regs.h"
 #include "accel_hsw.h"
@@ -65,6 +66,7 @@ void hswLock() { IOLockLock(gLock); while (gSlept) IOLockSleep(gLock, &gSlept, T
 void hswUnlock() { IOLockUnlock(gLock); }
 void hswWork() { IOLockWakeup(gLock, gWake, false); }
 void hswSleepMs(uint32_t ms) { IOSleep(ms); }
+bool hswKilled() { return proc_issignal(proc_selfpid(), sigmask(SIGKILL)) != 0; }
 static SInt64 heldBytes, heldPages;                 // to see that nothing stays when the last client is gone
 void *hswAlloc(size_t n) { void *p = IOMallocZero(n); if (p) OSAddAtomic64((SInt64)n, &heldBytes); return p; }
 void hswFree(void *p, size_t n) { OSAddAtomic64(-(SInt64)n, &heldBytes); IOFree(p, n); }
