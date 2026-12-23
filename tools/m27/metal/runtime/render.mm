@@ -668,7 +668,16 @@ struct AnaStage {
 	VkCommandBuffer _vkcb;
 	BOOL _ended;
 	AnaRenderPipeline *_pipe;
+	// what the command buffer has already (the rendering's end and begin in splitPass leave it as it is)
 	VkPipeline _bound;
+	struct { VkBuffer buf; uint64_t off; uint32_t stride; } _boundVertex[ANA_MAX_BUFFERS];
+	struct { VkBuffer buf; uint64_t off; int type; } _boundIndex;
+	int _setPrim; // 1 + the primitive type set, 0: none
+	// the last pipeline lookup: a map under a lock otherwise
+	__unsafe_unretained AnaRenderPipeline *_variantOf;
+	AnaRenderVariantKey _variantKey;
+	VkPipeline _variant;
+	BOOL _loopChecked, _samplesTarget; // prepareLoop's answer for the pipeline and textures as they are
 	AnaStage _stage[2]; // vertex, fragment
 	uint64_t _pushed[2]; // the push constants in effect: the two stages' argument blocks
 	uint32_t _rtW, _rtH;
@@ -866,7 +875,9 @@ struct AnaStage {
 		if (!_dumpPipes) _dumpPipes = [NSMutableString string];
 		[_dumpPipes appendFormat:@" %s%@", ((AnaRenderPipeline *)p).fsInfo.name.c_str(), [((AnaRenderPipeline *)p) blendDesc]];
 	}
+	if (_pipe == (AnaRenderPipeline *)p) return;
 	_pipe = (AnaRenderPipeline *)p;
+	_loopChecked = NO;
 	[_cb keepObject:p];
 }
 - (void)setArg:(int)s buffer:(NSUInteger)i addr:(uint64_t)addr len:(uint32_t)len
@@ -917,6 +928,7 @@ struct AnaStage {
 		st.args.texture_storage[i] = storage;
 		st.texObj[i] = x;
 		st.staleTextures[i / 64] |= 1ull << (i % 64);
+		_loopChecked = NO;
 	}
 	if (x) {
 		[_cb keepObject:x];
@@ -1145,9 +1157,12 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 		_vk->vkCmdSetBlendConstants(cb, _blend);
 		_dirty = NO;
 	}
-	_vk->vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)prim);
-	// Metal restarts strips at the all-ones index (R4.7.39)
-	_vk->vkCmdSetPrimitiveRestartEnable(cb, prim == MTLPrimitiveTypeLineStrip || prim == MTLPrimitiveTypeTriangleStrip);
+	if (_setPrim != 1 + (int)prim) {
+		_vk->vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)prim);
+		// Metal restarts strips at the all-ones index (R4.7.39)
+		_vk->vkCmdSetPrimitiveRestartEnable(cb, prim == MTLPrimitiveTypeLineStrip || prim == MTLPrimitiveTypeTriangleStrip);
+		_setPrim = 1 + (int)prim;
+	}
 }
 
 // the address of the stage's argument block; 0: out of memory
@@ -1291,14 +1306,17 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 // before a draw: does its pipeline sample a colour target of this pass?
 - (void)prepareLoop
 {
-	bool samples = false;
-	for (int s = 0; s < 2 && !samples; s++)
-		for (uint32_t i : [_pipe sampledIndices:s])
-			if (_stage[s].texObj[i] && [self isTarget:_stage[s].texObj[i]]) {
-				samples = true;
-				break;
-			}
-	if (!samples || (_loop && !_needBarrier))
+	if (!_loopChecked) {
+		_samplesTarget = NO;
+		for (int s = 0; s < 2 && !_samplesTarget; s++)
+			for (uint32_t i : [_pipe sampledIndices:s])
+				if (_stage[s].texObj[i] && [self isTarget:_stage[s].texObj[i]]) {
+					_samplesTarget = YES;
+					break;
+				}
+		_loopChecked = YES;
+	}
+	if (!_samplesTarget || (_loop && !_needBarrier))
 		return;
 	if (_pipe.fetchedTargets && !_loopReported) {
 		_loopReported = YES;
@@ -1313,13 +1331,18 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 		anaLog("draw %s", _ended ? "after endEncoding" : "without a pipeline state");
 		return NO;
 	}
-	AnaRenderVariantKey key = _passKey;
-	key.topologyClass = prim == MTLPrimitiveTypePoint ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-	                  : (prim == MTLPrimitiveTypeLine || prim == MTLPrimitiveTypeLineStrip) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
-	                                                                                        : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	key.fill = (int)_fill;
-	key.depthClamp = (int)_depthClip;
-	VkPipeline p = [_pipe variant:key];
+	const int topologyClass = prim == MTLPrimitiveTypePoint ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+	                        : (prim == MTLPrimitiveTypeLine || prim == MTLPrimitiveTypeLineStrip) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+	                                                                                              : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	if (_variantOf != _pipe || _variantKey.topologyClass != topologyClass || _variantKey.fill != (int)_fill || _variantKey.depthClamp != (int)_depthClip) {
+		_variantKey = _passKey;
+		_variantKey.topologyClass = topologyClass;
+		_variantKey.fill = (int)_fill;
+		_variantKey.depthClamp = (int)_depthClip;
+		_variant = [_pipe variant:_variantKey];
+		_variantOf = _pipe;
+	}
+	const VkPipeline p = _variant;
 	if (!p)
 		return NO;
 	[self prepareLoop];
@@ -1340,15 +1363,21 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 		_pushed[1] = pc[1];
 	}
 	for (uint32_t bi : _pipe.vertexBindings) {
-		AnaBinding &x = _stage[0].buffers[bi];
+		const AnaBinding &x = _stage[0].buffers[bi];
 		VkBuffer vb = x.vkbuf;
 		VkDeviceSize off = x.vkoff;
 		if (!vb) { // nothing bound: read the zero page (robust, R4.14.6)
 			anaLog("draw: vertex buffer %u is not bound", bi);
 			return NO;
 		}
-		if (_pipe.dynamicStrides) { // every binding's stride comes from here then
-			VkDeviceSize stride = [_pipe staticStrideOf:bi] == UINT32_MAX ? x.stride : [_pipe staticStrideOf:bi];
+		const BOOL dynamic = _pipe.dynamicStrides; // every binding's stride comes from here then
+		const uint32_t fixed = dynamic ? [_pipe staticStrideOf:bi] : 0, stride32 = fixed == UINT32_MAX ? x.stride : fixed;
+		auto &bound = _boundVertex[bi];
+		if (bound.buf == vb && bound.off == off && bound.stride == stride32 + (dynamic ? 1 : 0))
+			continue;
+		bound = {vb, off, stride32 + (dynamic ? 1 : 0)};
+		if (dynamic) {
+			VkDeviceSize stride = stride32;
 			_vk->vkCmdBindVertexBuffers2(cb, bi, 1, &vb, &off, nullptr, &stride);
 		} else
 			_vk->vkCmdBindVertexBuffers(cb, bi, 1, &vb, &off);
@@ -1371,6 +1400,13 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 {
 	[self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:1 baseInstance:0];
 }
+- (void)bindIndex:(VkBuffer)buf offset:(uint64_t)off type:(MTLIndexType)it
+{
+	if (_boundIndex.buf == buf && _boundIndex.off == off && _boundIndex.type == (int)it)
+		return;
+	_boundIndex = {buf, off, (int)it};
+	_vk->vkCmdBindIndexBuffer(_vkcb, buf, off, it == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+}
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)ib
             indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)ic baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi
 {
@@ -1379,7 +1415,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	if (!n || !ic || !ib || ![self prepareDraw:t]) return;
 	AnaBuffer *b = (AnaBuffer *)ib;
 	[_cb keepBuffer:b];
-	_vk->vkCmdBindIndexBuffer(_vkcb, b.mem->a.buf, off, it == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+	[self bindIndex:b.mem->a.buf offset:off type:it];
 	_vk->vkCmdDrawIndexed(_vkcb, (uint32_t)n, (uint32_t)ic, 0, (int32_t)bv, (uint32_t)bi);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)ib
