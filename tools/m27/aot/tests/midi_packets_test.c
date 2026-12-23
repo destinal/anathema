@@ -4,6 +4,7 @@
 #include <CoreMIDI/CoreMIDI.h>
 #include <dispatch/dispatch.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -73,7 +74,24 @@ static void result(const char *what, sink *s) {
   else printf("%s: %d bytes, %s\n", what, s->n, s->n == nwant && !memcmp(s->b, want, nwant) ? "same bytes" : "WRONG bytes");
 }
 
-int main(void) {
+// The system's MIDI server ends 5.5 s after its last client. A client made just then gets an error, in a native program too, and
+// so does every further one of that process: start again as a new process.
+static MIDIClientRef client_of_this_process(char **argv) {
+  MIDIClientRef client = 0;
+  const char *e = getenv("MIDI_TEST_TRY");
+  int try = e ? atoi(e) : 0;
+  if (!MIDIClientCreate(CFSTR("m27aot midi test"), NULL, NULL, &client)) return client;
+  if (try == 10) return 0;
+  char n[12];
+  snprintf(n, sizeof n, "%d", try + 1);
+  setenv("MIDI_TEST_TRY", n, 1);
+  usleep(1000000);
+  execv(argv[0], argv);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  MIDIClientRef client = client_of_this_process(argv);
   for (int i = 0; i < NEV; i++) {
     memcpy(want + nwant, ev[i], evlen[i]);
     nwant += evlen[i];
@@ -96,15 +114,9 @@ int main(void) {
   printf("guard %s\n", guard ? "ok" : "OVERWRITTEN");
 
   build(pl, sizeof buf.list, 0);
-  // the system ends its MIDI server when nobody uses it; on a busy Mac the first call can fail while it starts again
-  MIDIClientRef client;
-  int tries = 0;
-  while (MIDIClientCreate(CFSTR("m27aot midi test"), NULL, NULL, &client)) {
-    if (++tries == 20) {
-      printf("no MIDI server\n");
-      return 0;
-    }
-    usleep(500000);
+  if (!client) {
+    printf("no MIDI server\n");
+    return 0;
   }
   // MIDISend to a virtual destination with a read proc, then one with a block
   sink s1 = {.done = dispatch_semaphore_create(0)}, s2 = {.done = dispatch_semaphore_create(0)};
