@@ -187,7 +187,7 @@ int main(int argc, char **)
 	}
 	{   // how long a job may keep the engine: by progress, by time, and by whether somebody else waits
 		struct { uint32_t turns, groups; bool other; uint32_t from, to; bool stopped; } t[] = {
-			{0, 140, true, 500, 520, true}, {0, 140, false, 2000, 2020, true}, {0, 1000, true, 3000, 3030, true}, {0, 1000, false, 10000, 10050, true},
+			{0, 140, true, 500, 545, true}, {0, 140, false, 2000, 2045, true}, {0, 1000, true, 3000, 3030, true}, {0, 1000, false, 10000, 10050, true},
 			{400000, 140, true, 400, 420, false}, {1900000, 140, false, 1900, 1920, false}, {2900000, 1000, true, 2900, 2930, false}, {9000000, 1000, false, 9000, 9030, false},
 		};
 		for (auto &x : t) {
@@ -210,6 +210,16 @@ int main(int argc, char **)
 		  ca.at = n; ca.go(&q); cb.store(0x10800, 2); cb.go(&q); t0 = r.s.t; CHECK(hgtTryQuiesce(r.h.get(), b) && r.s.t - t0 < 100000 && cb.p()[512] == 1);
 		  CHECK(!hgtTryQuiesce(r.h.get(), a)); hgtClose(r.h.get(), a); CHECK(r.s.t - t0 < 210000000 && !r.h->st.bans); r.run(); CHECK(cb.p()[512] == 2 && !b->dead); }
 		hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // more register loads than the ring holds: in parts, all done, in order, and the other client's job after it
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q; enum { N = 20000 }; r.h->unchecked = false;
+		{ Buf ca(r, a, 0x100000, 256), da(r, a, 0x400000, 20), cb(r, b, 0x10000, 1);
+		  for (uint32_t i = 0; i < N; i++) ca.put({MI(OP_LRI, 1), 0x2600, i * 3 + 1, MI(OP_SRM, 1), 0x2600, 0x400000 + i * 4});
+		  CHECK(!ca.go(&q)); cb.store(0x10800, 3); CHECK(!cb.go(&q)); r.run();
+		  uint32_t bad = 0; for (uint32_t i = 0; i < N; i++) bad += da.p()[i] != i * 3 + 1;
+		  if (v) printf("  20000 register loads: %u of them wrong, the other's %u, dead %d, refused %lu\n", bad, cb.p()[512], a->dead, r.h->st.refused);
+		  CHECK(!bad && cb.p()[512] == 3 && !a->dead && !r.h->st.refused); }
+		hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // whoever fills the queue doesn't make others wait for all of it
 		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;

@@ -1,6 +1,6 @@
 // A job for the tests that leaves a pattern in every register of the execution units and all shared local memory, or looks for it.
-// Not the driver's own (hgt_eu.cpp): another way to reach the same places, with a fixed wait. The first half (every hardware thread,
-// media pipeline) is rewritten from Linux's i915 as OpenBSD carries it (openbsd/src f7752989, sys/dev/pci/drm/i915/gt/gen7_renderclear.c,
+// Not the driver's own (hgt_eu.cpp): another way to reach the same places, with a fixed wait. Only commands that a program may send
+// (hgt_parse.cpp). The states and flushes are rewritten from Linux's i915 as OpenBSD carries it (openbsd/src f7752989, sys/dev/pci/drm/i915/gt/gen7_renderclear.c,
 // MIT, Copyright (c) 2019 Intel Corporation; the licence text is in hgt.cpp); the order of the commands in the second follows Mesa's
 // hasvk (src/intel/vulkan_hasvk, MIT, Copyright (c) 2015 Intel Corporation). SPDX-License-Identifier: MIT
 #pragma once
@@ -37,7 +37,7 @@ static uint32_t euJob(uint32_t *b, uint32_t va, const HgtEU *p)
 	for (uint32_t i = 0; p->grf && i < p->grfBytes / 4; i++) at(KERNEL1)[i] = p->grf[i];
 	for (uint32_t i = 0; i < p->slmBytes / 4; i++) at(KERNEL2)[i] = p->slm[i];
 	uint32_t *d = at(DESC);
-	d[0] = KERNEL1; d[1] = 1 << 7 | 1 << 13; d[3] = (TABLE1 - STATE) | 1;
+	d[0] = KERNEL1; d[1] = 1 << 7 | 1 << 13; d[3] = (TABLE1 - STATE) | 1; d[4] = 1 << 16; d[5] = 1;
 	d += 8;
 	d[0] = KERNEL2; d[3] = (TABLE2 - STATE) | 1; d[4] = 1 << 16; d[5] = p->local << 16 | 1;     // one register of constants, 64 KB, one thread
 	*at(TABLE1) = SURF1 - STATE;
@@ -50,6 +50,7 @@ static uint32_t euJob(uint32_t *b, uint32_t va, const HgtEU *p)
 	s[7] = 4 << 25 | 5 << 22 | 6 << 19 | 7 << 16;
 	uint32_t *c = at(CURBE);
 	c[0] = p->slmWord; c[1] = p->mark; c[2] = STAY;
+	c[16] = 0; c[17] = p->grfWord; c[18] = STAY;             // the first program's
 
 	EuCs o{b};
 	// shared local memory, as a compute job
@@ -65,15 +66,12 @@ static uint32_t euJob(uint32_t *b, uint32_t va, const HgtEU *p)
 	o.put(MEDIA_STATE_FLUSH); o.put(0);
 	if (!p->grf) { o.flush(); o.put(MI(OP_BATCH_END, 0)); o.put(0); return (uint32_t)(o.p - b) * 4; }
 	// the registers of every hardware thread; the blocks they write also push others' pixels out of the render cache
-	o.select(1);
-	o.vfe(1 << 8, 0);
+	o.flush(); o.invalidate();
+	o.vfe(1 << 7 | 1 << 6 | 1 << 2, 2);
+	o.put(MEDIA_CURBE_LOAD | 2); o.put(0); o.put(64); o.put(CURBE + 64);
 	o.descriptors();
-	for (uint32_t i = 0; i < EU_THREADS; i++) {
-		o.put(MEDIA_OBJECT | 7);
-		for (int k = 0; k < 5; k++) o.put(0);
-		o.put((i / 16) * 16 << 16 | (i % 16) * 64); o.put(p->grfWord); o.put(STAY);
-		o.put(0);
-	}
+	o.put(GPGPU_WALKER | 9); o.put(0); o.put(1 << 30); o.put(0); o.put(EU_THREADS); o.put(0); o.put(1); o.put(0); o.put(1); o.put(0xffff); o.put(0xffffffff);
+	o.put(MEDIA_STATE_FLUSH); o.put(0);
 	o.flush();
 	o.put(MI(OP_BATCH_END, 0)); o.put(0);
 	return (uint32_t)(o.p - b) * 4;

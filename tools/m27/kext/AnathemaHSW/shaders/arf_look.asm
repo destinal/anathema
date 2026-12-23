@@ -16,6 +16,11 @@ add(2)          g14<1>UD        g14<2,2,1>UD    g14.2<2,2,1>UD  { align1 WE_all 
 add(1)          g1.4<1>UD       g14<0,1,0>UD    g14.1<0,1,0>UD  { align1 WE_all 1N };
 add.nz.f0.0(1)  g1.2<1>D        g1.2<0,1,0>D    -1D             { align1 WE_all 1N };
 (+f0.0) jmpi(1) -32D                                            { align1 WE_all 1N };
+shl(1)          g1.6<1>UD       g0.1<0,1,0>UD   6UD             { align1 WE_all 1N };
+and(1)          g1.6<1>UD       g1.6<0,1,0>UD   0x3c0UD         { align1 WE_all 1N };
+shr(1)          g1.7<1>UD       g0.1<0,1,0>UD   4UD             { align1 WE_all 1N };
+shl(1)          g1.7<1>UD       g1.7<0,1,0>UD   20UD            { align1 WE_all 1N };
+add(1)          g1<1>UD         g1.6<0,1,0>UD   g1.7<0,1,0>UD   { align1 WE_all 1N };
 mov(8)          g2<1>UD         g0<8,8,1>UD                     { align1 WE_all 1Q };
 mov(2)          g2<1>UD         g1<2,2,1>UW                     { align1 WE_all 1N };
 mov(1)          g2.2<1>UD       0x0000001fUD                    { align1 WE_all 1N };

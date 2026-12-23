@@ -38,7 +38,7 @@ enum : uint32_t {                       // our GGTT range, in pages above the bo
 	P_PD = 65536,                       // 512 entries a client: directory entries, not mappings
 	P_COPY = 131072,
 	EU_VA = 1 << 20,                    // the clearing job, in the kernel's own space
-	RING_BYTES = HGT_RING_PAGES * 4096, JOB_DW = 64 + 2 * HGT_JOB_BATCHES,
+	RING_BYTES = HGT_RING_PAGES * 4096, JOB_DW = 64 + 2 * HGT_JOB_BATCHES, PART_DW = 8192,
 };
 
 // A register of an engine that sleeps or is being reset must not be touched: at best it reads as 0, at worst the read never
@@ -437,10 +437,16 @@ bool enter(Hgt *h, HgtSpace *s)
 
 void issue(Hgt *h, HgtJob &j)
 {
-	Out o = begin(h, JOB_DW + j.progLen);
+	auto prog = [&](uint32_t i) { i += j.progAt; return ((uint32_t *)h->chunk[i / HP_CHUNK].cpu)[i % HP_CHUNK]; };
+	uint32_t to = j.progDone;
+	for (uint32_t n; to < j.progLen; to += n) {             // whole commands
+		n = prog(to) >> 23 == OP_BATCH_START ? 2 : (prog(to) & 0xff) + 2;
+		if (to + n - j.progDone > PART_DW) break;
+	}
+	Out o = begin(h, JOB_DW + to - j.progDone);
 	invalidate(o);
 	srm(o, PP_DIR_BASE, o.hws + HGT_HWS_DIR * 4);
-	for (uint32_t i = j.progAt; i < j.progAt + j.progLen; i++) put(o, ((uint32_t *)h->chunk[i / HP_CHUNK].cpu)[i % HP_CHUNK]);
+	while (j.progDone < to) put(o, prog(j.progDone++));
 	for (uint32_t i = 0; h->unchecked && i < j.n; i++) { put(o, MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE); put(o, j.b[i].va); }
 	j.crumb = ++h->crumb;
 	crumb(o, j.crumb);
@@ -451,7 +457,7 @@ void issue(Hgt *h, HgtJob &j)
 // Is there room on the ring for it, with what is lost when it doesn't fit before the end?
 bool room(Hgt *h, const HgtJob &j)
 {
-	uint32_t want = (JOB_DW + j.progLen) * 4 + 16, left = RING_BYTES - h->tail;
+	uint32_t part = j.progLen - j.progDone, want = (JOB_DW + (part < PART_DW ? part : PART_DW)) * 4 + 16, left = RING_BYTES - h->tail;
 	if (h->issued == h->done) h->ringDone = h->tail;
 	return (want > left ? want + left : want) < RING_BYTES - ((h->tail - h->ringDone) & (RING_BYTES - 1));
 }
@@ -673,8 +679,10 @@ static void retire(Hgt *h)
 {
 	while (h->done != h->issued && passed(h, at(h, h->done).crumb)) {
 		if (h->cur && hws(h, HGT_HWS_DIR) != ppDir(h->cur) && !h->st.badDir++) LOG(h, "client %u ran with directory %x, not %x", h->cur->idx, hws(h, HGT_HWS_DIR), ppDir(h->cur));
-		HgtJob &j = at(h, h->done++);
+		HgtJob &j = at(h, h->done);
 		h->ringDone = j.ringEnd;
+		if (j.progDone < j.progLen) { issue(h, j); h->moveNs = h->ops.now(h->ops.ctx); break; }        // nothing else was put behind it
+		h->done++;
 		const uint64_t t = h->ops.now(h->ops.ctx), took = t - h->startNs;
 		if (j.s) { if (j.seq > j.s->good) j.s->good = j.seq; j.s->used += took; j.s->jobNs = (j.s->jobNs * 3 + took) / 4; }
 		finish(h, j);
@@ -683,9 +691,11 @@ static void retire(Hgt *h)
 	}
 	if (h->done != h->issued) {
 		uint64_t t = h->ops.now(h->ops.ctx);
-		static const uint32_t sign[HGT_SIGNS] = {RING_ACTHD, RING_HEAD, RING_INSTDONE, RING_IPEHR, CS_INVOCATION_COUNT, IA_VERTICES_COUNT, VS_INVOCATION_COUNT, PS_INVOCATION_COUNT, PS_DEPTH_COUNT};
+		static const uint32_t sign[HGT_SIGNS] = {RING_ACTHD, RING_HEAD, RING_IPEHR, CS_INVOCATION_COUNT, IA_VERTICES_COUNT, VS_INVOCATION_COUNT, HS_INVOCATION_COUNT, DS_INVOCATION_COUNT,
+		                                         GS_PRIMITIVES_COUNT, CL_INVOCATION_COUNT, PS_INVOCATION_COUNT, PS_DEPTH_COUNT};      // not RING_INSTDONE: it flickers while a shader turns in place
 		bool same = true;
-		for (int i = 0; i < HGT_SIGNS; i++) { uint32_t v = rd(h, sign[i]); same = same && v == h->lastSign[i]; h->lastSign[i] = v; }
+		if (t - h->startNs < 20000000) same = false;            // most are done by now: no need to look
+		else for (int i = 0; i < HGT_SIGNS; i++) { uint32_t v = rd(h, sign[i]); same = same && v == h->lastSign[i]; h->lastSign[i] = v; }
 		if (!same) h->moveNs = t;
 		if (!othersWait(h)) h->waitNs = 0; else if (!h->waitNs) h->waitNs = t;
 		const bool gone = h->cur && h->cur->leaving;
@@ -703,6 +713,7 @@ void hgtPump(Hgt *h)
 	if (!h->up) return;
 	retire(h);
 	while (h->issued != h->put && !h->lost) {
+		if (h->issued != h->done && at(h, h->issued - 1).progDone < at(h, h->issued - 1).progLen) break;
 		if (!choose(h)) break;
 		HgtJob &j = at(h, h->issued);
 		if (j.s->dead) {                                    // its client hung: nothing of it runs any more
@@ -842,7 +853,7 @@ int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq)
 	j.s = s;
 	j.n = n;
 	for (uint32_t i = 0; i < n; i++) j.b[i] = b[i];
-	j.copyPages = j.progAt = j.progLen = 0;
+	j.copyPages = j.progAt = j.progLen = j.progDone = 0;
 	if (!h->unchecked) if (int e = approve(h, j)) { j.s = nullptr; return e; }
 	if (s->submitted == s->completed && s->used < h->usedFloor) s->used = h->usedFloor;
 	*seq = j.seq = ++s->submitted;

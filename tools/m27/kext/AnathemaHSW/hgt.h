@@ -62,7 +62,7 @@ struct HgtSpace {
 	uint64_t good;                      // the last one that the chip finished
 };
 
-enum { HGT_SIGNS = 9, HGT_STRIKES = 3, HGT_BAD = 32 };
+enum { HGT_SIGNS = 12, HGT_STRIKES = 3, HGT_BAD = 32 };
 static const uint64_t HGT_STRIKE_NS = 120ull * 1000000000, HGT_BAN_NS = 600ull * 1000000000;    // so many hangs within the first: out for the second
 
 struct HgtBatch { uint32_t va, bytes; };
@@ -73,7 +73,7 @@ struct HgtJob {
 	uint32_t n;
 	HgtBatch b[HGT_JOB_BATCHES];        // only if unchecked
 	uint32_t copyPage, copyPages;       // the checked copy of its batches, and behind it what the ring does
-	uint32_t progAt, progLen;           // in dwords
+	uint32_t progAt, progLen, progDone; // in dwords; a long one goes on the ring in parts, the next when the last is done
 	uint32_t ringEnd;
 };
 

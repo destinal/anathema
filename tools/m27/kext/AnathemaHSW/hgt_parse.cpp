@@ -146,7 +146,7 @@ int hgtParseBatch(HgtParse *p, uint32_t va, uint32_t bytes)
 			case OP_STORE_DW: n = (h & 0xff) + 2; if (n != 4 && n != 5) return no(p, from, h, "length"); break;
 			case OP_LRI: n = (h & 0xff) + 2; if (n < 3 || !(n & 1)) return no(p, from, h, "length"); load = true; break;
 			case OP_LRM: case 0x2a: n = 3; load = true; break;
-			case OP_SRM: n = 3; break;
+			case OP_SRM: n = 3; low |= 1 << 21; break;      // may be predicated
 			case OP_BATCH_START: n = 2; low = 1 << 22 | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE; break;
 			default: return no(p, from, h, "command not allowed");
 			}

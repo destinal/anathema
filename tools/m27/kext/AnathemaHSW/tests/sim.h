@@ -194,7 +194,7 @@ struct Sim {
 		o.ctx = this;
 		o.rd = [](void *c, uint32_t r) { return ((Sim *)c)->rd(r); };
 		o.wr = [](void *c, uint32_t r, uint32_t v) { ((Sim *)c)->wr(r, v); };
-		o.now = [](void *c) { return ((Sim *)c)->t += 200; };
+		o.now = [](void *c) { Sim *s = (Sim *)c; s->step(); return s->t += 200; };     // the chip works on, looked at or not
 		o.delay = [](void *c, uint32_t us) { Sim *s = (Sim *)c; s->t += us * 1000ull; for (int i = 0; i < 32; i++) s->step(); };
 		o.alloc = [](void *c, uint32_t n, HgtMem *m) {
 			Sim *s = (Sim *)c;

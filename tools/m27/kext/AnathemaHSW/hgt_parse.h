@@ -8,8 +8,8 @@
 
 enum {
 	HP_COPY_MAX = 8 << 18,              // dwords of copy a job may have (8 MB)
-	HP_PROG_MAX = 14336,                // dwords for the ring in one job
-	HP_LOADS_MAX = 4096, HP_STARTS_MAX = 1024, HP_DEPTH = 4,
+	HP_PROG_MAX = 131072,               // dwords for the ring in one job
+	HP_LOADS_MAX = 40960, HP_STARTS_MAX = 1024, HP_DEPTH = 4,
 	HP_CHUNK = 1 << 18,                 // dwords (1 MB): the copy's memory comes in such pieces
 };
 enum { HP_OK = 0, HP_REFUSED, HP_NOMAP, HP_LONG, HP_NOMEM };
