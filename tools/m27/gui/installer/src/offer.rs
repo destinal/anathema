@@ -36,6 +36,8 @@ pub enum DriveWhy {
 pub enum Why {
     /// a PC or a system needs it to start or to recover (EFI system, Microsoft reserved, recovery, BIOS boot)
     Needed,
+    /// a kind of section that isn't on the list of those that may be replaced (`gpt::may_replace`)
+    OtherKind,
     /// a file system or volume that was recognised
     HasData,
     /// locked by BitLocker or LUKS: what is in it cannot be seen
@@ -82,18 +84,26 @@ pub fn drive(d: &Disk) -> Option<DriveWhy> {
 pub fn section(p: &Part) -> Option<Why> {
     if p.reserved || p.number == 0 {
         Some(Why::Needed)
+    } else if !p.replaceable {
+        Some(Why::OtherKind)
     } else if is_locked(p) {
         Some(Why::Locked)
     } else if !p.fs.is_empty() {
         Some(Why::HasData)
-    } else if p.size < need_beside() {
+    } else if whole_mib(p).1 < need_beside() {
         // whether a small one is empty is not looked at: it could not be used anyway
-        Some(Why::TooSmall { missing: need_beside() - p.size })
+        Some(Why::TooSmall { missing: need_beside() - whole_mib(p).1 })
     } else if !p.blank {
         Some(Why::Unknown)
     } else {
         None
     }
+}
+
+/// Start and size of what is left of a section when it is cut to whole MiB on both sides.
+fn whole_mib(p: &Part) -> (u64, u64) {
+    let (lo, hi) = (p.start.div_ceil(MIB) * MIB, (p.start + p.size) / MIB * MIB);
+    (lo, hi.saturating_sub(lo))
 }
 
 pub fn is_locked(p: &Part) -> bool {
@@ -117,21 +127,122 @@ pub fn stretches(d: &Disk) -> Vec<Stretch> {
     let mut cur = first;
     for p in parts {
         free(cur, p.start, &mut out);
-        out.push(Stretch { start: p.start, size: p.size, number: Some(p.number), why: section(p) });
+        let (why, whole) = (section(p), whole_mib(p));
+        // one that is offered is offered as far as it can be used
+        let (start, size) = if why.is_none() { whole } else { (p.start, p.size) };
+        out.push(Stretch { start, size, number: Some(p.number), why });
         cur = cur.max(p.start + p.size);
     }
     free(cur, last, &mut out);
     out
 }
 
+/// The table holds 128 entries, and an installation needs three while it runs.
+fn entries_fit(d: &Disk, going: usize) -> bool {
+    d.parts.len().saturating_sub(going) + 3 <= 128
+}
+
 /// The places an installation can go in without touching anything: free space first, then empty sections. None unless
 /// the drive itself allows it.
 pub fn regions(d: &Disk) -> Vec<Region> {
-    if drive(d).is_some() {
+    if drive(d).is_some() || !entries_fit(d, 0) {
         return vec![];
     }
     let (empty, free): (Vec<Stretch>, Vec<Stretch>) = stretches(d).into_iter().filter(|s| s.why.is_none()).partition(|s| s.number.is_some());
-    free.into_iter().chain(empty).map(|s| Region { start: s.start, size: s.size, partition: s.number }).collect()
+    free.into_iter().chain(empty).map(|s| Region { start: s.start, size: s.size, gone: s.number.into_iter().collect() }).collect()
+}
+
+// ---- deleting sections ----------------------------------------------------------------------------------------
+
+/// What deleting a section needs said about it besides its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Risk {
+    /// a file system that was recognised, or nothing in it
+    Known,
+    /// BitLocker or LUKS: nobody can see what is lost
+    Locked,
+    /// something is there that isn't recognised
+    Unknown,
+    /// one piece of a volume that may have others, on this drive or another
+    Piece,
+}
+
+/// Whether this section may be marked for deletion, and what has to be said about it then.
+pub fn may_delete(p: &Part) -> Result<Risk, Why> {
+    if p.reserved || p.number == 0 {
+        Err(Why::Needed)
+    } else if !p.replaceable {
+        Err(Why::OtherKind)
+    } else if is_locked(p) {
+        Ok(Risk::Locked)
+    } else if p.fs == "LVM" || p.kind == "Linux LVM" {
+        Ok(Risk::Piece)
+    } else if p.fs.is_empty() && !p.blank {
+        Ok(Risk::Unknown)
+    } else {
+        Ok(Risk::Known)
+    }
+}
+
+/// Why the marked sections give no place for an installation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum NoPlan {
+    Nothing,
+    /// the drive isn't one that anything can go next to, or a marked section isn't there or may not be deleted
+    Refused,
+    /// something that stays lies between them
+    Apart,
+    /// one piece, but too small: its size and what is missing
+    TooSmall { size: u64, missing: u64 },
+}
+
+/// The place that deleting exactly these sections makes: they and the free space they touch, in one piece, cut to whole
+/// MiB. All of them have to be part of it, so that nothing is deleted that isn't needed.
+pub fn plan(d: &Disk, marked: &[u32]) -> Result<Region, NoPlan> {
+    if marked.is_empty() {
+        return Err(NoPlan::Nothing);
+    }
+    if drive(d).is_some() || !marked.iter().all(|n| d.parts.iter().any(|p| p.number == *n && may_delete(p).is_ok())) {
+        return Err(NoPlan::Refused);
+    }
+    if !entries_fit(d, marked.len()) {
+        return Err(NoPlan::Refused);
+    }
+    let is_marked = |p: &&Part| marked.contains(&p.number);
+    let from = d.parts.iter().filter(is_marked).map(|p| p.start).min().ok_or(NoPlan::Nothing)?;
+    let to = d.parts.iter().filter(is_marked).map(|p| p.start + p.size).max().ok_or(NoPlan::Nothing)?;
+    let stays = || d.parts.iter().filter(|p| !marked.contains(&p.number));
+    if stays().any(|p| p.start < to && from < p.start + p.size) {
+        return Err(NoPlan::Apart);
+    }
+    // out to the neighbours that stay, or to what the table leaves usable
+    let (first, last) = usable_bytes(d.size);
+    let lo = stays().map(|p| p.start + p.size).filter(|&end| end <= from).max().unwrap_or(first).max(first).div_ceil(MIB) * MIB;
+    let hi = stays().map(|p| p.start).filter(|&start| start >= to).min().unwrap_or(last).min(last) / MIB * MIB;
+    let size = hi.saturating_sub(lo);
+    if size < need_beside() {
+        return Err(NoPlan::TooSmall { size, missing: need_beside() - size });
+    }
+    let mut gone = marked.to_vec();
+    gone.sort_unstable();
+    gone.dedup();
+    Ok(Region { start: lo, size, gone })
+}
+
+/// Whether `place` is one that this drive, as it is now, has to offer. Looked at when it is chosen, when the installation
+/// starts and once more before the first write.
+pub fn offered(d: &Disk, place: &Place) -> bool {
+    match place {
+        Place::Whole => d.refusal.is_none(),
+        Place::Beside(r) => regions(d).contains(r),
+        Place::Instead(r) => plan(d, &r.gone).as_ref() == Ok(r),
+    }
+}
+
+/// Whether the drive is, in all that a plan rests on, what it was when the plan was made: the same drive, every byte of
+/// its partition table, and what was found in each section.
+pub fn unchanged(now: &Disk, then: &Disk) -> bool {
+    now.same_as(then) && now.table_id == then.table_id && now.table == then.table && now.parts == then.parts
 }
 
 // ---- making room ---------------------------------------------------------------------------------------------
@@ -194,10 +305,10 @@ mod tests {
     use super::*;
 
     fn disk(parts: Vec<Part>, gib: u64) -> Disk {
-        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size: gib * GIB, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
+        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size: gib * GIB, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false, table_id: 0, guid: String::new() }
     }
     fn part(number: u32, start: u64, size: u64, fs: &str) -> Part {
-        Part { number, start, size, kind: "Microsoft basic data".into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, blank: false, pending: false }
+        Part { number, start, size, kind: "Microsoft basic data".into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, replaceable: true, blank: false, pending: false }
     }
 
     #[test]
@@ -218,8 +329,129 @@ mod tests {
             (Some(5), None),
             (None, None),
         ]);
-        let offered: Vec<Option<u32>> = regions(&d).iter().map(|r| r.partition).collect();
-        assert_eq!(offered, [None, Some(5)], "free space first");
+        let offered: Vec<Vec<u32>> = regions(&d).into_iter().map(|r| r.gone).collect();
+        assert_eq!(offered, [vec![], vec![5]], "free space first");
+    }
+
+    fn marks(d: &Disk, m: &[u32]) -> Result<(u64, u64, Vec<u32>), NoPlan> {
+        plan(d, m).map(|r| (r.start, r.size, r.gone))
+    }
+
+    #[test]
+    fn sections_and_the_free_space_they_touch_become_one_place() {
+        // [esp][free 9.5][3 NTFS 60][4 ext4 60][free 10][5 swap 4][6 ext4 200][free to 600]
+        let mut esp = part(1, MIB, 512 * MIB, "FAT32");
+        esp.reserved = true;
+        let d = disk(vec![esp, part(3, 10 * GIB, 60 * GIB, "NTFS"), part(4, 70 * GIB, 60 * GIB, "ext4"), part(5, 140 * GIB, 4 * GIB, "swap"), part(6, 144 * GIB, 200 * GIB, "ext4")], 600);
+        let end = 600 * GIB - MIB;
+        assert_eq!(marks(&d, &[]), Err(NoPlan::Nothing));
+        // one alone, with the free space beside it, and two that touch, in any order and named twice
+        assert_eq!(marks(&d, &[3]), Err(NoPlan::TooSmall { size: 70 * GIB - 513 * MIB, missing: need_beside() - (70 * GIB - 513 * MIB) }));
+        assert_eq!(marks(&d, &[4, 3, 4]), Ok((513 * MIB, 140 * GIB - 513 * MIB, vec![3, 4])));
+        // over the free space between them
+        assert_eq!(marks(&d, &[4, 5]), Err(NoPlan::TooSmall { size: 74 * GIB, missing: need_beside() - 74 * GIB }));
+        assert_eq!(marks(&d, &[6]), Ok((144 * GIB, end - 144 * GIB, vec![6])));
+        assert_eq!(marks(&d, &[3, 4, 5, 6]), Ok((513 * MIB, end - 513 * MIB, vec![3, 4, 5, 6])));
+        // something that stays between them; one that isn't needed is never deleted along the way
+        assert_eq!(marks(&d, &[3, 6]), Err(NoPlan::Apart));
+        assert_eq!(marks(&d, &[3, 5, 6]), Err(NoPlan::Apart));
+        // what may not go, what isn't there, and a drive nothing can go next to
+        assert_eq!(marks(&d, &[1]), Err(NoPlan::Refused));
+        assert_eq!(marks(&d, &[1, 3, 4]), Err(NoPlan::Refused));
+        assert_eq!(marks(&d, &[6, 9]), Err(NoPlan::Refused));
+        for f in [|d: &mut Disk| d.table = "MBR".into(), |d: &mut Disk| d.table = GPT_ODD.into(), |d: &mut Disk| d.bus = Bus::Usb, |d: &mut Disk| d.refusal = Some(Refusal::InUse)] {
+            let mut x = d.clone();
+            f(&mut x);
+            assert_eq!(marks(&x, &[6]), Err(NoPlan::Refused));
+        }
+        // a table without room for our entries
+        let mut full = d.clone();
+        full.parts.extend((7..=128).map(|n| part(n, 599 * GIB + n as u64 * MIB, MIB, "ext4")));
+        assert_eq!(marks(&full, &[6]), Err(NoPlan::Refused));
+        assert!(regions(&full).is_empty());
+    }
+
+    #[test]
+    fn what_may_be_deleted_and_what_has_to_be_said() {
+        let with = |f: &dyn Fn(&mut Part)| {
+            let mut p = part(3, MIB, 200 * GIB, "NTFS");
+            f(&mut p);
+            may_delete(&p)
+        };
+        assert_eq!(with(&|_| {}), Ok(Risk::Known));
+        assert_eq!(with(&|p| p.reserved = true), Err(Why::Needed));
+        assert_eq!(with(&|p| p.number = 0), Err(Why::Needed));
+        assert_eq!(with(&|p| (p.reserved, p.blank, p.fs) = (true, true, String::new())), Err(Why::Needed), "even when it looks empty");
+        assert_eq!(with(&|p| p.fs = "BitLocker".into()), Ok(Risk::Locked));
+        assert_eq!(with(&|p| p.fs = "encrypted (LUKS)".into()), Ok(Risk::Locked));
+        assert_eq!(with(&|p| p.fs = "LVM".into()), Ok(Risk::Piece));
+        assert_eq!(with(&|p| p.replaceable = false), Err(Why::OtherKind));
+        assert_eq!(with(&|p| (p.replaceable, p.blank, p.fs) = (false, true, String::new())), Err(Why::OtherKind), "even when it looks empty");
+        assert_eq!(with(&|p| p.fs = String::new()), Ok(Risk::Unknown));
+        assert_eq!(with(&|p| (p.fs, p.blank) = (String::new(), true)), Ok(Risk::Known), "nothing in it");
+    }
+
+    #[test]
+    fn a_place_that_deletes_is_never_offered_as_one_that_does_not() {
+        let d = disk(vec![part(1, MIB, 300 * GIB, "NTFS"), part(2, 300 * GIB + MIB, 200 * GIB, "ext4")], 501);
+        let r = plan(&d, &[1]).unwrap();
+        assert!(offered(&d, &Place::Instead(r.clone())));
+        assert!(!offered(&d, &Place::Beside(r.clone())), "the plain way can't delete it, whoever asks");
+        // the place has to be exactly what deleting these sections makes
+        for x in [Region { gone: vec![], ..r.clone() }, Region { gone: vec![1, 2], ..r.clone() }, Region { gone: vec![2], ..r.clone() }, Region { size: r.size + MIB, ..r.clone() }, Region { start: r.start + MIB, ..r.clone() }] {
+            assert!(!offered(&d, &Place::Instead(x.clone())) && !offered(&d, &Place::Beside(x.clone())), "{x:?}");
+        }
+        // and the drive what it was
+        assert!(unchanged(&d, &d.clone()));
+        for f in [|d: &mut Disk| d.table_id = 1, |d: &mut Disk| d.serial = "x".into(), |d: &mut Disk| d.generation = "x".into(), |d: &mut Disk| d.parts[1].fs = "XFS".into(), |d: &mut Disk| d.parts[1].size -= 512] {
+            let mut x = d.clone();
+            f(&mut x);
+            assert!(!unchanged(&x, &d));
+        }
+    }
+
+    /// Thousands of made-up drives and marks: a place never touches what stays, is big enough, and is as big as it can be.
+    #[test]
+    fn no_place_ever_touches_what_stays() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let gib = 200 + rnd(400);
+            let (mut at, mut parts) = (34 * 512 + rnd(3) * 1007 * 512, vec![]);
+            for number in 1..=1 + rnd(7) as u32 {
+                at += [0, 0, 512 * rnd(5000), rnd(120) * GIB][rnd(4) as usize];
+                let size = [512 * (1 + rnd(4000)), (1 + rnd(150)) * GIB + 512 * rnd(3000)][rnd(2) as usize];
+                if at + size > gib * GIB - 34 * 512 {
+                    break;
+                }
+                let mut p = part(number, at, size, ["NTFS", "ext4", "", "BitLocker"][rnd(4) as usize]);
+                (p.reserved, p.blank) = (rnd(6) == 0, p.fs.is_empty() && rnd(2) == 0);
+                parts.push(p);
+                at += size;
+            }
+            let k = rnd(parts.len().max(1) as u64) as usize;
+            parts.rotate_left(k); // the table need not be in the order of the drive
+            let d = disk(parts, gib);
+            let marked: Vec<u32> = d.parts.iter().filter(|_| rnd(2) == 0).map(|p| p.number).collect();
+            for r in plan(&d, &marked).into_iter().chain(regions(&d)) {
+                found += 1;
+                assert!(r.size >= need_beside() && r.start % MIB == 0 && r.size % MIB == 0 && r.start >= MIB && r.start + r.size <= d.size - 34 * 512);
+                for p in d.kept(&r) {
+                    assert!(p.start + p.size <= r.start || r.start + r.size <= p.start, "{d:?} {marked:?} {r:?}");
+                }
+                for p in d.gone(&r) {
+                    assert!(!p.reserved);
+                    assert!(p.start < r.start + r.size && r.start < p.start + p.size || p.size < 2 * MIB, "a section that goes is part of the place: {r:?} {p:?}");
+                }
+            }
+        }
+        assert!(found > 1000, "{found}");
     }
 
     #[test]

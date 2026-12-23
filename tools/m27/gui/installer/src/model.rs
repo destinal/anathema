@@ -264,8 +264,11 @@ pub struct Part {
     pub fs: String,
     pub label: String,
     /// a partition a system needs to start or recover (EFI system, Microsoft reserved, Windows recovery, BIOS
-    /// boot): never reused, even when it looks empty
+    /// boot, a mark of the PC maker's, a boot loader in it), or a piece of a volume that spans several: never reused
+    /// and never deleted, even when it looks empty (`gpt::keep`)
     pub reserved: bool,
+    /// its type is on the list of those that may be deleted or replaced (`gpt::may_replace`)
+    pub replaceable: bool,
     /// no file system, no signature, and the first and last megabyte are zeros: only read for partitions big enough
     /// to hold an installation
     pub blank: bool,
@@ -309,6 +312,16 @@ pub struct Disk {
     pub loader: bool,
     /// no partitions, but not zeros either: a whole-drive encrypted volume, or a drive whose start was damaged
     pub unrecognised: bool,
+    /// a checksum of both copies of the partition table and the sector before them, as they were read for this list:
+    /// when it is another one at the moment of writing, the plan was made for another table
+    pub table_id: u32,
+    /// the drive's own id in its table (GPT) or its signature (MBR): two drives with the same one are copies of each other
+    pub guid: String,
+}
+
+/// The other drives here that are a copy of this one, or that it is a copy of.
+pub fn copies<'a>(all: &'a [Disk], d: &Disk) -> Vec<&'a Disk> {
+    all.iter().filter(|o| o.id != d.id && !d.guid.is_empty() && o.guid == d.guid).collect()
 }
 
 /// What the PC's firmware was told about the new system when the installation ended.
@@ -344,8 +357,21 @@ pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
 pub enum Place {
     /// the whole drive, erased
     Whole,
-    /// into free space (or one empty partition) of a drive that keeps everything else it has
+    /// into free space (or one empty partition) of a drive that keeps everything it has. Can't delete anything that
+    /// isn't empty: such a region is refused wherever this is acted on
     Beside(Region),
+    /// where sections were that the person marked, saw listed and gave up by typing a word; everything else stays
+    Instead(Region),
+}
+
+impl Place {
+    /// The stretch of the drive it is; None for the whole drive.
+    pub fn region(&self) -> Option<&Region> {
+        match self {
+            Place::Whole => None,
+            Place::Beside(r) | Place::Instead(r) => Some(r),
+        }
+    }
 }
 
 /// A stretch of a drive an installation can go in, in bytes from the start of the drive, on 1 MiB boundaries.
@@ -353,8 +379,8 @@ pub enum Place {
 pub struct Region {
     pub start: u64,
     pub size: u64,
-    /// the number of an empty partition that is replaced; None for free space
-    pub partition: Option<u32>,
+    /// the numbers of the sections that go: none for free space
+    pub gone: Vec<u32>,
 }
 
 /// The smallest stretch of free space an installation fits in: boot partition, the smallest macOS, the build area and
@@ -375,9 +401,14 @@ impl Disk {
         crate::offer::regions(self)
     }
 
-    /// What stays exactly as it is when installing into `region`: every partition but the one being replaced.
+    /// What stays exactly as it is when installing into `region`: every partition but the ones that go.
     pub fn kept(&self, region: &Region) -> Vec<&Part> {
-        self.parts.iter().filter(|p| Some(p.number) != region.partition).collect()
+        self.parts.iter().filter(|p| !region.gone.contains(&p.number)).collect()
+    }
+
+    /// The sections that go when installing into `region`.
+    pub fn gone(&self, region: &Region) -> Vec<&Part> {
+        self.parts.iter().filter(|p| region.gone.contains(&p.number)).collect()
     }
 
     /// An installation that was started on this drive and never finished: its table is exactly the partitions this
@@ -992,10 +1023,10 @@ mod place_tests {
     use super::*;
 
     fn gpt_disk(parts: Vec<Part>, size: u64) -> Disk {
-        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
+        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false, table_id: 0, guid: String::new() }
     }
     fn part(number: u32, start_gib: u64, gib: u64, kind: &str, name: &str, fs: &str) -> Part {
-        Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false, pending: false }
+        Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", replaceable: true, blank: false, pending: false }
     }
 
     #[test]
@@ -1003,7 +1034,7 @@ mod place_tests {
         let d = gpt_disk(vec![part(1, 0, 1, "EFI system", "", "FAT32"), part(2, 1, 99, "Microsoft basic data", "", "NTFS")], 512 * GIB);
         let r = d.regions();
         assert_eq!(r.len(), 1);
-        assert_eq!((r[0].start, r[0].partition), (100 * GIB, None));
+        assert_eq!((r[0].start, r[0].gone.len()), (100 * GIB, 0));
         assert!(r[0].size >= REGION_MIN && r[0].start + r[0].size <= d.size - 34 * 512);
         assert_eq!(r[0].start % MIB, 0);
         assert_eq!(r[0].size % MIB, 0);
@@ -1061,13 +1092,13 @@ mod place_tests {
         assert!(d.regions().is_empty());
         let d = gpt_disk(vec![part(1, 0, 10, "EFI system", "", "FAT32"), empty.clone(), part(2, 250, 49, "Microsoft basic data", "", "NTFS")], 300 * GIB);
         let r = d.regions();
-        let Some(rep) = r.iter().find(|r| r.partition == Some(3)) else { panic!("no replace option: {r:?}") };
+        let Some(rep) = r.iter().find(|r| r.gone == [3]) else { panic!("no replace option: {r:?}") };
         assert_eq!((rep.start, rep.size), (100 * GIB, 150 * GIB));
         assert_eq!(d.kept(rep).len(), 2, "the partition being replaced is not in what is kept");
         empty.fs = "ext4".into();
         empty.blank = false;
         let d = gpt_disk(vec![empty], 300 * GIB);
-        assert!(d.regions().iter().all(|r| r.partition.is_none()));
+        assert!(d.regions().iter().all(|r| r.gone.is_empty()));
     }
 
     #[test]

@@ -139,6 +139,8 @@ pub struct Sim {
     /// how often an installation went beside other systems, how often an unfinished one was erased, and the logs
     /// "saved to the stick" as (reason, text)
     pub beside: std::sync::atomic::AtomicUsize,
+    /// the numbers of the sections that were deleted to make room
+    pub deleted: Mutex<Vec<u32>>,
     pub unfinished_erased: std::sync::atomic::AtomicUsize,
     pub saved_logs: Mutex<Vec<(String, String)>>,
     /// the share of its speed the processor was last allowed (percent)
@@ -151,7 +153,7 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
+        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), deleted: Mutex::new(vec![]), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -174,7 +176,7 @@ impl Drop for Sim {
 }
 
 fn part(number: u32, start_mib: u64, size_mib: u64, kind: &str, name: &str, fs: &str, label: &str) -> Part {
-    Part { number, start: start_mib * MIB, size: size_mib * MIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: label.into(), reserved: matches!(kind, "EFI system" | "Microsoft reserved" | "Windows recovery"), blank: false, pending: false }
+    Part { number, start: start_mib * MIB, size: size_mib * MIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: label.into(), reserved: matches!(kind, "EFI system" | "Microsoft reserved" | "Windows recovery"), replaceable: true, blank: false, pending: false }
 }
 
 pub fn demo_disks() -> Vec<Disk> {
@@ -197,7 +199,7 @@ pub fn demo_disks() -> Vec<Disk> {
             refusal: None,
             generation: "11".into(),
             loader: false,
-            unrecognised: false,
+            unrecognised: false, table_id: 0, guid: String::new(),
         },
         Disk {
             id: "sda".into(),
@@ -212,7 +214,7 @@ pub fn demo_disks() -> Vec<Disk> {
             refusal: None,
             generation: "12".into(),
             loader: false,
-            unrecognised: false,
+            unrecognised: false, table_id: 0, guid: String::new(),
         },
         Disk {
             id: "sdb".into(),
@@ -227,7 +229,7 @@ pub fn demo_disks() -> Vec<Disk> {
             refusal: None,
             generation: "13".into(),
             loader: false,
-            unrecognised: false,
+            unrecognised: false, table_id: 0, guid: String::new(),
         },
         Disk {
             id: "sdc".into(),
@@ -242,7 +244,7 @@ pub fn demo_disks() -> Vec<Disk> {
             refusal: Some(Refusal::TooSmall { need: DISK_MIN }),
             generation: "14".into(),
             loader: false,
-            unrecognised: false,
+            unrecognised: false, table_id: 0, guid: String::new(),
         },
         Disk {
             id: "sdd".into(),
@@ -257,7 +259,7 @@ pub fn demo_disks() -> Vec<Disk> {
             refusal: Some(Refusal::BootMedium),
             generation: "15".into(),
             loader: false,
-            unrecognised: false,
+            unrecognised: false, table_id: 0, guid: String::new(),
         },
     ]
 }
@@ -390,14 +392,14 @@ impl Platform for Sim {
             d[2].table = "MBR".into();
             d[2].parts = vec![part(1, 1, 1_500_000, "NTFS", "", "NTFS", "Old PC")];
             d[2].systems = vec!["Windows".into()];
-            let other = |id: &str, model: &str, bus: Bus, size: u64, refusal: Refusal| Disk { id: id.into(), model: model.into(), serial: format!("S-{id}"), size, bus, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal: Some(refusal), generation: format!("3-{id}"), loader: false, unrecognised: true };
+            let other = |id: &str, model: &str, bus: Bus, size: u64, refusal: Refusal| Disk { id: id.into(), model: model.into(), serial: format!("S-{id}"), size, bus, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal: Some(refusal), generation: format!("3-{id}"), loader: false, unrecognised: true, table_id: 0, guid: String::new() };
             d.push(other("nvme1n1", "KIOXIA EXCERIA PLUS G3", Bus::Nvme, 1_000_204_886_016, Refusal::Sector(4096)));
             d.push(other("sde", "Samsung Flash Drive FIT", Bus::Usb, 128_320_801_792, Refusal::UsbNotEmpty));
             d.push(other("sdf", "Intel SSDSC2KW256G8", Bus::Sata, 256_060_514_304, Refusal::InUse));
         }
         d[2].unrecognised = self.sc.unrecognised;
         if self.sc.blank_usb {
-            d.push(Disk { id: "sde".into(), model: "Kingston DataTraveler".into(), serial: "0019E06B4A2C".into(), size: 128_043_712_512, bus: Bus::Usb, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal: None, generation: "16".into(), loader: false, unrecognised: false });
+            d.push(Disk { id: "sde".into(), model: "Kingston DataTraveler".into(), serial: "0019E06B4A2C".into(), size: 128_043_712_512, bus: Bus::Usb, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal: None, generation: "16".into(), loader: false, unrecognised: false, table_id: 0, guid: String::new() });
         }
         if self.sc.no_disks {
             d.retain(|d| d.refusal.is_some());
@@ -490,7 +492,7 @@ impl Platform for Sim {
         self.sc.media.then(|| "/dev/sim-usb".into())
     }
 
-    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
+    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, _progress: crate::platform::Progress, note: Note) -> Result<Target, DriveError> {
         let now = self.disks();
         let cur = now.iter().find(|d| d.id == disk.id).ok_or(DriveError::nothing_written("the disk is no longer there"))?;
         if !cur.same_as(disk) || self.sc.prepare == "early" {
@@ -501,9 +503,12 @@ impl Platform for Sim {
                 self.erased.fetch_add(1, Ordering::SeqCst);
                 note(&format!("erasing {} ({} partitions)", disk.model, disk.parts.len()));
             }
-            Place::Beside(r) => {
-                if !cur.regions().contains(r) {
-                    return Err(DriveError::nothing_written("the free space is not what was offered"));
+            Place::Beside(r) | Place::Instead(r) => {
+                if !crate::offer::offered(cur, place) || !crate::offer::unchanged(cur, disk) {
+                    return Err(DriveError::nothing_written("the place is not what was offered"));
+                }
+                if !r.gone.is_empty() {
+                    self.deleted.lock().unwrap().extend(&r.gone);
                 }
                 self.beside.fetch_add(1, Ordering::SeqCst);
                 note(&format!("adding three partitions in {} of free room; the other {} are not touched", human_size(r.size), disk.parts.len()));

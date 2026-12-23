@@ -55,6 +55,7 @@ pub fn no_room(d: &Disk) -> Option<String> {
 pub fn why(s: &Stretch) -> Option<String> {
     Some(match s.why? {
         Why::Needed => "Needed to start or repair the PC. Never touched.".into(),
+        Why::OtherKind => "A kind of section the installer doesn’t know. Never touched.".into(),
         Why::HasData => "Has files on it.".into(),
         Why::Locked => "Locked. Only the system it belongs to can open it.".into(),
         Why::Unknown => "Has something on it we don’t recognise.".into(),
@@ -114,10 +115,10 @@ mod tests {
     use super::*;
 
     fn disk(table: &str, parts: Vec<Part>, gib: u64) -> Disk {
-        Disk { id: "sda".into(), model: "Test".into(), serial: "S1".into(), size: gib * GIB, bus: Bus::Sata, rotational: false, table: table.into(), parts, systems: vec!["Windows".into()], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
+        Disk { id: "sda".into(), model: "Test".into(), serial: "S1".into(), size: gib * GIB, bus: Bus::Sata, rotational: false, table: table.into(), parts, systems: vec!["Windows".into()], refusal: None, generation: "1".into(), loader: false, unrecognised: false, table_id: 0, guid: String::new() }
     }
     fn part(number: u32, start: u64, size: u64, fs: &str) -> Part {
-        Part { number, start, size, kind: "Microsoft basic data".into(), name: String::new(), fs: fs.into(), label: "Data".into(), reserved: false, blank: false, pending: false }
+        Part { number, start, size, kind: "Microsoft basic data".into(), name: String::new(), fs: fs.into(), label: "Data".into(), reserved: false, replaceable: true, blank: false, pending: false }
     }
 
     #[test]

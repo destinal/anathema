@@ -970,11 +970,9 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         let now = sh.platform.disks();
         let place = sh.state.lock().unwrap().install.place.clone();
         let same = now.iter().find(|d| d.id == disk.id).is_some_and(|d| {
-            d.same_as(disk)
-                && match &place {
-                    Place::Whole => d.refusal.is_none(),
-                    Place::Beside(r) => d.beside_refusal().is_none() && d.regions().contains(r),
-                }
+            // the plan was made from a list: with sections on the drive that stay, or that go by name, it has to be the
+            // same list still
+            d.same_as(disk) && crate::offer::offered(d, &place) && (place == Place::Whole || crate::offer::unchanged(d, disk))
         });
         if !same {
             // "Try again" after an attempt that got as far as writing ends here too: the drive is not what it was then
@@ -984,11 +982,11 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         let macos = *sh.macos_size.lock().unwrap();
         let layout = match &place {
             Place::Whole => layout_with(disk.size, macos),
-            Place::Beside(r) => layout_beside(r.size, macos),
+            Place::Beside(r) | Place::Instead(r) => layout_beside(r.size, macos),
         }
         .ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
         sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
-        let t = writing(sh, disk, || sh.platform.prepare_target(disk, layout, &place, &note)).map_err(|e| {
+        let t = writing(sh, disk, || sh.platform.prepare_target(disk, layout, &place, &|done, total| { run.progress("prepare", done, total, "bytes"); !stopped() }, &note)).map_err(|e| {
             let written = sh.state.lock().unwrap().written.contains(&disk.key());
             fail("prepare", format!("The drive could not be prepared: {}.", e.text), if written { "The drive may already have been erased." } else { "" })
         })?;
