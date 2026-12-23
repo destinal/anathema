@@ -3,7 +3,7 @@
     "Firmware the Wi-Fi and NVIDIA drivers read from the installed system, DIR/FILE. Never in the repository, a bundle or a download of ours:",
     "the person's own PC fetches the files of its cards from linux-firmware after the licence was shown and accepted.",
     "The kexts are built with these sizes and hashes (tools/m27/kext/shared/fw_pins.py) and take nothing else.",
-    "cards: which files a PCI id (or a range of them) may need; the driver picks among them by the chip's revision and radio.",
+    "cards: which files a PCI id (or a range of them) may need, asked for only when one of the kexts is in the installation; the driver picks among them by the chip's revision and radio.",
     "packages: files that only come inside a maker's driver package, which is fetched whole, checked and deleted again.",
     "An embedded licence is shown from data/, and has to be the one inside the package."
   ],
@@ -54,17 +54,17 @@
     {"file": "ucodes_ga10x.bin", "package": "nvidia", "member": "firmware/ucodes_ga10x.bin", "size": 56128512, "sha256": "b8f3d94d33cc284da4e0b758f069271818694b2ce8b50769d6a14b46df5d3cbf", "licence": "NVIDIA-Driver-License.txt"}
   ],
   "cards": [
-    {"pci": ["8086:2723"], "files": ["iwlwifi-cc-a0-77.ucode"]},
-    {"pci": ["8086:02f0", "8086:06f0", "8086:34f0", "8086:3df0", "8086:4df0", "8086:43f0", "8086:a0f0"], "files": ["iwlwifi-Qu-b0-hr-b0-77.ucode", "iwlwifi-Qu-c0-hr-b0-77.ucode", "iwlwifi-QuZ-a0-hr-b0-77.ucode", "iwlwifi-Qu-b0-jf-b0-77.ucode", "iwlwifi-Qu-c0-jf-b0-77.ucode", "iwlwifi-QuZ-a0-jf-b0-77.ucode"]},
-    {"pci": ["8086:2725"], "files": ["iwlwifi-ty-a0-gf-a0-77.ucode", "iwlwifi-ty-a0-gf-a0.pnvm"]},
-    {"pci": ["8086:7af0", "8086:7f70", "8086:51f0", "8086:51f1", "8086:54f0", "8086:7a70"], "files": ["iwlwifi-so-a0-gf-a0-77.ucode", "iwlwifi-so-a0-gf-a0.pnvm", "iwlwifi-so-a0-hr-b0-77.ucode"]},
-    {"pci": ["8086:7e40", "8086:2729"], "files": ["iwlwifi-ma-b0-gf-a0-89.ucode", "iwlwifi-ma-b0-gf-a0.pnvm"]},
-    {"pci": ["8086:2526", "8086:271b", "8086:271c"], "files": ["iwlwifi-9260-th-b0-jf-b0-46.ucode"]},
-    {"pci": ["8086:30dc", "8086:31dc", "8086:9df0", "8086:a370"], "files": ["iwlwifi-9000-pu-b0-jf-b0-46.ucode"]},
-    {"pci": ["14c3:7961", "14c3:0608"], "files": ["WIFI_MT7961_patch_mcu_1_2_hdr.bin", "WIFI_RAM_CODE_MT7961_1.bin"]},
-    {"pci": ["14c3:7922", "14c3:0616"], "files": ["WIFI_MT7922_patch_mcu_1_1_hdr.bin", "WIFI_RAM_CODE_MT7922_1.bin"]},
-    {"pci": ["17cb:1103"], "files": ["wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin"]},
-    {"pci": ["17cb:1101"], "files": ["qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin"]},
-    {"pci": ["10de:2480-24ff", "10de:2580-25ff", "10de:2b80-2bff", "10de:2c00-2c7f", "10de:2d00-2dff", "10de:2f00-2fff"], "files": ["gsp_ga10x.bin", "ucodes_ga10x.bin"]}
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:2723"], "files": ["iwlwifi-cc-a0-77.ucode"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:02f0", "8086:06f0", "8086:34f0", "8086:3df0", "8086:4df0", "8086:43f0", "8086:a0f0"], "files": ["iwlwifi-Qu-b0-hr-b0-77.ucode", "iwlwifi-Qu-c0-hr-b0-77.ucode", "iwlwifi-QuZ-a0-hr-b0-77.ucode", "iwlwifi-Qu-b0-jf-b0-77.ucode", "iwlwifi-Qu-c0-jf-b0-77.ucode", "iwlwifi-QuZ-a0-jf-b0-77.ucode"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:2725"], "files": ["iwlwifi-ty-a0-gf-a0-77.ucode", "iwlwifi-ty-a0-gf-a0.pnvm"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:7af0", "8086:7f70", "8086:51f0", "8086:51f1", "8086:54f0", "8086:7a70"], "files": ["iwlwifi-so-a0-gf-a0-77.ucode", "iwlwifi-so-a0-gf-a0.pnvm", "iwlwifi-so-a0-hr-b0-77.ucode"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:7e40", "8086:2729"], "files": ["iwlwifi-ma-b0-gf-a0-89.ucode", "iwlwifi-ma-b0-gf-a0.pnvm"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:2526", "8086:271b", "8086:271c"], "files": ["iwlwifi-9260-th-b0-jf-b0-46.ucode"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:30dc", "8086:31dc", "8086:9df0", "8086:a370"], "files": ["iwlwifi-9000-pu-b0-jf-b0-46.ucode"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["14c3:7961", "14c3:0608"], "files": ["WIFI_MT7961_patch_mcu_1_2_hdr.bin", "WIFI_RAM_CODE_MT7961_1.bin"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["14c3:7922", "14c3:0616"], "files": ["WIFI_MT7922_patch_mcu_1_1_hdr.bin", "WIFI_RAM_CODE_MT7922_1.bin"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["17cb:1103"], "files": ["wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["17cb:1101"], "files": ["qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin"]},
+    {"kexts": ["NVClean"], "pci": ["10de:2480-24ff", "10de:2580-25ff", "10de:2b80-2bff", "10de:2c00-2c7f", "10de:2d00-2dff", "10de:2f00-2fff"], "files": ["gsp_ga10x.bin", "ucodes_ga10x.bin"]}
   ]
 }

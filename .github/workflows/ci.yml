@@ -234,6 +234,9 @@ jobs:
       - name: Build the platform driver with disk enumeration support
         if: runner.os == 'macOS'
         run: bash tools/m27/kext/AnathemaACPIPlatform/build.sh
+      - name: Build every kext an installation gets (crates/anathema-core/data/kexts.json)
+        if: runner.os == 'macOS'
+        run: bash tools/m27/kext/build-all.sh "$RUNNER_TEMP/kexts"
       - name: Build the Intel Ethernet driver
         if: runner.os == 'macOS'
         run: bash tools/m27/kext/AnathemaGbE/build.sh

@@ -124,6 +124,8 @@ fn cc_command(cc: &str, file: &Path, obj: &Path, opt: &str, rtdir: &Path, work: 
     }
     cmd.args(["-target", "x86_64-apple-macos14.0", "-c", "-fno-stack-protector", "-fno-common"])
         .args(["-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-mcx16", "-ffp-contract=off"])
+        // the program may have set another rounding mode: no constant folding, no `0 - x` as a shortcut for a conversion
+        .arg("-frounding-math")
         .args(["-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-but-set-variable"])
         .arg(opt);
     if let Some(inc) = portable_inc {

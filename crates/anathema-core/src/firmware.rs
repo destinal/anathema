@@ -6,8 +6,7 @@
 //! when the stick is made, or in the installer before the volume is written. `build` then puts what lies in
 //! CACHE/firmware onto the volume.
 
-use crate::{default_cache, ev, fail, Args};
-use crate::package;
+use crate::{default_cache, ev, kexts, package, Args};
 use anathema_media::{download, hash, http};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -58,10 +57,10 @@ fn takes(rule: &str, vendor: u16, device: u16) -> bool {
 }
 
 /// What the cards need, by licence. None: a PC that can't be asked, or a stick for another one: every card.
-fn wanted<'a>(l: &'a List, pci: Option<&[(u16, u16)]>) -> Vec<Want<'a>> {
+fn wanted<'a>(l: &'a List, pci: Option<&[(u16, u16)]>, driver: &dyn Fn(&str) -> bool) -> Vec<Want<'a>> {
     let mut names = BTreeSet::new();
     let mut cards = Vec::new();
-    for c in l.rows("cards") {
+    for c in l.rows("cards").filter(|c| c["kexts"].as_array().into_iter().flatten().filter_map(Value::as_str).any(driver)) {
         let ids: Vec<&str> = c["pci"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let here: Vec<String> = match pci {
             Some(p) => p.iter().filter(|(v, d)| ids.iter().any(|i| takes(i, *v, *d))).map(|(v, d)| format!("{v:04x}:{d:04x}")).collect(),
@@ -183,11 +182,13 @@ pub fn run(a: &Args) -> Result<i32> {
     let d = dir(&a.path("cache").unwrap_or_else(default_cache));
     let pci = if a.flag("all") { None } else { Some(crate::check::pci().context("this system can't list its PCI cards: --all takes the firmware of every card")?) };
     let accepted: Vec<&str> = a.opt("accept-licence").map(|v| v.split(',').collect()).unwrap_or_default();
-    fetch(&List::ours(), &d, pci.as_deref(), &accepted)
+    let assets = crate::build::assets_dir(a)?;
+    let there = |k: &str| kexts::linkable().any(|x| x.name == k) && kexts::has(&assets, k);
+    fetch(&List::ours(), &d, pci.as_deref(), &there, &accepted)
 }
 
-fn fetch(l: &List, d: &Path, pci: Option<&[(u16, u16)]>, accepted: &[&str]) -> Result<i32> {
-    let want = wanted(l, pci);
+fn fetch(l: &List, d: &Path, pci: Option<&[(u16, u16)]>, driver: &dyn Fn(&str) -> bool, accepted: &[&str]) -> Result<i32> {
+    let want = wanted(l, pci, driver);
     if want.is_empty() {
         ev::log("no card of this PC needs a firmware file");
         return Ok(0);
@@ -235,7 +236,9 @@ fn fetch(l: &List, d: &Path, pci: Option<&[(u16, u16)]>, accepted: &[&str]) -> R
         ev::log(format!("{} firmware files of {name} are here", w.files.len()));
     }
     if left > 0 {
-        return fail("licence", format!("{left} of {} firmware licences not accepted: those cards stay without a driver", want.len()), "show each text, then run again with --accept-licence and the sha256 of the accepted ones, with commas between them").map(|()| 1);
+        ev::error("licence", &format!("{left} of {} firmware licences not accepted: those cards stay without their firmware", want.len()), "show each text, then run again with --accept-licence and the sha256 of the accepted ones, with commas between them");
+        // as `fetch`: 3 is "here are the texts", not a failure
+        return Ok(3);
     }
     Ok(0)
 }
@@ -297,17 +300,18 @@ mod tests {
     #[test]
     fn a_pc_gets_the_files_of_its_own_cards() {
         let l = List::ours();
-        assert!(wanted(&l, Some(&[(0x8086, 0x15bc), (0x10ec, 0x8168)])).is_empty());
-        let w = wanted(&l, Some(&[(0x8086, 0x15bc), (0x8086, 0x2723)]));
+        assert!(wanted(&l, Some(&[(0x8086, 0x15bc), (0x10ec, 0x8168)]), &|_| true).is_empty());
+        let w = wanted(&l, Some(&[(0x8086, 0x15bc), (0x8086, 0x2723)]), &|_| true);
         assert_eq!(names(&w), ["iwlwifi-cc-a0-77.ucode"]);
         assert_eq!((s(w[0].licence, "name"), w[0].cards.as_slice()), ("LICENCE.iwlwifi_firmware", &["8086:2723".to_string()][..]));
-        let two = wanted(&l, Some(&[(0x14c3, 0x0616), (0x17cb, 0x1103)]));
+        assert!(wanted(&l, Some(&[(0x8086, 0x2723)]), &|k| k == "NVClean").is_empty(), "no Wi-Fi driver, no question");
+        let two = wanted(&l, Some(&[(0x14c3, 0x0616), (0x17cb, 0x1103)]), &|_| true);
         assert_eq!(two.len(), 2, "two makers, two licences");
-        assert_eq!(names(&wanted(&l, None)).len(), l.rows("files").count(), "an unknown PC gets them all");
+        assert_eq!(names(&wanted(&l, None, &|_| true)).len(), l.rows("files").count(), "an unknown PC gets them all");
         // an RTX 3070 and its sound function; an RTX 3060 and an RTX 4070, which the driver leaves alone, a GTX 1060; a GTX
         // 1650's files wait until somebody has run the desktop on that generation (it shows its picture without them)
-        assert_eq!(names(&wanted(&l, Some(&[(0x10de, 0x2484), (0x10de, 0x228b)]))), ["gsp_ga10x.bin", "ucodes_ga10x.bin"]);
-        assert!(wanted(&l, Some(&[(0x10de, 0x2503), (0x10de, 0x2786), (0x10de, 0x1c03), (0x10de, 0x1f82)])).is_empty());
+        assert_eq!(names(&wanted(&l, Some(&[(0x10de, 0x2484), (0x10de, 0x228b)]), &|_| true)), ["gsp_ga10x.bin", "ucodes_ga10x.bin"]);
+        assert!(wanted(&l, Some(&[(0x10de, 0x2503), (0x10de, 0x2786), (0x10de, 0x1c03), (0x10de, 0x1f82)]), &|_| true).is_empty());
     }
 
     #[test]
@@ -375,22 +379,22 @@ mod tests {
             "dir": "/private/var/x", "sources": [format!("http://{at}/%s")],
             "licences": [{"name": "A", "path": "a.txt", "sha256": sha("a.txt")}, {"name": "B", "path": "b.txt", "sha256": sha("b.txt")}],
             "files": [file("one.bin", "A"), file("two.bin", "B"), file("bad.bin", "B")],
-            "cards": [{"pci": ["8086:0001"], "files": ["one.bin"]}, {"pci": ["17cb:0002"], "files": ["two.bin"]}, {"pci": ["17cb:0003"], "files": ["bad.bin"]}],
+            "cards": [{"kexts": ["K"], "pci": ["8086:0001"], "files": ["one.bin"]}, {"kexts": ["K"], "pci": ["17cb:0002"], "files": ["two.bin"]}, {"kexts": ["K"], "pci": ["17cb:0003"], "files": ["bad.bin"]}],
         }));
         let d = std::env::temp_dir().join(format!("anathema-fwget-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let pc = [(0x8086, 1), (0x17cb, 2)];
         let bins = || asked.lock().unwrap().iter().filter(|p| p.ends_with(".bin")).cloned().collect::<Vec<_>>();
         // the texts only
-        let _ = fetch(&l, &d, Some(&pc), &[]);
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[]).unwrap(), 3);
         assert!(bins().is_empty() && ready(&l, &d).is_empty(), "{:?}", bins());
-        let _ = fetch(&l, &d, Some(&pc), &[&sha("a.txt")]);
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt")]).unwrap(), 3, "one of two");
         assert_eq!(bins(), ["one.bin"]);
         assert_eq!(ready(&l, &d), [("/private/var/x".to_string(), vec![d.join("one.bin"), d.join("A")])]);
-        assert_eq!(fetch(&l, &d, Some(&pc), &[&sha("a.txt"), &sha("b.txt")]).unwrap(), 0);
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt"), &sha("b.txt")]).unwrap(), 0);
         assert_eq!(bins(), ["one.bin", "two.bin"], "what is there already is not fetched again");
         assert_eq!(ready(&l, &d)[0].1.len(), 4);
-        assert!(fetch(&l, &d, Some(&[(0x17cb, 3)]), &[&sha("b.txt")]).is_err(), "the wrong bytes");
+        assert!(fetch(&l, &d, Some(&[(0x17cb, 3)]), &|_| true, &[&sha("b.txt")]).is_err(), "the wrong bytes");
         assert!(!d.join("bad.bin").exists());
         fs::remove_dir_all(&d).unwrap();
     }
