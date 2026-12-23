@@ -4,6 +4,7 @@
 // hsw-client spin TURNS GROUPS TIMES   shaders that only turn; TURNS 0: without an end
 // hsw-client wait              one thread waits for what another signals after mapping a buffer; a connection closed under a waiting thread
 // hsw-client many              how many connections one process gets
+// hsw-client on NAME wait      the same with another driver's service, as NVCleanGPU, also one with a mock card, which has no memory
 // hsw-client as UID ...        the same as another real user (still privileged)
 // hsw-client [CLIENTS [SECONDS]]: AnathemaHSW's user client from a program in macOS, as root, booted with anhsw=1 anhswclient=1.
 // Each client is a process of its own with the same addresses: adds up 4096 numbers with the execution units (4096, 256, 16, 1) and
@@ -55,15 +56,17 @@ static uint32_t *bo(uint64_t size, uint64_t va)
 	if (uint32_t e = bindAt(AGPU_VM_BIND_OP_MAP, n.info.handle, va, size)) { printf("client %d: VM_BIND 0x%x\n", me, e); return nullptr; }
 	return (uint32_t *)a;
 }
-static uint32_t channel; static uint64_t sync1, point;
+static uint32_t channel; static uint64_t sync1, point; static const char *service = "AnathemaHSWGPU";
 static int begin()
 {
-	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching("AnathemaHSWGPU")); uint64_t zero = 0;
-	if (!s) { printf("no AnathemaHSWGPU\n"); return 2; }
+	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching(service)); uint64_t zero = 0;
+	if (!s) { printf("no %s\n", service); return 2; }
 	if (uint32_t e = (uint32_t)IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &C)) { printf("open: 0x%x\n", e); return 3; }
+	if (service[0] == 'A') {
 	agpu_vm_init vi = {1ull << 30, 1 << 20}; MUST(call(AGPU_VM_INIT, &vi, sizeof vi));
 	agpu_channel_alloc ca; memset(&ca, 0, sizeof ca); ca.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; MUST(call(AGPU_CHANNEL_ALLOC, &ca, sizeof ca, &ca, sizeof ca));
 	channel = (uint32_t)ca.channel;
+	}
 	MUST(call(AGPU_SYNC_CREATE, nullptr, 0, nullptr, 0, &zero, 1, &sync1, 1));
 	return 0;
 }
@@ -178,10 +181,10 @@ static int waits()
 	double limit = 5; void *t; int bad = 0;
 	if (int e = begin()) return e;
 	pthread_create(&t, nullptr, waiter, &limit); usleep(100000);
-	double t0 = now(); bool mapped = bo(4096, 0x10000) != nullptr; double took = now() - t0;
+	double t0 = now(); uint64_t none1 = 0, none2 = 0; bool mapped = service[0] == 'A' ? bo(4096, 0x10000) != nullptr : IOConnectMapMemory64(C, 0x7777, mach_task_self(), &none1, &none2, 1) != 0; double took = now() - t0;
 	agpu_sync_point p = {(uint32_t)sync1, 0, 1}; uint32_t e = call(AGPU_SYNC_SIGNAL, &p, sizeof p); pthread_join(t, nullptr);
 	bool ok = mapped && !e && !waitResult && took < 1 && waitTook < 1; bad += !ok;
-	printf("%s a buffer mapped in %.1f ms while another thread waits, whose wait ended with 0x%x after %.1f ms\n", ok ? "ok  " : "FAIL", took * 1e3, waitResult, waitTook * 1e3);
+	printf("%s the call that maps a buffer took %.1f ms while another thread waits, whose wait ended with 0x%x after %.1f ms\n", ok ? "ok  " : "FAIL", took * 1e3, waitResult, waitTook * 1e3);
 	double worst = 0; int none = 0; limit = 20;
 	for (int i = 0; i < 100; i++) {                         // closed while one thread waits and another maps
 		if (i && begin()) return 1;
@@ -243,6 +246,7 @@ static int client(double seconds)
 int main(int argc, char **argv)
 {
 	auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
+	if (argc > 2 && !strcmp(argv[1], "on")) { service = argv[2]; argc -= 2; argv += 2; }
 	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }
 	if (argc > 1 && !strcmp(argv[1], "wait")) { int r = waits(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "many")) { int n = 0; while (n < 200 && !begin()) n++; printf("%d connections\n%s\n", n, n == 8 ? "PASSED" : "FAILED"); return n != 8; }
