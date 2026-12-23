@@ -39,7 +39,7 @@ class Mounted:
 
 
 def place(test, dev):
-    return subprocess.run([test, "--ignored", "--exact", "platform::linux::fat::tests::name_loader_here"], capture_output=True, text=True, env={**os.environ, "ANATHEMA_TEST_ESP": str(dev)})
+    return subprocess.run([test, "--ignored", "--nocapture", "--exact", "platform::linux::fat::tests::name_loader_here"], capture_output=True, text=True, env={**os.environ, "ANATHEMA_TEST_ESP": str(dev)})
 
 
 def content(name, size):
