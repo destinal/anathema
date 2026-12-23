@@ -70,6 +70,7 @@ struct IDisp {
 	IDState cur;                      // running now
 	IDSink sink;
 	bool on;
+	bool cold;                        // nothing was running: no firmware mode to go back to
 	bool cursor;                      // watermarks cover a 64 pixel cursor
 	uint32_t irqBits, irqHpd;         // enabled interrupt bits: DEIMR, SDEIMR
 };
@@ -94,6 +95,8 @@ uint8_t idVic(const FBMode &m);                                                 
 
 // ---- the output
 bool idProbe(IDisp *d);                    // finds the running output, reads its state back; writes nothing
+bool idColdStart(IDisp *d);                // nothing runs (after another driver, passthrough): finds a port with a monitor;
+                                           // writes power well and hot plug detection, reads the sink too
 bool idReadSink(IDisp *d);                 // EDID, adapter, DPCD
 bool idCanSetModes(const IDisp *d);        // false: firmware timing only (eDP, FDI, MST, Gen9, ULT)
 bool idModeOK(const IDisp *d, const FBMode &m);

@@ -621,6 +621,39 @@ void idAviInfoframe(const FBMode &m, uint8_t vic, bool fullRangeSel, uint32_t dw
 }
 
 // ---- the output
+static void readLimits(IDisp *d)
+{
+	uint32_t lc = rd(d, LCPLL);
+	d->cdclkKHz = (rd(d, FUSE_STRAP) & (1u << 24)) || !(lc & (3u << 26)) ? 450000 : 540000;
+	if (lc & (1u << 21)) d->cdclkKHz = 0;         // running from the FCLK while in a low power state: not ours to handle
+	idHswLatencies(rd(d, SSKPD), rd(d, SSKPD + 4), d->memLat);
+}
+
+bool idColdStart(IDisp *d)
+{
+	if (d->gen != kIDHaswell || d->ultULX) return false;
+	rmw(d, WELL_DRIVER, 0, ON);
+	if (!wait(d, WELL_DRIVER, 1u << 30, 1u << 30, 20000)) { LOG(d, "display power well doesn't come on"); return false; }
+	readLimits(d);
+	d->pipe = d->trans = 0;
+	d->cold = true;
+	d->fw = d->cur = IDState{};
+	rmw(d, SHOTPLUG, 0, 0x101010);                // the live state follows the detection
+	usleep_(d, 100000);
+	for (int port = 1; port <= 3; port++) {
+		d->ddi = port;
+		if (!idConnected(d)) continue;
+		d->lanesKeep = rd(d, BUF_CTL + D(d)) & BUF_BOARD;
+		for (int i = 0; i < 20; i++) d->fw.trans[i] = rd(d, BUF_TRANS + 0x60 * port + 4 * i);
+		static const int links[2] = {kIDDP, kIDDVI};
+		for (int link : links) {
+			d->link = link;
+			if (idReadSink(d)) { LOG(d, "monitor on port %c, %s", 'A' + port, link == kIDDP ? "DisplayPort" : "HDMI or DVI"); return true; }
+		}
+	}
+	return false;
+}
+
 bool idProbe(IDisp *d)
 {
 	static const int order[4] = {3, 0, 1, 2};      // a laptop panel first
@@ -644,10 +677,7 @@ bool idProbe(IDisp *d)
 		timingFrom(d->fw, &d->fwMode);
 		d->cur = d->fw;
 		d->lanesKeep = d->fw.bufCtl & BUF_BOARD;
-		uint32_t lc = rd(d, LCPLL);
-		d->cdclkKHz = (rd(d, FUSE_STRAP) & (1u << 24)) || !(lc & (3u << 26)) ? 450000 : 540000;
-		if (lc & (1u << 21)) d->cdclkKHz = 0;     // running from the FCLK while in a low power state: not ours to handle
-		idHswLatencies(rd(d, SSKPD), rd(d, SSKPD + 4), d->memLat);
+		readLimits(d);
 		uint32_t sel = d->fw.clkSel >> 29;
 		d->wrpll = sel == 5 ? 1 : 0;
 		if (sel != 4 && sel != 5)
@@ -805,6 +835,7 @@ bool idRestoreFirmware(IDisp *d)
 {
 	if (!idCanSetModes(d)) return true;            // never changed
 	outputOff(d);
+	if (d->cold) return false;
 	d->cur = d->fw;
 	bool ok = outputOn(d, &d->fw);
 	d->on = true;

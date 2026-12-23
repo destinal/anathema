@@ -342,6 +342,26 @@ static void testDP(const FBMode *m, uint32_t n)
 	CHECK((uint64_t)lm * 270000 / ln == 148499 || (uint64_t)lm * 270000 / ln == 148500, "%x/%x", lm, ln);
 }
 
+// no firmware mode: the port is found, its mode comes up, and a dead one leaves the output off
+static void testCold(const FBMode *m, uint32_t n)
+{
+	Sim s;
+	IDisp d = {};
+	d.io = simIO(&s);
+	firmware(&s, false);
+	s.r[0x70008] = s.r[0x60400] = s.r[0x70180] = s.r[0x64100] = 0;
+	const uint8_t caps[3] = {0x12, 0x0a, 0x84};
+	memcpy(s.dpcd, caps, 3);
+	CHECK(!idProbe(&d) && !idColdStart(&d) && d.ddi == 3 && d.cdclkKHz == 540000 && d.memLat[4] == 800, "no EDID, no output");
+	d.ddi = 1;
+	d.link = kIDDVI;
+	d.sink.maxTMDSkHz = 165000;
+	IDState st;
+	CHECK(idCompute(&d, pick(m, n, 1440, 60), IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st) && s.runs(), "%s", s.log.c_str());
+	s.deadPll = st.pll;
+	CHECK(!idSetMode(&d, &st) && !(s.get(0x64100) >> 31) && !(s.get(0x70008) >> 31), "a dead mode is left on");
+}
+
 static void testIrq()
 {
 	Sim s;
@@ -383,6 +403,7 @@ int main()
 	testModes(m, n);
 	testWatchdog(m, n);
 	testDP(m, n);
+	testCold(m, n);
 	testIrq();
 	testGen9();
 	puts("idisp: ok");
