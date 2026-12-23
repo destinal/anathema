@@ -1,0 +1,827 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 10:01:37 -0700
+Subject: [PATCH] elk: 8 and 16-bit types on gfx7
+
+The vec4 backend knows nothing below 32 bits and gfx7 has no byte or half float
+moves, so shaders with such types ran into assertions:
+
+- Lower all small types to 32 bits before the vec4 backend, which only needs
+  the size of a value where it is extended or converted.
+- Load small types from uniform buffers as dwords in all stages.
+- Read and write only dwords in vec4 shaders.
+- Do subgroup operations with 32 bits.
+---
+ src/intel/compiler/elk/elk_nir.c              |  95 ++++-
+ src/intel/compiler/elk/elk_nir.h              |   2 +
+ .../compiler/elk/elk_nir_lower_small_types.c  | 366 ++++++++++++++++++
+ .../elk/elk_test_nir_lower_small_types.cpp    | 229 +++++++++++
+ src/intel/compiler/elk/meson.build            |   2 +
+ 5 files changed, 687 insertions(+), 7 deletions(-)
+ create mode 100644 src/intel/compiler/elk/elk_nir_lower_small_types.c
+ create mode 100644 src/intel/compiler/elk/elk_test_nir_lower_small_types.cpp
+
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index b4eae57..74515ea 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -769,8 +769,15 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+ }
+ 
+ static unsigned
+-lower_bit_size_callback(const nir_instr *instr, UNUSED void *data)
++lower_bit_size_callback(const nir_instr *instr, void *data)
+ {
++   const struct elk_compiler *compiler = data;
++
++   /* On Gfx7 the subgroup operations are done with 32 bits only: some use
++    * align16 regions, and the rest has never seen anything smaller.
++    */
++   const unsigned subgroup_min = compiler->devinfo->ver < 8 ? 32 : 16;
++
+    switch (instr->type) {
+    case nir_instr_type_alu: {
+       nir_alu_instr *alu = nir_instr_as_alu(instr);
+@@ -850,8 +857,9 @@ lower_bit_size_callback(const nir_instr *instr, UNUSED void *data)
+       case nir_intrinsic_quad_swap_horizontal:
+       case nir_intrinsic_quad_swap_vertical:
+       case nir_intrinsic_quad_swap_diagonal:
+-         if (intrin->src[0].ssa->bit_size == 8)
+-            return 16;
++         if (intrin->src[0].ssa->bit_size > 1 &&
++             intrin->src[0].ssa->bit_size < subgroup_min)
++            return subgroup_min;
+          return 0;
+ 
+       case nir_intrinsic_reduce:
+@@ -871,8 +879,8 @@ lower_bit_size_callback(const nir_instr *instr, UNUSED void *data)
+           * to do if we were trying to do it in native 8-bit types and the
+           * results are the same once we truncate to 8 bits at the end.
+           */
+-         if (intrin->def.bit_size == 8)
+-            return 16;
++         if (intrin->def.bit_size > 1 && intrin->def.bit_size < subgroup_min)
++            return subgroup_min;
+          return 0;
+ 
+       default:
+@@ -1307,6 +1315,35 @@ bool combine_all_memory_barriers(nir_intrinsic_instr *a,
+    return true;
+ }
+ 
++/* Reads or writes whole dwords only */
++static nir_mem_access_size_align
++get_dword_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
++                                uint8_t bit_size, uint32_t align_mul,
++                                uint32_t align_offset, bool offset_is_const,
++                                enum gl_access_qualifier access,
++                                const void *cb_data)
++{
++   const uint32_t align = nir_combined_align(align_mul, align_offset);
++   unsigned comps32;
++
++   if (!nir_intrinsic_infos[intrin].has_dest) {
++      /* Less than a dword is written by atomics */
++      comps32 = align < 4 ? 1 : CLAMP(bytes / 4, 1, 4);
++   } else {
++      /* What is read in front of the data, or could be */
++      const unsigned pad = align >= 4 ? 0 :
++                           align_mul >= 4 ? align_offset % 4 : 4 - align;
++      comps32 = MIN2(DIV_ROUND_UP(bytes + pad, 4), 4);
++   }
++
++   return (nir_mem_access_size_align) {
++      .bit_size = 32,
++      .num_components = comps32,
++      .align = 4,
++      .shift = nir_mem_access_shift_method_scalar,
++   };
++}
++
+ static nir_mem_access_size_align
+ get_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+                           uint8_t bit_size, uint32_t align_mul, uint32_t align_offset,
+@@ -1316,14 +1353,27 @@ get_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+    const uint32_t align = nir_combined_align(align_mul, align_offset);
+ 
+    switch (intrin) {
++   case nir_intrinsic_load_ubo:
++      if (bit_size >= 32) {
++         return (nir_mem_access_size_align) {
++            .bit_size = bit_size,
++            .num_components = bytes / (bit_size / 8),
++            .align = 1,
++            .shift = nir_mem_access_shift_method_scalar,
++         };
++      }
++      return get_dword_mem_access_size_align(intrin, bytes, bit_size,
++                                             align_mul, align_offset,
++                                             offset_is_const, access, cb_data);
++
+    case nir_intrinsic_load_ssbo:
+    case nir_intrinsic_load_shared:
+    case nir_intrinsic_load_scratch:
+       /* The offset is constant so we can use a 32-bit load and just shift it
+        * around as needed.
+        */
+-      if (align < 4 && offset_is_const) {
+-         assert(util_is_power_of_two_nonzero(align_mul) && align_mul >= 4);
++      if (align < 4 && align_mul >= 4 && offset_is_const) {
++         assert(util_is_power_of_two_nonzero(align_mul));
+          const unsigned pad = align_offset % 4;
+          const unsigned comps32 = MIN2(DIV_ROUND_UP(bytes + pad, 4), 4);
+          return (nir_mem_access_size_align) {
+@@ -1413,8 +1463,22 @@ elk_vectorize_lower_mem_access(nir_shader *nir,
+                nir_var_mem_shared,
+       .callback = get_mem_access_size_align,
+    };
++
++   /* The vec4 backend has no messages for less than a dword, and a pull or
++    * push constant can't be moved with a type that Gfx7 has not.
++    */
++   if (!is_scalar) {
++      mem_access_options.callback = get_dword_mem_access_size_align;
++      mem_access_options.may_lower_unaligned_stores_to_atomics = true;
++   }
+    OPT(nir_lower_mem_access_bit_sizes, &mem_access_options);
+ 
++   if (compiler->devinfo->ver < 8) {
++      mem_access_options.modes = nir_var_mem_ubo;
++      mem_access_options.callback = get_mem_access_size_align;
++      OPT(nir_lower_mem_access_bit_sizes, &mem_access_options);
++   }
++
+    while (progress) {
+       progress = false;
+ 
+@@ -1461,6 +1525,16 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
+ 
+    OPT(nir_opt_combine_barriers, combine_all_memory_barriers, NULL);
+ 
++   if (!is_scalar) {
++      /* The vec4 backend sets the rounding mode once for the whole shader, so
++       * what rounds in another way is done with integers.
++       */
++      const unsigned mode = nir->info.float_controls_execution_mode;
++      const bool rtz = !nir_has_any_rounding_mode_rtne(mode) &&
++                       nir_has_any_rounding_mode_rtz(mode);
++      OPT(nir_lower_fp16_casts, rtz ? nir_lower_fp16_rtne : nir_lower_fp16_rtz);
++   }
++
+    do {
+       progress = false;
+       OPT(nir_opt_algebraic_before_ffma);
+@@ -1608,6 +1682,13 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
+ 
+    OPT(nir_lower_locals_to_regs, 32);
+ 
++   if (!is_scalar && OPT(elk_nir_lower_small_types)) {
++      OPT(nir_opt_copy_prop);
++      OPT(nir_opt_constant_folding);
++      OPT(nir_opt_dce);
++      OPT(nir_opt_cse);
++   }
++
+    if (unlikely(debug_enabled)) {
+       /* Re-index SSA defs so we print more sensible numbers. */
+       nir_foreach_function_impl(impl, nir) {
+diff --git a/src/intel/compiler/elk/elk_nir.h b/src/intel/compiler/elk/elk_nir.h
+index dfb307f..8392b0d 100644
+--- a/src/intel/compiler/elk/elk_nir.h
++++ b/src/intel/compiler/elk/elk_nir.h
+@@ -192,6 +192,8 @@ bool elk_nir_lower_shading_rate_output(nir_shader *nir);
+ 
+ bool elk_nir_lower_sparse_intrinsics(nir_shader *nir);
+ 
++bool elk_nir_lower_small_types(nir_shader *nir);
++
+ struct elk_nir_lower_storage_image_opts {
+    const struct intel_device_info *devinfo;
+ 
+diff --git a/src/intel/compiler/elk/elk_nir_lower_small_types.c b/src/intel/compiler/elk/elk_nir_lower_small_types.c
+new file mode 100644
+index 0000000..3c4b9f3
+--- /dev/null
++++ b/src/intel/compiler/elk/elk_nir_lower_small_types.c
+@@ -0,0 +1,366 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "elk_nir.h"
++#include "nir_builder.h"
++
++/* The vec4 backend has a dword for every component and no idea of anything
++ * smaller.  This lowers 8 and 16-bit types to 32 bits, after which a value
++ * that was smaller lives in the low bits of a dword with rubbish above it.
++ *
++ * Arithmetic and phis are done by nir_lower_bit_size(), which leaves only
++ * conversions, moves, packing, constants and registers with small types.
++ *
++ * Memory must be accessed with 32 bits already, 64-bit integers and small
++ * variables must be gone.
++ */
++
++static bool
++is_small(unsigned bit_size)
++{
++   return bit_size == 8 || bit_size == 16;
++}
++
++static bool
++is_int_resize(nir_op op)
++{
++   switch (op) {
++   case nir_op_i2i8:
++   case nir_op_i2i16:
++   case nir_op_i2i32:
++   case nir_op_i2i64:
++   case nir_op_u2u8:
++   case nir_op_u2u16:
++   case nir_op_u2u32:
++   case nir_op_u2u64:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static unsigned
++lower_to_32_callback(const nir_instr *instr, UNUSED void *data)
++{
++   if (instr->type == nir_instr_type_phi)
++      return is_small(nir_instr_as_phi(instr)->def.bit_size) ? 32 : 0;
++
++   if (instr->type != nir_instr_type_alu)
++      return 0;
++
++   const nir_alu_instr *alu = nir_instr_as_alu(instr);
++   const nir_op_info *info = &nir_op_infos[alu->op];
++
++   if (alu->op == nir_op_mov || nir_op_is_vec(alu->op) ||
++       alu->op == nir_op_f2f32 || is_int_resize(alu->op))
++      return 0;
++
++   for (unsigned i = 0; i < info->num_inputs; i++) {
++      if (nir_alu_type_get_type_size(info->input_types[i]) == 0 &&
++          is_small(alu->src[i].src.ssa->bit_size))
++         return 32;
++   }
++
++   if (nir_alu_type_get_type_size(info->output_type) == 0 &&
++       is_small(alu->def.bit_size))
++      return 32;
++
++   return 0;
++}
++
++static nir_def *
++extend(nir_builder *b, nir_def *x, unsigned bits, bool is_signed)
++{
++   assert(x->bit_size == 32);
++
++   if (bits >= 32)
++      return x;
++
++   if (is_signed)
++      return nir_ishr_imm(b, nir_ishl_imm(b, x, 32 - bits), 32 - bits);
++
++   return nir_iand_imm(b, x, BITFIELD_MASK(bits));
++}
++
++static nir_def *
++f16_to_f32(nir_builder *b, nir_def *x)
++{
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++
++   for (unsigned i = 0; i < x->num_components; i++)
++      comps[i] = nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, x, i)), 0);
++
++   return nir_vec(b, comps, x->num_components);
++}
++
++static nir_def *
++f32_to_f16(nir_builder *b, nir_def *x)
++{
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++   nir_def *zero = nir_imm_float(b, 0.0f);
++
++   assert(x->bit_size == 32);
++   for (unsigned i = 0; i < x->num_components; i++)
++      comps[i] = nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, x, i), zero));
++
++   return nir_vec(b, comps, x->num_components);
++}
++
++/* The sizes values had before, by index.  Values made here have none smaller
++ * than they are.
++ */
++struct old_sizes {
++   uint8_t *bits;
++   unsigned count;
++};
++
++static unsigned
++old_bit_size(const struct old_sizes *old, const nir_def *def)
++{
++   return def->index < old->count ? old->bits[def->index] : def->bit_size;
++}
++
++static bool
++lower_alu(nir_builder *b, nir_alu_instr *alu, const struct old_sizes *old)
++{
++   const nir_op_info *info = &nir_op_infos[alu->op];
++   const unsigned dst_bits = alu->def.bit_size;
++   bool small = is_small(dst_bits);
++
++   for (unsigned i = 0; i < info->num_inputs; i++)
++      small |= is_small(old_bit_size(old, alu->src[i].src.ssa));
++
++   if (!small)
++      return false;
++
++   if (alu->op == nir_op_mov || nir_op_is_vec(alu->op)) {
++      alu->def.bit_size = 32;
++      return true;
++   }
++
++   b->cursor = nir_before_instr(&alu->instr);
++   b->fp_math_ctrl = alu->fp_math_ctrl;
++
++   const unsigned src_bits = old_bit_size(old, alu->src[0].src.ssa);
++   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def *def;
++
++   switch (alu->op) {
++   case nir_op_i2i8:
++   case nir_op_i2i16:
++   case nir_op_i2i32:
++   case nir_op_i2i64:
++      def = dst_bits > src_bits ? extend(b, src, src_bits, true) : src;
++      if (dst_bits == 64 || src_bits == 64)
++         def = nir_i2iN(b, def, MAX2(dst_bits, 32));
++      break;
++
++   case nir_op_u2u8:
++   case nir_op_u2u16:
++   case nir_op_u2u32:
++   case nir_op_u2u64:
++      def = dst_bits > src_bits ? extend(b, src, src_bits, false) : src;
++      if (dst_bits == 64 || src_bits == 64)
++         def = nir_u2uN(b, def, MAX2(dst_bits, 32));
++      break;
++
++   case nir_op_f2f32:
++      def = f16_to_f32(b, src);
++      break;
++
++   case nir_op_f2f16:
++   case nir_op_f2f16_rtne:
++   case nir_op_f2f16_rtz:
++      /* Another rounding than the shader's mode has been lowered already */
++      def = f32_to_f16(b, src);
++      break;
++
++   case nir_op_i2f16:
++      def = f32_to_f16(b, nir_i2f32(b, src));
++      break;
++
++   case nir_op_u2f16:
++      def = f32_to_f16(b, nir_u2f32(b, src));
++      break;
++
++   case nir_op_f2i8:
++   case nir_op_f2i16:
++      def = nir_f2i32(b, src);
++      break;
++
++   case nir_op_f2u8:
++   case nir_op_f2u16:
++      def = nir_f2u32(b, src);
++      break;
++
++   case nir_op_f2i8_sat:
++   case nir_op_f2i16_sat:
++      def = nir_iclamp(b, nir_f2i32_sat(b, src),
++                       nir_imm_int(b, u_intN_min(dst_bits)),
++                       nir_imm_int(b, u_intN_max(dst_bits)));
++      break;
++
++   case nir_op_f2u8_sat:
++   case nir_op_f2u16_sat:
++      def = nir_umin_imm(b, nir_f2u32_sat(b, src), u_uintN_max(dst_bits));
++      break;
++
++   case nir_op_b2i8:
++   case nir_op_b2i16:
++      def = nir_b2i32(b, src);
++      break;
++
++   case nir_op_b2f16:
++      def = nir_ishl_imm(b, nir_imul_imm(b, nir_b2i32(b, src), 0xf), 10);
++      break;
++
++   case nir_op_pack_32_2x16_split:
++      def = nir_ior(b, extend(b, src, 16, false),
++                    nir_ishl_imm(b, nir_ssa_for_alu_src(b, alu, 1), 16));
++      break;
++
++   case nir_op_pack_32_4x8_split:
++      def = extend(b, src, 8, false);
++      for (unsigned i = 1; i < 4; i++) {
++         nir_def *byte = extend(b, nir_ssa_for_alu_src(b, alu, i), 8, false);
++         def = nir_ior(b, def, nir_ishl_imm(b, byte, 8 * i));
++      }
++      break;
++
++   case nir_op_unpack_32_2x16_split_x:
++      def = src;
++      break;
++
++   case nir_op_unpack_32_2x16_split_y:
++      def = nir_ushr_imm(b, src, 16);
++      break;
++
++   default:
++      UNREACHABLE("unexpected operation with a small type");
++   }
++
++   if (is_small(dst_bits)) {
++      /* Keep the value, as its users look its old size up */
++      assert(info->num_inputs == 1 && def->bit_size == 32);
++      alu->op = nir_op_mov;
++      alu->fp_math_ctrl = 0;
++      nir_src_rewrite(&alu->src[0].src, def);
++      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
++         alu->src[0].swizzle[i] = i < alu->def.num_components ? i : 0;
++      alu->def.bit_size = 32;
++   } else {
++      nir_def_replace(&alu->def, def);
++   }
++
++   return true;
++}
++
++static bool
++lower_load_const(nir_load_const_instr *load)
++{
++   const unsigned bits = load->def.bit_size;
++
++   if (!is_small(bits))
++      return false;
++
++   for (unsigned i = 0; i < load->def.num_components; i++) {
++      const uint64_t v = nir_const_value_as_uint(load->value[i], bits);
++      load->value[i] = nir_const_value_for_raw_uint(v, 32);
++   }
++   load->def.bit_size = 32;
++
++   return true;
++}
++
++static bool
++lower_intrinsic(nir_intrinsic_instr *intrin)
++{
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_decl_reg:
++      if (!is_small(nir_intrinsic_bit_size(intrin)))
++         return false;
++
++      nir_intrinsic_set_bit_size(intrin, 32);
++      return true;
++
++   case nir_intrinsic_load_reg:
++   case nir_intrinsic_load_reg_indirect:
++      if (!is_small(intrin->def.bit_size))
++         return false;
++
++      intrin->def.bit_size = 32;
++      return true;
++
++   default:
++      assert(!nir_intrinsic_infos[intrin->intrinsic].has_dest ||
++             !is_small(intrin->def.bit_size));
++      return false;
++   }
++}
++
++static bool
++lower_impl(nir_function_impl *impl)
++{
++   nir_builder b = nir_builder_create(impl);
++   b.constant_fold_alu = true;
++   bool progress = false;
++
++   /* Sources are lowered before their uses */
++   nir_index_ssa_defs(impl);
++   struct old_sizes old = {
++      .bits = rzalloc_array(NULL, uint8_t, impl->ssa_alloc),
++      .count = impl->ssa_alloc,
++   };
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         nir_def *def = nir_instr_def(instr);
++         if (def)
++            old.bits[def->index] = def->bit_size;
++      }
++   }
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         switch (instr->type) {
++         case nir_instr_type_alu:
++            progress |= lower_alu(&b, nir_instr_as_alu(instr), &old);
++            break;
++         case nir_instr_type_load_const:
++            progress |= lower_load_const(nir_instr_as_load_const(instr));
++            break;
++         case nir_instr_type_undef: {
++            nir_undef_instr *undef = nir_instr_as_undef(instr);
++            if (is_small(undef->def.bit_size)) {
++               undef->def.bit_size = 32;
++               progress = true;
++            }
++            break;
++         }
++         case nir_instr_type_intrinsic:
++            progress |= lower_intrinsic(nir_instr_as_intrinsic(instr));
++            break;
++         default:
++            break;
++         }
++      }
++   }
++
++   ralloc_free(old.bits);
++
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
++bool
++elk_nir_lower_small_types(nir_shader *nir)
++{
++   bool progress = false;
++
++   NIR_PASS(progress, nir, nir_lower_pack);
++   NIR_PASS(progress, nir, nir_lower_bit_size, lower_to_32_callback, NULL);
++
++   nir_foreach_function_impl(impl, nir)
++      progress |= lower_impl(impl);
++
++   return progress;
++}
+diff --git a/src/intel/compiler/elk/elk_test_nir_lower_small_types.cpp b/src/intel/compiler/elk/elk_test_nir_lower_small_types.cpp
+new file mode 100644
+index 0000000..337616c
+--- /dev/null
++++ b/src/intel/compiler/elk/elk_test_nir_lower_small_types.cpp
+@@ -0,0 +1,229 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <gtest/gtest.h>
++
++#include "elk_nir.h"
++#include "elk_nir_options.h"
++#include "nir_builder.h"
++
++/* Every operation on small types is done on constants, once as it is and once
++ * after elk_nir_lower_small_types(): NIR's constant folding must give the same
++ * for both, and nothing small may be left.
++ */
++
++static bool
++is_small(unsigned bit_size)
++{
++   return bit_size == 8 || bit_size == 16;
++}
++
++/* What the shader stores */
++static bool
++stored_value(nir_shader *nir, uint32_t *value)
++{
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, nir, nir_opt_copy_prop);
++      NIR_PASS(progress, nir, nir_opt_constant_folding);
++   } while (progress);
++
++   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         if (intrin->intrinsic == nir_intrinsic_store_ssbo &&
++             nir_src_is_const(intrin->src[0])) {
++            *value = nir_src_as_uint(intrin->src[0]);
++            return true;
++         }
++      }
++   }
++
++   return false;
++}
++
++static unsigned
++small_values(nir_shader *nir)
++{
++   unsigned count = 0;
++
++   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
++      nir_foreach_instr(instr, block) {
++         nir_def *def = nir_instr_def(instr);
++         if (def && is_small(def->bit_size))
++            count++;
++      }
++   }
++
++   return count;
++}
++
++static bool
++is_of_interest(nir_op op)
++{
++   const nir_op_info *info = &nir_op_infos[op];
++
++   /* Not ours, or other formats than IEEE's */
++   if (strstr(info->name, "_pan") || strstr(info->name, "_intel") ||
++       strstr(info->name, "_ir3") || strstr(info->name, "_amd") ||
++       strstr(info->name, "_nv") || strstr(info->name, "_agx") ||
++       strstr(info->name, "bf") == info->name ||
++       strstr(info->name, "2bf") || strstr(info->name, "mp") ||
++       strstr(info->name, "e4m3") || strstr(info->name, "e5m2") ||
++       strstr(info->name, "f16dot2") || strstr(info->name, "f2f16_r"))
++      return op == nir_op_f2f16_rtne || op == nir_op_bfm ||
++             op == nir_op_bitfield_select;
++
++   /* nir_lower_bit_size() can't do these, and we never get them */
++   if (op == nir_op_ufind_msb_rev || op == nir_op_urol || op == nir_op_uror)
++      return false;
++
++   if (info->output_size > 1)
++      return false;
++
++   for (unsigned i = 0; i < info->num_inputs; i++) {
++      if (info->input_sizes[i] > 1)
++         return false;
++   }
++
++   return true;
++}
++
++static uint64_t
++input(nir_alu_type type, unsigned bits, unsigned round, unsigned i)
++{
++   static const uint32_t ints[] = {
++      0, 1, 0xffffffff, 0x7f, 0x80, 0x7fff, 0x8000, 0x1234, 0xfedc, 5, 0xa5a5,
++   };
++   static const float floats[] = {
++      0.0f, 1.0f, -1.0f, 0.5f, -2.75f, 100.0f, 3.0f, 0.333251953125f,
++   };
++   const unsigned k = round * (i * 2 + 1) + i;
++
++   switch (nir_alu_type_get_base_type(type)) {
++   case nir_type_float: {
++      const float f = floats[k % ARRAY_SIZE(floats)];
++      return bits == 16 ? _mesa_float_to_half(f) : fui(f);
++   }
++   case nir_type_bool:
++      return k & 1;
++   default:
++      return ints[k % ARRAY_SIZE(ints)] & BITFIELD64_MASK(bits);
++   }
++}
++
++/* Returns false if the operation doesn't exist with these sizes */
++static bool
++build(nir_builder *b, nir_op op, unsigned src_bits, unsigned round)
++{
++   const nir_op_info *info = &nir_op_infos[op];
++   nir_def *srcs[NIR_ALU_MAX_INPUTS] = {};
++   bool small = is_small(nir_alu_type_get_type_size(info->output_type));
++
++   for (unsigned i = 0; i < info->num_inputs; i++) {
++      const nir_alu_type type = info->input_types[i];
++      unsigned bits = nir_alu_type_get_type_size(type);
++
++      if (bits == 0)
++         bits = nir_alu_type_get_base_type(type) == nir_type_bool ? 1 : src_bits;
++      if (nir_alu_type_get_base_type(type) == nir_type_float && bits == 8)
++         return false;
++
++      small |= is_small(bits);
++      srcs[i] = nir_imm_intN_t(b, input(type, bits, round, i), bits);
++   }
++
++   if (!small)
++      return false;
++
++   /* The one quotient that doesn't fit is undefined */
++   if (op == nir_op_idiv && nir_src_as_int(nir_src_for_ssa(srcs[1])) == -1 &&
++       nir_src_as_int(nir_src_for_ssa(srcs[0])) == u_intN_min(src_bits))
++      return false;
++
++   nir_def *res = nir_build_alu_src_arr(b, op, srcs);
++   if (res->bit_size == 64)
++      return false;
++
++   res = res->bit_size == 1 ? nir_b2i32(b, res) : nir_u2u32(b, res);
++   nir_store_ssbo(b, res, nir_imm_int(b, 0), nir_imm_int(b, 0));
++
++   return true;
++}
++
++TEST(elk_nir_lower_small_types, alu)
++{
++   glsl_type_singleton_init_or_ref();
++   unsigned tests = 0;
++
++   for (unsigned o = 0; o < nir_num_opcodes; o++) {
++      const nir_op op = (nir_op)o;
++      if (!is_of_interest(op))
++         continue;
++
++      for (unsigned bits = 8; bits <= 32; bits *= 2) {
++         for (unsigned round = 0; round < 40; round++) {
++            nir_builder b =
++               nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
++                                              &elk_vector_nir_options, "small");
++            if (build(&b, op, bits, round)) {
++               nir_shader *lowered = nir_shader_clone(NULL, b.shader);
++               uint32_t expected = 0, got = 0;
++
++               EXPECT_TRUE(elk_nir_lower_small_types(lowered));
++               nir_validate_shader(lowered, "after elk_nir_lower_small_types");
++               EXPECT_EQ(small_values(lowered), 0u) << nir_op_infos[op].name;
++
++               ASSERT_TRUE(stored_value(b.shader, &expected));
++               ASSERT_TRUE(stored_value(lowered, &got));
++               EXPECT_EQ(got, expected) << nir_op_infos[op].name << " of " <<
++                  bits << " bits, round " << round;
++
++               ralloc_free(lowered);
++               tests++;
++            }
++            ralloc_free(b.shader);
++         }
++      }
++   }
++
++   EXPECT_GT(tests, 5000u);
++   glsl_type_singleton_decref();
++}
++
++/* A loop that sums the bytes of an array in registers */
++TEST(elk_nir_lower_small_types, phi_and_registers)
++{
++   glsl_type_singleton_init_or_ref();
++
++   nir_builder b =
++      nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
++                                     &elk_vector_nir_options, "small");
++   nir_def *reg = nir_decl_reg(&b, 1, 8, 4);
++   for (unsigned i = 0; i < 4; i++)
++      nir_store_reg_indirect(&b, nir_imm_intN_t(&b, 0x70 + i, 8), reg, nir_imm_int(&b, i));
++
++   nir_def *cond = nir_ine_imm(&b, nir_load_instance_id(&b), 0);
++   nir_def *x, *y;
++   nir_push_if(&b, cond);
++   x = nir_load_reg_indirect(&b, 1, 8, reg, nir_load_vertex_id_zero_base(&b));
++   nir_push_else(&b, NULL);
++   y = nir_undef(&b, 1, 8);
++   nir_pop_if(&b, NULL);
++   nir_def *phi = nir_if_phi(&b, x, y);
++   nir_store_ssbo(&b, nir_i2i32(&b, nir_iadd_imm(&b, phi, 0x7f)),
++                  nir_imm_int(&b, 0), nir_imm_int(&b, 0));
++
++   EXPECT_TRUE(elk_nir_lower_small_types(b.shader));
++   nir_validate_shader(b.shader, "after elk_nir_lower_small_types");
++   EXPECT_EQ(small_values(b.shader), 0u);
++   EXPECT_EQ(nir_intrinsic_bit_size(nir_def_as_intrinsic(reg)), 32u);
++
++   ralloc_free(b.shader);
++   glsl_type_singleton_decref();
++}
+diff --git a/src/intel/compiler/elk/meson.build b/src/intel/compiler/elk/meson.build
+index 1aa61b2..897837d 100644
+--- a/src/intel/compiler/elk/meson.build
++++ b/src/intel/compiler/elk/meson.build
+@@ -72,6 +72,7 @@ libintel_compiler_elk_files = files(
+   'elk_nir_attribute_workarounds.c',
+   'elk_nir_lower_alpha_to_coverage.c',
+   'elk_nir_lower_cs_intrinsics.c',
++  'elk_nir_lower_small_types.c',
+   'elk_nir_lower_storage_image.c',
+   'elk_nir_options.h',
+   'elk_nir_options.c',
+@@ -160,6 +161,7 @@ if with_tests
+         'elk_test_fs_copy_propagation.cpp',
+         'elk_test_fs_saturate_propagation.cpp',
+         'elk_test_jump_range.cpp',
++        'elk_test_nir_lower_small_types.cpp',
+         'elk_test_simd_selection.cpp',
+         'elk_test_vec4_cmod_propagation.cpp',
+         'elk_test_vec4_copy_propagation.cpp',

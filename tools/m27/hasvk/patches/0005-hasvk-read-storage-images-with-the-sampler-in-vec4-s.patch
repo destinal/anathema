@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 10:01:37 -0700
+Subject: [PATCH] hasvk: read storage images with the sampler in vec4 shaders
+
+Vertex, tessellation and geometry shaders may read storage images without
+vertexPipelineStoresAndAtomics, but the vec4 backend has no typed surface
+messages:
+
+   elk_vec4_nir.cpp: Unknown intrinsic
+
+As these shaders can only read, let the sampler do it: it needs a surface
+state of its own, as the mip level is in another field for it, and the texture
+cache must be invalidated for VK_ACCESS_2_SHADER_STORAGE_READ_BIT.
+
+Seen with dEQP-VK.memory.pipeline_barrier.graphics.all.1024_vertex_buffer_stride_2.
+---
+ src/intel/vulkan_hasvk/anv_image.c            | 21 ++++++
+ src/intel/vulkan_hasvk/anv_nir.h              |  2 +
+ .../anv_nir_apply_pipeline_layout.c           | 20 +++++-
+ .../vulkan_hasvk/anv_nir_lower_vec4_images.c  | 69 +++++++++++++++++++
+ src/intel/vulkan_hasvk/anv_pipeline.c         |  7 +-
+ src/intel/vulkan_hasvk/anv_private.h          | 17 ++++-
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  4 +-
+ src/intel/vulkan_hasvk/meson.build            |  1 +
+ 8 files changed, 132 insertions(+), 9 deletions(-)
+ create mode 100644 src/intel/vulkan_hasvk/anv_nir_lower_vec4_images.c
+
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index 7ac4a92..67de668 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2497,6 +2497,22 @@ anv_CreateImageView(VkDevice _device,
+                                       &iview->planes[vplane].storage_surface_state,
+                                       NULL);
+ 
++         if (device->info->ver < 8) {
++            struct isl_view isl = iview->planes[vplane].isl;
++            isl.usage &= ~ISL_SURF_USAGE_CUBE_BIT;
++
++            if (!alloc_surface_state(device, &iview->planes[vplane].sampled_storage_surface_state.state))
++               goto fail;
++
++            anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
++                                         &isl,
++                                         ISL_SURF_USAGE_TEXTURE_BIT,
++                                         general_aux_usage, NULL,
++                                         0,
++                                         &iview->planes[vplane].sampled_storage_surface_state,
++                                         NULL);
++         }
++
+          if (isl_is_storage_image_format(device->info, format.isl_format)) {
+             iview->planes[vplane].lowered_storage_surface_state.state =
+                alloc_surface_state(device);
+@@ -2562,6 +2578,11 @@ anv_DestroyImageView(VkDevice _device, VkImageView _iview,
+          anv_state_pool_free(&device->surface_state_pool,
+                              iview->planes[plane].lowered_storage_surface_state.state);
+       }
++
++      if (iview->planes[plane].sampled_storage_surface_state.state.offset) {
++         anv_state_pool_free(&device->surface_state_pool,
++                             iview->planes[plane].sampled_storage_surface_state.state);
++      }
+    }
+ 
+    vk_image_view_destroy(&device->vk, pAllocator, &iview->vk);
+diff --git a/src/intel/vulkan_hasvk/anv_nir.h b/src/intel/vulkan_hasvk/anv_nir.h
+index f195465..d182b2a 100644
+--- a/src/intel/vulkan_hasvk/anv_nir.h
++++ b/src/intel/vulkan_hasvk/anv_nir.h
+@@ -66,6 +66,8 @@ anv_nir_ubo_addr_format(const struct anv_physical_device *pdevice,
+ 
+ bool anv_nir_lower_ubo_loads(nir_shader *shader);
+ 
++bool anv_nir_lower_vec4_images(nir_shader *shader);
++
+ bool anv_nir_apply_pipeline_layout(nir_shader *shader,
+                                    const struct anv_physical_device *pdevice,
+                                    enum elk_robustness_flags robust_flags,
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index d1da8df..5192952 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1146,6 +1146,16 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+    nir_def_rewrite_uses_after(&tex->def, swiz_tex_res);
+ }
+ 
++/* See anv_nir_lower_vec4_images() */
++static bool
++tex_is_storage_image(const nir_tex_instr *tex)
++{
++   const int i = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++
++   return i >= 0 &&
++          glsl_type_is_image(nir_src_as_deref(tex->src[i].src)->type);
++}
++
+ static bool
+ lower_tex(nir_builder *b, nir_tex_instr *tex,
+           struct apply_pipeline_layout_state *state)
+@@ -1155,7 +1165,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+    /* On Ivy Bridge and Bay Trail, we have to swizzle in the shader.  Do this
+     * before we lower the derefs away so we can still find the descriptor.
+     */
+-   if (state->pdevice->info.verx10 == 70)
++   if (state->pdevice->info.verx10 == 70 && !tex_is_storage_image(tex))
+       lower_gfx7_tex_swizzle(b, tex, plane, state);
+ 
+    b->cursor = nir_before_instr(&tex->instr);
+@@ -1421,8 +1431,12 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+          assert(pipe_binding[i].set == set);
+          assert(pipe_binding[i].index == bind_layout->descriptor_index + i);
+ 
+-         pipe_binding[i].lowered_storage_surface =
+-            image_binding_needs_lowered_surface(var);
++         if (pdevice->compiler->scalar_stage[shader->info.stage]) {
++            pipe_binding[i].lowered_storage_surface =
++               image_binding_needs_lowered_surface(var);
++         } else {
++            pipe_binding[i].sampled_storage_surface = true;
++         }
+       }
+    }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_nir_lower_vec4_images.c b/src/intel/vulkan_hasvk/anv_nir_lower_vec4_images.c
+new file mode 100644
+index 0000000..4fd176e
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_nir_lower_vec4_images.c
+@@ -0,0 +1,69 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_nir.h"
++#include "nir_builder.h"
++
++/* The vec4 backend has no typed surface messages.  As we don't offer
++ * vertexPipelineStoresAndAtomics, its shaders only read storage images, which
++ * the sampler can do just as well: it even converts all formats.  The binding
++ * table gets a surface state made for the sampler for them.
++ *
++ * Cube images are arrays of layers in their coordinates already.
++ */
++static bool
++lower_image_read(nir_builder *b, nir_intrinsic_instr *intrin, UNUSED void *data)
++{
++   const bool is_size = intrin->intrinsic == nir_intrinsic_image_deref_size;
++
++   if (!is_size && intrin->intrinsic != nir_intrinsic_image_deref_load)
++      return false;
++
++   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intrin);
++   bool is_array = nir_intrinsic_image_array(intrin);
++
++   if (dim == GLSL_SAMPLER_DIM_CUBE) {
++      dim = GLSL_SAMPLER_DIM_2D;
++      is_array = true;
++   }
++
++   const unsigned coord_components =
++      glsl_get_sampler_dim_coordinate_components(dim) + is_array;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_tex_instr *tex = nir_tex_instr_create(b->shader, is_size ? 2 : 3);
++   tex->op = is_size ? nir_texop_txs : nir_texop_txf;
++   tex->sampler_dim = dim;
++   tex->is_array = is_array;
++   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
++   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
++
++   if (is_size) {
++      tex->dest_type = nir_type_uint32;
++      nir_def_init(&tex->instr, &tex->def, coord_components, 32);
++   } else {
++      nir_def *coord = nir_trim_vector(b, intrin->src[1].ssa, coord_components);
++      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
++      tex->coord_components = coord_components;
++      tex->dest_type = nir_intrinsic_dest_type(intrin);
++      assert(nir_alu_type_get_type_size(tex->dest_type) == 32);
++      nir_def_init(&tex->instr, &tex->def, 4, 32);
++   }
++
++   nir_builder_instr_insert(b, &tex->instr);
++
++   nir_def *res = nir_resize_vector(b, &tex->def, intrin->def.num_components);
++   nir_def_replace(&intrin->def, res);
++
++   return true;
++}
++
++bool
++anv_nir_lower_vec4_images(nir_shader *shader)
++{
++   return nir_shader_intrinsics_pass(shader, lower_image_read,
++                                     nir_metadata_control_flow, NULL);
++}
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 573fa82..a7f5585 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -489,14 +489,17 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+ 
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
++   const bool is_scalar = compiler->scalar_stage[nir->info.stage];
+    NIR_PASS(_, nir, elk_nir_lower_storage_image,
+             &(struct elk_nir_lower_storage_image_opts) {
+                .devinfo = compiler->devinfo,
+-               .lower_loads = true,
++               .lower_loads = is_scalar,
+                .lower_stores = true,
+                .lower_atomics = true,
+-               .lower_get_size = true,
++               .lower_get_size = is_scalar,
+             });
++   if (!is_scalar)
++      NIR_PASS(_, nir, anv_nir_lower_vec4_images);
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global);
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 7f8e73c..1de57c1 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1892,10 +1892,11 @@ struct anv_pipeline_binding {
+    /** For a storage image, whether it requires a lowered surface */
+    uint8_t lowered_storage_surface;
+ 
+-   /** Pad to 64 bits so that there are no holes and we can safely memcmp
+-    * assuming POD zero-initialization.
++   /** For a storage image, whether the sampler reads it: also makes the
++    * struct 64 bits without holes, so that we can safely memcmp assuming POD
++    * zero-initialization.
+     */
+-   uint8_t pad;
++   uint8_t sampled_storage_surface;
+ };
+ 
+ struct anv_push_range {
+@@ -2203,6 +2204,10 @@ anv_pipe_invalidate_bits_for_access_flags(struct anv_device *device,
+          pipe_bits |= ANV_PIPE_TILE_CACHE_FLUSH_BIT;
+          break;
+       case VK_ACCESS_2_SHADER_STORAGE_READ_BIT:
++         /* Storage images are read by the sampler in vec4 shaders */
++         if (device->info->ver < 8)
++            pipe_bits |= ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT;
++         break;
+       default:
+          break; /* Nothing to do */
+       }
+@@ -3491,6 +3496,12 @@ struct anv_image_view {
+       struct anv_surface_state storage_surface_state;
+       struct anv_surface_state lowered_storage_surface_state;
+ 
++      /**
++       * RENDER_SURFACE_STATE when a storage image is read by the sampler, in
++       * the stages without typed surface messages.
++       */
++      struct anv_surface_state sampled_storage_surface_state;
++
+       struct isl_image_param lowered_storage_image_param;
+    } planes[3];
+ };
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 7e29d78..abbd05b 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2292,7 +2292,9 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+             if (desc->image_view) {
+                struct anv_surface_state sstate =
+-                  binding->lowered_storage_surface
++                  binding->sampled_storage_surface
++                  ? desc->image_view->planes[binding->plane].sampled_storage_surface_state
++                  : binding->lowered_storage_surface
+                   ? desc->image_view->planes[binding->plane].lowered_storage_surface_state
+                   : desc->image_view->planes[binding->plane].storage_surface_state;
+                surface_state = sstate.state;
+diff --git a/src/intel/vulkan_hasvk/meson.build b/src/intel/vulkan_hasvk/meson.build
+index d71fa53..0113261 100644
+--- a/src/intel/vulkan_hasvk/meson.build
++++ b/src/intel/vulkan_hasvk/meson.build
+@@ -138,6 +138,7 @@ libanv_files = files(
+   'anv_nir_compute_push_layout.c',
+   'anv_nir_lower_multiview.c',
+   'anv_nir_lower_ubo_loads.c',
++  'anv_nir_lower_vec4_images.c',
+   'anv_nir_lower_ycbcr_textures.c',
+   'anv_perf.c',
+   'anv_pipeline.c',

@@ -15,10 +15,10 @@ pipeline and don't write the L3 registers.  Nothing sets it yet.
  6 files changed, 27 insertions(+), 4 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
-index f92fae1..c19d1e0 100644
+index 4817be8..e64a91d 100644
 --- a/src/intel/vulkan_hasvk/anv_pipeline.c
 +++ b/src/intel/vulkan_hasvk/anv_pipeline.c
-@@ -1806,7 +1806,9 @@ anv_pipeline_setup_l3_config(struct anv_pipeline *pipeline, bool needs_slm)
+@@ -1809,7 +1809,9 @@ anv_pipeline_setup_l3_config(struct anv_pipeline *pipeline, bool needs_slm)
     const struct intel_l3_weights w =
        intel_get_default_l3_weights(devinfo, true, needs_slm);
  
@@ -30,7 +30,7 @@ index f92fae1..c19d1e0 100644
  
  static VkResult
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 3644b56..9da0e10 100644
+index c7a45e2..b58e414 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -876,6 +876,9 @@ struct anv_physical_device {
@@ -71,7 +71,7 @@ index 136cdf7..be779ae 100644
     }
  
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index bf239d5..95a957e 100644
+index 63c288c..2d23bfd 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -1646,6 +1646,11 @@ genX(cmd_buffer_config_l3)(struct anv_cmd_buffer *cmd_buffer,

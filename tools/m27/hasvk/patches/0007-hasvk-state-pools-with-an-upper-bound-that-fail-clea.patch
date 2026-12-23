@@ -679,7 +679,7 @@ index 2d18913..ad27d48 100644
  
     *pEvent = anv_event_to_handle(event);
 diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
-index 7ac4a92..1a8f68b 100644
+index 67de668..bebc5d7 100644
 --- a/src/intel/vulkan_hasvk/anv_image.c
 +++ b/src/intel/vulkan_hasvk/anv_image.c
 @@ -2172,10 +2172,12 @@ anv_layout_to_fast_clear_type(const struct intel_device_info * const devinfo,
@@ -721,8 +721,8 @@ index 7ac4a92..1a8f68b 100644
           anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
                                        &iview->planes[vplane].isl,
                                        ISL_SURF_USAGE_STORAGE_BIT,
-@@ -2498,8 +2503,8 @@ anv_CreateImageView(VkDevice _device,
-                                       NULL);
+@@ -2514,8 +2519,8 @@ anv_CreateImageView(VkDevice _device,
+          }
  
           if (isl_is_storage_image_format(device->info, format.isl_format)) {
 -            iview->planes[vplane].lowered_storage_surface_state.state =
@@ -732,7 +732,7 @@ index 7ac4a92..1a8f68b 100644
  
              anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
                                           &iview->planes[vplane].isl,
-@@ -2526,6 +2531,10 @@ anv_CreateImageView(VkDevice _device,
+@@ -2542,6 +2547,10 @@ anv_CreateImageView(VkDevice _device,
     *pView = anv_image_view_to_handle(iview);
  
     return VK_SUCCESS;
@@ -743,7 +743,7 @@ index 7ac4a92..1a8f68b 100644
  }
  
  void
-@@ -2578,7 +2587,7 @@ anv_CreateBufferView(VkDevice _device,
+@@ -2599,7 +2608,7 @@ anv_CreateBufferView(VkDevice _device,
     ANV_FROM_HANDLE(anv_buffer, buffer, pCreateInfo->buffer);
     struct anv_buffer_view *view;
  
@@ -752,7 +752,7 @@ index 7ac4a92..1a8f68b 100644
                            VK_OBJECT_TYPE_BUFFER_VIEW);
     if (!view)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-@@ -2600,19 +2609,19 @@ anv_CreateBufferView(VkDevice _device,
+@@ -2621,19 +2630,19 @@ anv_CreateBufferView(VkDevice _device,
     view->address = anv_address_add(buffer->address, pCreateInfo->offset);
  
     if (buffer_usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) {
@@ -777,7 +777,7 @@ index 7ac4a92..1a8f68b 100644
  
        anv_fill_buffer_surface_state(device, view->storage_surface_state,
                                      format.isl_format, format.swizzle,
-@@ -2643,14 +2652,15 @@ anv_CreateBufferView(VkDevice _device,
+@@ -2664,14 +2673,15 @@ anv_CreateBufferView(VkDevice _device,
        isl_buffer_fill_image_param(&device->isl_dev,
                                    &view->lowered_storage_image_param,
                                    format.isl_format, view->range);
@@ -823,7 +823,7 @@ index ec4c0bb..1b03534 100644
     int rv_count = 0;
     struct intel_shader_reloc_value reloc_values[5];
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 7f8e73c..61efbbf 100644
+index 1de57c1..bd1bc2d 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -126,10 +126,10 @@ struct intel_perf_query_result;
@@ -978,7 +978,7 @@ index 7f8e73c..61efbbf 100644
      bool                                        use_call_secondary;
  
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 7e29d78..b3ed6e0 100644
+index abbd05b..1bb86eb 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -151,8 +151,10 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
@@ -1006,10 +1006,10 @@ index 7e29d78..b3ed6e0 100644
        return cmd_buffer->batch.status;
  
 diff --git a/src/intel/vulkan_hasvk/meson.build b/src/intel/vulkan_hasvk/meson.build
-index d71fa53..4e654c3 100644
+index 0113261..572a245 100644
 --- a/src/intel/vulkan_hasvk/meson.build
 +++ b/src/intel/vulkan_hasvk/meson.build
-@@ -265,6 +265,7 @@ if with_tests and host_machine.cpu_family().startswith('x86')
+@@ -266,6 +266,7 @@ if with_tests and host_machine.cpu_family().startswith('x86')
  
      'tests/state_pool.c',
      'tests/state_pool_free_list_only.c',

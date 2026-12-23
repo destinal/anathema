@@ -54,7 +54,7 @@ index 661505a..8338076 100644
      * because it's just a matter of setting the sampler address in the sample
      * message header.  However, we've not bothered to wire it up for vec4 so
 diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
-index d1da8df..58cfbcd 100644
+index 5192952..e974eba 100644
 --- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
 +++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
 @@ -910,7 +910,7 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *intrin,
@@ -66,7 +66,7 @@ index d1da8df..58cfbcd 100644
        unsigned load_size = intrin->def.num_components *
                             intrin->def.bit_size / 8;
  
-@@ -1270,7 +1270,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+@@ -1280,7 +1280,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
        }
     }
  
@@ -76,7 +76,7 @@ index d1da8df..58cfbcd 100644
        map->surface_to_descriptor[map->surface_count].set =
           ANV_DESCRIPTOR_SET_SHADER_CONSTANTS;
 diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
-index 573fa82..f92fae1 100644
+index a7f5585..4817be8 100644
 --- a/src/intel/vulkan_hasvk/anv_pipeline.c
 +++ b/src/intel/vulkan_hasvk/anv_pipeline.c
 @@ -461,6 +461,106 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
@@ -186,7 +186,7 @@ index 573fa82..f92fae1 100644
  static void
  anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
                         void *mem_ctx,
-@@ -508,6 +608,10 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+@@ -511,6 +611,10 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
                pdevice, stage->key.base.robust_flags,
                layout, &stage->bind_map);
  
@@ -198,7 +198,7 @@ index 573fa82..f92fae1 100644
              anv_nir_ubo_addr_format(pdevice, stage->key.base.robust_flags));
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 52f4758..3644b56 100644
+index 014e456..c7a45e2 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -890,6 +890,11 @@ struct anv_physical_device {
@@ -222,7 +222,7 @@ index 52f4758..3644b56 100644
  #define ANV_DESCRIPTOR_SET_PUSH_CONSTANTS   (UINT8_MAX - 4)
  #define ANV_DESCRIPTOR_SET_DESCRIPTORS      (UINT8_MAX - 3)
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index b3ed6e0..bf239d5 100644
+index 1bb86eb..63c288c 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -2186,6 +2186,21 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
