@@ -850,10 +850,13 @@ fn a_section_is_deleted_only_after_the_plan_the_question_and_the_word() {
     for _ in 0..3 {
         st.key(Key::Backspace, 0.1);
     }
+    assert!(!st.widget("Delete and install").unwrap().enabled, "not in the first two seconds after the last key");
+    st.step_dt(vec![], 2.5);
     assert!(st.widget("Delete and install").unwrap().enabled);
     // Return in the field still isn't
     st.key(Key::Enter, 0.1);
     assert!(matches!(st.app.dialog, Dialog::Replace(..)));
+    st.step_dt(vec![], 2.5);
     assert!(st.click("Delete and install"));
     fill_account(&mut st);
     st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
