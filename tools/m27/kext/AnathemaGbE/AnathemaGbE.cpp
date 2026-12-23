@@ -13,6 +13,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -609,6 +610,7 @@ void AnathemaGbE::stop(IOService *provider) {
     if (hw.regs && enabled) stopHardware();
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    anaPCIQuiet(pci);
     if (pci) pci->close(this);
     super::stop(provider);
 }
