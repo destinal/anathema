@@ -424,6 +424,7 @@ void outputOff(IDisp *d)
 	uint32_t t = T(d), p = P(d);
 	if (d->on) {
 		if (!clockSafe(d)) return;
+		if (!d->underrun && rd(d, ERR_INT) & 1u << (3 * d->pipe)) LOG(d, "pipe %c: FIFO UNDERRUN while it ran", 'A' + d->pipe);
 		// self refresh off before anything that changes what the pipe needs
 		for (int i = 2; i >= 0; i--) {
 			uint32_t v = rd(d, WM_LP[i]);

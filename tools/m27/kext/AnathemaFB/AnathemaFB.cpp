@@ -82,6 +82,7 @@ class AnathemaFB : public IOFramebuffer {
 	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
 	// plug (after half a second of quiet)
 	struct IrqClient { IOSelect type; IOFBInterruptProc proc; OSObject *target; void *ref; bool on; } irqClient[2];
+	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
 	uint64_t vblanks, vblankAt;    // counted in the interrupt
@@ -316,16 +317,19 @@ void AnathemaFB::startInterrupts()
 	int index = 0, type = 0;
 	for (int i = 0; hw.pci->getInterruptType(i, &type) == kIOReturnSuccess; i++)
 		if (type & kIOInterruptTypePCIMessaged) { index = i; break; }
-	IOWorkLoop *wl = getWorkLoop();
+	irqLoop = IOWorkLoop::workLoop();
 	irqSource = IOFilterInterruptEventSource::filterInterruptEventSource(this, irqAction, irqFilter, hw.pci, index);
 	plugTimer = IOTimerEventSource::timerEventSource(this, plugSettled);
-	if (!wl || !irqSource || !plugTimer || wl->addEventSource(irqSource) != kIOReturnSuccess) {
-		FB_LOG("intel: no interrupt: no vblank or hot plug events");
+	IOReturn rc = kIOReturnNoMemory;
+	if (!irqLoop || !irqSource || !plugTimer || (rc = irqLoop->addEventSource(irqSource)) != kIOReturnSuccess) {
+		FB_LOG("intel: no interrupt (index %d, type %d, loop %d, source %d, 0x%x): no vblank or hot plug events", index, type,
+		       irqLoop != nullptr, irqSource != nullptr, rc);
 		OSSafeReleaseNULL(irqSource);
 		OSSafeReleaseNULL(plugTimer);
+		OSSafeReleaseNULL(irqLoop);
 		return;
 	}
-	wl->addEventSource(plugTimer);
+	irqLoop->addEventSource(plugTimer);
 	irqSource->enable();
 	intelIrqEnable(&hw, true);
 	// two frames, to say in the log whether they arrive
@@ -340,12 +344,11 @@ void AnathemaFB::stopInterrupts()
 	intelIrqEnable(&hw, false);
 	irqSource->disable();
 	plugTimer->cancelTimeout();
-	if (IOWorkLoop *wl = getWorkLoop()) {
-		wl->removeEventSource(irqSource);
-		wl->removeEventSource(plugTimer);
-	}
+	irqLoop->removeEventSource(irqSource);
+	irqLoop->removeEventSource(plugTimer);
 	OSSafeReleaseNULL(irqSource);
 	OSSafeReleaseNULL(plugTimer);
+	OSSafeReleaseNULL(irqLoop);
 }
 
 bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
@@ -369,7 +372,14 @@ void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
 void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
-	int r = intelReplug(&fb->hw);
+	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time
+	int r = 0;
+	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
+		*(int *)res = intelReplug(&((AnathemaFB *)o)->hw);
+		return kIOReturnSuccess;
+	};
+	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &r);
+	else look(fb, &r, nullptr, nullptr, nullptr);
 	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
 	if (r == 3) {
 		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
@@ -553,6 +563,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx)
 	                                                      : intelSetMode(&hw, idx);
 	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
+	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
 	if (ok) publishModeSize();
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
