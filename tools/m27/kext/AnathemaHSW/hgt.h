@@ -52,7 +52,8 @@ struct HgtSpace {
 	HgtMem ctx, scratch, scratchPT;     // a scratch page of its own: a shared one would be a window between clients
 	HgtMem pt[512];
 	uint32_t hangs;
-	uint64_t submitted, completed;      // its own job numbers
+	uint64_t submitted, completed;      // its own job numbers. completed: nothing of it runs any more, also after a hang
+	uint64_t good;                      // the last one that the chip finished
 };
 
 struct HgtBatch { uint32_t va, bytes; };

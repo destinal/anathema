@@ -27,6 +27,9 @@
 #include "surffence.h"
 #include "scantwin.h"
 #include "../accel.h"
+#ifndef AGPU_THIS_DRIVER            // AnathemaHSW builds this file too
+#define AGPU_THIS_DRIVER AGPU_DRIVER_NVCLEAN
+#endif
 
 
 static_assert(sizeof(IOUserClient) == 0xd8, "IOUserClient size differs from the 27.3 KDK");
@@ -219,7 +222,7 @@ struct Bo {
 
 static void boGone(Bo *b)
 {
-    if (b->buf) { b->buf->complete(); b->buf->release(); }
+    if (b->buf && !nvc_accel_keep_pages()) { b->buf->complete(); b->buf->release(); }
     giveCost(b->account, b->cost);
     IOFree(b, sizeof(*b));
 }
@@ -482,7 +485,7 @@ IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
 {
     switch (p) {
     case AGPU_PARAM_ABI_VERSION: *v = AGPU_ABI_VERSION; return kIOReturnSuccess;
-    case AGPU_PARAM_DRIVER: *v = AGPU_DRIVER_NVCLEAN; return kIOReturnSuccess;
+    case AGPU_PARAM_DRIVER: *v = AGPU_THIS_DRIVER; return kIOReturnSuccess;
     case AGPU_PARAM_EXEC_PUSH_MAX: *v = kPushMax; return kIOReturnSuccess;
     case AGPU_PARAM_SYNC_MAX: *v = kSyncMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_OPS_MAX: *v = kBindOpsMax; return kIOReturnSuccess;

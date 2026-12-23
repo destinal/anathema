@@ -493,7 +493,9 @@ void hgtPump(Hgt *h)
 	if (!h->up) return;
 	while (h->done != h->issued && passed(h, at(h, h->done).crumb)) {
 		if (h->cur && hws(h, HGT_HWS_DIR) != ppDir(h->cur) && !h->st.badDir++) LOG(h, "client %u ran with directory %x, not %x", h->cur->idx, hws(h, HGT_HWS_DIR), ppDir(h->cur));
-		finish(at(h, h->done++));
+		HgtJob &j = at(h, h->done++);
+		if (j.s && j.seq > j.s->good) j.s->good = j.seq;
+		finish(j);
 		h->st.jobs++;
 		h->startNs = h->moveNs = h->ops.now(h->ops.ctx);
 	}

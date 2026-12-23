@@ -1,6 +1,9 @@
 #!/bin/bash
-# host tests of the portable core on the simulated chip; OUT = where the program goes
+# host tests of the portable core and of the user client's backend on the simulated chip; OUT = where the programs go
 set -e
-cd "$(dirname "$0")"; B=${OUT:-.}/hgt_test
-${CXX:-c++} -std=gnu++17 -g -O1 -Wall -fsanitize=address,undefined hgt_test.cpp ../hgt.cpp ../hgt_eu.cpp -o "$B"
-"$B" "$@"
+cd "$(dirname "$0")"; B=${OUT:-.}
+F="-std=gnu++17 -g -O1 -Wall -fsanitize=address,undefined"
+${CXX:-c++} $F hgt_test.cpp ../hgt.cpp ../hgt_eu.cpp -o "$B/hgt_test"
+${CXX:-c++} $F accel_test.cpp ../accel_hsw.cpp ../hgt.cpp ../hgt_eu.cpp -o "$B/accel_test"
+"$B/hgt_test" "$@"
+"$B/accel_test"

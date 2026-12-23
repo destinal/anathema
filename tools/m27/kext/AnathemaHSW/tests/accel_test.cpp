@@ -1,0 +1,62 @@
+// The user client's backend (accel_hsw.cpp) on the simulated chip: address checks, a full queue, a client that hangs, pages after
+// an unmap, an engine that goes away under open connections. SPDX-License-Identifier: MIT
+#define HGT_TESTS
+#include "sim.h"
+#include "../accel_hsw.h"
+#include "../../NVClean/src/accel.h"
+#include <memory>
+static int fails, notified, locked;
+#define CHECK(c) do { if (!(c)) { printf("FAIL accel:%d %s\n", __LINE__, #c); fails++; } } while (0)
+static Sim *sim; static Hgt *h; static bool pump = true;
+void hswLock() { if (locked++) { printf("FAIL: the lock is taken twice\n"); abort(); } }
+void hswUnlock() { locked--; }
+void hswWork() { if (pump && h) { hswLock(); hgtPump(h); hswUnlock(); } }
+void hswSleepMs(uint32_t) { hswLock(); hgtPump(h); sim->t += 1000000; hswUnlock(); }
+void *hswAlloc(size_t n) { return calloc(1, n); }
+void hswFree(void *p, size_t) { free(p); }
+
+struct Prog {                                           // what a program has: a connection, a channel, a page of commands and one of data
+	nvc_accel_conn *c = nullptr; nvc_accel_chan *ch = nullptr; nvc_accel_bo *b = nullptr; HgtMem m{}; uint64_t seq = 0; HgtOps o;
+	Prog() : o(sim->ops()) { o.alloc(o.ctx, 2, &m); CHECK(!nvc_accel_open(&c) && !nvc_accel_vm_init(c, 0, 0) && !nvc_accel_bo_pages(c, m.bus, 2, 1, &b) && !nvc_accel_map(c, b, 0, 0x10000, 8192, 0) && !nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, nullptr, nullptr, 0, &ch)); }
+	~Prog() { if (ch) nvc_accel_chan_free(c, ch); nvc_accel_unmap(c, 0x10000, 8192); nvc_accel_bo_free(c, b); nvc_accel_close(c); o.free(o.ctx, &m); }
+	uint32_t *p() { return (uint32_t *)m.cpu; }
+	int store(uint32_t v, uint32_t n = 1) { const uint32_t d[] = {MI(OP_STORE_DW, 2), 0, 0x11000, v, MI(OP_BATCH_END, 0), 0}; memcpy(p(), d, sizeof d); std::vector<agpu_exec_push> x(n, {0x10000, sizeof d, 0}); return nvc_accel_chan_push(ch, x.data(), n, &seq); }
+	void wait() { for (int i = 0; i < 100000 && nvc_accel_chan_completed(ch) < seq && !nvc_accel_chan_error(ch); i++) hswSleepMs(1); }
+};
+int main()
+{
+	std::unique_ptr<Sim> s(new Sim()); sim = s.get();
+	std::unique_ptr<Hgt> hp(new Hgt()); h = hp.get();
+	nvc_accel_conn *none;
+	CHECK(nvc_accel_open(&none) == AGPU_ENODEV && !nvc_accel_ready());
+	HgtOps o = s->ops(); CHECK(!hgtStart(h, &o, (uint64_t)BORDER << 12));
+	hswAccelUse(h, 0x412); nvc_accel_set_notify([] { notified++; });
+	{
+		Prog a, b;
+		CHECK(!a.store(7) && !b.store(8)); a.wait(); b.wait();
+		CHECK(a.p()[1024] == 7 && b.p()[1024] == 8);
+		CHECK(!a.store(9, 512)); a.wait(); CHECK(a.p()[1024] == 9 && nvc_accel_chan_completed(a.ch) == a.seq);
+		// a full queue: 512 pushes from each of six, while nothing is looked at in between
+		{ std::vector<std::unique_ptr<Prog>> v; for (int i = 0; i < 6; i++) v.emplace_back(new Prog());
+		  pump = false; for (int i = 0; i < 6; i++) for (int k = 0; k < 3; k++) CHECK(!v[i]->store(100 + i, 512));
+		  pump = true; for (int i = 0; i < 6; i++) { v[i]->wait(); CHECK(v[i]->p()[1024] == 100u + i); } }
+		CHECK(nvc_accel_chan_push(a.ch, nullptr, 0, &a.seq) == 0 && nvc_accel_chan_completed(a.ch) == a.seq);
+		// refused: odd and high addresses, kinds, more than the buffer, pages an entry can't name
+		agpu_exec_push bad[] = {{0x10004, 24, 0}, {1ull << 31, 24, 0}, {(1ull << 31) - 8, 24, 0}, {0x100010000ull, 24, 0}};
+		uint64_t q; for (auto &x : bad) CHECK(nvc_accel_chan_push(a.ch, &x, 1, &q) == AGPU_EINVAL);
+		CHECK(nvc_accel_map(a.c, a.b, 0, 0x20000, 8192, 1) == AGPU_EINVAL && nvc_accel_map(a.c, a.b, 4096, 0x20000, 8192, 0) == AGPU_EINVAL && nvc_accel_map(a.c, a.b, 0, (1ull << 31) - 4096, 8192, 0) == AGPU_EINVAL
+		      && nvc_accel_map(a.c, a.b, 0, 0x100000000ull, 4096, 0) == AGPU_EINVAL);
+		uint64_t high = 1ull << 39; nvc_accel_bo *x; CHECK(nvc_accel_bo_pages(a.c, &high, 1, 1, &x) == AGPU_EINVAL);
+		// a client that hangs: its last job never counts as finished, the other goes on
+		b.p()[0] = MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT; b.p()[1] = 0x10000;
+		agpu_exec_push loop = {0x10000, 8, 0}; uint64_t before = b.seq; CHECK(!nvc_accel_chan_push(b.ch, &loop, 1, &b.seq) && b.seq == before + 1);
+		CHECK(!a.store(11)); a.wait(); b.wait();
+		CHECK(a.p()[1024] == 11 && nvc_accel_chan_error(b.ch) && !nvc_accel_chan_error(a.ch) && nvc_accel_chan_completed(b.ch) == before);
+		// the driver stops while both are connected
+		hswLock(); hswAccelUse(nullptr, 0); hgtStop(h); hswUnlock(); h = nullptr;
+		CHECK(a.store(12) == AGPU_ENODEV && nvc_accel_chan_error(a.ch) && !nvc_accel_keep_pages());
+	}
+	CHECK(!s->allocs && !s->violations && !locked);
+	printf("%s\n", fails ? "accel: FAILED" : "accel: all passed");
+	return fails != 0;
+}

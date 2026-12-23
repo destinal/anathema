@@ -3,6 +3,7 @@
 // and GGTT entries is agreed in README.md. Off without the boot argument.
 //   anhsw=1        start the engine, check that it writes memory, keep it running
 //   anhswtest=N    then N seconds of two clients in turn, each checking its own memory (result in the log)
+//   anhswclient=1  then the AnathemaGPU user client, for our own tests as root only (gpu.cpp)
 // No interrupt yet: the worker looks every millisecond while there is work. Not covered: system sleep.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
@@ -14,6 +15,10 @@
 #include <pexpert/pexpert.h>
 #include "hgt.h"
 #include "hgt_regs.h"
+#include "accel_hsw.h"
+#include "gpu.h"
+#define HGT_TESTS                       // the self test copies with the execution units
+#include "tests/copyjob.h"
 
 #define HLOG(f, ...) IOLog("AnathemaHSW: " f "\n", ##__VA_ARGS__)
 
@@ -31,12 +36,23 @@ private:
 	Hgt *h;                         // 1 MB: never on a stack
 	IOLock *lock;                   // around every call into hgt
 	bool ending, running;
+	IOService *gpu;
 	HgtOps ops();
 	void selfTest(uint32_t seconds);
 	void halt();
 	static void worker(void *self, wait_result_t);
 };
 OSDefineMetaClassAndStructors(AnathemaHSW, IOService)
+
+// the one engine there is, for accel_hsw.cpp
+static IOLock *gLock;
+static bool *gWake;
+void hswLock() { IOLockLock(gLock); }
+void hswUnlock() { IOLockUnlock(gLock); }
+void hswWork() { IOLockWakeup(gLock, gWake, false); }
+void hswSleepMs(uint32_t ms) { IOSleep(ms); }
+void *hswAlloc(size_t n) { return IOMallocZero(n); }
+void hswFree(void *p, size_t n) { IOFree(p, n); }
 
 static uint64_t nowNs(void *) { uint64_t t; absolutetime_to_nanoseconds(mach_absolute_time(), &t); return t; }
 static void logLine(void *, const char *f, ...) __attribute__((format(printf, 2, 3)));
@@ -92,7 +108,9 @@ bool AnathemaHSW::start(IOService *provider)
 	IODeviceMemory *aperture = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
 	pci->setMemoryEnable(true);
 	bar = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
-	lock = IOLockAlloc();
+	lock = gLock ? gLock : IOLockAlloc();             // never freed: a program may still hold a connection
+	gLock = lock;
+	gWake = &ending;
 	h = (Hgt *)IOMalloc(sizeof(Hgt));
 	if (!aperture || !bar || bar->getLength() < 0x400000 || !lock || !h) { HLOG("BARs or memory missing"); halt(); IOService::stop(provider); return false; }
 	bzero((void *)h, sizeof(Hgt));
@@ -100,6 +118,7 @@ bool AnathemaHSW::start(IOService *provider)
 	pci->setBusMasterEnable(true);
 	HgtOps o = ops();
 	int e = hgtStart(h, &o, aperture->getLength());
+	if (!e) hswAccelUse(h, pci->configRead16(kIOPCIConfigDeviceID));
 	if (e) { HLOG("the engine doesn't start (%d); left alone", e); halt(); IOService::stop(provider); return false; }
 	thread_t t;
 	running = true;
@@ -111,13 +130,14 @@ bool AnathemaHSW::start(IOService *provider)
 // Engine stopped and reset, our GGTT entries empty, forcewake released. Bus mastering stays: the display part needs it
 void AnathemaHSW::halt()
 {
+	if (gpu) { hswGpuGone(gpu); gpu = nullptr; }
 	if (lock) {
 		IOLockLock(lock);
+		hswAccelUse(nullptr, 0);
 		ending = true;
 		while (running) { IOLockWakeup(lock, &ending, false); IOLockSleep(lock, &running, THREAD_UNINT); }
 		if (h && h->up) hgtStop(h);
 		IOLockUnlock(lock);
-		IOLockFree(lock);
 	}
 	lock = nullptr;
 	if (h) IOFree(h, sizeof(Hgt));
@@ -133,9 +153,18 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 	uint32_t seconds = 0;
 	PE_parse_boot_argn("anhswtest", &seconds, sizeof seconds);
 	me->selfTest(seconds);
+	me->gpu = hswGpuPublish(me);
 	IOLockLock(me->lock);
+	uint64_t said = 0;
 	while (!me->ending) {
+		uint64_t jobs = me->h->st.jobs + me->h->st.hangs;
 		hgtPump(me->h);
+		if (jobs != me->h->st.jobs + me->h->st.hangs) hswAccelDone();
+		if (nowNs(nullptr) - said > 60000000000ull && me->h->st.jobs) {
+			said = nowNs(nullptr);
+			HLOG("%llu jobs, %llu switches, clearing %llu us each, wrong directory %llu, hangs %llu, resets %llu", me->h->st.jobs, me->h->st.switches, me->h->st.clears ? me->h->st.clearNs / me->h->st.clears / 1000 : 0,
+			     me->h->st.badDir, me->h->st.hangs, me->h->st.resets);
+		}
 		uint64_t until;
 		clock_interval_to_deadline(hgtIdle(me->h) ? 100 : 1, kMillisecondScale, &until);
 		IOLockSleepDeadline(me->lock, &me->ending, *(AbsoluteTime *)&until, THREAD_UNINT);
@@ -152,18 +181,20 @@ void AnathemaHSW::selfTest(uint32_t seconds)
 	int e = hgtRunRing(h, dw, 4);
 	HLOG("store from the ring: %d, memory says %x (%s)", e, hgtHwsRead(h, HGT_HWS_TEST), hgtHwsRead(h, HGT_HWS_TEST) == 0x600df00d ? "right" : "WRONG");
 	HgtSpace *s[2] = {};
-	HgtMem code[2] = {}, data[2] = {};
+	HgtMem code[2] = {}, data[2] = {}, tool[2] = {};
 	bool ok = !e && seconds;
 	for (int k = 0; ok && k < 2; k++)
-		ok = (s[k] = hgtOpen(h, &e)) && dmaAlloc(nullptr, 1, &code[k]) && dmaAlloc(nullptr, 2, &data[k]) && !hgtMap(h, s[k], 0x10000, code[k].bus, 1) && !hgtMap(h, s[k], 0x400000, data[k].bus, 2);
+		ok = (s[k] = hgtOpen(h, &e)) && dmaAlloc(nullptr, 1, &code[k]) && dmaAlloc(nullptr, 2, &data[k]) && dmaAlloc(nullptr, 1, &tool[k]) && !hgtMap(h, s[k], 0x20000, tool[k].bus, 1) && !hgtMap(h, s[k], 0x10000, code[k].bus, 1) && !hgtMap(h, s[k], 0x400000, data[k].bus, 2);
+	for (int k = 0; ok && k < 2; k++) copyPair((uint32_t *)tool[k].cpu, 0, 0x400000, 0x401000);
 	uint64_t end = nowNs(nullptr) + seconds * 1000000000ull, rounds = 0, wrong = 0, seq;
 	uint32_t before[2] = {};
 	while (ok && !ending && !wrong && !h->lost && nowNs(nullptr) < end) {
 		rounds++;
 		for (uint32_t k = 0; k < 2; k++) {              // the word from last time to the second page, then a new one
-			const uint32_t b[] = {MI(OP_LRM, 1), 0x2600, 0x400000, MI(OP_SRM, 1), 0x2600, 0x401000, MI(OP_STORE_DW, 2), 0, 0x400000, (uint32_t)rounds * 2 + k, MI(OP_BATCH_END, 0), 0};
-			memcpy(code[k].cpu, b, sizeof b);
-			HgtBatch batch{0x10000, sizeof b};
+			uint32_t *b = (uint32_t *)code[k].cpu, *p = copyPages(b, 0x20000, 0, 1);
+			const uint32_t t[] = {MI(OP_STORE_DW, 2), 0, 0x400000, (uint32_t)rounds * 2 + k, MI(OP_BATCH_END, 0), 0};
+			memcpy(p, t, sizeof t);
+			HgtBatch batch{0x10000, (uint32_t)((char *)(p + 6) - (char *)b)};
 			if (hgtSubmit(h, s[k], &batch, 1, &seq)) wrong++;
 		}
 		while (!hgtIdle(h)) hgtPump(h);
@@ -176,6 +207,6 @@ void AnathemaHSW::selfTest(uint32_t seconds)
 	}
 	if (seconds) HLOG("two clients in turn: %llu rounds, %llu switches, worst %llu us, wrong %llu, wrong directory %llu, hangs %llu, resets %llu%s", rounds, h->st.switches, h->st.switchNsMax / 1000, wrong, h->st.badDir,
 	                  h->st.hangs, h->st.resets, ok ? "" : " (not set up)");
-	for (int k = 0; k < 2; k++) { if (s[k]) hgtClose(h, s[k]); if (code[k].cpu) dmaFree(nullptr, &code[k]); if (data[k].cpu) dmaFree(nullptr, &data[k]); }
+	for (int k = 0; k < 2; k++) { if (s[k]) hgtClose(h, s[k]); if (code[k].cpu) dmaFree(nullptr, &code[k]); if (data[k].cpu) dmaFree(nullptr, &data[k]); if (tool[k].cpu) dmaFree(nullptr, &tool[k]); }
 	IOLockUnlock(lock);
 }
