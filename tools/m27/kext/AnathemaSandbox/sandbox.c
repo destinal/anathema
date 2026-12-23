@@ -281,20 +281,35 @@ static void anx_bootargs_say(void) {
     IOFreeData(b, 1025);
 }
 
-/* the profile process p runs, with a reference on it and on its container (anx_prof_put), or NULL */
-static struct anx_prof *anx_prof_get(struct proc *p, struct anx_ctr **ctr) {
+/* per operation: how often a hook or call 2 asked, how often the profile allows it whatever it is about (nothing
+ * fetched), how often the answer was no, and the time the asking took. sysctl security.mac.sandbox.ops */
+static struct anx_op_count {
+    uint32_t asked, always, no;
+    uint64_t ns;
+} anx_opc[ANX_SB_OPS];
+#define anx_opc_add(op, f, n) __atomic_fetch_add(&anx_opc[op].f, n, __ATOMIC_RELAXED)
+
+/* the profile process p runs, with a reference on it and on its container (anx_prof_put), or NULL. Also NULL when that
+ * profile allows all of the n operations whatever they are about: then there is nothing to ask. */
+static struct anx_prof *anx_prof_get_for(struct proc *p, struct anx_ctr **ctr, const int *ops, int n) {
     *ctr = 0;
-    if (!anx_eval_on || !__atomic_load_n(&anx_P.with_prof, __ATOMIC_RELAXED)) return 0;
+    uint64_t uid = proc_uniqueid(p);
+    if (!anx_eval_on || !anx_procs_maybe(&anx_P, uid)) return 0;
     lck_mtx_lock(anx_Pl);
-    struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(p));
+    struct anx_proc *e = anx_proc_get(&anx_P, uid);
     struct anx_prof *f = e ? e->prof : 0;
+    int always = f && n && anx_prof_always(f, ops, n);
+    if (always) f = 0;
     if (f) {
         f->refs++;
         if ((*ctr = e->ctr)) (*ctr)->refs++;
     }
     lck_mtx_unlock(anx_Pl);
+    if (always)
+        for (int i = 0; i < n; i++) anx_opc_add(ops[i], always, 1);
     return f;
 }
+static struct anx_prof *anx_prof_get(struct proc *p, struct anx_ctr **ctr) { return anx_prof_get_for(p, ctr, 0, 0); }
 static void anx_prof_put(struct anx_prof *f, struct anx_ctr *c) {
     lck_mtx_lock(anx_Pl);
     anx_prof_drop(&anx_P, f);
@@ -639,9 +654,11 @@ static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const
     q->work = &work;
     cx.ws = &ws, cx.work = &work;
     anx_inc(evals);
+    anx_opc_add(q->op, asked, 1);
     int d = anx_sb_check(0, &f->sbp, q, &r);
     anx_ws_end(&ws);
     if (!d) return 0;
+    anx_opc_add(q->op, no, 1);
     int enf = anx_enforcing(who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
     return enf ? r.err : 0;
@@ -670,8 +687,9 @@ static int anx_vtype(struct vnode *vp) {
 static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype) {
     struct proc *p = current_proc();
     struct anx_ctr *c;
-    struct anx_prof *f = anx_prof_get(p, &c);
+    struct anx_prof *f = anx_prof_get_for(p, &c, ops, nops);
     if (!f) return 0;
+    uint64_t t0 = mach_absolute_time();
     int e = 0;
     char who[20];
     proc_selfname(who, sizeof who);
@@ -694,6 +712,7 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
     }
     if (buf) IOFreeData(buf, ANX_PATH_MAX + ANX_DPATH_MAX);
     anx_prof_put(f, c);
+    anx_opc_add(ops[0], ns, mach_absolute_time() - t0);
     return e;
 }
 
@@ -884,6 +903,7 @@ static struct anx_prof *anx_prof_load(user_addr_t ub, uint32_t len, struct anx_s
         return 0;
     }
     if (!old) {
+        anx_prof_index(f);
         lck_mtx_lock(anx_Pl);
         if (!(old = anx_prof_find(&anx_P, f->blob, len, f->hash))) {
             anx_prof_insert(&anx_P, f);
@@ -1879,6 +1899,30 @@ static int anx_sysctl_eval SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, eval, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, anx_sysctl_eval,
             "A", "AnathemaSandbox: evaluator mode and counters");
 
+static int anx_sysctl_ops SYSCTL_HANDLER_ARGS {
+    char b[200];
+    int e = 0;
+    for (int i = 0; i < ANX_SB_OPS && !e; i++) {
+        const struct anx_op_count *c = &anx_opc[i];
+        uint32_t asked = __atomic_load_n(&c->asked, __ATOMIC_RELAXED), always = __atomic_load_n(&c->always, __ATOMIC_RELAXED);
+        if (!asked && !always) continue;
+        size_t at = anx_strlcpy(b, anx_sb_op_names[i], sizeof b);
+        at = anx_cat(b, sizeof b, at, " asked=");
+        at += anx_fmt_u(b + at, sizeof b - at, asked);
+        at = anx_cat(b, sizeof b, at, " always=");
+        at += anx_fmt_u(b + at, sizeof b - at, always);
+        at = anx_cat(b, sizeof b, at, " no=");
+        at += anx_fmt_u(b + at, sizeof b - at, __atomic_load_n(&c->no, __ATOMIC_RELAXED));
+        at = anx_cat(b, sizeof b, at, " us=");
+        at += anx_fmt_u(b + at, sizeof b - at, __atomic_load_n(&c->ns, __ATOMIC_RELAXED) / 1000);
+        at = anx_cat(b, sizeof b, at, "\n");
+        e = SYSCTL_OUT(req, b, at);
+    }
+    return e ? e : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, ops, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, anx_sysctl_ops, "A",
+            "AnathemaSandbox: per operation how often it was asked, always allowed and refused, and the time (counted for a hook's first operation)");
+
 /* the compiled profile of process profile_pid (0: the last one loaded), raw: for checking the parser on the host.
  * Built from Apple's SBPL, so it stays on the test machine; never commit one. */
 SYSCTL_INT(_security_mac_sandbox, OID_AUTO, profile_pid, CTLFLAG_RW | CTLFLAG_LOCKED, &anx_profile_pid, 0, "");
@@ -1913,6 +1957,7 @@ static void anx_initbsd(void *conf) {
     sysctl_register_oid(&sysctl__security_mac_sandbox_unimpl_serial);
     sysctl_register_oid(&sysctl__security_mac_sandbox_denies);
     sysctl_register_oid(&sysctl__security_mac_sandbox_eval);
+    sysctl_register_oid(&sysctl__security_mac_sandbox_ops);
     sysctl_register_oid(&sysctl__security_mac_sandbox_profile_pid);
     sysctl_register_oid(&sysctl__security_mac_sandbox_profile);
 }

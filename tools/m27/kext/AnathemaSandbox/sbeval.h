@@ -907,6 +907,13 @@ static inline void anx_sb_walk(const struct anx_sbp *p, const struct anx_sbq *q,
     }
 }
 
+/* operation op is allowed whatever it is about: its entry is an allow node. Hooks that run at every lookup and stat ask
+ * this before they fetch a path. A base chain is only asked after a delegate, which is no plain allow. */
+static inline int anx_sb_always(const struct anx_sbp *p, int op) {
+    const uint8_t *n = op >= 0 && op < ANX_SB_OPS ? anx_sbp_node(p, anx_le16(p->b + p->t_ops + 2 * op)) : 0;
+    return n && n[0] == 1 && !((n[1] | n[2] << 8 | (uint32_t)n[3] << 16) & (p->platform ? ANX_A_NOT_ALLOWED : ANX_A_NOT_ALLOWED & ANX_A_USER_MASK));
+}
+
 #define ANX_SB_CHAIN_MAX 8
 
 /* One check for a process (§2.1 steps 3-5): platform (may be NULL: allow, as no platform profile of ours exists),

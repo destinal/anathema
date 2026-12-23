@@ -26,6 +26,7 @@ struct anx_prof {
     uint32_t len;
     uint64_t hash;
     struct anx_sbp sbp;
+    uint32_t always[(ANX_SB_OPS + 31) / 32]; /* bit op: allowed whatever it is about (anx_sb_always) */
     uint8_t blob[];
 };
 
@@ -54,12 +55,35 @@ struct anx_procs {
     int count;
     struct anx_prof *profs; /* every profile some process runs */
     int with_prof;          /* processes that run one: 0 = no hook has anything to evaluate */
+    /* how many of them have a unique id with these low bits: read without the lock, so that a stat or a lookup by a
+     * process with no profile (most are) costs one load. Only a no is sure. */
+#define ANX_PROC_MARKS 1024
+    uint16_t mark[ANX_PROC_MARKS];
 };
+static inline int anx_procs_maybe(const struct anx_procs *t, uint64_t uid) {
+    return __atomic_load_n(&t->mark[uid % ANX_PROC_MARKS], __ATOMIC_ACQUIRE) != 0;
+}
+static inline void anx_procs_marked(struct anx_procs *t, uint64_t uid, int d) {
+    t->with_prof += d;
+    __atomic_store_n(&t->mark[uid % ANX_PROC_MARKS], (uint16_t)(t->mark[uid % ANX_PROC_MARKS] + d), __ATOMIC_RELEASE);
+}
 
 static inline uint64_t anx_prof_hash(const uint8_t *b, uint32_t len) {
     uint64_t h = 0xcbf29ce484222325ull;
     for (uint32_t i = 0; i < len; i++) h = (h ^ b[i]) * 0x100000001b3ull;
     return h;
+}
+
+/* fills prof->always, once it is parsed */
+static inline void anx_prof_index(struct anx_prof *f) {
+    for (int op = 0; op < ANX_SB_OPS; op++)
+        if (anx_sb_always(&f->sbp, op)) f->always[op / 32] |= 1u << op % 32;
+}
+/* every one of the n operations is allowed whatever it is about */
+static inline int anx_prof_always(const struct anx_prof *f, const int *ops, int n) {
+    for (int i = 0; i < n; i++)
+        if (ops[i] < 0 || ops[i] >= ANX_SB_OPS || !(f->always[ops[i] / 32] >> ops[i] % 32 & 1)) return 0;
+    return 1;
 }
 
 /* the loaded profile with exactly these bytes, with one more reference, or NULL */
@@ -191,7 +215,7 @@ static void anx_proc_del(struct anx_procs *t, uint64_t uid) {
         anx_ctr_drop(e->ctr);
         anx_proc_unstash(e);
         anx_ext_free_all(&e->ext);
-        if (e->prof) t->with_prof--;
+        if (e->prof) anx_procs_marked(t, uid, -1);
         anx_prof_drop(t, e->prof);
         anx_mem_free(e, sizeof *e);
         return;
@@ -211,7 +235,7 @@ static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, i
     if (!c->prof && p->prof) {
         c->prof = p->prof;
         c->prof->refs++;
-        t->with_prof++;
+        anx_procs_marked(t, child, 1);
     }
     c->sbx |= p->sbx;
     if (!c->ext.s) anx_ext_share(&c->ext, &p->ext);
@@ -238,7 +262,7 @@ static inline int anx_proc_apply(struct anx_procs *t, uint64_t uid, int pid, str
     if (prof && !e->prof) {
         e->prof = prof;
         prof->refs++;
-        t->with_prof++;
+        anx_procs_marked(t, uid, 1);
     }
     return 0;
 }

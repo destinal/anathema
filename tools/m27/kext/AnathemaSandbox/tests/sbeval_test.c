@@ -594,6 +594,30 @@ int main(void) {
         anx_proc_del(&t, 10);
         anx_proc_del(&t, 11);
         assert(f->refs == 1 && !t.with_prof);
+        for (int i = 0; i < ANX_PROC_MARKS; i++) assert(!t.mark[i]);
+        /* the mark of a process with a profile, and of no other */
+        assert(!anx_proc_apply(&t, 30 + ANX_PROC_MARKS, 5, f, 1, &what) && anx_procs_maybe(&t, 30) && !anx_procs_maybe(&t, 31));
+        assert(!anx_proc_fork(&t, 30 + ANX_PROC_MARKS, 31, 6) && anx_procs_maybe(&t, 31));
+        anx_proc_del(&t, 30 + ANX_PROC_MARKS);
+        assert(!anx_procs_maybe(&t, 30) && anx_procs_maybe(&t, 31));
+        anx_proc_del(&t, 31);
+        assert(!anx_procs_maybe(&t, 31));
+        /* always: every operation enters at an allow node; not when one enters at a filter, a deny or a delegate */
+        const int two[] = { 26, 27 };
+        anx_prof_index(f);
+        assert(anx_prof_always(f, two, 2));
+        static struct pb y;
+        const uint32_t acts[3] = { 0, ANX_A_DENY, ANX_A_DELEGATE };
+        for (int k = 0; k < 4; k++) {
+            uint32_t l2;
+            struct anx_sbp sp;
+            pb_init(&y, 0);
+            if (k == 3) pb_filter(&y, 0, ANX_F_VNODE_TYPE, 1, 1, 1), pb_ret(&y, 1, 0, 0);
+            else pb_ret(&y, 0, acts[k], 0);
+            uint8_t *b2 = pb_link(&y, &l2);
+            if (anx_sbp_parse(&sp, b2, l2, &w)) printf("%s at %#x\n", w.msg, w.at), assert(0);
+            assert(anx_sb_always(&sp, 27) == (k == 0) && !anx_sb_always(&sp, ANX_SB_OPS) && !anx_sb_always(&sp, -1));
+        }
         anx_prof_drop(&t, f);
         assert(!t.profs && live == 0);
         /* a container-only entry (call 66 before call 0) is not a sandbox yet */
