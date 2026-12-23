@@ -120,7 +120,7 @@ void anaWarmPipelines(AnaDevice *dev)
 			const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			NSMutableArray<id<MTLLibrary>> *libs = [NSMutableArray array];
 			for (NSString *p in @[ @"/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib",
-			                       @"/System/Library/PrivateFrameworks/SkyLight.framework/Resources/default.metallib",
+			                       @"/System/Library/PrivateFrameworks/SkyLight.framework/Resources/SkyLightShaders.air64.metallib",
 			                       @"/System/Library/Frameworks/CoreDisplay.framework/Resources/default.metallib" ])
 				if (id<MTLLibrary> l = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:nil]) [libs addObject:l];
 			std::map<std::string, id<MTLFunction>> have;
