@@ -69,6 +69,8 @@ class AnathemaPS2HID : public IOHIDDevice {
     OSDeclareDefaultStructors(AnathemaPS2HID)
 public:
     bool mouse;
+    IOService *driver;      // held: setReport uses its lock
+    void free() override { OSSafeReleaseNULL(driver); IOHIDDevice::free(); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         const uint8_t *bytes = mouse ? kMouseDescriptor : kKeyboardDescriptor;
         size_t n = mouse ? sizeof(kMouseDescriptor) : sizeof(kKeyboardDescriptor);
@@ -113,10 +115,11 @@ class AnathemaPS2 : public IOService {
     OSDeclareDefaultStructors(AnathemaPS2)
     IOWorkLoop *loop;
     IOTimerEventSource *timer;
+    IOInterruptEventSource *keyLine, *mouseLine;
     AnathemaPS2HID *keyboard, *pointer;
     PS2Keyboard keys;
     PS2Mouse packets;
-    bool polled, asleep;
+    bool polled, asleep, ended, ownLock;
     uint8_t config;         // the controller's configuration byte, without
     uint8_t lines;          // the interrupts to have on, as bits of it
 
@@ -124,6 +127,7 @@ class AnathemaPS2 : public IOService {
         AnathemaPS2HID *h = OSTypeAlloc(AnathemaPS2HID);
         if (!h) return nullptr;
         h->mouse = mouse;
+        retain(); h->driver = this;
         if (!h->init()) { h->release(); return nullptr; }
         // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
         // turns the reports into events
@@ -137,7 +141,7 @@ class AnathemaPS2 : public IOService {
         uint8_t bytes[32], status[32];
         int n = 0;
         IOLockLock(portLock);
-        if (asleep) { IOLockUnlock(portLock); return; }
+        if (asleep || ended) { IOLockUnlock(portLock); return; }
         for (; n < 32 && ((status[n] = inb_(kStatus)) & kOutputFull); n++) bytes[n] = inb_(kData);
         IOLockUnlock(portLock);
         for (int i = 0; i < n; i++) {
@@ -162,7 +166,7 @@ class AnathemaPS2 : public IOService {
     static void fired(OSObject *owner, IOTimerEventSource *) {
         ((AnathemaPS2 *)owner)->poll();
         AnathemaPS2 *self = (AnathemaPS2 *)owner;
-        if (self->polled && !self->asleep) self->timer->setTimeoutMS(kPollMs);      // setPowerState starts it again
+        if (self->polled && !self->asleep && !self->ended) self->timer->setTimeoutMS(kPollMs);      // setPowerState starts it again
     }
     static void raised(OSObject *owner, IOInterruptEventSource *, int) { ((AnathemaPS2 *)owner)->poll(); }
 
@@ -193,14 +197,20 @@ class AnathemaPS2 : public IOService {
         IOInterruptEventSource *k = kbd ? listen(keyboards, 7) : nullptr, *m = mouse ? listen(mice, 5) : nullptr;
         lines = (uint8_t)((kbd ? 1 : 0) | (mouse ? 2 : 0));
         if ((kbd && !k) || (mouse && !m) || !enableLines()) {
-            if (k) loop->removeEventSource(k);
-            if (m) loop->removeEventSource(m);
+            drop(k); drop(m);
             lines = 0;
             return false;
         }
+        keyLine = k; mouseLine = m;
         if (k) k->enable();
         if (m) m->enable();
         return true;
+    }
+    void drop(IOEventSource *source) {
+        if (!source) return;
+        source->disable();
+        loop->removeEventSource(source);
+        source->release();
     }
 
     bool enableLines() { return command(0x60) && data(config | lines); }
@@ -228,19 +238,58 @@ class AnathemaPS2 : public IOService {
         return !lines || enableLines();
     }
 
-public:
-    bool start(IOService *provider) override {
-        if (!IOService::start(provider)) return false;
+    /* on the work loop, before the HID children are stopped: no report is sent to them after this */
+    static IOReturn endGated(OSObject *owner, void *, void *, void *, void *) {
+        AnathemaPS2 *self = (AnathemaPS2 *)owner;
+        IOLockLock(portLock);
+        self->ended = true;
+        if (self->lines) { self->lines = 0; self->enableLines(); }
+        IOLockUnlock(portLock);
+        self->timer->cancelTimeout();
+        return kIOReturnSuccess;
+    }
+    /* everything start() made, whether it got to its end or not */
+    void tearDown() {
+        if (loop) {
+            drop(keyLine); drop(mouseLine); drop(timer);
+            keyLine = mouseLine = nullptr; timer = nullptr;
+            OSSafeReleaseNULL(loop);
+        }
+        OSSafeReleaseNULL(keyboard);
+        OSSafeReleaseNULL(pointer);
+    }
+    bool setUp(bool *kbd, bool *mouse) {
         if (inb_(kStatus) == 0xff) return false;              // no controller: the port reads as all ones
-        if (!portLock && !(portLock = IOLockAlloc())) return false;
-        bool kbd, mouse;
-        if (!configure(&kbd, &mouse)) return false;
-        if (!kbd && !mouse) return false;
-        if (kbd) keyboard = publish(false);
-        if (mouse) pointer = publish(true);
+        if (!portLock) { portLock = IOLockAlloc(); ownLock = portLock; }
         loop = IOWorkLoop::workLoop();
         timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
-        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+        if (!portLock || !timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+        return configure(kbd, mouse) && (*kbd || *mouse);
+    }
+
+public:
+    // the last user of the lock is gone: each HID child holds this object
+    void free() override {
+        if (ownLock) { IOLockFree(portLock); portLock = nullptr; }
+        IOService::free();
+    }
+    bool willTerminate(IOService *provider, IOOptionBits options) override {
+        if (loop) loop->runAction(endGated, this);
+        return IOService::willTerminate(provider, options);
+    }
+    void stop(IOService *provider) override {
+        PMstop();
+        tearDown();
+        IOService::stop(provider);
+    }
+
+    bool start(IOService *provider) override {
+        if (!IOService::start(provider)) return false;
+        // what can fail comes first: a HID child that is published has a driver from then on
+        bool kbd = false, mouse = false;
+        if (!setUp(&kbd, &mouse)) { tearDown(); IOService::stop(provider); return false; }
+        if (kbd) keyboard = publish(false);
+        if (mouse) pointer = publish(true);
         bool driven = interrupts(kbd, mouse);
         timer->setTimeoutMS(kPollMs);       // also with interrupts: once, for what came while they were off
         polled = !driven;
@@ -263,6 +312,7 @@ public:
         if (asleep == (state == 0)) return IOPMAckImplied;
         IOLockLock(portLock);
         bool kbd = false, mouse = false, ok = true;
+        if (ended) { IOLockUnlock(portLock); return IOPMAckImplied; }
         if (state) ok = configure(&kbd, &mouse);
         asleep = state == 0;
         IOLockUnlock(portLock);
