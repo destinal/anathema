@@ -4,6 +4,7 @@
                                   its last line how it gets into macOS: `use kc:BASE prep:ID kext:ID:BASE:NEW` (into the running system; prep: unload the place holder once, before the VM is saved) or `boot kc:FILE WHY`
   hot.py into OUT PATH...         the same into a VM that is up (OUT = its folder), whose collection came from `plan`; again and again
   hot.py plan --boot DISK PATH... always the full boot
+  hot.py extra                    QEMU's -device options for the standing base (standing.txt): with them one saved VM serves all those drivers
 Environment: HOT_DIR (work folder), HOT_TREE (tree of the image: its anathema-core links), HOT_ASSETS (the image's kexts), HOT_CACHE (KDK), SDK."""
 import contextlib, fcntl, glob, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, time
 from pathlib import Path
@@ -18,6 +19,7 @@ TARGET = env("CARGO_TARGET_DIR", D / "target"); KEXTLD = TARGET / "release/anath
 MARK = b"AnathemaTCSlot1\0"
 # macOS cannot start without these, so their place cannot be held free until the VM is up
 BOOT_ONLY = {"net.summyt.anathema.amfi": "macOS asks it at every program start", "com.apple.security.sandbox": "macOS asks it at every program start",
+             "net.summyt.anathema.em": "the VM's own network, and with it ssh, runs over it", "net.summyt.anathema.gbe": "it takes the card the VM's own network runs over",
              "net.summyt.anathema.acpi": "it is the platform: interrupts, PCI, sleep", "net.summyt.anathema.usbmap": "USB starts with it"}
 
 
@@ -141,6 +143,28 @@ def prune(folder, keep):
         if time.time() - (d / "xkc.bin").stat().st_mtime > 7200: shutil.rmtree(d)
 
 
+def standing_lines(): return [l.split(None, 1) for l in (HERE / "standing.txt").read_text().splitlines() if l and not l.startswith("#")]
+
+
+def extra():
+    r = ["-L /usr/share/qemu"]
+    for n, (_, d) in enumerate(standing_lines(), 1):
+        w = d.split()
+        if w[:2] == ["rp", "nic"]: r.append(f"-netdev user,id=hn{n},net=10.0.{20 + n}.0/24 -device pcie-root-port,id=hp{n},chassis={40 + n},slot={40 + n} -device {w[2]},id=hd{n},netdev=hn{n},mac=52:54:00:12:35:{n:02x},bus=hp{n}")
+        elif d != "-": r.append(d)
+    return " ".join(r)
+
+
+def standing():
+    """{bundle id: Kext} of standing.txt from this tree: built once, their place holders stand in the base."""
+    f = D / "standing" / sha((HERE / "standing.txt").read_bytes())[:12]
+    with lock("standing"):
+        if not (f / "ok").is_file():
+            for name, _ in standing_lines(): b = Kext(HERE.parents[1] / "kext" / name).bundle; shutil.copytree(b, f / b.name, dirs_exist_ok=True)
+            (f / "ok").touch()
+    a = [Kext(b) for b in sorted(f.glob("*.kext"))]; return {k.bid: k for k in a}
+
+
 def refuse(a, why): return next((f"{k.bid}: {w}" for k in a if (w := why(k))), None)
 
 
@@ -155,14 +179,17 @@ def plan(disk, paths, boot=False):
     for k in a:
         exe[k.bid] = e = D / "tmp" / f"{k.bid}.{os.getpid()}"
         run([KEXTLD, "-o", e, *k.link], D / "tmp" / f"{k.bid}.log", ANATHEMA_KEXTLD_SLOT=slot_arg(slots[k.bid]))
-    base = D / "base" / ("+".join(sorted(k.bid.rsplit(".", 1)[-1] for k in a)) + "-" + sha(trust, tool.encode(), *(k.key().encode() + slot_arg(slots[k.bid]).encode() for k in sorted(a, key=lambda k: k.bid)))[:12])
+    full = {} if os.environ.get("HOT_OWN_BASE") else standing(); own = [k.bid for k in a if k.bid not in full or full[k.bid].key() != k.key() or full[k.bid].slot() != slots[k.bid]]
+    if own: say(f"a base of its own for {', '.join(own)}: not in standing.txt, or another Info.plist or slot than there"); full = {}
+    a += [k for b, k in full.items() if b not in slots]; slots.update({k.bid: k.slot() for k in a})
+    base = D / "base" / (("standing" if full else "+".join(sorted(k.bid.rsplit(".", 1)[-1] for k in a))) + "-" + sha(trust, tool.encode(), *(k.key().encode() + slot_arg(slots[k.bid]).encode() for k in sorted(a, key=lambda k: k.bid)))[:12])
     with lock(base.name): b = collection(base, trust, lambda f: [k.put(f, stub(k, slots[k.bid])) for k in a])
     r, old, done = [], b, []
-    for k in a:                 # one after the other: each step differs from the one before in one kext only
+    for k in [k for k in a if k.bid in exe]:       # one after the other: each step differs from the one before in one kext only
         done.append(k); n = D / "new" / sha(base.name.encode(), *(q.bid.encode() + exe[q.bid].read_bytes() for q in done))[:16]
         x = collection(n, trust, lambda f: [q.put(f, exe[q.bid] if q in done else stub(q, slots[q.bid])) for q in a]); swap.Swap(old, x, k.bid); r.append(f"kext:{k.bid}:{old}:{x}"); old = x
     for e in exe.values(): e.unlink()
-    say("collections linked"); prune(D / "new", 40); prune(D / "base", 30); return f"use kc:{b} prep:{','.join(k.bid for k in a)} " + " ".join(r)
+    say("collections linked"); prune(D / "new", 40); prune(D / "base", 30); return f"use kc:{b} prep:{','.join(sorted(k.bid for k in a))} " + " ".join(r)
 
 
 def into(out, paths):
@@ -181,6 +208,7 @@ def into(out, paths):
 
 
 def main():
+    if sys.argv[1:] == ["extra"]: print(extra()); return 0
     a = sys.argv[1:]; boot = "--boot" in a; a = [x for x in a if x != "--boot"]
     if len(a) < 3 or a[0] not in ("plan", "into"): sys.exit(__doc__)
     try:

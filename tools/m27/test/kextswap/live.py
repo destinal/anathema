@@ -1,7 +1,10 @@
 """live.py: swap.py's steps on a running VM (a warm.Vm: QMP `q`, ssh `g`, folder `out` with qemu.pid): a copy of a saved state or one that was booted."""
-import re, struct, time
+import contextlib, os, re, struct, time
+from pathlib import Path
 import swap
 from kmem import HostMem, phys, uuid_of
+
+NOTES = Path(os.environ.get("HOT_DIR") or Path.home() / "anthem-work/kexthot") / "records"
 
 
 class SwapVm:
@@ -15,11 +18,11 @@ class SwapVm:
     def regs(self): return self.v.q.cmd("human-monitor-command", **{"command-line": "info registers -a"})
 
     def here(self, k):
-        """(load tag, UUID) of the build in k's slot, read in the kernel's memory from the host: the tag is 0 while it is not loaded. kmutil says the same, seconds later."""
+        """(load tag, UUID) of the build in k's slot, read in the kernel's memory from the host: the tag is 0 while it is not loaded (all ones in the file). kmutil says the same, seconds later."""
         m = self.mem()
         try: head = m.read(k.va & 0xffffffff, 4096); tag, = struct.unpack("<I", m.read((k.kmod & 0xffffffff) + 12, 4))
         finally: m.close()
-        return tag, uuid_of(head)
+        return 0 if tag == 0xffffffff else tag, uuid_of(head)
 
     def unload(self, k, wait=30):
         """A driver's object is released some time after its stop(): "in use" is asked again for `wait` seconds before it counts."""
@@ -46,6 +49,24 @@ class SwapVm:
             return f(m, self.regs())
         finally: m.close(); self.v.q.cmd("cont")
 
+    def deaf(self):
+        """PCI functions whose MSI-X is on while vector 0 is empty: no interrupt ever arrives there. macOS fills the table when it gives out the vectors, for a
+        driver without configureInterrupts() at boot; until a driver starts minutes later it is empty again. Unload and load once writes it anew."""
+        h = lambda c: self.v.q.cmd("human-monitor-command", **{"command-line": c}); r = []; at = [tuple(map(int, m)) for m in re.findall(r"Bus +(\d+), device +(\d+), function (\d+)", h("info pci"))]
+        self.v.q.cmd("stop")
+        try:
+            for bus, dev, fn in at:
+                def cfg(o): h(f"o /w 0xcf8 {0x80000000 | bus << 16 | dev << 11 | fn << 8 | o:#x}"); return int(h("i /w 0xcfc").split("=")[1], 16)
+                p, n = cfg(0x34) & 0xfc, 0
+                while p and n < 16:
+                    c = cfg(p); n += 1
+                    if c & 0xff == 0x11 and c >> 31 and cfg(4) & 2:
+                        t = cfg(p + 4); b = cfg(0x10 + 4 * (t & 7)); a = (b & ~15) + (t & ~7) + ((cfg(0x14 + 4 * (t & 7)) << 32) if b & 6 == 4 else 0)
+                        if not int(h(f"xp /1xw {a:#x}").split(":")[1], 16): r.append(f"{bus:02x}:{dev:02x}.{fn}")
+                    p = c >> 8 & 0xfc
+        finally: self.v.q.cmd("cont")
+        return r
+
     def objects(self, sw, wait=12):
         """{class: number of objects} of the classes in the driver's personalities, once one is there or `wait` s are over. Objects mean that it took a device."""
         cl = sorted({p.get("IOClass", "") for p in sw.new.info.get("IOKitPersonalities", {}).values()} - {""})
@@ -56,12 +77,21 @@ class SwapVm:
             if any(r.values()) or time.monotonic() > end: return r
             time.sleep(0.5)
 
+    def record(self, k):
+        """Where the kernel notes its copy of k's __DATA. The search takes seconds; all copies of one saved state have it at the same place, which is checked."""
+        m, f = self.mem(), None; want = struct.pack("<3Q", k.mutable()[0][5], *k.mutable()[0][1:3])
+        with contextlib.suppress(OSError): s = os.stat(self.v.out / "base-ram"); f = NOTES / f"{self.bid}-{s.st_ino}-{s.st_mtime_ns}"
+        try:
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                if f and m.read(pa := int(f.read_text()), 24) == want: return pa
+            pa = swap.saved_copy(m.find, m.read, k)
+        finally: m.close()
+        if f: f.parent.mkdir(parents=True, exist_ok=True); f.write_text(str(pa))
+        return pa
+
     def swap(self, sw):
         t0 = time.monotonic(); u = sw.new.uuid; done = None
-        if self.rec is None:
-            m = self.mem()
-            try: self.rec = swap.saved_copy(m.find, m.read, sw.old)
-            finally: m.close()
+        if self.rec is None: self.rec = self.record(sw.old)
         self.v.g.sh(f"logger -t kextswap 'TEST ONLY: the host puts another build of {self.bid} into the kernel'")
         if self.here(sw.old)[0]: self.unload(sw.old)
         t1 = time.monotonic()
@@ -74,6 +104,9 @@ class SwapVm:
         t2 = time.monotonic(); self.load(sw.new)
         t3 = time.monotonic(); o = self.objects(sw)
         print(f"swapped {self.bid} -> {u[:8]}: {done}; unload {t1 - t0:.1f} s, write {t2 - t1:.1f} s, load {t3 - t2:.1f} s, first object {time.monotonic() - t3:.1f} s", flush=True)
+        if any(o.values()) and (d := self.deaf()):
+            self.unload(sw.new); self.load(sw.new); o = self.objects(sw); left = self.deaf()
+            print(f"MSI-X vector of {', '.join(d)} was empty (macOS loses it when a driver starts long after boot): loaded once more, " + (f"STILL EMPTY: {', '.join(left)}" if left else "now it is there"), flush=True)
         if o: print("driver objects: " + ", ".join(f"{k} {v}" for k, v in o.items()) + ("" if any(o.values()) else ": IT RUNS ON NO DEVICE (no such hardware in this VM, or its start failed: see dmesg)"), flush=True)
         if sw.info: print(f"NOT taken over (the kernel read Info.plist at boot): {', '.join(sw.info)}", flush=True)
 
