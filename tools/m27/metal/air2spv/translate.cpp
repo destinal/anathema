@@ -312,6 +312,7 @@ void Translator::run(std::vector<uint32_t> &out)
 		if (mdInt(n->getOperand(0)) != (int64_t)i)
 			throw Unsupported("malformed AIR: argument node order");
 		roles.push_back(parseArgNode(n, 1));
+		if (roles.back().role == "air.visible_function_table") roles.back().role = "air.buffer"; // fntables.cpp
 	}
 
 	// fast math: the compile options say whether IEEE semantics are required (03 §9)
@@ -702,6 +703,7 @@ bool translate(const void *bitcode, size_t size, const std::string &entry, const
 		auto m = loadModule(ctx, bitcode, size);
 		if (!opt.linked.empty())
 			linkVisibleFunctions(ctx, *m, opt.linked);
+		lowerFunctionTables(ctx, *m, opt.linked);
 		Function *f = m->getFunction(entry);
 		if (!f || f->isDeclaration())
 			throw Unsupported("no function named '" + entry + "'");

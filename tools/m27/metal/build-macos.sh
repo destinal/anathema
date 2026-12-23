@@ -43,12 +43,12 @@ else
 	LLVMF="-I${LLVM_INC:?LLVM_INC=<a folder with only llvm/ and llvm-c/ headers>}" # compile check only
 fi
 objs=()
-for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures; do
+for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables; do
 	clang++ $CXXF $LLVMF -c "$here/air2spv/$s.cpp" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
 done
-for s in calltimes twin vk object device buffer pipeline queue sync reflection formats texture render; do
+for s in calltimes twin vk object device buffer pipeline queue sync reflection formats texture fntable render; do
 	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
