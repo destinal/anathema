@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_parse.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|irq|signs|loops|swizzle|child [TIMES]|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|irq|signs|loops|swizzle|child [TIMES]|midjob [TIMES]|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -12,6 +12,7 @@
 #define HGT_TESTS
 #include "sim.h"
 #include "childjob.h"
+#include "midjob.h"
 #include "eujob.h"
 #include <arpa/inet.h>
 #include <csignal>
@@ -599,6 +600,50 @@ static void child(int times)
 	h.hangAloneMs = alone;
 	h.unchecked = false;
 }
+// Does the register image hold a program's state between two dispatches or draws, when another program had the engine meanwhile (saved, cleared,
+// restored: what every change of program does)? The second job repeats less and less of the state; each case also without the other program, which must
+// work. A program address that is lost would lead to memory that isn't mapped: there lie ends of threads, never zeros
+static void midjob(int times)
+{
+	enum { PAGE = 0x20000, STATE3D = 0x30000, OUT = 0x500000, IMAGE = 0x800000 };
+	static const struct { const char *name; uint32_t from; int draw; } kind[] = {
+		{"dispatch, everything said again", MJ_ALL, -1}, {"dispatch, without PIPELINE_SELECT", MJ_BASE, -1}, {"dispatch, also without STATE_BASE_ADDRESS", MJ_VFE, -1}, {"dispatch, also without MEDIA_VFE_STATE", MJ_CURBE, -1},
+		{"dispatch, also without the constants", MJ_DESC, -1}, {"dispatch, nothing said again", MJ_WALKER, -1}, {"draw, everything said again", 0, 0}, {"draw, only the constants said again", 0, 1}, {"draw, nothing said again", 0, 2}};
+	bool shown[2] = {};
+	for (auto &k : kind) for (int other = 0; other < 2; other++) {
+		int wrong = 0, hung = 0, counts = 0, n = 0; uint32_t got = 0;
+		for (; n < times && !stop && !h.lost && hung < 2; n++) {
+			HgtSpace *a = space(), *b = space(); const uint64_t hangs = h.st.hangs;
+			for (HgtSpace *s : {a, b}) for (uint32_t i = 0; i < 1024; i += 16) for (uint32_t w = 0; w < sizeof kEnd / 4; w++) ((uint32_t *)s->scratch.cpu)[i + w] = kEnd[w];
+			{ Buf ca(a, 0x10000, 1), ta(a, PAGE, 1), sa(a, STATE3D, 1), oa(a, OUT, 1), ia(a, IMAGE, 4), cb(b, 0x10000, 1), tb(b, PAGE, 1), sb(b, STATE3D, 1), ob(b, OUT, 1), ib(b, IMAGE, 4);
+			  const uint32_t constant = 0x1000000u * (uint32_t)(n + 1); const RectJob ra = {IMAGE, 64, 64, 256, 5, 7, 41, 60, 1, 0, 1, 1}, rb = {IMAGE, 64, 64, 256, 1, 2, 60, 61, 0, 1, 0, 1};
+			  auto first = [&](Buf &c, Buf &t, Buf &s, uint32_t v, const RectJob &r) { uint32_t *p = (uint32_t *)c.m.cpu, *q = p; if (k.draw < 0 || &c == &cb) q = midDispatch(q, (uint32_t *)t.m.cpu, PAGE, OUT, v, MJ_ALL); if (k.draw >= 0 || &c == &cb) q = midDraw(q, (uint32_t *)s.m.cpu, STATE3D, r, 0); c.at = (uint32_t)(q - p); };
+			  first(ca, ta, sa, constant, ra); ca.put({MI(OP_SRM, 1), 0x2350, OUT + 0xff0}); CHECK_QUIET(!ca.go()); run();
+			  const uint32_t before = oa.p()[1020];
+			  if (other) { first(cb, tb, sb, 0x77, rb); CHECK_QUIET(!cb.go()); run(); }
+			  if (other && !shown[k.draw >= 0]) {                // read by the CPU, before anything depends on it
+				shown[k.draw >= 0] = true; const uint32_t *m = (const uint32_t *)a->ctx.cpu;
+				static const struct { uint32_t header; const char *name; } what[] = {{PIPELINE_SELECT | 2, "PIPELINE_SELECT compute"}, {PIPELINE_SELECT, "PIPELINE_SELECT 3D"}, {STATE_BASE_ADDRESS | 8, "STATE_BASE_ADDRESS"}, {MEDIA_VFE_STATE | 6, "MEDIA_VFE_STATE"}, {MEDIA_CURBE_LOAD | 2, "MEDIA_CURBE_LOAD"},
+					{MEDIA_INTERFACE_DESCRIPTOR_LOAD | 2, "MEDIA_INTERFACE_DESCRIPTOR_LOAD"}, {GPGPU_WALKER | 9, "GPGPU_WALKER"}, {0x7817u << 16 | 5, "3DSTATE_CONSTANT_PS"}, {0x7820u << 16 | 6, "3DSTATE_PS"}, {0x7916u << 16, "3DSTATE_PUSH_CONSTANT_ALLOC_PS"}, {0x7823u << 16, "viewport"}, {0x782au << 16, "binding table PS"}, {0x7808u << 16 | 3, "vertex buffers"}};
+				for (auto &w : what) for (uint32_t i = 0; i + 8 < HGT_CTX_PAGES * 1024; i++) if (m[i] == w.header) printf("    image, dword %u: %s: %x %x %x %x %x %x %x\n", i, w.name, m[i + 1], m[i + 2], m[i + 3], m[i + 4], m[i + 5], m[i + 6], m[i + 7]);
+			  }
+			  memset(oa.m.cpu, 0, 4080); memset(ia.m.cpu, 0, 4 * 4096);
+			  uint32_t *p = (uint32_t *)ca.m.cpu, *q = p; const uint32_t srm[] = {MI(OP_SRM, 1), 0x2350, OUT + 0xff4}; for (uint32_t v : srm) *q++ = v;
+			  q = k.draw < 0 ? midDispatch(q, (uint32_t *)ta.m.cpu, PAGE, OUT, constant, k.from) : midDraw(q, (uint32_t *)sa.m.cpu, STATE3D, ra, k.draw);
+			  ca.at = (uint32_t)(q - p); CHECK_QUIET(!ca.go()); run();
+			  uint32_t bad = 0;
+			  if (k.draw < 0) for (uint32_t i = 0; i < MJ_GROUPS; i++) { if (oa.p()[i] != constant + i && !bad++) got = oa.p()[i]; }
+			  else { bad = rectWrong(ia.p(), ra, 0xffff00ff); if (bad) got = ia.p()[20 * 64 + 20]; }
+			  wrong += bad != 0; hung += h.st.hangs != hangs; counts += oa.p()[1021] != before; }
+			hgtClose(&h, a); hgtClose(&h, b);
+		}
+		printf("  %-44s %-32s: %d times, %d wrong, %d hung", k.name, other ? "after another program" : "the same program goes on", n, wrong, hung);
+		if (wrong) printf(" (found %x)", got);
+		if (k.draw >= 0) printf("; count of pixels changed %d times", counts);
+		puts(""); fflush(stdout);
+		if (!other || (k.draw < 0 && k.from == MJ_ALL) || k.draw == 0) CHECK_QUIET(!wrong && !hung);       // the rest is what we want to know
+	}
+}
 // A surface that goes around the caches (MOCS "uncached"): does the chip see what the CPU has written but not yet sent to memory?
 static void uncached()
 {
@@ -703,6 +748,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "hang")) hang();
 		else if (!strcmp(argv[i], "irq")) irq();
 		else if (!strcmp(argv[i], "child")) child(i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 1);
+		else if (!strcmp(argv[i], "midjob")) midjob(i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 20);
 		else if (!strcmp(argv[i], "uncached")) uncached();
 		else if (!strcmp(argv[i], "hungresidue")) hungresidue();
 		else if (!strcmp(argv[i], "signs")) signs();
