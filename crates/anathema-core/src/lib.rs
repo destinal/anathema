@@ -161,11 +161,17 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Err(e) => {
             match e.downcast_ref::<Fail>() {
                 Some(f) => ev::error(f.code, &f.text, &f.hint),
+                None if out_of_room(&e) => ev::error("space", &format!("the build folder is full: {e:#}"), "make room there and run the same command again: finished steps are kept"),
                 None => ev::error("failed", &format!("{e:#}"), ""),
             }
             1
         }
     }
+}
+
+/// Whether a write failed because the drive it went to is full, wherever in the chain that is.
+fn out_of_room(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|i| i.kind() == std::io::ErrorKind::StorageFull))
 }
 
 /// Sends the events of every later call to `f` instead of stdout (see the crate docs). Call once, before the work.
@@ -356,5 +362,18 @@ mod notices_tests {
         assert!(n.contains("Intel Corp") && n.contains("Redistributions in binary form"));
         assert!(n.contains("## The Rust standard library") && n.contains("The Rust Project Developers"));
         assert!(n.contains("## Rust crates compiled into") && n.contains("- sha2 ") && n.contains("Apache License"));
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use anyhow::Context;
+
+    #[test]
+    fn a_full_drive_is_told_from_other_failures() {
+        let full = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::StorageFull)).context("writing inputs/pack").unwrap_err();
+        assert!(super::out_of_room(&full));
+        let other = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound)).context("reading").unwrap_err();
+        assert!(!super::out_of_room(&other));
     }
 }

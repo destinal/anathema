@@ -338,7 +338,14 @@ pub fn run(a: &Args) -> Result<()> {
     std::fs::create_dir_all(ctx.out.join(".done"))?;
     ev::log_to(&ctx.out.join("build.log"));
     ev::media_progress();
-    if let Some(free) = fetch::free_space(&ctx.out) {
+    if let Some((t, size)) = &placing {
+        // said now, before anything is unpacked, not after half an hour. A build that was started before has used some of
+        // the room already and is not judged.
+        let begun = ctx.out.join("inputs").exists();
+        if let Some(text) = placed_room(size.saturating_sub(reserve), fetch::free_space(&ctx.out).filter(|_| !begun)) {
+            return fail("space", format!("{text} ({}, {})", t.display(), ctx.out.display()), "nothing was written; choose a larger partition or build folder");
+        }
+    } else if let Some(free) = fetch::free_space(&ctx.out) {
         if free < 40 << 30 && !ctx.out.join(".done/apfs").exists() {
             ev::warn(format!("only {} GB free in {}: a full build needs about 90 GB", free >> 30, ctx.out.display()));
         }
@@ -677,6 +684,22 @@ pub fn run(a: &Args) -> Result<()> {
 /// compressed files (0.6 GB), other new files and the volume's metadata. Files that do not fit go to the scratch space.
 const PLACE_ROOM: u64 = 4608 << 20;
 
+/// The room of the target `--store target` needs: the finished 26C62 volume is 24.7 GiB, and 3.7 GiB of what
+/// is unpacked there (files that end up compressed or replaced) become free space in front of its end.
+const PLACED_VOLUME: u64 = 29 << 30;
+/// The room the build folder needs when the build starts. Measured with 26C62: 7.0 GiB at its fullest, in the root step;
+/// while unpacking it is 5.0 GiB beside the download (9.1 GiB), which is gone after that.
+const PLACED_SCRATCH: u64 = 15 << 29;
+
+/// What is too small for a `--store target` build, if anything is: the target without its reserved end, or the build folder.
+fn placed_room(target: u64, scratch: Option<u64>) -> Option<String> {
+    let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+    if target < PLACED_VOLUME {
+        return Some(format!("the target has {:.1} GiB for the macOS volume, and {:.1} are needed", gib(target), gib(PLACED_VOLUME)));
+    }
+    scratch.filter(|&s| s < PLACED_SCRATCH).map(|s| format!("the build folder has {:.1} GiB free, and {:.1} are needed", gib(s), gib(PLACED_SCRATCH)))
+}
+
 /// Where [`release_store`] leaves the identity of the store it removed.
 fn consumed_marker(cache: &Path) -> PathBuf {
     cache.join(format!("{}.consumed", fetch::STORE_NAME))
@@ -732,6 +755,14 @@ pub(crate) fn dir_bytes(p: &Path) -> Result<u64> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn too_little_room_is_said_before_the_work() {
+        assert_eq!(placed_room(PLACED_VOLUME, Some(PLACED_SCRATCH)), None);
+        assert_eq!(placed_room(PLACED_VOLUME, None), None, "a build that was begun is not judged");
+        assert!(placed_room(PLACED_VOLUME - 1, None).unwrap().contains("the target has"));
+        assert!(placed_room(PLACED_VOLUME, Some(PLACED_SCRATCH - 1)).unwrap().contains("the build folder has"));
+    }
 
     /// Many small files with long names: the metadata-heavy case. The writer must fit in the size it is given.
     #[test]
