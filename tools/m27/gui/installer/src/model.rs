@@ -235,6 +235,18 @@ pub enum Licence {
     Failed(String),
 }
 
+/// Firmware a card of this PC needs, under its maker's own licence. The person may say no to it.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct FirmwareTerms {
+    pub maker: &'static str,
+    /// a graphics card; else Wi-Fi
+    pub graphics: bool,
+    #[serde(skip)]
+    pub text: Arc<str>,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
 // ---- disks -----------------------------------------------------------------------------------------------
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub enum Bus {
@@ -794,6 +806,8 @@ pub struct State {
     pub net: NetState,
     pub hw: HwCheck,
     pub licence: Licence,
+    /// there before `licence` is ready, so no page appears after somebody has gone past it
+    pub firmware: Vec<FirmwareTerms>,
     pub disks: Vec<Disk>,
     pub disks_loaded: bool,
     pub install: Install,
@@ -807,7 +821,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { start_over: StartOver::Idle, written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, firmware: vec![], disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 

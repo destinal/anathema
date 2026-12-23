@@ -28,6 +28,8 @@ pub enum CoreEvent {
     Log { level: String, text: String },
     Error { code: String, text: String, hint: String },
     License { sha256: String, text: String },
+    /// the licence of a card's firmware, and what it is for
+    FirmwareLicence { sha256: String, text: String, card: String, bytes: u64 },
     Check { item: String, name: String, status: String, detail: String },
     Limitation { text: String },
     /// which backend the build translates with
@@ -50,6 +52,7 @@ pub fn parse(line: &str) -> CoreEvent {
         Some("warn") => CoreEvent::Log { level: "warn".into(), text: s("text") },
         Some("error") => CoreEvent::Error { code: s("code"), text: s("text"), hint: s("hint") },
         Some("license") => CoreEvent::License { sha256: s("sha256"), text: s("text") },
+        Some("firmware-licence") => CoreEvent::FirmwareLicence { sha256: s("sha256"), text: s("text"), card: v["cards"][0].as_str().unwrap_or_default().to_string(), bytes: n("bytes") },
         Some("check") => CoreEvent::Check { item: s("item"), name: s("name"), status: s("status"), detail: s("detail") },
         Some("limitation") => CoreEvent::Limitation { text: s("text") },
         Some("translator") => CoreEvent::Translator { backend: s("backend"), glue: s("glue") },

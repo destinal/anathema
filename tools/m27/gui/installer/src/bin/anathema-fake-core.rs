@@ -11,6 +11,7 @@
 //!   FAKE_CORE_PC=newcpu  the sample PC with an Intel processor the macOS kernel does not know
 //!   FAKE_CORE_LEAK=1     print the account password in the log, as a misbehaving core might
 
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -187,6 +188,20 @@ fn main() {
                 let _ = std::fs::create_dir_all(cache);
             }
             replay(FETCH, speed, fail_at);
+        }
+        // as the real core: each licence with its text, exit 3 while one of them isn't accepted
+        Some("firmware") => {
+            let cards = if std::env::var_os("FAKE_CORE_FIRMWARE").is_some() { &[("8086:2723", 1_368_100u64), ("10de:2484", 549_763_565)][..] } else { &[] };
+            let accepted: Vec<&str> = opt(&args, "--accept-licence").map(|v| v.split(',').collect()).unwrap_or_default();
+            let mut left = 0;
+            for (card, bytes) in cards {
+                let text = format!("The made-up firmware licence for {card}.\nIt has a second line.");
+                let sha: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+                left += !accepted.contains(&sha.as_str()) as u32;
+                emit(&serde_json::json!({"event": "firmware-licence", "name": card, "sha256": sha, "text": text, "files": [], "bytes": bytes, "cards": [card]}).to_string());
+            }
+            emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("firmware: {} accepted", accepted.len())}).to_string());
+            std::process::exit(if left > 0 { 3 } else { 0 });
         }
         Some("build") => {
             let mut password = String::new();

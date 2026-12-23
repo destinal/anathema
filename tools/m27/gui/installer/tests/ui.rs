@@ -36,6 +36,39 @@ fn to_disk_screen(st: &mut Stage) {
     st.wait("the disks", |s| s.disks_loaded).unwrap();
 }
 
+/// A PC with a Wi-Fi and a graphics card that need firmware: one page for each maker, no is an answer, back works, and the
+/// core gets the accepted licence only.
+#[test]
+fn firmware_licences_are_asked_one_by_one_and_may_be_declined() {
+    let mut st = stage("speed=900,firmware");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    assert!(st.click("Next"));
+    st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
+    st.settle();
+    assert_eq!(st.app.snap.firmware.iter().map(|t| t.maker).collect::<Vec<_>>(), ["Intel", "NVIDIA"]);
+    assert!(st.click("Agree"));
+    assert_eq!((st.app.screen, st.app.terms_page), (Screen::Licence, 1));
+    assert!(st.app.agreed_firmware.is_empty(), "Apple's Agree is not Intel's");
+    assert!(st.click("Agree"));
+    assert_eq!((st.app.screen, st.app.terms_page), (Screen::Licence, 2));
+    assert!(st.click("Agree"));
+    assert_eq!(st.app.agreed_firmware.len(), 2);
+    assert_eq!(st.app.screen, Screen::Disk);
+    // back to NVIDIA's page, and this time no
+    assert!(st.click("Back"));
+    assert_eq!((st.app.screen, st.app.terms_page), (Screen::Licence, 2));
+    assert!(st.click("Go on without"));
+    let intel = st.app.snap.firmware[0].sha256.clone();
+    assert_eq!((st.app.screen, st.app.agreed_firmware.clone()), (Screen::Disk, vec![intel]));
+    st.wait("the disks", |s| s.disks_loaded).unwrap();
+    confirm_and_fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase == Phase::Done).unwrap();
+    let log = log_text(&st);
+    assert!(log.contains("firmware: 1 accepted") && log.contains("firmware: downloaded"), "{log}");
+}
+
 /// From the disk screen to the running installation.
 fn confirm_and_fill_account(st: &mut Stage) {
     assert!(st.click("500 GB Samsung drive"));
