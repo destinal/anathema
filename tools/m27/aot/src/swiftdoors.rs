@@ -166,4 +166,13 @@ mod tests {
         let c = include_str!("../rt/aot_swhook.c");
         assert!(c.contains("D_SIG = 16 }") && super::SIG == 16);
     }
+
+    /// A constructor in another runtime object takes another section header: PodcastsPlaybackUI's load commands didn't fit any more.
+    #[test]
+    fn the_hooks_need_no_constructor() {
+        for c in [include_str!("../rt/aot_swhook.c"), include_str!("../rt/aot_swlayout.c")] {
+            assert!(!c.contains("((constructor))"));
+        }
+        assert!(crate::RT_FILES[0] == "aot_swhook.c", "aot_rt.c's weak aot_sw_door would win");
+    }
 }

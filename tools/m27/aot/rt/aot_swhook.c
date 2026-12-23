@@ -23,7 +23,6 @@ extern const aot_swdoor aot_swdoors[];
 extern const char aot_name[];
 extern const u8 aot_stubs_hi[];
 void aot_enter_arm(cpu_t *c, eframe *f);
-extern void (*aot_sw_door)(cpu_t *c, eframe *f);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 u32 notify_register_check(const char *, int *);
 u32 notify_set_state(int, u64);
@@ -384,7 +383,8 @@ static void door(cpu_t *c, eframe *f) {
     else witness(c, f, d);
 }
 
-__attribute__((constructor)) static void install(void) { aot_sw_door = door; }
+// for aot_enter_c. Not from a constructor: that takes another section header, and small libraries have no room for it
+__attribute__((visibility("hidden"))) void (*aot_sw_door)(cpu_t *c, eframe *f) = door;
 
 // for tests: what a native reader is given, and the counters
 swl_env *aot_sw_env(void) { return &env; }
