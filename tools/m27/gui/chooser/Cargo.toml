@@ -10,7 +10,11 @@ description = "The start menu on Anathema's boot partition, where another system
 [workspace]
 
 [target.'cfg(target_os = "uefi")'.dependencies]
-uefi = { version = "0.42", features = ["alloc", "global_allocator", "panic_handler"] }
+uefi = { version = "0.42", features = ["alloc", "global_allocator"] }
+
+[features]
+# only for fwsim/realmenu.py: panics on purpose where the file \anathema\panic says. Never in a build that ships
+panic-test = []
 
 [profile.release]
 opt-level = "s"

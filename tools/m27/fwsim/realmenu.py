@@ -55,6 +55,14 @@ CASES = {
     "settings-gone": dict(quirks="by-drive", plan="aa", want="WW", spoil="settings-gone"),
     "settings-empty": dict(quirks="by-drive", plan="aa", want="WW", spoil="settings-empty"),
     "settings-garbage": dict(quirks="by-drive", plan="aa", want="WW", spoil="settings-garbage"),
+    # no display at all, and a firmware without an input console, or without a text console either
+    "no-input-console": dict(quirks="by-drive+no-input", plan="aa", want="OO"),
+    "no-console-at-all": dict(quirks="by-drive+no-input+no-output", plan="aa", want="OO"),
+    # the menu's test build (--menu, built with --features panic-test) panics: at once; in the countdown; out of memory
+    "panic-at-once": dict(quirks="by-drive", plan="aa", want="OO", spoil="panic-1"),
+    "panic-in-the-countdown": dict(quirks="by-drive", plan="aaa", want="OOO", spoil="panic-2"),
+    "panic-out-of-memory": dict(quirks="by-drive", plan="aa", want="OO", spoil="panic-3"),
+    "panic-and-next-ignored": dict(quirks="by-drive+ignore-next", plan="aa", want="OO", spoil="panic-2"),
     "loader-over-the-menu": dict(quirks="by-drive", plan="aa", want="OO", spoil="old-updater"),
 }
 run.SYSTEMS["opencore-named"] = (["EFI/OC/OpenCore.efi"], ("OpenCore", "EFI/OC/OpenCore.efi"))
@@ -204,6 +212,8 @@ def drives(name, c, settings):
     text = {"settings-empty": b"", "settings-garbage": b"\xff\xfe\0garbage"}.get(bad, settings.encode())
     if bad != "settings-gone":
         ours.append(("anathema/start.cfg", text))
+    if bad.startswith("panic-"):
+        ours.append(("anathema/panic", bad[-1].encode()))
     if bad == "old-updater":  # an update helper of beta1 has written its new loader over the menu
         loader = (WORK / "standin.efi").read_bytes().replace(b"FWSIM-NAME:unnamed", b"FWSIM-NAME:ours...")
         ours.append((run.FALLBACK, loader + b"anathema-xboot: " + "\\anathema\\xkernel".encode("utf-16-le")))
@@ -242,7 +252,7 @@ def play(name):
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("-c", "--cases", default=",".join(CASES))
+    a.add_argument("-c", "--cases", default=",".join(c for c in CASES if not c.startswith("panic-")), help="the panic-* ones need the menu's test build")
     a.add_argument("--menu", default=run.HERE.parent / "gui/chooser/target/x86_64-unknown-uefi/release/anathema-start-menu.efi")
     a.add_argument("--no-build", action="store_true")
     a.add_argument("--list", action="store_true")

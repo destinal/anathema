@@ -497,6 +497,16 @@ impl Pc {
             if self.has("fast-boot") {
                 self.d.only(t.partition);
             }
+            // a board with no console to read from, or to write to
+            if let Some(mut st) = uefi::table::system_table_raw() {
+                let st = unsafe { st.as_mut() };
+                if self.has("no-input") {
+                    st.stdin = core::ptr::null_mut();
+                }
+                if self.has("no-output") {
+                    st.stdout = core::ptr::null_mut();
+                }
+            }
             if self.d.run(&t) {
                 return;
             }

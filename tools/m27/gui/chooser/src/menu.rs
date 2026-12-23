@@ -5,6 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use anathema_start_menu::*;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use uefi::boot::{self, LoadImageSource, SearchType};
 use uefi::prelude::*;
@@ -169,7 +170,9 @@ fn now() -> Option<u64> {
 }
 
 fn last_attempt() -> Option<Attempt> {
-    Attempt::read(&variable(cstr16!("AnathemaStart"), &OURS)?)
+    // (no memory is asked for: the panic handler needs this too)
+    let mut buf = [0u8; 64];
+    runtime::get_variable(cstr16!("AnathemaStart"), &OURS, &mut buf).ok().and_then(|(v, _)| Attempt::read(v))
 }
 
 /// Remembers an attempt, or with None forgets it. False when the firmware would not keep it.
@@ -194,6 +197,50 @@ fn macos_once() -> bool {
     let name = cstr16!("AnathemaOnce");
     variable(name, &OURS).is_some() && runtime::delete_variable(name, &OURS).is_ok() && variable(name, &OURS).is_none()
 }
+
+// ---- when this program itself fails ---------------------------------------------------------------------------------
+
+/// The other system's entry and one more, while that system is what this start is for. 0: it is not, or not known yet.
+static FOR_OTHER: AtomicU32 = AtomicU32::new(0);
+
+/// A panic must never keep the PC from starting. (The crate's own handler switches it off.) If the other system is what
+/// should start, it is asked for as always, and the loop guard counts it. In every other case, and when the guard says
+/// stop, this program ends with "not found": the firmware goes on to its next boot entry within the same start, so
+/// nothing can go round in circles. Nothing here asks for memory, which may be what has run out.
+#[panic_handler]
+fn panicked(_: &core::panic::PanicInfo) -> ! {
+    let entry = FOR_OTHER.swap(0, Ordering::Relaxed);
+    if entry != 0 {
+        let entry = (entry - 1) as u16;
+        let previous = last_attempt();
+        let sight = Seen { boot_next: None, boot: boot_count(), now: now() };
+        let counts = counted(previous, &sight);
+        let quick = quick_now(previous, sight.now);
+        let asked = Attempt { returns: counts.0, unsure: counts.1, entry, blind: blind_after(previous, sight.now), quick, boot: sight.boot, at: sight.now };
+        if !looping(counts, previous.map_or(0, |a| a.blind)) && quick < QUICK_LIMIT && remember(Some(asked)) && runtime::set_variable(cstr16!("BootNext"), &VariableVendor::GLOBAL_VARIABLE, KEPT, &entry.to_le_bytes()).is_ok() {
+            runtime::reset(ResetType::COLD, Status::SUCCESS, None);
+        }
+    }
+    let _ = unsafe { boot::exit(boot::image_handle(), Status::NOT_FOUND, 0, core::ptr::null_mut()) };
+    // a firmware that does not take a program back: there is nothing left to do
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// For the test build: panics when the file \anathema\panic names this place.
+#[cfg(feature = "panic-test")]
+fn trip(own: Option<Handle>, place: u8) {
+    if own.and_then(|d| read(d, "\\anathema\\panic", 1)).is_some_and(|b| b[0] == place) {
+        if place == b'3' {
+            // more memory than there is
+            core::hint::black_box(Vec::<u8>::with_capacity(1 << 46));
+        }
+        panic!("on purpose");
+    }
+}
+#[cfg(not(feature = "panic-test"))]
+fn trip(_: Option<Handle>, _: u8) {}
 
 // ---- drawing: our own letters, scaled to the screen ------------------------------------------------------------------
 
@@ -331,6 +378,7 @@ pub fn run() -> Status {
     // the input is not reset: a key pressed while the firmware was starting counts
     let _ = boot::set_watchdog_timer(0, 0x10000, None);
     let own = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok().and_then(|l| l.device());
+    trip(own, b'1');
     let text = own.and_then(|d| read(d, SETTINGS, 2048)).and_then(|b| String::from_utf8(b).ok());
     let settings = text.as_deref().and_then(parse);
     let unread = text.as_deref().and_then(parse_unread);
@@ -397,6 +445,9 @@ pub fn run() -> Status {
     }
     // a countdown only to what was chosen
     let other_ready = note.is_empty() && items[at] == Item::Other;
+    if let (true, false, false, Some(n)) = (other_ready, macos_first, stop, entry) {
+        FOR_OTHER.store(u32::from(n) + 1, Ordering::Relaxed);
+    }
     let mut left = counts_down(settings.is_some() || unread.is_some(), macos_first, other_ready, stop).then_some(SECONDS * 10);
     // where it asks and macOS is the only thing to start, restarting is the way to the PC's boot menu
     if !note.is_empty() || unread.as_ref().is_some_and(|u| !u.macos) {
@@ -433,6 +484,10 @@ pub fn run() -> Status {
             lines.push(("Windows with BitLocker may ask for its recovery key this way.".into(), false));
         }
         screen.show(&lines);
+        if left.is_some_and(|t| t <= SECONDS * 5) {
+            trip(own, b'2');
+            trip(own, b'3');
+        }
         let mut chosen = None;
         let mut redraw = false;
         // by a key, and not by the countdown running out
