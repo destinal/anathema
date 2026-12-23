@@ -12,12 +12,14 @@ mod compare;
 mod disks;
 mod ev;
 mod fetch;
+mod firmware;
 mod importcheck;
 mod inputs;
 mod direct;
 mod kc;
 mod media;
 mod media_manifest;
+mod package;
 mod payload;
 mod report;
 mod root;
@@ -127,7 +129,7 @@ pub fn default_cache() -> PathBuf {
 
 fn run(argv: &[String]) -> Result<i32> {
     let Some(cmd) = argv.first() else { bail!("{USAGE}") };
-    let a = Args::parse(&argv[1..], &["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store"])?;
+    let a = Args::parse(&argv[1..], &["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "all"])?;
     match cmd.as_str() {
         "check" => check::run()?,
         "disks" => disks::run()?,
@@ -136,6 +138,7 @@ fn run(argv: &[String]) -> Result<i32> {
         "write-stick" => stick::run(&a)?,
         "report" => report::run(&a)?,
         "collection" => kc::try_once(&a)?,
+        "firmware" => return firmware::run(&a),
         // maintainers: writes crates/anathema-mediapack/data/macos.txt
         "media-manifest" => media_manifest::run(&a)?,
         // development: the volume from the entry lists against the host tree (compare.rs)
