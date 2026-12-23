@@ -988,7 +988,11 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
         let t = writing(sh, disk, || sh.platform.prepare_target(disk, layout, &place, &|done, total| { run.progress("prepare", done, total, "bytes"); !stopped() }, &note)).map_err(|e| {
             let written = sh.state.lock().unwrap().written.contains(&disk.key());
-            fail("prepare", format!("The drive could not be prepared: {}.", e.text), if written { "The drive may already have been erased." } else { "" })
+            fail("prepare", format!("The drive could not be prepared: {}.", e.text), match (written, &place) {
+                (false, _) => "",
+                (true, Place::Whole) => "The drive may already have been erased.",
+                (true, _) => "The place for macOS may already have been changed. Everything else on the drive is as it was.",
+            })
         })?;
         *sh.target.lock().unwrap() = Some(t.clone());
         run.end("prepare");

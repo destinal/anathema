@@ -432,6 +432,32 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
             Ok(())
         })?;
     }
+    // deleting sections to make room
+    let mark = |st: &mut Stage, id: &str, marks: &[u32], copy: bool| -> Result<(Disk, Region), String> {
+        if copy {
+            st.app.backend.sh.set(|s| s.disks.iter_mut().take(2).for_each(|d| d.guid = "A".into()));
+        }
+        let d = pick(st, id)?;
+        st.app.open_sections(&d);
+        st.app.marked = marks.to_vec();
+        let r = crate::offer::plan(&d, marks);
+        Ok((d, r.unwrap_or(Region { start: 0, size: 0, gone: vec![] })))
+    };
+    shot("20t-sections", "reasons", &|st| mark(st, "sda", &[], false).map(|_| ()))?;
+    shot("20u-sections-plan", "reasons", &|st| mark(st, "sda", &[3], false).map(|_| ()))?;
+    shot("20v-sections-apart", "reasons", &|st| mark(st, "nvme0n1", &[3], false).map(|_| ()))?;
+    for (name, scenario, id, n) in [("20w-sections-chosen", "reasons", "sda", 3), ("20x-sections-confirm", "reasons", "sda", 3), ("20y-sections-confirm-locked", "reasons", "nvme0n1", 3)] {
+        shot(name, scenario, &|st| {
+            let (d, r) = mark(st, id, &[n], false)?;
+            st.app.sections = None;
+            st.app.choose_place(&d, Some(Place::Instead(r.clone())));
+            if name != "20w-sections-chosen" {
+                st.app.confirm_word = "delete".into();
+                st.app.dialog = Dialog::Replace(Box::new(d), r);
+            }
+            Ok(())
+        })?;
+    }
     shot("20e-disk-unfinished", "unfinished", &|st| pick(st, "sdb").map(|_| ()))?;
     shot("20f-start-over-confirm", "unfinished", &|st| {
         let d = pick(st, "sdb")?;

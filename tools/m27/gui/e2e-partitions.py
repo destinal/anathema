@@ -5,7 +5,13 @@
 
 `reasons` attaches a full drive like one Windows is on, a Linux drive whose free space is in pieces, an old drive with an
 MBR and an empty one, looks at each on the screen, and compares every byte of all of them before and after: looking must
-change nothing. Never point this at real disks: it makes its own sparse files and refuses names that exist.
+change nothing. The others install where a section was: they mark it, read the plan, type the word, install, start the drive once,
+and compare every byte of every section that stays, sector 0, the table's other entries and a second drive:
+  windows     the big section of a Windows-like drive (full, nothing free)
+  bitlocker   the same, locked
+  two-linux   the second of two Linux systems; the first stays
+  full        two sections side by side on a drive without free space, two others stay
+Never point this at real disks: it makes its own sparse files and refuses names that exist.
 """
 import argparse
 import json
@@ -123,6 +129,106 @@ def reasons(a):
     finish(a, "reasons", {"seen": seen, "checks": checks})
 
 
+def raw_entries(path):
+    with open(path, "rb") as f:
+        f.seek(1024)
+        e = f.read(128 * 128)
+    return [e[i * 128:(i + 1) * 128] for i in range(128)]
+
+
+def delete(a, name, disk, marks):
+    """marks: a piece of the label of every section to tick, and its number."""
+    import secrets
+    out, by = a.out, a.out / "bystander.raw"
+    eb.e2e.make_bystander(by, 150)
+    numbers = [n for _, n in marks]
+    old = raw_entries(disk)
+    stays = {i + 1: struct.unpack_from("<QQ", e, 32) for i, e in enumerate(old) if e[:16] != bytes(16) and i + 1 not in numbers}
+    look = lambda: {"sector 0": eb.sha_range(disk, 0, 0), "bystander": eb.digest_whole(by), **{f"section {n}": eb.sha_range(disk, *r) for n, r in stays.items()}, **{f"entry {n}": raw_entries(disk)[n - 1].hex() for n in stays}}
+    before = look()
+    password = "e2e-" + secrets.token_hex(5)
+    run = eb.Run(a, "install", [(disk, "DELETE0000001"), (by, "BYSTANDER0001")])
+    d, checks, result = run.d, {}, {}
+    try:
+        run.to_disk_screen()
+        run.pick_drive("DELETE0000001")
+        d.click("Delete sections…")
+        time.sleep(1)
+        for text, _ in marks:
+            w = next(x for x in d.widgets() if x["kind"] == "tick" and text in x["label"])
+            d.click(x=w["x"] + 12, y=w["y"] + w["h"] / 2)
+            time.sleep(0.5)
+        run.shot("plan")
+        d.click("Use this space")
+        time.sleep(1)
+        run.shot("chosen")
+        checks["nothing written before the question"] = look() == before
+        d.click("Install…")
+        time.sleep(2.8)
+        asked = d.state()["ui"].get("dialog_drive") or {}
+        if asked.get("serial") != "DELETE0000001" or sorted(asked.get("deletes") or []) != sorted(numbers) or not asked.get("asks_for_a_word"):
+            raise SystemExit(f"not the question that was expected: {asked}")
+        d.click("Type “delete” to go on")
+        d.type("delete")
+        time.sleep(1)
+        run.shot("question")
+        d.click("Delete and install")
+        run.account(password)
+        while True:
+            st = d.state()
+            i = st["install"]
+            if i["phase"] in ("Done", "Failed", "Stopped") or run.proc.poll() is not None:
+                break
+            time.sleep(10)
+        run.shot("end")
+        result.update(phase=i["phase"], failure=i["failure"], seconds=round(i["elapsed"], 1))
+        checks["installed"] = i["phase"] == "Done"
+        (out / "install.log").write_text("".join(f"{l['t']:9.1f} {l['source']:9} {l['text']}\n" for l in d.call("logs", since=0)["lines"]))
+        try:
+            d.click("Shut down", kind="button")
+            run.proc.wait(timeout=90)
+        except (run.dbg.DebugError, OSError, subprocess.TimeoutExpired):
+            pass
+    finally:
+        run.finish()
+    compare = lambda when: checks.update({f"{when}: {k} as before": v == before[k] for k, v in look().items()})
+    compare("installed")
+    names = [e[4] for e in eb.read_table(disk)[3]]
+    checks["our two partitions are there, once"] = names.count("Anathema EFI") == 1 and names.count("Anathema macOS") == 1 and "Anathema build" not in names
+    vars_ = out / "firmware-vars-after-install.fd"
+    vars_.write_bytes(run.nvram.read_bytes())
+    if checks["installed"] and not a.skip_boot:
+        try:
+            eb.boot_other(a, disk, None, password, vars_)
+            checks["starts to the login window"] = True
+        except SystemExit as e:
+            checks["starts to the login window"], result["start"] = False, str(e)
+        # the other system's boot files too: macOS must not write a loader into an EFI partition that isn't its own
+        compare("started")
+    finish(a, name, {**result, "names": names, "checks": checks})
+
+
+def windows(a):
+    windows_like(a.out / "disk.raw", 200)
+    delete(a, "windows", a.out / "disk.raw", [("(NTFS), 2", 3)])
+
+
+def bitlocker(a):
+    windows_like(a.out / "disk.raw", 200, "bitlocker")
+    delete(a, "bitlocker", a.out / "disk.raw", [("(BitLocker)", 3)])
+
+
+def two_linux(a):
+    make_drive(a.out / "disk.raw", 300 * GIB, [(ESP_T, 1, 512, "EFI", "esp:ubuntu"), (LINUX_T, 513, 100_000, "first", "ext4"), (LINUX_T, 100_513, 150_000, "second", "ext4")])
+    delete(a, "two-linux", a.out / "disk.raw", [("157 GB", 3)])
+
+
+def full(a):
+    total = 250 * 1024
+    make_drive(a.out / "disk.raw", 250 * GIB, [(ESP_T, 1, 512, "EFI", "esp:fedora"), (LINUX_T, 513, 60_000, "root", "ext4"), (LINUX_T, 60_513, 70_000, "home", "ext4"), (DATA_T, 130_513, 60_000, "data", "ntfs"), (LINUX_T, 190_513, total - 190_514, "more", "ext4")])
+    delete(a, "full", a.out / "disk.raw", [("73 GB", 3), ("(NTFS)", 4)])
+
+
 def finish(a, name, result):
     result["ok"] = bool(result["checks"]) and all(result["checks"].values())
     text = json.dumps(result, indent=1, ensure_ascii=False)
@@ -135,12 +241,16 @@ def finish(a, name, result):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image", type=Path, help="the installer's USB stick image")
-    ap.add_argument("scenario", choices=["reasons"])
+    ap.add_argument("scenario", choices=["reasons", "windows", "bitlocker", "two-linux", "full"])
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--license-sha256", required=True)
     ap.add_argument("--port", type=int, default=17940)
     ap.add_argument("--mem", type=int, default=3000)
     ap.add_argument("--smp", type=int, default=2)
+    ap.add_argument("--boot-mem", type=int, default=6144)
+    ap.add_argument("--boot-smp", type=int, default=4)
+    ap.add_argument("--seconds", type=int, default=900)
+    ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--ovmf-code")
     ap.add_argument("--ovmf-vars")
     a = ap.parse_args()

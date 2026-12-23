@@ -38,6 +38,10 @@ impl Screen {
     }
 }
 
+/// What has to be typed before sections are deleted, and the name of the field.
+pub const CONFIRM_WORD: &str = "delete";
+pub const CONFIRM_FIELD: &str = "Type “delete” to go on";
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Dialog {
     None,
@@ -49,6 +53,8 @@ pub enum Dialog {
     Erase(Box<Disk>),
     /// installing into free space of a drive that keeps everything else it has
     Beside(Box<Disk>, Region),
+    /// deleting the sections that were marked, and installing where they were
+    Replace(Box<Disk>, Region),
     /// erasing a drive that holds only an unfinished installation
     StartOver(Box<Disk>),
     /// what is on a drive, why each piece isn't offered, and how to make room
@@ -67,6 +73,8 @@ pub enum Act {
     Agree,
     Disagree,
     AskErase,
+    /// the marked sections are the place
+    UsePlan,
     SubmitAccount,
     AskStop,
     Retry,
@@ -204,6 +212,12 @@ pub struct App {
     pub place: Option<Place>,
     /// the drive as it was when `place` was chosen: a list that changed under the choice is noticed by it
     pub(crate) place_on: Option<Disk>,
+    /// the screen on which sections are marked for deletion, with the drive as it was when it was opened
+    pub(crate) sections: Option<Disk>,
+    /// the numbers of the marked ones; marking changes nothing on the drive
+    pub marked: Vec<u32>,
+    /// what was typed into the question before anything is deleted
+    pub(crate) confirm_word: String,
     /// a choice was dropped because the drive changed: the next one is made by hand, even with one drive to choose from
     pub(crate) choice_dropped: bool,
     /// "Start over" was confirmed from this screen (so the dialog shows its progress, not the question)
@@ -265,6 +279,9 @@ impl App {
             disk_choice: None,
             place: None,
             place_on: None,
+            sections: None,
+            marked: vec![],
+            confirm_word: String::new(),
             choice_dropped: false,
             start_over_asked: false,
             macos_size: None,
@@ -331,6 +348,10 @@ impl App {
             Screen::Network => Screen::Welcome,
             Screen::ThisPc => Screen::Network,
             Screen::Licence => Screen::ThisPc,
+            Screen::Disk if self.sections.is_some() => {
+                self.sections = None;
+                return;
+            }
             Screen::Disk => Screen::Licence,
             _ => return,
         };
@@ -355,8 +376,22 @@ impl App {
                 if let Some(d) = self.chosen_disk() {
                     match self.chosen_place() {
                         Some(Place::Beside(r)) => self.open(Dialog::Beside(Box::new(d), r), now),
+                        Some(Place::Instead(r)) => {
+                            self.confirm_word.clear();
+                            self.focus_request = Some(CONFIRM_FIELD);
+                            self.open(Dialog::Replace(Box::new(d), r), now);
+                        }
                         Some(Place::Whole) => self.open(Dialog::Erase(Box::new(d)), now),
                         None => {}
+                    }
+                }
+            }
+            Act::UsePlan => {
+                self.sync_sections();
+                if let Some(d) = self.sections.take() {
+                    match crate::offer::plan(&d, &self.marked) {
+                        Ok(r) => self.choose_place(&d, Some(Place::Instead(r))),
+                        Err(_) => self.sections = Some(d),
                     }
                 }
             }
@@ -396,26 +431,36 @@ impl App {
     /// Something may have been written to the drive of this installation; and whether it went beside other things.
     fn written_beside(&self) -> (bool, bool) {
         let i = &self.snap.install;
-        (i.disk.as_ref().is_some_and(|d| self.snap.written.contains(&d.key())), matches!(i.place, Place::Beside(_)))
+        (i.disk.as_ref().is_some_and(|d| self.snap.written.contains(&d.key())), i.place != Place::Whole)
+    }
+
+    /// How the rest of the drive is after something was written: untouched, but for what the person gave up.
+    fn the_rest(&self) -> &'static str {
+        match self.snap.install.place.region() {
+            Some(r) if !r.gone.is_empty() => "The sections you chose are deleted. Everything else on the drive is as it was.",
+            _ => "Everything else on the drive is as it was.",
+        }
     }
 
     /// Under a failed installation.
-    pub fn failed_note(&self) -> &'static str {
+    pub fn failed_note(&self) -> String {
+        let rest = self.the_rest();
         match self.written_beside() {
-            (true, true) if self.snap.media.is_some() => "The space set aside for macOS has no system in it yet. Everything else on the drive is as it was. What was copied and finished is kept.",
-            (true, false) if self.snap.media.is_some() => "The drive has been erased and has no system on it yet. What was copied and finished is kept.",
-            (true, true) => "The space set aside for macOS has no system in it yet. Everything else on the drive is as it was. What was downloaded and finished is kept.",
-            (true, false) => "The drive has been erased and has no system on it yet. What was downloaded and finished is kept.",
-            (false, _) => "Nothing on the drive was changed.",
+            (true, true) if self.snap.media.is_some() => format!("The space set aside for macOS has no system in it yet. {rest} What was copied and finished is kept."),
+            (true, false) if self.snap.media.is_some() => "The drive has been erased and has no system on it yet. What was copied and finished is kept.".into(),
+            (true, true) => format!("The space set aside for macOS has no system in it yet. {rest} What was downloaded and finished is kept."),
+            (true, false) => "The drive has been erased and has no system on it yet. What was downloaded and finished is kept.".into(),
+            (false, _) => "Nothing on the drive was changed.".into(),
         }
     }
 
     /// After a stop.
-    pub fn stopped_note(&self) -> &'static str {
+    pub fn stopped_note(&self) -> String {
+        let rest = self.the_rest();
         match self.written_beside() {
-            (true, true) => "The space that was set aside for macOS is empty and has no system on it. Everything else on the drive is as it was. To install, start this PC from the installer again.",
-            (true, false) => "The drive was erased and has no system on it. To install, start this PC from the installer again.",
-            (false, _) => "Nothing on the drive was changed. To install, start this PC from the installer again.",
+            (true, true) => format!("The space that was set aside for macOS is empty and has no system on it. {rest} To install, start this PC from the installer again."),
+            (true, false) => "The drive was erased and has no system on it. To install, start this PC from the installer again.".into(),
+            (false, _) => "Nothing on the drive was changed. To install, start this PC from the installer again.".into(),
         }
     }
 
@@ -424,23 +469,24 @@ impl App {
         let drive = self.snap.install.disk.as_ref().map(|d| format!("your {}", d.friendly())).unwrap_or_else(|| "the drive".to_string());
         let fetched = if self.snap.media.is_some() { "copying" } else { "download" };
         match self.written_beside() {
-            (true, true) => format!("If you stop now, the space on {drive} that was set aside for macOS is left empty and unusable until you install again. Everything else on it is as it was. To install later you start again from the beginning, {fetched} included."),
+            (true, true) => format!("If you stop now, the space on {drive} that was set aside for macOS is left empty and unusable until you install again. {} To install later you start again from the beginning, {fetched} included.", self.the_rest()),
             (true, false) => format!("If you stop now, {drive} is left unusable: it has already been erased and has no system on it. Nothing else in this PC is touched. To install later you start again from the beginning, {fetched} included."),
             (false, _) => format!("Nothing on {drive} has been changed so far. To install later you start again from the beginning."),
         }
     }
 
     /// Before the PC is switched off or restarted.
-    pub fn power_question(&self) -> &'static str {
-        match (self.snap.install.phase, self.written_beside()) {
+    pub fn power_question(&self) -> String {
+        let text = match (self.snap.install.phase, self.written_beside()) {
             (Phase::Done, _) => "macOS is installed. Take out the installer’s USB drive before you turn the PC on again.",
             (Phase::Running, (true, false)) => "macOS is still being installed. The drive has already been erased: shutting down now leaves it without a system.",
-            (Phase::Running, (true, true)) => "macOS is still being installed. Shutting down now leaves the space set aside for it without a system. Everything else on the drive is as it was.",
+            (Phase::Running, (true, true)) => return format!("macOS is still being installed. Shutting down now leaves the space set aside for it without a system. {}", self.the_rest()),
             (_, (true, false)) => "The drive was erased and has no system on it. Nothing else in this PC was changed.",
             // beside other systems, after "Start over", or on a drive that was chosen before this one
             _ if !self.snap.written.is_empty() => "What the installer already changed on the drive you chose stays that way. Nothing else in this PC was changed.",
             _ => "Nothing on this PC has been changed.",
-        }
+        };
+        text.into()
     }
 
     /// Where on the chosen drive the installation goes. None until the person has chosen: only what cannot cost anybody
@@ -449,10 +495,9 @@ impl App {
     pub fn chosen_place(&self) -> Option<Place> {
         let (d, on, place) = (self.chosen_disk()?, self.place_on.as_ref()?, self.place.as_ref()?);
         let still = d.same_as(on)
-            && match place {
-                Place::Beside(r) => d.regions().contains(r),
-                Place::Whole => d.refusal.is_none() && d == *on,
-            };
+            && crate::offer::offered(&d, place)
+            // what costs something was agreed to for the drive as it was on the screen, not for what it holds now
+            && (matches!(place, Place::Beside(_)) || d == *on);
         still.then(|| place.clone())
     }
 
@@ -474,12 +519,36 @@ impl App {
         }
     }
 
+    /// The same for the screen where sections are marked: marks are only good for the drive they were made on.
+    pub(crate) fn sync_sections(&mut self) {
+        let Some(on) = &self.sections else { return };
+        if !self.snap.disks.iter().any(|d| d == on) {
+            self.sections = None;
+            self.marked.clear();
+            self.place = None;
+            self.place_on = None;
+            self.disk_choice = None;
+            self.choice_dropped = true;
+        }
+    }
+
+    pub(crate) fn open_sections(&mut self, d: &Disk) {
+        // marks made before are shown again as long as they were made on this drive as it is now
+        let keep = self.chosen_place().and_then(|p| match p {
+            Place::Instead(r) => Some(r.gone),
+            _ => None,
+        });
+        self.marked = keep.unwrap_or_default();
+        self.sections = Some(d.clone());
+    }
+
     /// A drive has just been chosen. Free space is chosen with it, because using it costs nothing, and so is the whole
     /// of an empty drive. On a drive that holds anything, erasing it or replacing a section, even one that looks empty, is
     /// never chosen beforehand.
     pub(crate) fn choose_disk(&mut self, d: &Disk) {
+        self.choice_dropped = false;
         self.disk_choice = Some(d.id.clone());
-        let place = match d.regions().into_iter().find(|r| r.partition.is_none()) {
+        let place = match d.regions().into_iter().find(|r| r.gone.is_empty()) {
             Some(r) => Some(Place::Beside(r)),
             None => (d.refusal.is_none() && d.holds_nothing()).then_some(Place::Whole),
         };
@@ -496,7 +565,7 @@ impl App {
         let d = self.chosen_disk()?;
         match self.chosen_place()? {
             Place::Whole => Some((macos_room(d.size)?, macos_default(d.size)?)),
-            Place::Beside(r) => Some((macos_room_beside(r.size)?, layout_beside(r.size, None)?.macos)),
+            Place::Beside(r) | Place::Instead(r) => Some((macos_room_beside(r.size)?, layout_beside(r.size, None)?.macos)),
         }
     }
 
@@ -512,7 +581,7 @@ impl App {
                 // a size picked for another drive may not fit this one: then the recommended size
                 layout_with(d.size, want).or_else(|| layout_with(d.size, None))
             }
-            Place::Beside(r) => {
+            Place::Beside(r) | Place::Instead(r) => {
                 let want = match self.macos_size {
                     Some(u64::MAX) => macos_room_beside(r.size),
                     other => other,
@@ -935,6 +1004,9 @@ impl App {
                         }
                         ui.spacing_mut().item_spacing.y = S12;
                     }
+                    if let Some(note) = crate::say::copies(&self.snap.disks, &disk) {
+                        w::para(ui, Type::Body, INK, note);
+                    }
                     // the moment that counts: what "Check this PC" warned about, once more, in one line
                     if let Some(warn) = self.wont_start() {
                         w::para(ui, Type::Body, INK, format!("Remember: {} The drive is erased all the same.", warn.short));
@@ -975,9 +1047,12 @@ impl App {
                 let layout = layout_beside(region.size, self.macos_size.filter(|m| *m != u64::MAX).or_else(|| (self.macos_size == Some(u64::MAX)).then(|| macos_room_beside(region.size)).flatten()));
                 w::modal(ctx, "beside", "Install next to what is on this drive?", 540.0, |ui| {
                     w::notice(ui, Tone::Note, &upper(&disk.friendly()), &crate::screens::which_drive(&disk), |_| {});
-                    if let Some(n) = region.partition {
-                        let what = disk.parts.iter().find(|p| p.number == n).map(|p| format!("{} ({})", crate::screens::part_label(p).trim_end_matches('.'), human_size(p.size))).unwrap_or_else(|| "an empty section".to_string());
-                        w::para(ui, Type::Body, INK, format!("One section is replaced: {what}. It looks empty, and it is the only thing on this drive that goes. Everything else stays exactly as it is:"));
+                    if let Some(note) = crate::say::copies(&self.snap.disks, &disk) {
+                        w::para(ui, Type::Body, INK, note);
+                    }
+                    if let Some(n) = region.gone.first() {
+                        let what = disk.parts.iter().find(|p| p.number == *n).map(|p| format!("{} ({})", crate::screens::part_label(p).trim_end_matches('.'), human_size(p.size))).unwrap_or_else(|| "an empty section".to_string());
+                        w::para(ui, Type::Body, INK, format!("One section is replaced: {what}. It looks empty. Every byte of it is read first, which can take a while on a large drive, and if anything is found nothing is changed. Everything else stays exactly as it is:"));
                     } else {
                         w::para(ui, Type::Body, INK, "Nothing on this drive is erased or changed. These stay exactly as they are:");
                     }
@@ -990,7 +1065,7 @@ impl App {
                         bullet(ui, k);
                     }
                     ui.spacing_mut().item_spacing.y = S12;
-                    let what = if region.partition.is_some() { "the empty section" } else { "free space" };
+                    let what = if !region.gone.is_empty() { "the empty section" } else { "free space" };
                     match layout {
                         Some(l) => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}: {} for macOS, and the rest is working space while installing, which is free again afterwards.", human_size(region.size), human_size(l.macos))),
                         None => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}.", human_size(region.size))),
@@ -1023,6 +1098,7 @@ impl App {
                     self.dialog = Dialog::None;
                 }
             }
+            Dialog::Replace(disk, region) => self.replace_dialog(ctx, escape, armed, *disk, region),
             Dialog::StartOver(disk) => {
                 let mut close = escape;
                 let mut go = false;
@@ -1199,7 +1275,7 @@ pub fn snapshot(b: &Backend) -> Snap {
 }
 
 /// The first letter as a capital, for a phrase that starts a line.
-fn upper(s: &str) -> String {
+pub(crate) fn upper(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }

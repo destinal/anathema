@@ -3,8 +3,7 @@
 One set of rules for every Anathema installer that can go next to another system. The graphical installer has them in
 `installer/src/offer.rs`, with tests; a change there is a change here. "Section" is what the screens call a partition.
 
-Status: 1 to 4 and 7 are built. 5 and 6 (deleting or replacing a section that isn't empty) come with the partition
-screen and are written down first so that other installers can follow the same ones.
+All of it is built in the graphical installer. Points taken over from the rules of #400 (m1guelkx) are marked (#400).
 
 ## 1. The drive
 
@@ -18,17 +17,22 @@ Nothing is offered next to what is on a drive unless all of this holds:
   its own for that (named in its own document), and then judges each section by "in use" instead of the whole drive.
 - It has a GPT: both copies whole and equal, 128 entries of 128 bytes, a protective MBR and no other MBR entry (no
   hybrid MBR), every entry inside the usable range, no two overlapping. A table that fails is refused, never repaired.
-  One exception: two valid copies that differ only in Anathema's own entries, left by a power cut.
+  One exception: a power cut in the middle of a change of Anathema's own (see 6).
 
-## 2. Never offered, whatever is in it
+When another drive in the PC has the same drive id in its table, it is a copy of this one: the screen says so, with the end
+of both serial numbers, on the drive's card and in every question about it.
 
-- By type: EFI system `C12A7328-…`, Microsoft reserved `E3C9E316-…`, Windows recovery `DE94BBA4-…`, BIOS boot
-  `21686148-…`. Even when it looks empty.
-- By mark (with the partition screen): any section with the GPT attribute "required by the platform" (bit 0). PC makers
-  set it on their own recovery and diagnostic sections.
-- By content (with the partition screen): a FAT file system with an `EFI` folder, whatever its type says.
-- By type (with the partition screen): extended boot loader `BC13C2FF-…`, Windows dynamic disk `5808C8AA-…` and
-  `AF9B60A0-…`, Storage Spaces `E75CAF8F-…`: parts of something bigger than themselves.
+## 2. Never offered and never deleted, whatever is in it
+
+- Every type that isn't on this list (#400). An unknown type is refused, not allowed with a warning:
+  Windows data `EBD0A0A2-…`; Linux file system `0FC63DAF-…`, root (x86-64) `4F68BCE3-…`, /usr `8484680C-…`, /home
+  `933AC7E1-…`, /srv `3B8F8425-…`, /var `4D21B016-…`, swap `0657FD6D-…`, LVM `E6D6D379-…`, LUKS `CA7D7CCB-…`, dm-crypt
+  `7FFEC5C9-…`; Mac OS Extended `48465300-…`; APFS `7C3457EF-…`.
+  So the EFI system partition, Microsoft reserved, Windows recovery, BIOS boot, the extended boot loader partition, Windows
+  dynamic disks, Storage Spaces, Linux RAID and ZFS are never touched.
+- By mark: any section with the GPT attribute "required by the platform" (bit 0). PC makers set it on their own recovery
+  and diagnostic sections.
+- By content: a FAT file system with an `EFI` folder, or one that can't be read to its end, whatever its type says.
 - The section the installer itself runs from.
 
 ## 3. The room
@@ -39,8 +43,10 @@ the number down anywhere else: it is going down. A place is cut to whole MiB on 
 ## 4. Offered as it is
 
 - Free space of the minimum size or more. Nothing is deleted.
-- A section of the minimum size or more, not named in 2, that is empty: no known signature, and the first MiB, the last
-  MiB and sixteen places between read as zeros. A read that fails means "not empty".
+- A section of the minimum size or more, not named in 2, that looks empty: no known signature, and the first MiB, the last
+  MiB and sixteen places between read as zeros. That is only the quick first look, for the list. When it is the one that
+  was picked, every byte of it is read (#400), with progress on the screen, while the drive is held and before the first
+  write. One byte that isn't zero, or a read that fails, ends the installation there, with nothing changed.
 
 What may be chosen before the person has chosen anything: free space, and the whole of a drive that holds nothing at all
 (no table, no sections, zeros where it was looked at). Erasing a drive that holds anything, and replacing a section, even
@@ -57,16 +63,33 @@ applies to the place that results.
 - The person types a word to confirm. A click or Return is not enough.
 - One more warning, in its own words, when a section to be deleted is locked (BitLocker, LUKS) or holds something that
   isn't recognised: nobody can say what is lost.
+- Something that isn't recognised can be deleted with that warning; #400 refuses it. Refusing would leave only two ways:
+  erase the whole drive here, which costs more, or delete the section with another program that asks nothing. A damaged
+  file system, or one from a system we don't know, is the usual case, and its owner knows what it was. Its type still has
+  to be on the list in 2.
+- Every marked section has to be part of the place. One that something else lies between isn't deleted along the way: the
+  screen says so and the plan can't be used.
+- Marks and the plan are dropped when the drive, a byte of its table or what was found in a section is no longer the same.
 - Marking changes nothing on the drive. The plan is shown first, and nothing is written before the confirmation.
 
 ## 6. Writing
 
-- Straight before the first write, the drive is opened and identified again (serial number, size, the kernel's sequence
-  number) and the table is read again. If a byte of it differs from the table the plan was made from, stop: nothing is
-  written and the person sees the new state.
+- The drive is held exclusively (`O_EXCL`) from the last check to the last write to its table (#400), so nothing can mount
+  or change it in between. After that its new partitions are held by their mounts.
+- Straight before the first write, the drive is identified again through the open handle (serial number, size, the kernel's
+  sequence number) and the table is read again. If a byte of it differs from the table the plan was made from, stop:
+  nothing is written and the person sees the new state.
 - Only the entries that go and Anathema's own entries change. Sector 0, the disk GUID, the usable range and all other
   entries stay byte for byte the same, in the same slots.
-- Old signatures are wiped only inside the bounds of a deleted section.
+- Old signatures are wiped before the table is written, only inside the place and the bounds of the deleted sections, and
+  every range is checked against what stays before the first is written.
+- A power cut at any point leaves a drive that can be dealt with, because people who are stuck reach for `dd`:
+  - before the table: the old table is there, and the same plan can be made again;
+  - in the middle of writing a copy of the table: the other copy is whole. When the slots that differ can only come from
+    our change, the whole copy counts, and the next change puts the other one right;
+  - after it: the three partitions of an unfinished installation, which "Start over" removes. The deleted sections stay gone.
+  - One state is refused: a drive that wrote the sectors of one request out of order, so that none of our entries is in the
+    half that arrived. The table's other copy is whole and nothing touches the drive.
 - Afterwards the installer reads both copies of the table back and compares: everything not in the plan is identical, or
   the installation stops there.
 

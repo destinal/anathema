@@ -13,6 +13,34 @@ pub fn who(d: &Disk) -> String {
     if real.is_empty() { "what’s on it".into() } else { real.join(" and ") }
 }
 
+/// A copy of this drive is attached too: easy to take one for the other.
+pub fn copies(all: &[Disk], d: &Disk) -> Option<String> {
+    let c = crate::model::copies(all, d);
+    let end = |d: &Disk| d.serial.trim().chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+    let names: Vec<String> = c.iter().map(|o| format!("the {} with the serial number ending in {}", o.friendly(), end(o))).collect();
+    (!names.is_empty()).then(|| format!("This drive has an exact copy in this PC: {}. This one’s serial number ends in {}. Make sure it’s the right one, or unplug the other.", names.join(" and "), end(d)))
+}
+
+/// What has to be said about a section besides its name before it is deleted.
+pub fn risk(r: offer::Risk) -> Option<&'static str> {
+    match r {
+        offer::Risk::Known => None,
+        offer::Risk::Locked => Some("It’s locked, so the installer can’t see what’s in it. Everything in it is lost, and there’s no way to look first."),
+        offer::Risk::Unknown => Some("There’s something in it that the installer doesn’t recognise. It may be somebody’s files, and they are lost."),
+        offer::Risk::Piece => Some("It may be one piece of a volume that goes on in other sections or on another drive. All of that volume is lost with it."),
+    }
+}
+
+/// Why the marked sections make no place yet.
+pub fn no_plan(why: &offer::NoPlan) -> String {
+    match why {
+        offer::NoPlan::Nothing => "Tick what may be deleted.".into(),
+        offer::NoPlan::Refused => "This can’t be done on this drive.".into(),
+        offer::NoPlan::Apart => "Something that stays lies between them, and macOS needs one piece. Untick one side.".into(),
+        offer::NoPlan::TooSmall { size, missing } => format!("That makes {} in one piece, {} too little.", human_size(*size), human_size(*missing)),
+    }
+}
+
 /// Why a refused drive can't be used at all, and what to do about it.
 pub fn refusal(r: &Refusal, size: u64) -> String {
     match r {

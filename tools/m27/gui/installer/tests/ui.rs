@@ -651,7 +651,7 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
     // keeping what is there is the default; erasing is a deliberate second choice
     let place = st.app.chosen_place();
     let Some(Place::Beside(region)) = place else { panic!("expected beside, got {place:?}") };
-    assert_eq!(region.partition, None);
+    assert!(region.gone.is_empty());
     assert!(region.size >= REGION_MIN);
     assert!(st.widget(ERASE).is_some());
     assert!(st.click("Install…"));
@@ -701,7 +701,7 @@ fn a_place_that_is_gone_after_looking_again_is_never_turned_into_erasing_the_dri
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
     let Some(Place::Beside(region)) = st.app.chosen_place() else { panic!("expected beside") };
-    assert!(region.partition.is_none(), "free space, which costs nothing");
+    assert!(region.gone.is_empty(), "free space, which costs nothing");
     // the free space that was chosen is not where it was any more (somebody used it, or the drive changed)
     st.app.place = Some(Place::Beside(Region { start: region.start + (1 << 30), ..region }));
     assert_eq!(st.app.chosen_place(), None);
@@ -781,9 +781,10 @@ fn erasing_is_never_chosen_beforehand_on_a_drive_that_holds_anything() {
                     seen.0 += 1;
                 }
                 Some(Place::Beside(r)) => {
-                    assert!(r.partition.is_none() && install, "{scenario} {id}");
+                    assert!(r.gone.is_empty() && install, "{scenario} {id}");
                     seen.1 += 1;
                 }
+                Some(Place::Instead(_)) => panic!("{scenario} {id}: deleting is never chosen beforehand"),
                 None => {
                     assert!(!install && st.app.place_missing().is_some(), "{scenario} {id}: shut, with the reason beside it");
                     st.click("Install…");
@@ -799,6 +800,188 @@ fn erasing_is_never_chosen_beforehand_on_a_drive_that_holds_anything() {
     assert!(seen.0 >= 4 && seen.1 >= 1 && seen.2 >= 6, "every kind was there: {seen:?}");
 }
 
+/// Opens the screen on which sections are marked, for this drive.
+fn to_sections(st: &mut Stage, id: &str) -> Disk {
+    to_disk_screen(st);
+    let d = st.app.snap.disks.iter().find(|d| d.id == id).cloned().unwrap();
+    assert!(st.click(&d.friendly()));
+    assert!(st.click("Delete sections…"));
+    assert!(!st.widget("Use this space").unwrap().enabled, "nothing is marked beforehand");
+    d
+}
+
+fn tick_with(st: &Stage, text: &str) -> String {
+    st.app.last_widgets.iter().find(|w| w.kind == "tick" && w.label.contains(text)).map(|w| w.label.clone()).unwrap_or_else(|| panic!("no tick with {text:?}"))
+}
+
+#[test]
+fn a_section_is_deleted_only_after_the_plan_the_question_and_the_word() {
+    let mut st = tall_stage("speed=900,reasons");
+    let d = to_sections(&mut st, "nvme0n1");
+    // what the PC needs has no tick to press, only its reason
+    for text in ["EFI system", "Microsoft reserved", "Recovery"] {
+        let label = tick_with(&st, text);
+        assert!(!st.widget(&label).unwrap().enabled && label.contains("Never touched"), "{label}");
+        st.click(&label);
+    }
+    assert!(st.app.marked.is_empty());
+    let locked = tick_with(&st, "BitLocker");
+    assert!(locked.contains("Locked."));
+    assert!(st.click(&locked) && st.app.marked == [3]);
+    assert!(st.click("Use this space"));
+    let Some(Place::Instead(region)) = st.app.chosen_place() else { panic!("{:?}", st.app.chosen_place()) };
+    assert_eq!(region.gone, [3]);
+    assert!(tick_with(&st, "Delete ").contains("Everything else on the drive stays as it is"));
+    assert_eq!(*st.sim.deleted.lock().unwrap(), Vec::<u32>::new());
+    assert!(st.click("Install…"));
+    assert!(matches!(&st.app.dialog, Dialog::Replace(x, r) if **x == d && *r == region), "{:?}", st.app.dialog);
+    // time alone, Return and half the word are not an answer
+    st.step_dt(vec![], 3.0);
+    for typed in ["", "delet", "e it"] {
+        // Return leaves the field, as in every field
+        assert!(st.click("Type “delete” to go on"));
+        st.type_text(typed);
+        st.key(Key::Enter, 0.1);
+        assert!(!st.widget("Delete and install").unwrap().enabled, "{typed}");
+        st.click("Delete and install");
+        assert!(matches!(st.app.dialog, Dialog::Replace(..)));
+    }
+    assert!(st.click("Type “delete” to go on"));
+    for _ in 0..3 {
+        st.key(Key::Backspace, 0.1);
+    }
+    assert!(st.widget("Delete and install").unwrap().enabled);
+    // Return in the field still isn't
+    st.key(Key::Enter, 0.1);
+    assert!(matches!(st.app.dialog, Dialog::Replace(..)));
+    assert!(st.click("Delete and install"));
+    fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!((i.phase, i.place), (Phase::Done, Place::Instead(region)), "{:?}", i.failure);
+    assert_eq!(*st.sim.deleted.lock().unwrap(), [3]);
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
+    assert!(log_text(&st).contains("was confirmed on the screen by typing the word"));
+}
+
+#[test]
+fn sections_that_do_not_touch_or_are_too_small_make_no_place() {
+    let mut st = tall_stage("speed=900,room");
+    to_disk_screen(&mut st);
+    // [efi][root 60 GiB][home 30 GiB][stays][data 200 GiB]
+    change_disks(&mut st, |d| {
+        let mut p = d[1].parts[1].clone();
+        let mut add = |number: u32, start: u64, size: u64, label: &str, kept: bool| {
+            (p.number, p.start, p.size, p.label, p.reserved) = (number, start * GIB, size * GIB, label.into(), kept);
+            p.clone()
+        };
+        let parts = [add(2, 1, 60, "root", false), add(3, 61, 30, "home", false), add(4, 91, 1, "boot", true), add(5, 92, 200, "data", false), add(6, 292, 600, "more", false)];
+        d[1].parts.truncate(1);
+        d[1].parts.extend(parts);
+    });
+    let d = st.app.snap.disks.iter().find(|d| d.id == "sda").cloned().unwrap();
+    assert!(st.click(&d.friendly()) && st.click("Delete sections…"));
+    let press = |st: &mut Stage, name: &str| {
+        let l = tick_with(st, name);
+        assert!(st.click(&l));
+        st.widget("Use this space").unwrap().enabled
+    };
+    assert!(!press(&mut st, "root ("), "too small");
+    assert!(!press(&mut st, "home ("), "both are still too small");
+    assert!(!press(&mut st, "data ("), "boot stays between them");
+    press(&mut st, "root (");
+    assert!(press(&mut st, "home ("), "data alone is enough");
+    // going back keeps nothing: no place was chosen
+    assert!(st.click("Back"));
+    assert_eq!((st.app.screen, st.app.chosen_place()), (Screen::Disk, None));
+}
+
+#[test]
+fn a_list_that_changes_underneath_ends_the_plan_wherever_it_is() {
+    for when in ["marking", "chosen", "asked", "confirmed"] {
+        let mut st = tall_stage("speed=900");
+        to_sections(&mut st, "nvme0n1");
+        let windows = tick_with(&st, "Windows (NTFS)");
+        assert!(st.click(&windows));
+        // the same list again is no change
+        change_disks(&mut st, |_| {});
+        assert_eq!(st.app.marked, [3]);
+        let change = |d: &mut Vec<Disk>| d[0].table_id += 1;
+        if when != "marking" {
+            assert!(st.click("Use this space"));
+        }
+        if when == "asked" || when == "confirmed" {
+            assert!(st.click("Install…"));
+            st.type_text("delete");
+            st.step_dt(vec![], 3.0);
+        }
+        if when == "confirmed" {
+            // changed after the last frame: the platform looks again itself
+            st.sim.swap_disk();
+            assert!(st.click("Delete and install"));
+            st.wait("the refusal", |s| s.install.phase == Phase::Failed).unwrap();
+        } else {
+            change_disks(&mut st, change);
+            st.click("Use this space");
+            st.click("Delete and install");
+            st.click("Install…");
+            assert!(matches!(st.app.dialog, Dialog::None), "{when}: {:?}", st.app.dialog);
+            assert_eq!((st.app.chosen_place(), st.app.disk_choice.clone()), (None, None), "{when}");
+            assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Idle, "{when}");
+        }
+        assert!(st.sim.deleted.lock().unwrap().is_empty(), "{when}");
+    }
+}
+
+/// Hundreds of clicks and keys at random, everywhere but in the field for the word: nothing is ever deleted or erased
+/// that was not asked for in the way it has to be.
+#[test]
+fn no_run_of_clicks_and_keys_deletes_a_section() {
+    let mut seed = 0x1234_5678_9ABC_DEFu64;
+    let mut rnd = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut asked = 0;
+    for scenario in ["reasons", "room", ""] {
+        let mut st = tall_stage(&format!("speed=900,{scenario}"));
+        to_disk_screen(&mut st);
+        for _ in 0..400 {
+            let names: Vec<String> = st.app.last_widgets.iter().filter(|w| w.enabled && !["Erase and install", "Install next to it", "Erase it", "Shut down", "Restart", "Back"].contains(&w.label.as_str())).map(|w| w.label.clone()).collect();
+            match rnd(8) {
+                0 => st.key([Key::Enter, Key::Space, Key::Tab, Key::Escape][rnd(4)], 0.3),
+                1 => st.step_dt(vec![], 2.5),
+                _ if !names.is_empty() => {
+                    st.click(&names[rnd(names.len())]);
+                }
+                _ => {}
+            }
+            asked += matches!(st.app.dialog, Dialog::Replace(..)) as usize;
+            if st.app.screen != Screen::Disk {
+                break;
+            }
+        }
+        assert!(st.sim.deleted.lock().unwrap().is_empty(), "{scenario}");
+    }
+    assert!(asked > 3, "the question was reached: {asked}");
+}
+
+#[test]
+fn a_copy_of_the_drive_is_pointed_out() {
+    let mut st = tall_stage("speed=900");
+    to_disk_screen(&mut st);
+    assert!(anathema_installer::say::copies(&st.app.snap.disks, &st.app.snap.disks[0]).is_none(), "drives without an id are not copies of each other");
+    change_disks(&mut st, |d| {
+        d[0].guid = "A".into();
+        d[1].guid = "A".into();
+        d[2].guid = "B".into();
+    });
+    let say = |st: &Stage, i: usize| anathema_installer::say::copies(&st.app.snap.disks, &st.app.snap.disks[i]);
+    assert!(say(&st, 0).unwrap().contains("D1A7C4") && say(&st, 1).unwrap().contains("512345") && say(&st, 2).is_none(), "{:?}", say(&st, 0));
+}
+
 #[test]
 fn an_empty_section_is_offered_but_not_chosen_beforehand() {
     let mut st = stage("speed=900");
@@ -812,7 +995,7 @@ fn an_empty_section_is_offered_but_not_chosen_beforehand() {
     let label = st.app.last_widgets.iter().find(|w| w.label.contains("in the empty section of")).map(|w| w.label.clone()).unwrap();
     assert!(st.click(&label));
     let Some(Place::Beside(r)) = st.app.chosen_place() else { panic!() };
-    assert_eq!(r.partition, Some(3));
+    assert_eq!(r.gone, [3]);
 }
 
 #[test]

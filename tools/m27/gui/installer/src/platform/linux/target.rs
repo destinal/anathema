@@ -1358,6 +1358,38 @@ mod tests {
     }
 
     #[test]
+    fn a_section_that_looks_empty_is_read_to_the_last_byte_before_it_is_replaced() {
+        let mut sections = LAB;
+        sections[5].5 = (0, b"");
+        // reading a really empty one to its end takes minutes: only when asked for
+        for dirt in [Some(true), std::env::var_os("ANATHEMA_SLOW_TESTS").map(|_| false)].into_iter().flatten() {
+            let lab = Lab::new(&format!("blank-{dirt}"));
+            lab.fill(&sections);
+            // `fill` puts something in every section: take it out again, but for one byte where the first look doesn't read
+            let (first, count) = (sections[5].3, sections[5].4);
+            for s in [first, first + 100, first + count / 2, first + count - 1] {
+                lab.file().write_all_at(&[0; 512], s * SECTOR).unwrap();
+            }
+            if dirt {
+                lab.file().write_all_at(&[1], first * SECTOR + 3 * GIB + 12345).unwrap();
+            }
+            let disk = lab.disk();
+            let r = disk.regions().into_iter().find(|r| r.gone == [9]).expect("it looks empty");
+            assert_eq!((r.start % MIB, r.size % MIB), (0, 0));
+            let (all, except) = (lab.all_but(&[]), may_change(&disk, &r));
+            let before = lab.all_but(&except);
+            let e = lab.prepare(&disk, &Place::Beside(r));
+            if dirt {
+                assert!(!e.written && e.text.contains("is not: there is something 3 GB into it"), "{e:?}");
+                assert!(lab.all_but(&[]) == all && journal(|j| j.is_empty()));
+            } else {
+                assert!(e.text.contains("did not appear") && lab.disk().stopped_beside(), "{e:?}");
+                assert!(lab.all_but(&except) == before);
+            }
+        }
+    }
+
+    #[test]
     fn a_drive_that_changed_since_the_plan_is_not_written_to() {
         type Change = fn(&File);
         // one entry's attribute; the name of one that stays; the section to go now holds something else; the back copy;

@@ -324,7 +324,7 @@ def beside(a):
         time.sleep(2.8)
         run.shot("beside-confirm")
         asked = d.state()["ui"].get("dialog_drive") or {}
-        if asked.get("serial") != "OTHEROS000001" or asked.get("replaces_partition") is not None:
+        if asked.get("serial") != "OTHEROS000001" or asked.get("deletes") != []:
             raise SystemExit(f"the beside question is not about free space on the other-system drive: {asked}")
         d.click("Install next to it")
         run.account(password)
