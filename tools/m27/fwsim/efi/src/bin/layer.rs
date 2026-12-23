@@ -169,7 +169,8 @@ fn main() -> Status {
             if extra <= LOOP {
                 set("Extra", &SIM, &bytes(&[extra as u16]));
                 say!("RESTART {extra}");
-                clock::install(&pc.quirks, step, extra, get(KEY, &SIM).is_none());
+                // the plan has been counted up already: this is still the start before, 20 seconds later and not a day
+                clock::install(&pc.quirks, step.saturating_sub(1), extra, get(KEY, &SIM).is_none());
                 if cold {
                     set(PENDING, &SIM, &[1]);
                 }
