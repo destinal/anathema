@@ -881,6 +881,7 @@ static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *
 #include "net.h"
 #include "tasks.h"
 #include "iokit.h"
+#include "memory.h"
 
 /* ---- call 0: load a profile ---- */
 static struct anx_prof *anx_last; /* the last profile loaded, for sysctl security.mac.sandbox.profile */
@@ -2008,6 +2009,7 @@ static const void *const anx_ops[512] = {
     [334] = (const void *)anx_i_get,
     [333] = (const void *)anx_i_filter,
     [310] = (const void *)anx_i_set,
+    [36] = (const void *)anx_f_mmap,
 #pragma clang diagnostic pop
 };
 static struct anx_policy_conf anx_conf = { "Sandbox", "AnathemaSandbox (containers; profiles evaluated, report-only by default)", 0, 0,

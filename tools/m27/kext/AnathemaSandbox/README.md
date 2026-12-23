@@ -54,6 +54,7 @@ here. What is asked, and about what:
 | IOKit open | iokit-open-service about the service, then iokit-open-user-client about the user client | iokit-registry-entry-class and iokit-user-client-class = its class or any it inherits from; iokit-connection = the user client's own class; iokit-user-client-type only for iokit-open-service (there it matches nothing for the user client) |
 | IOKit get property, all properties | iokit-get-properties | iokit-property and the entry's class (as above). A refused property reads as not there; from "all properties" just that one is missing. nvram-get for the NVRAM entry is not asked |
 | IOKit set properties | iokit-set-properties | once for each property: iokit-property and the entry's class |
+| mmap of a file with PROT_EXEC (every dylib) | file-map-executable | the file. Making an existing mapping executable is not asked |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
