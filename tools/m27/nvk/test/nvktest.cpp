@@ -125,9 +125,11 @@ static void images()
         { 1920, 1080, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 2560, 1440, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 3840, 2160, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" },
         { 1200, 800, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 1024, 1024, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 1366, 768, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" },
         { 2560, 1440, 12, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 3840, 2160, 1, VK_FORMAT_R16G16B16A16_SFLOAT, "rgba16f" }, { 2560, 1440, 1, VK_FORMAT_D32_SFLOAT, "d32" },
-        { 1001, 777, 1, VK_FORMAT_R32G32B32A32_SFLOAT, "rgba32f" }, { 640, 480, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" } };
+        { 1001, 777, 1, VK_FORMAT_R32G32B32A32_SFLOAT, "rgba32f" }, { 640, 480, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" },
+        // with stencil, on cards with a PTE kind for it: a third plane (nvk_image's stencil_copy_temp), bound on its own
+        { 1001, 777, 1, VK_FORMAT_D32_SFLOAT_S8_UINT, "d32s8" }, { 256, 256, 1, VK_FORMAT_D32_SFLOAT_S8_UINT, "d32s8" }, { 2560, 1440, 1, VK_FORMAT_D32_SFLOAT_S8_UINT, "d32s8" } };
     for (auto &x : s) {
-        bool z = x.f == VK_FORMAT_D32_SFLOAT; VkImage i[4]; VkDeviceMemory m[3]; VkMemoryRequirements q; VkResult r = VK_SUCCESS; int n0 = nMaps_, b0 = beyond_, s0 = shared_; mostBeyond_ = 0;
+        bool z = x.f == VK_FORMAT_D32_SFLOAT || x.f == VK_FORMAT_D32_SFLOAT_S8_UINT; VkImage i[4]; VkDeviceMemory m[3]; VkMemoryRequirements q; VkResult r = VK_SUCCESS; int n0 = nMaps_, b0 = beyond_, s0 = shared_; mostBeyond_ = 0;
         VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, 0, 0, VK_IMAGE_TYPE_2D, x.f, { x.w, x.h, 1 }, x.mips, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (VkImageUsageFlags)(z ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) };
         for (VkImage &k : i) if (!r) r = vkCreateImage(dev, &ci, 0, &k);
@@ -253,6 +255,7 @@ int main(int argc, char **argv)
         argv[2] = argv[1]; argv[1] = argv[0];
         return nvkwork_main(argc - 1, argv + 1);
     }
+    if (const char *f = getenv("FAMILY")) model_turing = !strcmp(f, "ampere") ? 2 : !strcmp(f, "turing");    // the card the model is (as clientcheck)
     verbose = getenv("V") != nullptr; alarm(120); setvbuf(stdout, 0, _IOLBF, 0);
     if (argc < 2) return 2;
     model_lenient = 1; start(); vulkan(argv[1]);

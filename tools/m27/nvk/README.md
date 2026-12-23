@@ -54,6 +54,10 @@ of a range of 2 MiB or more, and an image whose size is no multiple of 2 MiB was
 bind). Fixed here: `test/nvktest` follows every mapping and binds such images, 1920x1080, 2560x1440 and 3840x2160 among them. The fix has run on
 the model only, not yet on a card.
 
+Maps in macOS aborted on a GA107 (RTX 3050 Ti Mobile, 26C62 VM, 2026-12-22) at its first depth and stencil texture (D32_SFLOAT_S8_UINT): on
+Turing and Ampere the plane for stencil copies has a PTE kind and is bound on its own, but its offset was not a multiple of 64 KiB. Fixed;
+Maps draws and searches there now. `test/nvktest` makes such images (`FAMILY=turing` or `ampere`: the model is such a card).
+
 Buffers are copied by a compute shader where a queue has compute. From system memory to the card that made 0.8 GB/s, the other way 3.2
 (PCIe 5.0 GT/s x8, a busy PC). `NVK_COPY=ce` takes the copy engine instead, to compare the two; not measured yet.
 
