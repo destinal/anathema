@@ -400,7 +400,7 @@ bool choose(Hgt *h)
 	uint8_t j = h->order[best % HGT_JOBS];
 	for (uint32_t i = best; i != h->issued; i--) h->order[i % HGT_JOBS] = h->order[(i - 1) % HGT_JOBS];
 	h->order[h->issued % HGT_JOBS] = j;
-	{ HgtProgram *p = at(h, h->issued).s->prog; h->usedFloor = p->user->used; p->user->floor = p->used; }
+	{ HgtProgram *p = at(h, h->issued).s->prog; h->usedFloor = p->user->used; if (p->user->floor < p->used) p->user->floor = p->used; }       // never down: from there newcomers start, and one that waited long would let them all pass the others
 	return true;
 }
 

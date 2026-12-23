@@ -310,7 +310,19 @@ int main(int argc, char **)
 		}
 		worst = std::max(worst, r.s.t - fresh.sent);
 		if (v) printf("  a bad program started anew %u times in 2 minutes: another new one waits %lu ms at most, one with jobs of 2.5 s gets %u of them done\n", stops, worst / 1000000, hogs);
-		CHECK(worst < 12000000000ull && hogs >= 5 && stops < 200); for (P *p : {&bad, &hog, &fresh, &desk, &calm}) end(*p); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		CHECK(worst < 12000000000ull && hogs >= 5 && stops < 200);
+		// thirty at once that have each had a job of 3 s while nobody waited, and then only endless ones
+		std::vector<P> many; std::vector<int> had(30); for (int i = 0; i < 30; i++) many.push_back(make(501));
+		end(hog); end(bad); end(fresh); for (P &p : many) go(p, 3000000); while (!hgtIdle(h)) { hgtPump(h); r.s.t += 1000000; }
+		hog = make(501); bad = make(501); fresh = make(501); go(fresh, 5000); uint64_t from = r.s.t; worst = 0;
+		while (r.s.t - from < 120000000000ull) {
+			if (idle(desk) && r.s.t - desk.sent > 16000000) go(desk, 5000);
+			for (int i = 0; i < 30; i++) if (idle(many[i])) { if (many[i].s->dead) { end(many[i]); many[i] = make(501); had[i] = 0; } go(many[i], 0); }
+			if (idle(fresh)) { worst = std::max(worst, r.s.t - fresh.sent); end(fresh); r.s.t += 50000000; fresh = make(501); go(fresh, 5000); }
+			hgtPump(h); r.s.t += 500000;
+		}
+		worst = std::max(worst, r.s.t - fresh.sent); if (v) printf("  thirty bad programs that had long jobs before: another new one waits %lu ms at most\n", worst / 1000000);
+		CHECK(worst < 30000000000ull); for (P &p : many) end(p); for (P *p : {&bad, &hog, &fresh, &desk, &calm}) end(*p); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // the chip uses another client's directory for a job, though it had the right one when it was asked: from before the job, or from the middle of it. The job has failed before anything of it counts,
 		// also those behind it on the ring; its client is out, and the one whose memory it was; a third client goes on. (What the job wrote is written: only the chip could prevent that.)
