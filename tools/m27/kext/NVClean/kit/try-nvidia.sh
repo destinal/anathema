@@ -1,8 +1,8 @@
 #!/bin/sh
 # Tries our NVIDIA driver (NVClean) on an installed Anathema 0.1.0, 0.1.1 or 0.1.2 (macOS 27.3, 26C62), in macOS:
 #   sudo sh try-nvidia.sh           the next ONE start uses the driver: the card lights its monitor in the mode the
-#                                   monitor prefers (often 60 Hz, also on fast ones), the processor draws, no program but root's may use the card. The start after that is the old one again,
-#                                   whatever happened.
+#                                   monitor prefers (often 60 Hz, also on fast ones), the processor draws, no program but
+#                                   root's may use the card. The start after that is the old one again, whatever happened.
 #   sudo sh try-nvidia.sh 240       the same with another refresh rate of the monitor
 #   sudo sh try-nvidia.sh report    writes report.txt next to this script
 #   sudo sh try-nvidia.sh undo      takes everything of this kit off the PC again
