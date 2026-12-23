@@ -10,7 +10,7 @@ cd "$src/tools/m27/aot"
 [ -z "${FT_RUST:-}" ] || export RUSTUP_TOOLCHAIN=$FT_RUST
 target=${CARGO_TARGET_DIR:-$PWD/target}
 # with a shared CARGO_TARGET_DIR cargo tells two trees apart by file times only, and `git archive` gives old ones
-find src build.rs Cargo.toml -type f -exec touch {} +
+find src Cargo.toml $(ls build.rs 2>/dev/null) -type f -exec touch {} +   # older commits have no build.rs
 rustc --version > "$out/build.log"
 nice -n 39 cargo build -j"$jobs" --release --features cranelift >> "$out/build.log" 2>&1 || { tail -30 "$out/build.log"; exit 1; }
 cp "$target/release/m27aot" "$out/m27aot"
