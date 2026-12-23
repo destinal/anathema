@@ -67,7 +67,7 @@ struct HgtProgram {
 	HgtUser *user;
 	uint32_t refs, jobs, copy, checks;  // connections; jobs waiting or running; pages of copies; batches being checked
 	bool ran;                           // one of its jobs has ended
-	uint64_t used;                      // time on the engine and for checking its batches, to share it out evenly
+	uint64_t used, given;               // time on the engine and for checking its batches, to share it out evenly; what of that it only started with, not to be ahead of the others
 	uint64_t longUntil, longNs;         // now + ten times what its long jobs took lately: the tenth of the time that they may take wears it off. How long one of them takes
 	uint64_t endedAt, since;            // when its last job ended; since when it has had a job waiting or running, or its last one's end
 };

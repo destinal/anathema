@@ -317,7 +317,7 @@ bool othersWait(Hgt *h)
 // Has this program had long jobs lately, more than one now and then? Nobody knows of a new one: it goes at once, unless its user's last new one had
 bool isLong(const Hgt *h, const HgtProgram *p, uint64_t t)
 {
-	if (p->jobs && p->since < t) t = p->ran ? p->since : t; // what is known of it isn't forgotten while it waits for its turn
+	if (p->ran && p->jobs && p->since < t) t = p->since;    // what is known of it isn't forgotten while it waits for its turn
 	return p->ran ? p->longUntil > t + 10 * HGT_LONG_FEW_NS : t < h->strictUntil && (h->strictUser == p->who.uid || h->strictUser == HGT_ANY_USER);
 }
 
@@ -401,7 +401,7 @@ bool choose(Hgt *h)
 	uint8_t j = h->order[best % HGT_JOBS];
 	for (uint32_t i = best; i != h->issued; i--) h->order[i % HGT_JOBS] = h->order[(i - 1) % HGT_JOBS];
 	h->order[h->issued % HGT_JOBS] = j;
-	{ HgtProgram *p = at(h, h->issued).s->prog; h->usedFloor = p->user->used; p->user->floor = p->used; }
+	{ HgtProgram *p = at(h, h->issued).s->prog; h->usedFloor = p->user->used; if (p->user->floor < p->used) p->user->floor = p->used; }       // never down
 	return true;
 }
 
@@ -674,7 +674,11 @@ bool ranAtHome(Hgt *h, const HgtJob &j)
 
 void dropSpace(Hgt *h, HgtSpace *s)
 {
-	if (s->prog && !--s->prog->refs) { s->prog->user->refs--; *s->prog = HgtProgram{}; }
+	if (s->prog && !--s->prog->refs) {                      // what it used counts for whoever comes after it, or one new program after the other would always have had the least
+		s->prog->user->floor += s->prog->used - s->prog->given;
+		s->prog->user->refs--;
+		*s->prog = HgtProgram{};
+	}
 	for (uint32_t i = 0; i < 512; i++) drop(h, &s->pt[i]);
 	drop(h, &s->scratchPT);
 	drop(h, &s->scratch);
@@ -1117,7 +1121,7 @@ int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq)
 		if (u->used < h->usedFloor) u->used = h->usedFloor;
 		u->endedAt = t;
 	}
-	if (!p->jobs && p->used < u->floor) p->used = u->floor;
+	if (!p->jobs && p->used < u->floor) { p->given += u->floor - p->used; p->used = u->floor; }
 	p->used += c->ns;
 	u->used += c->ns;
 	h->st.parseNs += c->ns;
