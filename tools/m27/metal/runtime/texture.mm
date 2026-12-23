@@ -164,6 +164,35 @@ static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
 	return o != VK_FORMAT_UNDEFINED && can(o) ? o : VK_FORMAT_UNDEFINED;
 }
 
+// Vulkan clears no block-compressed image (an NVIDIA card stops with "WIDTH CT Violation" on it): the zeroes are copied in, from
+// one buffer that is kept, in strips of block rows
+static void zeroBlocks(AnaVk *vk, VkCommandBuffer cb, const AnaImage *im)
+{
+	static const uint64_t kBytes = 1 << 20;
+	static AnaAlloc zero;
+	static std::once_flag once;
+	std::call_once(once, [vk] {
+		if (vk->alloc(kBytes, true, zero)) memset(zero.map, 0, kBytes);
+	});
+	if (!zero.map) return;
+	const uint32_t bw = im->fmt->blockW, bh = im->fmt->blockH;
+	std::vector<VkBufferImageCopy> regions;
+	for (uint32_t l = 0; l < im->levels; l++) {
+		const uint32_t w = std::max(1u, im->extent.width >> l), h = std::max(1u, im->extent.height >> l), d = std::max(1u, im->extent.depth >> l);
+		const uint32_t strip = (uint32_t)(kBytes / ((w + bw - 1) / bw * im->fmt->bytes)) * bh; // texel rows
+		for (uint32_t a = 0; a < im->layers; a++)
+			for (uint32_t z = 0; z < d; z++)
+				for (uint32_t y = 0; y < h; y += strip) {
+					VkBufferImageCopy c{};
+					c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, a, 1};
+					c.imageOffset = {0, (int32_t)y, (int32_t)z};
+					c.imageExtent = {w, std::min(strip, h - y), 1};
+					regions.push_back(c);
+				}
+	}
+	vk->vkCmdCopyBufferToImage(cb, zero.buf, im->image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
+}
+
 @implementation AnaTexture {
 	std::shared_ptr<AnaImage> _img;
 	MTLTextureType _type;
@@ -426,7 +455,9 @@ static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
 		b.subresourceRange = {asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
 		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 		VkImageSubresourceRange r{asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-		if (asp & VK_IMAGE_ASPECT_COLOR_BIT) {
+		if (img->fmt->blockW > 1)
+			zeroBlocks(vk, cb, img.get());
+		else if (asp & VK_IMAGE_ASPECT_COLOR_BIT) {
 			VkClearColorValue z{};
 			vk->vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
 		} else {
