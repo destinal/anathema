@@ -19,7 +19,7 @@ enum : uint32_t {
 	L3CNTLREG2 = 0xb020, L3CNTLREG3 = 0xb024, SCRATCH1 = 0xb038, SCRATCH1_L3_ATOMICS_DISABLE = 1 << 27,
 	HALF_SLICE_CHICKEN3 = 0xe184, SAMPLE_C_PERFORMANCE = 1 << 9, ROW_CHICKEN3 = 0xe49c, ROW3_L3_ATOMICS_DISABLE = 1 << 6,
 	GAC_ECO_BITS = 0x14090, ECOBITS_PPGTT_CACHE64B = 3 << 8, GTIMR = 0x44014, GTIIR = 0x44018, GTIER = 0x4401c,
-	GT_RENDER_USER = 1, RP_STATE_CAP = 0x145998, GSM = 0x200000,
+	GT_RENDER_USER = 1, RP_STATE_CAP = 0x145998, GFX_FLSH_CNTL = 0x101008, GSM = 0x200000,
 };
 static inline uint32_t mEn(uint32_t b) { return b << 16 | b; }          // registers whose upper half says which bits to change
 static inline uint32_t mDis(uint32_t b) { return b << 16; }

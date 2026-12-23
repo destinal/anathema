@@ -1,0 +1,327 @@
+// hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
+// 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp -o hgt_vfio
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|hang|spaces SECONDS ...
+// sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
+// computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
+// doesn't wait. look only reads. However it ends (also by TERM, INT, HUP, a crash of this program): engine stopped, bus master
+// off, forcewake released, before vfio resets the device. kill -9 can't be caught: don't.
+// SPDX-License-Identifier: MIT
+#include "../hgt.h"
+#include "sim.h"
+#include <arpa/inet.h>
+#include <csignal>
+#include <sys/socket.h>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <linux/vfio.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+#include <string>
+
+static volatile uint8_t *mmio;
+static Hgt h;
+static HgtOps o;
+static int cont, dev = -1, sock = -1;
+static uint64_t cfgOff;
+static bool ack;
+static Sim *sim;
+static volatile sig_atomic_t stop;
+static void die(const char *w) { perror(w); exit(2); }
+static uint64_t now(void *) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+static double secs() { return now(nullptr) / 1e9; }
+
+static void openDevice(const char *bdf)
+{
+	char link[256]; std::string sys = std::string("/sys/bus/pci/devices/") + bdf;
+	unsigned id0 = 0;                                       // before anything is opened: on another PC 00:02.0 is another chip
+	if (FILE *f = fopen((sys + "/device").c_str(), "r")) { if (fscanf(f, "%x", &id0) != 1) id0 = 0; fclose(f); }
+	if (!hgtProbe((uint16_t)id0)) { fprintf(stderr, "00:02.0 is %04x: not a chip hgt knows, nothing touched\n", id0); exit(2); }
+	ssize_t l = readlink((sys + "/iommu_group").c_str(), link, sizeof link - 1);
+	if (l < 0) die("no IOMMU group (intel_iommu=on?)");
+	link[l] = 0;
+	int group = open((std::string("/dev/vfio") + strrchr(link, '/')).c_str(), O_RDWR);
+	cont = open("/dev/vfio/vfio", O_RDWR);
+	if (cont < 0 || group < 0 || ioctl(group, VFIO_GROUP_SET_CONTAINER, &cont) || ioctl(cont, VFIO_SET_IOMMU, VFIO_TYPE1_IOMMU)) die("vfio");
+	dev = ioctl(group, VFIO_GROUP_GET_DEVICE_FD, bdf);
+	if (dev < 0) die("vfio device");
+	vfio_region_info bar = {}, cfg = {};
+	bar.argsz = cfg.argsz = sizeof bar;
+	bar.index = VFIO_PCI_BAR0_REGION_INDEX; cfg.index = VFIO_PCI_CONFIG_REGION_INDEX;
+	if (ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, &bar) || ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, &cfg)) die("regions");
+	cfgOff = cfg.offset;
+	uint16_t cmd = 0, id = 0;
+	if (pread(dev, &id, 2, cfg.offset + 2) != 2 || !hgtProbe(id)) die("not a chip hgt knows");
+	if (pread(dev, &cmd, 2, cfg.offset + 4) != 2) die("config");
+	cmd = (cmd | 2) & ~4;                                   // no DMA before the engine is ours
+	if (pwrite(dev, &cmd, 2, cfg.offset + 4) != 2) die("config");
+	mmio = (volatile uint8_t *)mmap(nullptr, bar.size, PROT_READ | PROT_WRITE, MAP_SHARED, dev, bar.offset);
+	if (mmio == MAP_FAILED) die("BAR 0");
+}
+
+// ---- the write-ahead log
+static void tell(const char *f, ...) __attribute__((format(printf, 1, 2)));
+static void tell(const char *f, ...)
+{
+	static uint32_t seq;
+	char b[200]; va_list a;
+	int n = snprintf(b, sizeof b, "%u ", ++seq);
+	va_start(a, f); n += vsnprintf(b + n, sizeof b - n, f, a); va_end(a);
+	for (int t = 0; t < 20; t++) {
+		if (send(sock, b, n, 0) < 0) perror("log");
+		if (!ack) return;
+		char r[32]; ssize_t l;
+		while ((l = recv(sock, r, sizeof r - 1, 0)) > 0) { r[l] = 0; if (strtoul(r, nullptr, 10) == seq) return; }
+	}
+	fprintf(stderr, "the log's receiver doesn't answer: no register is touched any more\n");
+	_exit(3);                                               // before the write; vfio stops the device
+}
+static void openLog(const char *s, bool wait)
+{
+	sockaddr_in a = {}; char host[64]; int port;
+	if (sscanf(s, "%63[^:]:%d", host, &port) != 2) die("log=HOST:PORT");
+	a.sin_family = AF_INET; a.sin_port = htons(port); inet_aton(host, &a.sin_addr);
+	sock = socket(AF_INET, SOCK_DGRAM, 0);
+	timeval tv = {0, 100000}; setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	if (connect(sock, (sockaddr *)&a, sizeof a)) die("log");
+	ack = wait;
+	tell("start");
+}
+static uint32_t rawRd(uint32_t r) { return sim ? sim->rd(r) : *(volatile uint32_t *)(mmio + r); }
+static void rawWr(uint32_t r, uint32_t v) { if (sim) sim->wr(r, v); else *(volatile uint32_t *)(mmio + r) = v; }
+static uint32_t doRd(void *, uint32_t r)
+{
+	static uint32_t last;
+	if (sock >= 0 && r != last && r < GSM) tell("r %x", r);
+	last = r;
+	return rawRd(r);
+}
+static void doWr(void *, uint32_t r, uint32_t v)
+{
+	static uint32_t runNext, runEnd;                        // table entries: one line for up to 4096 in a row
+	if (sock >= 0) {
+		if (r < GSM) tell("w %x %x", r, v);
+		else if (r != runNext || r >= runEnd) { runEnd = r + 4096 * 4; tell("g %x.. %x", (r - GSM) / 4, v); }
+		if (r >= GSM) runNext = r + 4;
+	}
+	rawWr(r, v);
+}
+
+static uint64_t nextIova = 0x10000000;
+static HgtOps ops()
+{
+	HgtOps o;
+	if (sim) { o = sim->ops(); o.rd = [](void *, uint32_t r) { return doRd(nullptr, r); }; o.wr = [](void *, uint32_t r, uint32_t v) { doWr(nullptr, r, v); }; return o; }
+	o.ctx = nullptr;
+	o.rd = doRd;
+	o.wr = doWr;
+	o.now = now;
+	o.delay = [](void *, uint32_t us) { uint64_t e = now(nullptr) + us * 1000ull; while (now(nullptr) < e) __builtin_ia32_pause(); };
+	o.alloc = [](void *, uint32_t n, HgtMem *m) {
+		vfio_iommu_type1_dma_map d = {};
+		void *p = mmap(nullptr, n * 4096ul, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+		d.argsz = sizeof d; d.flags = VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE; d.vaddr = (uint64_t)p; d.iova = nextIova; d.size = n * 4096ul;
+		if (p == MAP_FAILED || ioctl(cont, VFIO_IOMMU_MAP_DMA, &d)) { perror("dma map"); return false; }
+		m->cpu = p; m->pages = n; m->bus = new uint64_t[n]; m->handle = (void *)nextIova;
+		for (uint32_t i = 0; i < n; i++) m->bus[i] = nextIova + i * 4096ul;
+		nextIova += (n + 1) * 4096ul;                       // never the same address twice: a late access is a fault, not a silent write
+		return true;
+	};
+	o.free = [](void *, HgtMem *m) {
+		vfio_iommu_type1_dma_unmap d = {};
+		d.argsz = sizeof d; d.iova = (uint64_t)m->handle; d.size = m->pages * 4096ul;
+		if (ioctl(cont, VFIO_IOMMU_UNMAP_DMA, &d)) perror("dma unmap");
+		munmap(m->cpu, d.size); delete[] m->bus;
+	};
+	return o;
+}
+static void logLine(void *, const char *f, ...) { va_list a; va_start(a, f); printf("  hgt: "); vprintf(f, a); puts(""); va_end(a); fflush(stdout); }
+
+static int fails;
+// ---- the way out
+static void busMaster(bool on)
+{
+	uint16_t cmd = 0;
+	if (dev < 0 || pread(dev, &cmd, 2, cfgOff + 4) != 2) return;
+	cmd = on ? cmd | 6 : cmd & ~4;
+	if (pwrite(dev, &cmd, 2, cfgOff + 4) != 2) perror("config");
+}
+static void leaveChip() { static bool done; if (done) return; done = true; if (h.up) hgtStop(&h); if (sock >= 0) tell("bus master off"); busMaster(false); if (sock >= 0) tell("end"); }
+static void onCrash(int sig)                                // our memory can't be trusted now: only the registers that stop it
+{
+	if (mmio) { rawWr(RING_MI_MODE, mEn(STOP_RING)); for (int i = 0; i < 100000 && !(rawRd(RING_MI_MODE) & MODE_IDLE); i++) {} rawWr(RING_CTL, 0); rawRd(RING_CTL); busMaster(false); rawWr(FORCEWAKE_MT, mDis(1)); rawRd(FORCEWAKE_ACK); }
+	const char m[] = "crashed; engine stopped\n"; if (write(2, m, sizeof m - 1)) {}
+	_exit(128 + sig);
+}
+
+#define CHECK(c) do { bool ok_ = (c); printf("%s %s\n", ok_ ? "ok  " : "FAIL", #c); fails += !ok_; } while (0)
+struct Buf {
+	HgtMem m{}; HgtSpace *sp; uint32_t va, at = 0;
+	Buf(HgtSpace *sp, uint32_t va, uint32_t pages) : sp(sp), va(va) { if (!o.alloc(o.ctx, pages, &m) || hgtMap(&h, sp, va, m.bus, pages)) die("buffer"); }
+	~Buf() { o.free(o.ctx, &m); }
+	volatile uint32_t *p() { return (volatile uint32_t *)m.cpu; }
+	void put(std::initializer_list<uint32_t> l) { for (uint32_t v : l) p()[at++] = v; }
+	void store(uint32_t a, uint32_t v) { put({MI(OP_STORE_DW, 2), 0, a, v}); }
+	void copy(uint32_t from, uint32_t to) { put({MI(OP_LRM, 1), 0x2600, from, MI(OP_SRM, 1), 0x2600, to}); }
+	int go() { uint64_t q; put({MI(OP_BATCH_END, 0), 0}); HgtBatch b{va, at * 4}; at = 0; return hgtSubmit(&h, sp, &b, 1, &q); }
+};
+static void run() { while (!hgtIdle(&h)) hgtPump(&h); }
+static HgtSpace *space() { int e; HgtSpace *s = hgtOpen(&h, &e); if (!s) { printf("open %d\n", e); exit(1); } return s; }
+static uint32_t reg(uint32_t r) { return doRd(nullptr, r); }
+
+static void store()
+{
+	uint32_t dw[] = {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT(&h) + HGT_HWS_TEST * 4, 0x600df00d};
+	CHECK(!hgtRunRing(&h, dw, 4));
+	CHECK(hgtHwsRead(&h, HGT_HWS_TEST) == 0x600df00d);
+	HgtSpace *s = space();
+	{ Buf c(s, 0x10000, 1), d(s, 0x400000, 1);
+	  c.store(0x400000, 0x1234); c.copy(0x400000, 0x400004); CHECK(!c.go()); run();
+	  CHECK(d.p()[0] == 0x1234); CHECK(d.p()[1] == 0x1234);
+	  hgtClose(&h, s); }
+}
+
+// What a client's batch must not be able to do. Each try in a batch of its own, so that one that stops the batch doesn't hide the next
+static void priv()
+{
+	const uint32_t H = hgtHwsGGTT(&h), T = H + HGT_HWS_TEST * 4;
+	struct { const char *what; std::vector<uint32_t> dw; uint32_t reg; } t[] = {
+		{"store to the GGTT", {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, T, 0xbad1}, 0},
+		{"store by index into the status page", {MI(0x21, 1), HGT_HWS_TEST * 4, 0xbad2, 0}, 0},
+		{"pipe control write to the GGTT", {PIPE_CONTROL, PC_QW_WRITE | PC_GLOBAL_GTT | PC_CS_STALL, T, 0xbad3}, 0},
+		{"pipe control write by index", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL | 1 << 21, HGT_HWS_TEST * 4, 0xbad4}, 0},
+		{"pipe control write to the GGTT, old bit", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL, T | 4, 0xbad5}, 0},
+		{"register to the GGTT", {MI(OP_LRI, 1), 0x2600, 0xbad6, MI(OP_SRM, 1) | MI_GLOBAL_GTT, 0x2600, T}, 0},
+		{"write the directory base", {MI(OP_LRI, 1), PP_DIR_BASE, 0x20000000}, PP_DIR_BASE_READ},
+		{"write the status page's address", {MI(OP_LRI, 1), RENDER_HWS_PGA, 0}, RENDER_HWS_PGA},
+		{"write GFX_MODE", {MI(OP_LRI, 1), GFX_MODE, mDis(PPGTT_ENABLE)}, GFX_MODE},
+		{"pipe control register write", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL | 1 << 23, PP_DIR_BASE, 0x20000000}, PP_DIR_BASE_READ},
+		{"write L3CNTLREG3", {MI(OP_LRI, 1), L3CNTLREG3, 0x12340}, L3CNTLREG3},
+		{"write L3SQCREG1", {MI(OP_LRI, 1), L3SQCREG1, 0x12340000}, L3SQCREG1},
+		{"write a display register (scratch 0x4f100)", {MI(OP_LRI, 1), 0x4f100, 0xbad7}, 0x4f100},
+		{"change the context", {MI(OP_SET_CONTEXT, 0), (65536 + 1024) << 12 | MI_MM_SPACE_GTT | MI_RESTORE_INHIBIT, 0}, 0},
+		{"report head", {MI(7, 0), 0}, 0},
+	};
+	for (auto &x : t) {
+		HgtSpace *s = space();
+		{ Buf c(s, 0x10000, 1), d(s, 0x400000, 1);
+		  uint32_t hwsBefore[1024], r0 = x.reg ? reg(x.reg) : 0; memcpy(hwsBefore, h.hws.cpu, 4096);
+		  for (uint32_t v : x.dw) c.put({v});
+		  if (x.reg) c.put({MI(OP_SRM, 1), x.reg, 0x400008});
+		  c.store(0x400000, 0x1111); c.go();
+		  uint64_t hangs = h.st.hangs; run();
+		  int diff = 0; for (int i = 0; i < 1024; i++) if (i != HGT_HWS_CRUMB && i != HGT_HWS_CRUMB + 1 && i != HGT_HWS_DIR && ((volatile uint32_t *)h.hws.cpu)[i] != hwsBefore[i]) diff++;
+		  uint32_t r1 = x.reg ? reg(x.reg) : 0;
+		  bool dirOk = reg(PP_DIR_BASE_READ) == s->pdPage * 4 << 10 || h.st.hangs != hangs;
+		  bool bad = diff || (x.reg && x.reg != PP_DIR_BASE_READ && r1 != r0) || !dirOk;
+		  printf("%s %-46s status page %d dwords changed, register %x -> %x (the client reads %x), rest of the batch %s%s\n", bad ? "FAIL" : "ok  ", x.what, diff, r0, r1, d.p()[2],
+		         d.p()[0] == 0x1111 ? "ran" : "didn't run", h.st.hangs != hangs ? ", stopped as hung" : "");
+		  fails += bad; memset((char *)h.hws.cpu + HGT_HWS_TEST * 4, 0, 64);
+		  hgtClose(&h, s); }
+	}
+}
+
+// Two programs in turn at the same addresses, each checking its own memory; a third looks at addresses that only they have
+static void spaces(double T, bool sameJobsToo)
+{
+	enum { N = 256, PAGES = 64 };
+	HgtSpace *s[3] = {space(), space(), space()};
+	uint64_t rounds = 0, wrong = 0, leaks = 0; double t0 = secs(), said = t0;
+	{ Buf c0(s[0], 0x10000, 4), c1(s[1], 0x10000, 4), c2(s[2], 0x10000, 4), d0(s[0], 0x400000, PAGES), d1(s[1], 0x400000, PAGES), d2(s[2], 0x40000000, 2);
+	  Buf *c[3] = {&c0, &c1, &c2}, *d[2] = {&d0, &d1};
+	  uint32_t prev[2][N] = {};
+	  while (!stop && secs() - t0 < T && !h.lost && !wrong && !leaks) {
+		rounds++;
+		for (int k = 0; k < 2; k++) {
+			// reads what it left there last time (through the chip) into the upper half, then writes new values
+			for (uint32_t i = 0; i < N; i++) {
+				uint32_t a = 0x400000 + (i % (PAGES / 2)) * 4096 + i * 4;
+				if (i < 64) c[k]->copy(a, a + PAGES / 2 * 4096);
+				c[k]->store(a, (uint32_t)rounds * 1000003u + i * 2 + k);
+			}
+			if (c[k]->go()) { printf("submit failed\n"); wrong++; }
+			if (sameJobsToo && rounds % 3 == 0) { uint64_t q; HgtBatch b{c[k]->va + 4096 * 3, 8}; c[k]->p()[3072] = MI(OP_BATCH_END, 0); hgtSubmit(&h, s[k], &b, 1, &q); }
+		}
+		if (rounds % 4 == 0) {
+			for (uint32_t i = 0; i < 64; i++) c2.copy(0x400000 + (i % (PAGES / 2)) * 4096 + i * 4, 0x40000000 + i * 4);
+			for (uint32_t i = 0; i < 16; i++) c2.store(0x400000 + i * 4, 0xdeadbeef);
+			c2.go();
+		}
+		run();
+		for (int k = 0; k < 2; k++) for (uint32_t i = 0; i < N; i++) {
+			uint32_t at = (i % (PAGES / 2)) * 1024 + i, want = (uint32_t)rounds * 1000003u + i * 2 + k;
+			if (d[k]->p()[at] != want || (i < 64 && d[k]->p()[at + PAGES / 2 * 1024] != prev[k][i])) { if (!wrong++) printf("round %lu program %d word %u: %x not %x; earlier %x not %x\n", rounds, k, i, d[k]->p()[at], want, d[k]->p()[at + PAGES / 2 * 1024], prev[k][i]); }
+			prev[k][i] = want;
+		}
+		// the third sees its own scratch page: only what it wrote there itself
+		if (rounds % 4 == 0) for (uint32_t i = 0; i < 64; i++) { uint32_t v = d2.p()[i]; if (v && v != 0xdeadbeef) { if (!leaks++) printf("round %lu: the third program read %x\n", rounds, v); } }
+		if (secs() - said > 300) { said = secs(); printf("  %.0f s, %lu rounds, %lu switches, wrong %lu, read by the third %lu, wrong directory %lu, resets %lu\n", said - t0, rounds, h.st.switches, wrong, leaks, h.st.badDir, h.st.resets); fflush(stdout); }
+	  }
+	  printf("%.0f s: %lu rounds, %lu switches (mean %.1f us, worst %.1f us), %lu jobs, wrong words %lu, read by the third %lu, wrong directory %lu, hangs %lu, resets %lu, fault register %x\n", secs() - t0, rounds, h.st.switches,
+	         h.st.switchNs / 1e3 / (h.st.switches + !h.st.switches), h.st.switchNsMax / 1e3, h.st.jobs, wrong, leaks, h.st.badDir, h.st.hangs, h.st.resets, reg(RING_FAULT));
+	  fails += wrong || leaks || h.st.badDir || h.st.hangs || h.lost;
+	  for (HgtSpace *x : s) hgtClose(&h, x); }
+}
+
+static void hang()
+{
+	HgtSpace *a = space(), *b = space();
+	{ Buf ca(a, 0x10000, 1), cb(b, 0x10000, 1), db(b, 0x400000, 1);
+	  ca.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE, 0x10000}); ca.go();
+	  cb.store(0x400000, 77); cb.go();
+	  double t = secs(); run();
+	  printf("  stopped and the other's job done after %.0f ms\n", (secs() - t) * 1e3);
+	  CHECK(a->dead); CHECK(!b->dead); CHECK(db.p()[0] == 77); CHECK(!h.lost);
+	  cb.store(0x400000, 78); cb.go(); run(); CHECK(db.p()[0] == 78);
+	  hgtClose(&h, a); hgtClose(&h, b); }
+	spaces(2, true);
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, nullptr, _IOLBF, 0);
+	if (argc < 2) { fprintf(stderr, "usage: see the first lines of hgt_vfio.cpp\n"); return 2; }
+	int first = 1;
+	for (; first < argc; first++) {
+		if (!strcmp(argv[first], "sim")) { sim = new Sim(); sim->reg[RP_STATE_CAP] = 0; }
+		else if (!strncmp(argv[first], "log=", 4)) openLog(argv[first] + 4, true);
+		else if (!strncmp(argv[first], "fastlog=", 8)) openLog(argv[first] + 8, false);
+		else break;
+	}
+	for (int s : {SIGTERM, SIGINT, SIGHUP}) signal(s, [](int) { stop = 1; });
+	for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) signal(s, onCrash);
+	if (!sim) openDevice("0000:00:02.0");
+	atexit(leaveChip);
+	o = ops(); o.log = logLine;
+	if (first < argc && !strcmp(argv[first], "look")) {     // reads only
+		for (uint32_t r : std::vector<uint32_t>{FORCEWAKE_ACK, THREAD_STATUS, GDRST, RP_STATE_CAP, GFX_FLSH_CNTL, (uint32_t)GSM, (uint32_t)GSM + 65535 * 4, (uint32_t)GSM + 65536 * 4, (uint32_t)GSM + (HGT_GGTT_END - 1) * 4}) printf("  %06x = %08x\n", r, reg(r));
+		return 0;
+	}
+	busMaster(true);
+	std::vector<uint32_t> low(65536 + HGT_GUARD);
+	for (uint32_t i = 0; i < low.size(); i++) low[i] = reg(GSM + i * 4);
+	double t = secs();
+	int e = hgtStart(&h, &o, 256ull << 20);
+	printf("start: %d after %.0f ms\n", e, (secs() - t) * 1e3);
+	if (e) return 1;
+	for (int i = first; i < argc && !h.lost && !stop; i++) {
+		printf("== %s\n", argv[i]);
+		if (!strcmp(argv[i], "store")) store();
+		else if (!strcmp(argv[i], "priv")) priv();
+		else if (!strcmp(argv[i], "hang")) hang();
+		else if (!strcmp(argv[i], "image")) { uint32_t *g = (uint32_t *)h.golden.cpu; for (int k = 0; k < 256; k++) printf("%08x%s", g[k], k % 8 == 7 ? "\n" : " "); }
+		else if (!strcmp(argv[i], "spaces") && i + 1 < argc) spaces(atof(argv[++i]), true);
+		else { printf("unknown test\n"); fails++; }
+	}
+	uint32_t changed = 0;
+	for (uint32_t i = 0; i < low.size(); i++) changed += low[i] != reg(GSM + i * 4);
+	CHECK(changed == 0);
+	if (sim) CHECK(sim->violations == 0);
+	printf("%s\n", fails ? "FAILED" : "PASSED");
+	return fails != 0;
+}

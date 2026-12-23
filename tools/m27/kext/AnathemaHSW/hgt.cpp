@@ -28,10 +28,10 @@
 
 namespace {
 
-enum : uint32_t {                       // our GGTT range, in pages
-	P_RING = HGT_GGTT_FIRST + 16, P_HWS = P_RING + HGT_RING_PAGES + 16, P_SCRATCH = P_HWS + 1,
-	P_CTX = HGT_GGTT_FIRST + 1024,      // 32 pages a client
-	P_PD = HGT_GGTT_FIRST + 65536,      // 512 entries a client: directory entries, not mappings
+enum : uint32_t {                       // our GGTT range, in pages above the border
+	P_RING = HGT_GUARD + 16, P_HWS = P_RING + HGT_RING_PAGES + 16, P_SCRATCH = P_HWS + 1,
+	P_CTX = 1024,                       // 32 pages a client
+	P_PD = 65536,                       // 512 entries a client: directory entries, not mappings
 	RING_BYTES = HGT_RING_PAGES * 4096, JOB_DW = 64 + 2 * HGT_JOB_BATCHES,
 };
 
@@ -39,7 +39,7 @@ uint32_t rd(Hgt *h, uint32_t r) { return h->ops.rd(h->ops.ctx, r); }
 void wr(Hgt *h, uint32_t r, uint32_t v) { h->ops.wr(h->ops.ctx, r, v); }
 void rmw(Hgt *h, uint32_t r, uint32_t clr, uint32_t set) { wr(h, r, (rd(h, r) & ~clr) | set); }
 void ggtt(Hgt *h, uint32_t page, uint32_t e) { wr(h, GSM + page * 4, e); }
-uint32_t ggttFlush(Hgt *h) { return rd(h, GSM + (HGT_GGTT_END - 1) * 4); }     // reading back pushes the writes out
+void ggttFlush(Hgt *h) { rd(h, GSM + (HGT_GGTT_END - 1) * 4); wr(h, GFX_FLSH_CNTL, 1); rd(h, GFX_FLSH_CNTL); }  // the chip forgets the entries it has read
 uint32_t ppDir(const HgtSpace *s) { return s->pdPage * 4 << 10; }
 void barrier() { __asm__ volatile("mfence" ::: "memory"); }
 
@@ -100,12 +100,12 @@ bool stopEngine(Hgt *h)
 // The ring is disabled: loads s's directory and starts from an empty ring
 bool startEngine(Hgt *h, HgtSpace *s)
 {
-	wr(h, RENDER_HWS_PGA, P_HWS << 12);
+	wr(h, RENDER_HWS_PGA, (h->border + P_HWS) << 12);
 	wr(h, RING_HWSTAM, ~0u);
 	rd(h, RENDER_HWS_PGA);
 	wr(h, RING_INSTPM, mEn(TLB_INVALIDATE | SYNC_FLUSH));
 	if (!until(h, RING_INSTPM, SYNC_FLUSH, 0, 2000)) LOG(h, "TLB invalidation didn't finish");
-	wr(h, RING_START, P_RING << 12);
+	wr(h, RING_START, (h->border + P_RING) << 12);
 	wr(h, PP_DIR_DCLV, ~0u);                                // all 512 entries
 	wr(h, PP_DIR_BASE, ppDir(s));
 	rd(h, PP_DIR_BASE);
@@ -123,7 +123,7 @@ bool startEngine(Hgt *h, HgtSpace *s)
 
 // ---- writing into the ring
 
-struct Out { uint32_t *p; };
+struct Out { uint32_t *p, scratch, hws; };
 void put(Out &o, uint32_t v) { *o.p++ = v; }
 
 Out begin(Hgt *h, uint32_t dwords)                          // room was checked: jobs are few and the ring starts anew at a change
@@ -133,7 +133,7 @@ Out begin(Hgt *h, uint32_t dwords)                          // room was checked:
 		while (h->tail < RING_BYTES) { base[h->tail / 4] = 0; h->tail += 4; }
 		h->tail = 0;
 	}
-	return Out{base + h->tail / 4};
+	return Out{base + h->tail / 4, (h->border + P_SCRATCH) << 12, (h->border + P_HWS) << 12};
 }
 void end(Hgt *h, Out &o)
 {
@@ -146,17 +146,17 @@ void end(Hgt *h, Out &o)
 
 void pipe(Out &o, uint32_t flags, uint32_t addr, uint32_t v) { put(o, PIPE_CONTROL); put(o, flags); put(o, addr); put(o, v); }
 const uint32_t FLUSH = PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH | PC_FLUSH_ENABLE | PC_CS_STALL | PC_QW_WRITE | PC_GLOBAL_GTT;
-void flush(Out &o) { pipe(o, FLUSH, P_SCRATCH << 12, 0); }
+void flush(Out &o) { pipe(o, FLUSH, o.scratch, 0); }
 void invalidate(Out &o)
 {
 	pipe(o, PC_CS_STALL | PC_SCOREBOARD, 0, 0);             // must come before one that invalidates the state cache
 	pipe(o, PC_CS_STALL | PC_QW_WRITE | PC_GLOBAL_GTT | PC_TLB_INV | PC_INSN_INV | PC_TEX_INV | PC_VF_INV | PC_CONST_INV | PC_STATE_INV | PC_MEDIA_CLEAR,
-	     P_SCRATCH << 12, 0);
+	     o.scratch, 0);
 }
 void srm(Out &o, uint32_t r, uint32_t gg) { put(o, MI(OP_SRM, 1) | MI_GLOBAL_GTT); put(o, r); put(o, gg); }
 void crumb(Out &o, uint32_t v)
 {
-	pipe(o, FLUSH, (P_HWS << 12) + HGT_HWS_CRUMB * 4, v);
+	pipe(o, FLUSH, o.hws + HGT_HWS_CRUMB * 4, v);
 	put(o, MI(OP_USER_INTERRUPT, 0));
 	put(o, 0);
 }
@@ -172,7 +172,7 @@ void setContext(Out &o, uint32_t page, uint32_t flags)
 	put(o, 0);
 	put(o, MI(OP_LRI, 5));
 	for (uint32_t e : other) { put(o, e + PSMI_CTL); put(o, mDis(SLEEP_MSG_DISABLE)); }
-	srm(o, VECS + PSMI_CTL, P_SCRATCH << 12);               // a delay before the next change
+	srm(o, VECS + PSMI_CTL, o.scratch);               // a delay before the next change
 	put(o, 0);
 	put(o, MI(OP_ARB_ON_OFF, 1));
 }
@@ -194,9 +194,9 @@ bool ringEmpty(Hgt *h) { return until(h, RING_MI_MODE, MODE_IDLE, MODE_IDLE, 200
 bool bringUp(Hgt *h)
 {
 	workarounds(h);
-	bind(h, P_RING, &h->ring);
-	bind(h, P_HWS, &h->hws);
-	bind(h, P_SCRATCH, &h->scratch);
+	bind(h, h->border + P_RING, &h->ring);
+	bind(h, h->border + P_HWS, &h->hws);
+	bind(h, h->border + P_SCRATCH, &h->scratch);
 	ggttFlush(h);
 	h->cur = nullptr;
 	stopEngine(h);
@@ -256,7 +256,7 @@ bool enter(Hgt *h, HgtSpace *s)
 	invalidate(o);
 	setContext(o, s->ctxGGTT, MI_SAVE_EXT | MI_RESTORE_EXT);
 	invalidate(o);
-	srm(o, PP_DIR_BASE_READ, (P_HWS << 12) + HGT_HWS_DIR * 4);
+	srm(o, PP_DIR_BASE_READ, o.hws + HGT_HWS_DIR * 4);
 	crumb(o, ++h->crumb);
 	end(h, o);
 	h->cur = s;
@@ -279,7 +279,7 @@ void issue(Hgt *h, HgtJob &j)
 {
 	Out o = begin(h, JOB_DW);
 	invalidate(o);
-	srm(o, PP_DIR_BASE_READ, (P_HWS << 12) + HGT_HWS_DIR * 4);
+	srm(o, PP_DIR_BASE_READ, o.hws + HGT_HWS_DIR * 4);
 	for (uint32_t i = 0; i < j.n; i++) { put(o, MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE); put(o, j.b[i].va); }
 	j.crumb = ++h->crumb;
 	crumb(o, j.crumb);
@@ -314,8 +314,8 @@ int newSpace(Hgt *h, uint32_t i)
 {
 	HgtSpace *s = &h->space[i];
 	s->idx = i;
-	s->pdPage = P_PD + i * 512;
-	s->ctxGGTT = P_CTX + i * 32;
+	s->pdPage = h->border + P_PD + i * 512;
+	s->ctxGGTT = h->border + P_CTX + i * 32;
 	if (!alloc(h, HGT_CTX_PAGES, &s->ctx) || !alloc(h, 1, &s->scratch) || !alloc(h, 1, &s->scratchPT)) { dropSpace(h, s); return HGT_ENOMEM; }
 	if (i && h->golden.cpu) {                               // the image carries its owner's directory along: this client's instead
 		copy(s->ctx.cpu, h->golden.cpu, HGT_CTX_PAGES * 4096);
@@ -335,15 +335,17 @@ int newSpace(Hgt *h, uint32_t i)
 
 bool hgtProbe(uint16_t d) { return d == 0x0412 || d == 0x0416 || d == 0x041a || d == 0x0a16 || d == 0x0d12; }  // GT2 only
 
-int hgtStart(Hgt *h, const HgtOps *ops)
+int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 {
 	h->ops = *ops;
+	h->border = (uint32_t)(aperture >> 12);
+	if (aperture & 0x1fffff || h->border < 512 || h->border > HGT_GGTT_END - P_PD - HGT_SPACES * 512 - 512) return HGT_EINVAL;
 	h->hangMs = 1500;
 	h->jobMs = 10000;
 	if (!alloc(h, HGT_RING_PAGES, &h->ring) || !alloc(h, 1, &h->hws) || !alloc(h, 1, &h->scratch) || !alloc(h, HGT_CTX_PAGES, &h->golden)) { hgtStop(h); return HGT_ENOMEM; }
 	if (!forcewake(h, true)) { LOG(h, "forcewake: no answer (ack %x threads %x)", rd(h, FORCEWAKE_ACK), rd(h, THREAD_STATUS)); hgtStop(h); return HGT_ELOST; }
 	h->up = true;
-	for (uint32_t p = HGT_GGTT_FIRST; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));     // an empty entry is a fault behind VT-d
+	for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));     // an empty entry is a fault behind VT-d
 	int e = newSpace(h, 0);
 	if (e) { hgtStop(h); return e; }
 	if (!reset(h)) { hgtStop(h); return HGT_ELOST; }
@@ -380,14 +382,12 @@ int hgtStart(Hgt *h, const HgtOps *ops)
 void hgtStop(Hgt *h)
 {
 	if (h->up) {
-		wr(h, GTIER, 0);
-		wr(h, GTIMR, ~0u);
 		stopEngine(h);
 		wr(h, GDRST, GRDOM_RENDER);                         // forgets every address it had
 		until(h, GDRST, GRDOM_RENDER, 0, 5000);
 		h->ops.delay(h->ops.ctx, 50);
 		wr(h, RENDER_HWS_PGA, 0);
-		for (uint32_t p = HGT_GGTT_FIRST; p < HGT_GGTT_END; p++) ggtt(h, p, 0);
+		for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, 0);
 		ggttFlush(h);
 		forcewake(h, false);
 	}
@@ -540,4 +540,4 @@ int hgtRunRing(Hgt *h, const uint32_t *dw, uint32_t n)
 	return HGT_ELOST;
 }
 uint32_t hgtHwsRead(Hgt *h, uint32_t dw) { return hws(h, dw); }
-uint32_t hgtHwsGGTT(void) { return P_HWS << 12; }
+uint32_t hgtHwsGGTT(const Hgt *h) { return (h->border + P_HWS) << 12; }

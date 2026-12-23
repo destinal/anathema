@@ -7,7 +7,7 @@ static int fails;
 
 struct Rig {
 	Sim s; HgtOps o; std::unique_ptr<Hgt> h{new Hgt()}; int rc;
-	Rig(bool v) { s.verbose = v; o = s.ops(); rc = hgtStart(h.get(), &o); }
+	Rig(bool v) { s.verbose = v; o = s.ops(); rc = hgtStart(h.get(), &o, (uint64_t)BORDER << 12); }
 	void run() { for (int i = 0; i < 2000000 && !hgtIdle(h.get()); i++) { hgtPump(h.get()); s.t += 50000; } }
 };
 struct Buf {
@@ -28,12 +28,12 @@ int main(int argc, char **)
 	{   // bring-up, the ring's own store, and nothing left behind
 		Rig r(v);
 		CHECK(!r.rc);
-		uint32_t dw[] = {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT() + HGT_HWS_TEST * 4, 0x600df00d};
+		uint32_t dw[] = {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT(r.h.get()) + HGT_HWS_TEST * 4, 0x600df00d};
 		CHECK(!hgtRunRing(r.h.get(), dw, 4));
 		CHECK(hgtHwsRead(r.h.get(), HGT_HWS_TEST) == 0x600df00d);
 		hgtStop(r.h.get());
 		CHECK(!r.s.allocs && !r.s.violations);
-		for (uint32_t i = 0; i < HGT_GGTT_END; i++) if (r.s.gtt[i] != (i < HGT_GGTT_FIRST ? 0xdead0000 : 0)) { CHECK(!"GGTT entries"); break; }
+		for (uint32_t i = 0; i < HGT_GGTT_END; i++) if (r.s.gtt[i] != (i < BORDER + HGT_GUARD ? 0xdead0000 : 0)) { CHECK(!"GGTT entries"); break; }
 	}
 	{   // two clients in turn, the same addresses, each its own memory and registers
 		Rig r(v);
@@ -56,7 +56,7 @@ int main(int argc, char **)
 			ca.store(0x7ff00000, 0x5ec2e7); ca.go(&q); cb.copy(0x7ff00000, 0x400000); cb.go(&q); r.run();
 			CHECK(db.p()[0] == 0);
 			// not allowed: GGTT writes, registers, another directory
-			ca.put({MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT() + HGT_HWS_TEST * 4, 1, MI(OP_LRI, 1), PP_DIR_BASE, 0}); ca.go(&q); r.run();
+			ca.put({MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT(r.h.get()) + HGT_HWS_TEST * 4, 1, MI(OP_LRI, 1), PP_DIR_BASE, 0}); ca.go(&q); r.run();
 			CHECK(r.s.privileged == 2 && hgtHwsRead(r.h.get(), HGT_HWS_TEST) == 0);
 			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b);
 		}

@@ -32,7 +32,7 @@ struct HgtOps {
 };
 
 enum {
-	HGT_GGTT_FIRST = 65536,             // our entries: 256 MB up to 2 GB; below is the display's (AnathemaFB)
+	HGT_GUARD = 128,                    // entries above the display's range that we leave alone: it reads ahead
 	HGT_GGTT_END = 524288,
 	HGT_SPACES = 64,                    // clients at once; [0] is the kernel's own
 	HGT_RING_PAGES = 16,
@@ -69,6 +69,7 @@ struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs,
 struct Hgt {
 	HgtOps ops;
 	bool up, lost;                      // lost: the chip no longer comes back from a reset
+	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
 	HgtMem ring, hws, scratch, golden;
 	uint32_t tail;                      // bytes, where we write next
 	uint32_t crumb;                     // last breadcrumb handed out
@@ -84,7 +85,7 @@ struct Hgt {
 };
 
 bool hgtProbe(uint16_t device);                         // a chip we know
-int hgtStart(Hgt *h, const HgtOps *ops);                // h zeroed by the caller
+int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture);     // h zeroed by the caller; aperture: length of BAR 2
 void hgtStop(Hgt *h);                                   // engine stopped, our GGTT entries empty, memory given back
 void hgtPump(Hgt *h);                                   // retires, detects hangs, feeds the ring
 bool hgtIdle(const Hgt *h);
@@ -101,4 +102,4 @@ int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq)
 int hgtRunRing(Hgt *h, const uint32_t *dw, uint32_t n);
 uint32_t hgtHwsRead(Hgt *h, uint32_t dword);
 enum { HGT_HWS_CRUMB = 0x40, HGT_HWS_DIR = 0x42, HGT_HWS_TEST = 0x80 };    // dwords in the status page
-uint32_t hgtHwsGGTT(void);
+uint32_t hgtHwsGGTT(const Hgt *h);

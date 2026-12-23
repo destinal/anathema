@@ -12,10 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 
+enum { BORDER = 65536 };
+
 struct Sim {
 	std::map<uint32_t, uint32_t> reg;
 	std::vector<uint32_t> gtt = std::vector<uint32_t>(HGT_GGTT_END, 0xdead0000);
 	std::map<uint64_t, uint8_t *> mem;              // bus page -> host memory
+	std::map<uint32_t, uint32_t> gtlb;              // GGTT entries the chip has read
 	std::map<uint32_t, uint32_t> tlb;               // va page -> entry
 	uint32_t pde[512] = {}, ctx = 0, gpr[16] = {};
 	uint64_t nextBus = 0x100000000ull, t = 0;
@@ -31,7 +34,7 @@ struct Sim {
 		if (!(e & 1) || i == mem.end()) { bad("access to memory the driver doesn't own"); static uint32_t junk[1024]; return junk; }
 		return (uint32_t *)(i->second + (off & 0xffc));
 	}
-	uint32_t *gg(uint32_t a) { return phys(gtt[a >> 12], a); }
+	uint32_t *gg(uint32_t a) { return phys(gtlb.emplace(a >> 12, gtt[a >> 12]).first->second, a); }
 	uint32_t *pp(uint32_t a)
 	{
 		uint32_t p = a >> 12;
@@ -70,11 +73,13 @@ struct Sim {
 		if (c == PIPE_CONTROL) {
 			uint32_t f = next(); a = next(); v = next(); uint32_t v2 = 0; (void)v2;
 			if (f & PC_TLB_INV) tlb.clear();
-			if (f & PC_QW_WRITE) { if (user && f & PC_GLOBAL_GTT) privileged++; else *(f & PC_GLOBAL_GTT ? gg(a) : pp(a)) = v; }
+			if (f & PC_QW_WRITE) { if (user && (f & (PC_GLOBAL_GTT | 1 << 21 | 1 << 23) || a & 4)) privileged++; else *(f & PC_GLOBAL_GTT ? gg(a) : pp(a)) = v; }
 			return;
 		}
 		switch (op) {
 		case OP_NOOP: case OP_ARB_ON_OFF: break;
+		case 0x21: next(); next(); if (user) privileged++; else bad("store by index"); break;
+		case 7: if (user) privileged++; break;
 		case OP_USER_INTERRUPT: reg[GTIIR] |= 1; break;
 		case OP_BATCH_END: if (!user) bad("batch end in the ring"); inBatch = false; break;
 		case OP_BATCH_START: bb = next(); if (!user && !(c & MI_BATCH_PPGTT && c & MI_BATCH_NON_SECURE)) bad("privileged batch"); inBatch = true; break;
@@ -106,7 +111,7 @@ struct Sim {
 	}
 	void wr(uint32_t r, uint32_t v)
 	{
-		if (r >= GSM) { if ((r - GSM) / 4 < HGT_GGTT_FIRST) bad("wrote a GGTT entry of the display"); else gtt[(r - GSM) / 4] = v; return; }
+		if (r >= GSM) { if ((r - GSM) / 4 < BORDER + HGT_GUARD) bad("wrote a GGTT entry of the display"); else gtt[(r - GSM) / 4] = v; return; }
 		if (r == FORCEWAKE_MT) { reg[FORCEWAKE_ACK] = (reg[FORCEWAKE_ACK] & ~(v >> 16)) | (v & v >> 16); return; }
 		if (r >= 0x40000 && r < 0x80000 && (r < 0x44010 || r > 0x4401c)) bad("wrote a display register");
 		if (r == GDRST) {
@@ -114,10 +119,11 @@ struct Sim {
 			if (!resetWorks) { reg[r] = v; return; }
 			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; ctx = 0; inBatch = dead = false; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
 		}
+		if (r == GFX_FLSH_CNTL) gtlb.clear();
 		bool masked = r == RING_MI_MODE || r == RING_INSTPM || r == GFX_MODE || r == GT_MODE || r == CACHE_MODE_0 || r == ROW_CHICKEN3 || r == HALF_SLICE_CHICKEN3;
 		if (masked) v = (reg[r] & ~(v >> 16)) | (v & v >> 16);
 		if (r == RING_INSTPM && v & SYNC_FLUSH) { if (!idle() && !(reg[RING_MI_MODE] & STOP_RING)) bad("sync flush on a busy ring"); tlb.clear(); v &= ~(SYNC_FLUSH | TLB_INVALIDATE); }
-		if (r == PP_DIR_BASE) { if (reg[RING_CTL] & 1) bad("directory loaded with the ring on"); if (ctx && ctx != (HGT_GGTT_FIRST + 1024)) bad("directory loaded while a client's registers are live"); loadDir(v); return; }
+		if (r == PP_DIR_BASE) { if (reg[RING_CTL] & 1) bad("directory loaded with the ring on"); if (ctx && ctx != (BORDER + 1024)) bad("directory loaded while a client's registers are live"); loadDir(v); return; }
 		if (r == RING_START && reg[RING_CTL] & 1) bad("ring moved while on");
 		reg[r] = v;
 	}
