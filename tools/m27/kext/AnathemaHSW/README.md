@@ -6,7 +6,7 @@ natively. Off unless booted with `anhsw=1`.
 - macOS: eight programs at once at the same addresses, each adding numbers with the execution units and drawing filled rectangles with the 3D pipeline, all right.
 
 **The user client is for our own test programs only**: root, and `anhsw=1 anhswclient=1`. Batches are copied and checked since 2026-12-23
-(below), which has run on the chip from Linux only; opening it to other programs is a decision still to be made.
+(below), on the chip from Linux and in macOS; opening it to other programs is a decision still to be made.
 
 - `hgt.h`, `hgt.cpp`, `hgt_regs.h`: portable core (bring-up, page tables, ring, change of client, hang detection, reset)
 - `hgt_eu.cpp`, `shaders/clear*.asm`: the job that clears what a client leaves in the execution units, shared local memory and URB
@@ -24,9 +24,10 @@ Every client has its own page directory, scratch page and register image. One cl
 3. restore the new client's registers, let the chip store which directory it uses, and compare: nothing of the client runs before that is right.
 
 ## Known gaps
-- The reading of the client's pages (`HgtOps.read`) and the parser haven't run in macOS yet.
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
-- No interrupt (the worker looks every millisecond), no system sleep, no clock control.
+- Interrupts come only through AnathemaFB when it sets modes (`anfb=33`), written but not yet run on the chip; else the worker looks every
+  millisecond. No system sleep, no clock control.
+- A program that hangs the engine again and again can start itself anew under another process number: the ban goes by process.
 
 ## Seam with AnathemaFB (same PCI device)
 AnathemaFB has the GGTT entries below the length of BAR 2 and the display registers; AnathemaHSW the entries above it, except the first 128, and
@@ -38,6 +39,13 @@ The kernel copies each batch into memory that only it and the engine reach, chec
 runs the copy, still without privilege. Anything not on the list, a register outside the list or an address outside the client's 2 GB refuses the whole job
 (`AGPU_EINVAL`, the reason in the log). The chip ignores register loads in such a batch, so the copy is cut there and the ring does the load in between.
 Copying and checking runs at about 1.3 GB/s for short commands (host).
+
+## Jobs that don't end
+Looked at in `hgtPump`. Stopped are jobs without progress for 0.5 s, or running for 3 s in all, counted from when somebody else began to wait; 2 s and 10 s
+when nobody does; 0.2 s when the program is gone. Progress: the ring's position and the chip's counts of vertices, pixels, primitives and threads started.
+The engine is reset, that client's connection is dead, nobody else had work on the ring. Three stopped jobs of one process within two minutes: it gets no
+connection for ten minutes. The engine is shared by time used, and no more than about 4 ms of work or two jobs lie on the ring.
+macOS, 2026-12-23: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
 
 ## What a change of client costs (HD 4600, `hgt_vfio cost`)
 About 95 us, 56 of them clearing. The 4.5 ms before were mostly the clock: the engine ignores a clock request while RP_CONTROL is off and ran at 200 MHz.
