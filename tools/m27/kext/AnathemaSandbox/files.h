@@ -133,3 +133,8 @@ static int anx_v_swap(kauth_cred_t cred, struct vnode *a, void *la, struct vnode
     int e = anx_file(ops, 2, a, 0, 0, 0);
     return e ? e : anx_file(ops, 2, b, 0, 0, 0);
 }
+/* flock, fcntl locks, O_SHLOCK. Asking whether there is a lock (F_GETLK) is no lock */
+static int anx_f_lock(kauth_cred_t cred, struct fileglob *fg, void *label, int op, void *fl) {
+    if (!anx_eval_on) return anx_h_file_check_lock((uint64_t)cred, (uint64_t)fg, (uint64_t)label, (uint64_t)op, (uint64_t)fl, 0);
+    return op == 7 /* F_GETLK */ || op == 92 /* F_OFD_GETLK */ || !fg ? 0 : anx_file1(ANX_OP_FILE_LOCK, fg_get_vnode(fg));
+}
