@@ -703,12 +703,13 @@ mod uefi_app {
             Ok(_) => return String::from("tsc: one processor, nothing to compare\n"),
             Err(e) => return alloc::format!("tsc: MP services: {:?}, counters not compared\n", e.status()),
         };
-        // with an event the call returns while the others run
+        // with an event the call returns while the others run. No time limit: the firmware may count it on the very
+        // counter that is moved here, and it would stop the others halfway. `run` has its own.
         let Ok(event) = (unsafe { boot::create_event(boot::EventType::empty(), boot::Tpl::APPLICATION, None, None) }) else {
             return String::from("tsc: no event, counters not compared\n");
         };
         let waiter = unsafe { event.unsafe_clone() };
-        if let Err(e) = mp.startup_all_aps(false, tsc_answer, core::ptr::null_mut(), Some(event), Some(Duration::from_secs(10))) {
+        if let Err(e) = mp.startup_all_aps(false, tsc_answer, core::ptr::null_mut(), Some(event), None) {
             let _ = boot::close_event(waiter);
             return alloc::format!("tsc: the other processors did not start: {:?}, counters not compared\n", e.status());
         }
@@ -721,7 +722,7 @@ mod uefi_app {
         note.push_str(&sync.run(here));
         TSC_MAILBOX.release();
         // the firmware looks every 100 ms or so whether they are done; they must be out of our code before we go on
-        let done = (0..11_000).any(|_| {
+        let done = (0..3_000).any(|_| {
             let d = boot::check_event(&waiter).unwrap_or(false);
             if !d {
                 boot::stall(Duration::from_millis(1));

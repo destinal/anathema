@@ -120,6 +120,39 @@ fn a_slow_write_is_made_up_for() {
 }
 
 #[test]
+fn a_counter_that_never_settles_ends_in_time_and_says_so() {
+    let (mb, shifts, base) = (Mailbox::new(), AtomicU32::new(0), Instant::now());
+    struct Wild<'a>(Fake<'a>);
+    impl Cpu for Wild<'_> {
+        fn now(&self) -> u64 {
+            self.0.now()
+        }
+        fn shift(&self, d: i64) {
+            let n = self.0.shifts.load(SeqCst) as i64;
+            self.0.shift(d + (n * n * 7919 % 101) * 1_000_000);
+        }
+        fn adjust_msr(&self) -> Option<u64> {
+            None
+        }
+        fn apic_id(&self) -> u32 {
+            0
+        }
+    }
+    let cpu = |o| Wild(Fake { base, offset: AtomicI64::new(o), shifts: &shifts, id: 0, slow: 0 });
+    let (boot, other) = (cpu(LEGION), cpu(0));
+    let note = std::thread::scope(|s| {
+        s.spawn(|| answer(&mb, &other));
+        let mut sync = Sync::new(&mb, &boot, 1_000_000_000);
+        sync.gather(1);
+        let note = sync.run(1);
+        mb.release();
+        note
+    });
+    assert!(note.contains("STILL DIFFERENT") || note.contains("now together"), "{note}");
+    assert!(base.elapsed().as_secs() < 10);
+}
+
+#[test]
 fn threads_that_agree_get_no_write() {
     let (after, writes, note) = simulate(&[0, 20, -30], 0);
     assert_eq!((after, writes), (vec![0, 20, -30], 0), "{note}");
