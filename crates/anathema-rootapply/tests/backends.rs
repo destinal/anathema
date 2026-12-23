@@ -187,7 +187,7 @@ fn snapshot(t: &Tree) -> BTreeMap<String, String> {
 }
 
 fn fixed() -> Fixed {
-    Fixed { uuid: Some("01234567-89AB-4CDE-8F01-23456789ABCD".into()), now: Some(1_800_000_000.0) }
+    Fixed { uuid: Some("01234567-89AB-4CDE-8F01-23456789ABCD".into()), now: Some(1_800_000_000.0), account: None }
 }
 
 #[cfg(unix)]

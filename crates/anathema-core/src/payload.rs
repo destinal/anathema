@@ -2,6 +2,7 @@
 //! gen_credentials.py and gen_wallpaper_index.py).
 
 use crate::ev;
+use anathema_rootapply::Account;
 use anyhow::{ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use plist::{Dictionary, Value};
@@ -265,84 +266,70 @@ fn dict<const N: usize>(kv: [(&str, Value); N]) -> Value {
     Value::Dictionary(kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<Dictionary>())
 }
 
-/// Writes the login account into `dir`: the name, the PBKDF2 blob loginwindow checks the password against and, only
+/// Where a build folder keeps the login account: one small file of its own that nothing else is copied from or into, so
+/// it is the only thing to overwrite when an installation is over. Only the steps that put the account into the system read it.
+pub const ACCOUNT: &str = "account/account.json";
+
+/// Writes the login account into `file`: the name, the PBKDF2 blob loginwindow checks the password against and, only
 /// for test machines, the autologin `kcpassword`. The salt is kept, so the same password gives the same blob and the
 /// returned stamp only changes when the account does. The password itself is not written anywhere.
-pub fn credentials(dir: &Path, user: &str, full_name: &str, password: &str, autologin: bool) -> Result<String> {
+pub fn credentials(file: &Path, user: &str, full_name: &str, password: &str, autologin: bool) -> Result<(Account, String)> {
     let ok = user.starts_with(|c: char| c.is_ascii_alphabetic()) && user.len() <= 31 && user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     ensure!(ok, "the user name must be ascii letters, digits or _, starting with a letter");
     ensure!(password.chars().count() >= 4 && !password.chars().any(char::is_control), "the password must be at least 4 characters");
     ensure!(full_name.chars().count() <= 80 && !full_name.chars().any(char::is_control), "the full name must be one line of at most 80 characters");
+    let dir = file.parent().context("no folder for the account")?;
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    let salt = match fs::read(dir.join("salt")) {
-        Ok(s) if s.len() == 32 => s,
-        _ => {
-            let s = random::<32>()?.to_vec();
-            private(&dir.join("salt"), &s)?;
-            s
-        }
+    let old: Option<Vec<u8>> = fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| unbase64(v["salt"].as_str()?)).filter(|s| s.len() == 32);
+    let salt = match old {
+        Some(s) => s,
+        None => random::<32>()?.to_vec(),
     };
     let shadow = dict([(
         "SALTED-SHA512-PBKDF2",
         dict([
             ("entropy", Value::Data(pbkdf2_sha512(password.as_bytes(), &salt, ITERATIONS, 128))),
             ("iterations", Value::Integer((ITERATIONS as u64).into())),
-            ("salt", Value::Data(salt)),
+            ("salt", Value::Data(salt.clone())),
         ]),
     )]);
-    let blob = base64(&bplist(&shadow)?);
-    private(&dir.join("user"), format!("{user}\n").as_bytes())?;
-    // the name the login window shows; without one it is the account name, as before
-    let full = dir.join("fullname");
-    if full_name.trim().is_empty() {
-        let _ = fs::remove_file(&full);
-    } else {
-        private(&full, format!("{}\n", full_name.trim()).as_bytes())?;
-    }
-    private(&dir.join("shd.b64"), blob.as_bytes())?;
-    let kc = dir.join("kcpassword");
-    let _ = fs::remove_file(&kc);
-    if autologin {
-        let mut o = OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        o.open(&kc)?.write_all(&kcpassword(password.as_bytes()))?;
-    }
-    Ok(account_stamp(user, autologin, &blob, full_name))
+    let account = Account {
+        user: user.to_string(),
+        full_name: full_name.trim().to_string(),
+        shd: base64(&bplist(&shadow)?),
+        kcpassword: autologin.then(|| kcpassword(password.as_bytes())),
+    };
+    let stamp = account_stamp(&account);
+    let text = serde_json::json!({"user": account.user, "full_name": account.full_name, "salt": base64(&salt), "shd": account.shd, "kcpassword": account.kcpassword.as_deref().map(base64), "stamp": stamp});
+    anathema_media::durable::write_private(file, text.to_string().as_bytes())?;
+    Ok((account, stamp))
 }
 
-/// Flushed, and for its owner (root, in the installer) only: the hash is as good as a list to try passwords against.
-fn private(path: &Path, bytes: &[u8]) -> Result<()> {
-    anathema_media::durable::write(path, bytes)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    Ok(())
+/// The account [`credentials`] left in `file` and its stamp. None when it is not whole or was changed.
+pub fn stored_account(file: &Path) -> Option<(Account, String)> {
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    let text = |k: &str| v[k].as_str().map(str::to_string);
+    let kcpassword = match &v["kcpassword"] {
+        serde_json::Value::Null => None,
+        k => Some(unbase64(k.as_str()?)?),
+    };
+    let account = Account { user: text("user")?, full_name: text("full_name")?, shd: text("shd")?, kcpassword };
+    let stamp = account_stamp(&account);
+    (stamp == text("stamp")?).then_some((account, stamp))
 }
 
-/// `account`: the password becomes what macOS stores the moment it was entered, and nothing else of it is kept. The
-/// checksum comes last: with it the account is complete, and `build --account-ready` needs no password.
-pub fn store_account(dir: &Path, user: &str, full_name: &str, password: &str) -> Result<()> {
-    anathema_media::durable::remove(&dir.join("complete"))?;
-    let stamp = credentials(dir, user, full_name, password, false)?;
-    private(&dir.join("complete"), stamp.as_bytes())
-}
-
-/// The account [`store_account`] left in `dir`: its name and its stamp. None when it is not complete or was changed.
-pub fn stored_account(dir: &Path) -> Option<(String, String)> {
-    let read = |n: &str| fs::read_to_string(dir.join(n)).ok();
-    let (user, blob, want) = (read("user")?.trim_end().to_string(), read("shd.b64")?, read("complete")?);
-    let stamp = account_stamp(&user, false, &blob, &read("fullname").unwrap_or_default());
-    (stamp == want && !dir.join("kcpassword").exists()).then_some((user, stamp))
-}
-
-fn account_stamp(user: &str, autologin: bool, blob: &str, full_name: &str) -> String {
+fn account_stamp(a: &Account) -> String {
     // the stamp of an account without a full name is what it was before there were full names
-    let named = if full_name.trim().is_empty() { String::new() } else { format!(" {}", full_name.trim()) };
-    let digest = Sha256::digest(format!("{user} {autologin} {blob}{named}"));
+    let named = if a.full_name.is_empty() { String::new() } else { format!(" {}", a.full_name) };
+    let digest = Sha256::digest(format!("{} {} {}{named}", a.user, a.kcpassword.is_some(), a.shd));
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn unbase64(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s).ok()
 }
 
 fn base64(d: &[u8]) -> String {
@@ -483,15 +470,9 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 /// only for a root put together in memory, while `inputs` stays where it is until the volume is written.
 /// `gpu`: the main cache for the GPU display path (see `patches`). Changes Apple's signed code, as the other patches do.
 #[allow(clippy::too_many_arguments)]
-pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: Option<&Path>, companion: &Path, build: &str, describe_caches: bool, gpu: bool) -> Result<()> {
+pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, app: Option<&Path>, companion: &Path, build: &str, describe_caches: bool, gpu: bool) -> Result<()> {
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out)?;
-    fs::create_dir_all(out.join("creds"))?;
-    for name in ["user", "fullname", "shd.b64", "kcpassword"] {
-        if account.join(name).exists() {
-            fs::copy(account.join(name), out.join("creds").join(name))?;
-        }
-    }
     // before anything read from Apple's files: the test runs `make` this far without them
     if let Some(app) = app {
         copy_dir(app, &out.join("installer/M27Installer.app"))?;
@@ -577,78 +558,80 @@ mod tests {
         assert_eq!(changed, [(8, (&1, &2))]);
     }
 
+    use super::*;
+
     #[test]
     fn no_autologin_unless_asked() {
         let d = std::env::temp_dir().join(format!("anathema-creds-{}", std::process::id()));
-        let a = super::credentials(&d, "alice", "", "correct horse", false).unwrap();
-        assert!(!d.join("kcpassword").exists());
-        assert_eq!(super::credentials(&d, "alice", "", "correct horse", false).unwrap(), a);
-        assert_ne!(super::credentials(&d, "alice", "", "other pass", false).unwrap(), a);
-        super::credentials(&d, "alice", "", "correct horse", true).unwrap();
-        assert!(d.join("kcpassword").exists());
-        super::credentials(&d, "alice", "", "correct horse", false).unwrap();
-        assert!(!d.join("kcpassword").exists());
-        assert!(super::credentials(&d, "alice", "", "abc", false).is_err());
+        let f = d.join(ACCOUNT);
+        let make = |name: &str, password: &str, autologin| credentials(&f, "alice", name, password, autologin);
+        let a = make("", "correct horse", false).unwrap();
+        assert!(a.0.kcpassword.is_none());
+        assert_eq!(make("", "correct horse", false).unwrap(), a, "the salt is kept");
+        assert_ne!(make("", "other pass", false).unwrap().1, a.1);
+        let auto = make("", "correct horse", true).unwrap();
+        assert!(auto.0.kcpassword.is_some() && auto.1 != a.1);
+        assert_eq!(stored_account(&f).unwrap(), auto);
+        assert_eq!(make("", "correct horse", false).unwrap(), a);
+        assert!(make("", "abc", false).is_err());
         // a full name is kept beside the account name and changes the stamp; taking it away removes it again
-        let named = super::credentials(&d, "alice", "Alice Liddell", "correct horse", false).unwrap();
-        assert_ne!(named, a);
-        assert_eq!(fs::read_to_string(d.join("fullname")).unwrap(), "Alice Liddell\n");
-        assert_eq!(super::credentials(&d, "alice", "", "correct horse", false).unwrap(), a);
-        assert!(!d.join("fullname").exists());
-        assert!(super::credentials(&d, "alice", "two\nlines", "correct horse", false).is_err());
+        let named = make("Alice Liddell", "correct horse", false).unwrap();
+        assert_ne!(named.1, a.1);
+        assert_eq!(stored_account(&f).unwrap().0.full_name, "Alice Liddell");
+        assert_eq!(make("", "correct horse", false).unwrap(), a);
+        assert_eq!(stored_account(&f).unwrap().0.full_name, "");
+        assert!(make("two\nlines", "correct horse", false).is_err());
         // names are counted in characters, not bytes: 80 two-byte letters pass, 81 do not; nothing is cut or changed
         for name in ["Zoë O’Brien-Núñez", "D'Arcy O'Neil", "李小龍", &"é".repeat(80)] {
-            super::credentials(&d, "alice", name, "correct horse", false).unwrap();
-            assert_eq!(fs::read_to_string(d.join("fullname")).unwrap(), format!("{name}\n"));
+            make(name, "correct horse", false).unwrap();
+            assert_eq!(stored_account(&f).unwrap().0.full_name, name);
         }
-        assert!(super::credentials(&d, "alice", &"é".repeat(81), "correct horse", false).is_err());
+        assert!(make(&"é".repeat(81), "correct horse", false).is_err());
         // spaces around the name are not part of it
-        super::credentials(&d, "alice", "  Ada Lovelace ", "correct horse", false).unwrap();
-        assert_eq!(fs::read_to_string(d.join("fullname")).unwrap(), "Ada Lovelace\n");
+        make("  Ada Lovelace ", "correct horse", false).unwrap();
+        assert_eq!(stored_account(&f).unwrap().0.full_name, "Ada Lovelace");
         let _ = std::fs::remove_dir_all(&d);
     }
-
-    use super::*;
 
     #[test]
     fn a_stored_account_needs_no_password_and_holds_none() {
         let d = std::env::temp_dir().join(format!("anathema-stored-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        assert!(stored_account(&d).is_none());
-        store_account(&d, "ada", "Ada Lovelace", "correct horse").unwrap();
-        let (user, stamp) = stored_account(&d).unwrap();
-        assert_eq!(user, "ada");
-        assert_eq!(stamp, credentials(&d, "ada", "Ada Lovelace", "correct horse", false).unwrap(), "the finished steps stay valid");
-        for e in fs::read_dir(&d).unwrap().flatten() {
-            assert!(!String::from_utf8_lossy(&fs::read(e.path()).unwrap()).contains("correct"), "{:?}", e.path());
-            #[cfg(unix)]
-            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&e.metadata().unwrap().permissions()) & 0o077, 0, "{:?}", e.path());
+        let f = d.join(ACCOUNT);
+        assert!(stored_account(&f).is_none());
+        let made = credentials(&f, "ada", "Ada Lovelace", "correct horse", false).unwrap();
+        assert_eq!(stored_account(&f).unwrap(), made, "the finished steps stay valid");
+        // one file, for its owner only
+        let all: Vec<_> = fs::read_dir(f.parent().unwrap()).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(all, [f.clone()]);
+        let text = fs::read_to_string(&f).unwrap();
+        assert!(!text.contains("correct"));
+        #[cfg(unix)]
+        for p in [f.as_path(), f.parent().unwrap()] {
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&p.metadata().unwrap().permissions()) & 0o077, 0, "{p:?}");
         }
-        // changed or cut off: asked for again
-        fs::write(d.join("shd.b64"), "AAAA").unwrap();
-        assert!(stored_account(&d).is_none());
+        // changed or cut off: not taken
+        for bad in [text.replace("\"ada\"", "\"eve\""), text[..text.len() / 2].to_string(), String::new()] {
+            fs::write(&f, bad).unwrap();
+            assert!(stored_account(&f).is_none());
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// `build --password-stdin --user NAME` as far as it can run without Apple's packages: the account the build
-    /// writes (creds/user, creds/shd.b64) is copied into the payload like `make` does, and root-apply puts the hash
-    /// into the user record. Only `--test-autologin` (a kcpassword) turns autologin on; otherwise nothing logs in.
+    /// `build --password-stdin --user NAME` as far as it can run without Apple's packages: the payload `make`
+    /// writes has nothing of the account, and root-apply puts the hash from the account file into the user record. Only `--test-autologin` (a kcpassword) turns autologin on; otherwise nothing logs in.
     #[test]
     fn the_password_reaches_the_user_record_and_only_tests_autologin() {
         let work = std::env::temp_dir().join(format!("anathema-creds-chain-{}", std::process::id()));
         let _ = fs::remove_dir_all(&work);
         let ll = "Library/Preferences/com.apple.loginwindow.plist";
         for autologin in [false, true] {
-            let (account, pay, tree) = (work.join(format!("account-{autologin}")), work.join(format!("pay-{autologin}")), work.join(format!("tree-{autologin}")));
+            let (file, pay, tree) = (work.join(format!("account-{autologin}/account.json")), work.join(format!("pay-{autologin}")), work.join(format!("tree-{autologin}")));
             // one of the two accounts has a full name: it must reach the record the login window reads
             // with an accent, an apostrophe and a letter outside Latin-1, which the record must keep as they are
             let full = if autologin { "" } else { "Zoë O’Brien-Núñez Šimić" };
-            credentials(&account, "mallory", full, "correct horse", autologin).unwrap();
-            assert_eq!(fs::read_to_string(account.join("user")).unwrap(), "mallory\n");
-            assert!(!fs::read_to_string(account.join("shd.b64")).unwrap().is_empty());
-            assert_eq!(account.join("kcpassword").exists(), autologin);
-
-            // `make` copies the account and the two apps, then stops for want of Apple's files; the rest of the
+            let (account, _) = credentials(&file, "mallory", full, "correct horse", autologin).unwrap();
+            // `make` copies the two apps, then stops for want of Apple's files; the rest of the
             // payload root-apply reads is made up here
             let app = work.join("M27Installer.app");
             fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
@@ -659,8 +642,9 @@ mod tests {
                 fs::create_dir_all(companion.join(f).parent().unwrap()).unwrap();
                 fs::write(companion.join(f), text).unwrap();
             }
-            assert!(make(&work.join("no-inputs"), &work, &pay, &account, Some(&app), &companion, "0123abcd", false, false).is_err());
+            assert!(make(&work.join("no-inputs"), &work, &pay, Some(&app), &companion, "0123abcd", false, false).is_err());
             assert!(!pay.join("companion/Anathema.app/Contents/MacOS").exists());
+            assert!(!pay.join("creds").exists(), "no copy of the account");
             fs::create_dir_all(pay.join("aot/MenuBarAgent.app/Contents")).unwrap();
             fs::write(pay.join("aot/MenuBarAgent.app/Contents/Info.plist"), b"info").unwrap();
             let mut list = String::new();
@@ -680,8 +664,10 @@ mod tests {
             fs::write(tree.join("private/etc/kcpassword"), b"stale").unwrap();
 
             let manifest = work.join(format!("apply-{autologin}.jsonl"));
-            let args: Vec<String> = [tree.display().to_string(), pay.display().to_string(), "--manifest".into(), manifest.display().to_string()].into();
-            anathema_rootapply::run(&args).unwrap();
+            let mut t = anathema_rootapply::Tree::new(&tree, Default::default());
+            t.open_up().unwrap();
+            let fixed = anathema_rootapply::Fixed { account: Some(account), ..Default::default() };
+            anathema_rootapply::apply(t, &pay, None, false, &fixed).unwrap().write_manifest(&manifest).unwrap();
             assert!(tree.join("usr/local/m27/M27Installer.app/Contents/MacOS/M27Installer").is_file());
             assert!(tree.join("usr/local/m27/installer-mode").is_file());
             for f in ["Contents/Info.plist", "Contents/MacOS/Anathema", "Contents/MacOS/anathema-update-helper"] {

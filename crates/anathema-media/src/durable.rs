@@ -2,16 +2,31 @@
 //! Without this a marker can reach the drive before what it speaks for.
 
 use anyhow::{Context, Result};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
 /// Replaces `path` with `bytes`: afterwards, whenever the power goes, the old or the new contents are there, never a mix.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_mode(path, bytes, 0o666)
+}
+
+/// As [`write`], for its owner only from the first byte on.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_mode(path, bytes, 0o600)
+}
+
+fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut name = path.file_name().context("no file name")?.to_os_string();
     name.push(".new");
     let new = path.with_file_name(name);
-    let mut f = File::create(&new).with_context(|| format!("creating {}", new.display()))?;
+    let mut o = OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
+    let mut f = o.open(&new).with_context(|| format!("creating {}", new.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);

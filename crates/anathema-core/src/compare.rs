@@ -84,10 +84,10 @@ pub fn run(a: &Args) -> Result<()> {
     let pay = out.join("payload-direct");
     let assets = crate::build::assets_dir(a)?;
     let (installer, companion) = (assets.join(crate::build::INSTALLER_APP), assets.join(crate::build::COMPANION_APP));
-    payload::make(&inputs, &aot, &pay, &out.join("creds"), Some(&installer), &companion, &crate::rt::commit(&assets.join("rt")), false, false)?;
+    payload::make(&inputs, &aot, &pay, Some(&installer), &companion, &crate::rt::commit(&assets.join("rt")), false, false)?;
     // the account's generated uid and creation time as the host tree has them (fixed with --deterministic, drawn
     // otherwise): the direct tree gets the same, so a build made without --deterministic compares too
-    let fixed = account_of(&tree_dir, &out.join("creds"))?;
+    let fixed = account_of(&tree_dir, payload::stored_account(&out.join(payload::ACCOUNT)).context("the build folder has no account")?.0)?;
     let t0 = std::time::Instant::now();
     let (new, new_bytes) = direct::build(&inputs, &aot, &pay, &fixed, crate::build::BUILD_TIME_NS, false)?;
     ev::log(format!("direct tree in {:.0}s: {} inodes, {} names", t0.elapsed().as_secs_f64(), new.inodes.len(), new.ents.len()));
@@ -263,8 +263,8 @@ fn importcheck_parity(inputs: &Path, aot: &Path, r: &mut Report) -> Result<()> {
     Ok(())
 }
 
-fn account_of(tree: &Path, creds: &Path) -> Result<anathema_rootapply::Fixed> {
-    let user = std::fs::read_to_string(creds.join("user")).context("reading creds/user")?.trim().to_string();
+fn account_of(tree: &Path, account: anathema_rootapply::Account) -> Result<anathema_rootapply::Fixed> {
+    let user = &account.user;
     let p = tree.join(format!("private/var/db/dslocal/nodes/Default/users/{user}.plist"));
     let v = plist::Value::from_file(&p).with_context(|| format!("reading {}", p.display()))?;
     let d = v.as_dictionary().context("user record is not a dictionary")?;
@@ -274,5 +274,5 @@ fn account_of(tree: &Path, creds: &Path) -> Result<anathema_rootapply::Fixed> {
         .and_then(|x| x.as_data().map(<[u8]>::to_vec))
         .and_then(|b| plist::Value::from_reader(std::io::Cursor::new(b)).ok())
         .and_then(|x| x.as_dictionary().and_then(|d| d.get("creationTime")).and_then(|t| t.as_real()));
-    Ok(anathema_rootapply::Fixed { uuid, now })
+    Ok(anathema_rootapply::Fixed { uuid, now, account: Some(account) })
 }

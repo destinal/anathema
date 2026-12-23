@@ -45,7 +45,7 @@ pub(crate) const TEST_NX_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0
 pub(crate) const TEST_PREBOOT_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 3];
 
 /// An identifier that is the same every time this account builds this macOS, and different for another account
-/// (the account stamp covers the password's random salt, kept in OUT/creds).
+/// (the account stamp covers the password's random salt, kept in the account file).
 fn derived_uuid(account_stamp: &str, what: &str) -> [u8; 16] {
     let mut u = [0u8; 16];
     u.copy_from_slice(&Sha256::digest(format!("anathema {what} {} {account_stamp}", fetch::BUILD))[..16]);
@@ -172,13 +172,13 @@ fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree
     }
 }
 
-/// `account --out DIR --user NAME [--full-name TEXT] --password-stdin`: see [`payload::store_account`].
+/// `account --out DIR --user NAME [--full-name TEXT] --password-stdin`: see [`payload::credentials`]; `build --account-ready` then needs no password.
 pub fn account(a: &Args) -> Result<()> {
     let out = a.path("out").context("--out is required")?;
     let mut password = String::new();
     std::io::stdin().read_line(&mut password).context("reading the password")?;
-    match payload::store_account(&out.join("creds"), a.opt("user").unwrap_or("anathema"), a.opt("full-name").unwrap_or(""), password.trim_end_matches(['\r', '\n'])) {
-        Ok(()) => Ok(()),
+    match payload::credentials(&out.join(payload::ACCOUNT), a.opt("user").unwrap_or("anathema"), a.opt("full-name").unwrap_or(""), password.trim_end_matches(['\r', '\n']), false) {
+        Ok(_) => Ok(()),
         Err(e) => fail("args", format!("{e:#}"), ""),
     }
 }
@@ -289,22 +289,20 @@ pub fn run(a: &Args) -> Result<()> {
         }
     }
     let password = password.trim_end_matches(['\r', '\n']);
-    let user = a.opt("user").unwrap_or("anathema").to_string();
-    let account = ctx.out.join("creds");
+    let user = a.opt("user").unwrap_or("anathema");
+    let account_file = ctx.out.join(payload::ACCOUNT);
     // --full-name: what the login window and the system call the person ("Ada Lovelace"); default: the account name
     // --account-ready: `account` made it earlier, nobody has the password any more
-    let (user, account_stamp) = if ready {
-        match payload::stored_account(&account) {
-            Some(a) => a,
-            None => return fail("account", "the account in the build folder is missing or damaged", "enter the account again"),
-        }
-    } else {
-        let made = payload::credentials(&account, &user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin"));
-        match made {
-            Ok(s) => (user, s),
-            Err(e) => return fail("args", format!("{e:#}"), ""),
-        }
+    let stored = || match payload::stored_account(&account_file) {
+        Some(a) => Ok(a),
+        None => fail("account", "the account in the build folder is missing or damaged", "enter the account again"),
     };
+    if ready {
+        // said now, not after the hours before it is needed
+        stored()?;
+    } else if let Err(e) = payload::credentials(&account_file, user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin")) {
+        return fail("args", format!("{e:#}"), "");
+    }
     let source = match a.opt("source") {
         Some(s) => s.to_string(),
         // a whole package when there is one (fetch --full, or an older fetch), else the block store
@@ -497,6 +495,9 @@ pub fn run(a: &Args) -> Result<()> {
     let aot_params = format!("{aot_params}{fma}");
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
 
+    // the steps from here on put the account into the system; the ones before neither read it nor depend on it
+    let (account, account_stamp) = stored()?;
+    let user = account.user.clone();
     let tree = ctx.out.join("tree");
     let manifest = ctx.out.join("manifest.jsonl");
     let pay = ctx.out.join("payload");
@@ -506,6 +507,7 @@ pub fn run(a: &Args) -> Result<()> {
     let fixed = anathema_rootapply::Fixed {
         uuid: Some(if deterministic { TEST_USER_UUID.into() } else { apfs_tree_write::fmt_uuid(&derived_uuid(&account_stamp, "user")).to_uppercase() }),
         now: Some(BUILD_TIME_NS as f64 / 1e9),
+        account: Some(account),
     };
     let from_entries = ctx.image_from_entries;
     // opt-in: the installer's BSD flags and xattrs on the volume (only the entry-list path can carry them)
@@ -522,7 +524,9 @@ pub fn run(a: &Args) -> Result<()> {
     };
     let companion_build = crate::rt::commit(&ctx.assets.join("rt"));
     let companion_stamp = format!("{} {companion_build}", fingerprint(&companion));
-    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}", if from_entries { "entries dcache" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    // from the entry lists the account goes in when the volume is written, not into the payload
+    let (root_account, volume_account) = if from_entries { ("", format!("{account_stamp} ")) } else { (account_stamp.as_str(), String::new()) };
+    let root_params = format!("r{ROOT_REV} {root_account} {} {deterministic} {installer_stamp} {companion_stamp}{}{}", if from_entries { "entries dcache" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
     // the Metal layer goes into every system whose assets have it (the installers' do); without it apps get no Metal
     let metal = payload::has_metal_layer(&ctx.assets);
     if !metal {
@@ -545,7 +549,7 @@ pub fn run(a: &Args) -> Result<()> {
         let _ = std::fs::remove_file(&manifest);
         if from_entries {
             // the root is put together in memory when the volume is written; only the payload goes to disk
-            payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build, true, ctx.gpu)?;
+            payload::make(&inputs, &aot_dir, &pay, app, &companion, &companion_build, true, ctx.gpu)?;
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
@@ -559,7 +563,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;
-        payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build, false, ctx.gpu)?;
+        payload::make(&inputs, &aot_dir, &pay, app, &companion, &companion_build, false, ctx.gpu)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
         }
@@ -586,7 +590,7 @@ pub fn run(a: &Args) -> Result<()> {
     // compress::compressible allows (text the system never maps); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
     // "auto5": sized from the writer's block estimate + HEADROOM (3.25 GiB since auto5); no clock or random values
-    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto5"), match (compress, target.is_some()) { (true, true) => " compress-lzvn8 allowlist2 fused", (true, false) => " compress-lzvn8 allowlist2", _ => "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
+    let apfs_params = format!("{volume_account}{}{}{}", size_arg.as_deref().unwrap_or("auto5"), match (compress, target.is_some()) { (true, true) => " compress-lzvn8 allowlist2 fused", (true, false) => " compress-lzvn8 allowlist2", _ => "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));

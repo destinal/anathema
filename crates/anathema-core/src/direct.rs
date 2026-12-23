@@ -510,7 +510,7 @@ mod tests {
     }
 
     fn fixed() -> Fixed {
-        Fixed { uuid: Some("A1B2C3D4-0000-4000-8000-000000000001".into()), now: Some(1_796_594_400.0) }
+        Fixed { uuid: Some("A1B2C3D4-0000-4000-8000-000000000001".into()), now: Some(1_796_594_400.0), account: None }
     }
 
     fn content(t: &ATree, i: usize) -> Vec<u8> {
