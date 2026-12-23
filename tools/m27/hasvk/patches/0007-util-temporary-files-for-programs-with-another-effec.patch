@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 14:32:09 -0700
+Subject: [PATCH] util: temporary files for programs with another effective
+ user
+
+os_create_anonymous_file() falls back to a folder in /tmp that is named after
+the real user, creates it, which gives it to the effective user, and then
+refuses it as somebody else's if the two differ.  macOS runs its window server
+with effective user 88 and real user 0.  Go by the effective user, and on
+macOS use the user's own temporary folder first.
+---
+ src/util/anon_file.c | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/anon_file.c b/src/util/anon_file.c
+index 0cb6cfa..96ddf62 100644
+--- a/src/util/anon_file.c
++++ b/src/util/anon_file.c
+@@ -37,6 +37,7 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #if defined(HAVE_MEMFD_CREATE) || defined(__FreeBSD__) || defined(__OpenBSD__)
+ #include <sys/mman.h>
+@@ -114,7 +115,8 @@ get_or_create_user_temp_dir(void) {
+     const char* env;
+     char* buf;
+     struct stat st;
+-    int uid = getuid();
++    /* Files get the effective user as their owner. */
++    uid_t uid = geteuid();
+     int n;
+ 
+     env = os_get_option("XDG_RUNTIME_DIR");
+@@ -125,7 +127,7 @@ get_or_create_user_temp_dir(void) {
+         return buf;
+     }
+ 
+-    n = asprintf(&buf, "/tmp/xdg-runtime-mesa-%ld", (long)getuid());
++    n = asprintf(&buf, "/tmp/xdg-runtime-mesa-%ld", (long)uid);
+     if (n < 0)
+        return NULL;
+     mesa_logd("%s: XDG_RUNTIME_DIR not set; falling back to temp dir %s",
+@@ -203,6 +205,17 @@ os_create_anonymous_file(int64_t size, const char *debug_name)
+    fd = shm_mkstemp(template);
+    if (fd != -1)
+       shm_unlink(template);
++#elif DETECT_OS_APPLE
++   /* The system has a folder for every user that nobody else can enter, also
++    * for programs that may not write to /tmp.
++    */
++   static const char file[] = "mesa-shared-XXXXXX";
++   char template[1024 + sizeof(file)];
++   const size_t len = confstr(_CS_DARWIN_USER_TEMP_DIR, template, 1024);
++   if (len > 1 && len <= 1024) {
++      memcpy(template + len - 1, file, sizeof(file));
++      fd = create_tmpfile_cloexec(template);
++   }
+ #endif
+ 
+     /*

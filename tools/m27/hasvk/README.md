@@ -1,14 +1,15 @@
 # hasvk for macOS over AnathemaGPU
 
-Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW: `patches/`, fifteen commits on Mesa `6ba18df` (Mesa's MIT licence; `git am patches/*`). Each builds for Linux.
+Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW: `patches/`, sixteen commits on Mesa `6ba18df` (Mesa's MIT licence; `git am patches/*`). Each builds for Linux.
 
 | Patches | What | Of use to Mesa itself |
 |---|---|---|
 | 0001-0004 | bugs on Haswell: writes to 64 and 128-bit storage images lost; `vkCmdDispatch` without groups hung the chip; one sample without attachments; 16-bit float comparisons that Gen7 doesn't have | yes |
 | 0005-0006 | bugs in vertex, tessellation and geometry shaders: reading a storage image aborted; a uniform vector across 16 bytes (scalar layout) got the wrong components (seen in the code that is generated: Arch's 26.3.3 reads `.wxzz` for a vec3 at byte 28; the conformance test compares zeros and passes; `vertimage uniform` checks real values) | yes |
-| 0007-0008 | full state pools fail with an error; fixed addresses below 2 GiB in place of relocations | perhaps |
-| 0009-0011 | buffer device addresses through one raw surface; 8, 16 and 64-bit integers in all stages (our Metal layer needs them) | perhaps |
-| 0012-0015 | macOS: device info by PCI ID, syncs without libdrm, the kernel's L3 split, the `AnathemaGPU` user client | no |
+| 0007 | temporary files when real and effective user differ, as in macOS's WindowServer: no device without it | yes |
+| 0008-0009 | full state pools fail with an error; fixed addresses below 2 GiB in place of relocations | perhaps |
+| 0010-0012 | buffer device addresses through one raw surface; 8, 16 and 64-bit integers in all stages (our Metal layer needs them) | perhaps |
+| 0013-0016 | macOS: device info by PCI ID, syncs without libdrm, the kernel's L3 split, the `AnathemaGPU` user client | no |
 
 ## State, 2026-12-23: runs in macOS 27.3 on a real HD 4600
 
@@ -29,12 +30,13 @@ Two conformance runs side by side while a third program was killed 25 times in t
 Known gaps: views of blocks of compressed 3D images; events set by the CPU while a command buffer waits (hasvk has no event waits on gfx7); NaN in `sign`,
 subnormal halves; no IOSurface or host memory import, so no windows; bit-6 swizzling of tiled memory must be off (AnathemaHSW turns it off) or reported by parameter 0x10b.
 
-The numbers above are from before 0005, 0006 and 0010. With them, on Linux's i915 (the chip, 2026-12-23): of 27,413 cases sampled from the whole conformance suite 11,276 are supported and 11,106 of them passed in one run
+The numbers above are from before 0005 to 0007 and 0011. With 0005, 0006 and 0011, **in macOS 27.3 on the chip**: 11,247 of the 11,276 supported cases of a sample of the whole conformance suite pass, three programs side by side,
+no lost device, no stopped job (2026-12-23). On Linux's i915 (the chip, 2026-12-23): of 27,413 cases sampled from the whole conformance suite 11,276 are supported and 11,106 of them passed in one run
 with three programs side by side. Nine fail alone, too, and the same nine with Arch's hasvk 26.3.3: precision of `sin` (2), border colours with a swizzle (4), random descriptor sets (2), a timestamp (1). Some `max_in_out`
-cases of tessellation run out of registers, with Arch's driver as well. `test/vertimage` reads storage images of nine kinds in a vertex shader: all right. In macOS these have not run yet.
+cases of tessellation run out of registers, with Arch's driver as well. `test/vertimage` reads storage images of nine kinds in a vertex shader: all right. In macOS the same nine fail, and no others.
 
-**Open:** side by side on i915, ours has rare lost devices and whole runs of wrong pictures (2 of 3 tries, never alone; Arch's driver 0 of 3). i915 has one address space for all programs on this chip, and 0008 fixes the
-addresses, so they probably collide there; not proven. In macOS each program has an address space of its own.
+**Open:** side by side on i915, ours has rare lost devices and whole runs of wrong pictures (2 of 3 tries, never alone; Arch's driver 0 of 3). i915 has one address space for all programs on this chip, and 0009 fixes the
+addresses, so they probably collide there; not proven. In macOS each program has an address space of its own, and three side by side gave no such fault.
 
 Without the chip, on Mesa's fake device: 82,184 more cases with small types or with vertex, tessellation and geometry shaders, none aborts in the compiler. `elk_test_nir_lower_small_types.cpp` compares every
 lowered operation with NIR's own constant folding.
