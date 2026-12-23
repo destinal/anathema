@@ -5,6 +5,9 @@
 extern crate alloc;
 
 #[cfg(target_os = "uefi")]
+mod apple_set_os;
+
+#[cfg(target_os = "uefi")]
 #[uefi::prelude::entry]
 fn main() -> uefi::Status {
     uefi_app::run()
@@ -24,7 +27,8 @@ mod uefi_app {
     use anathema_xboot::boot_data::{
         align_up, build_fake_system_table, finalize_boot_args_mmap, gop_framebuffer_base, init_boot_args, pages,
         efi_memory_map_len, prepare_efi_memory_map, ring_text, set_boot_args_video, tsc_ratio_from_delta, bus_for_lapic, write_amfi_standin,
-        with_vm_lock_timeout, without_serial_arg, write_identity_tables_and_gdt, write_runtime_stub, AMFI_GLOBAL_PA, AMFI_SYMS,
+        amfi_pairing, write_amfi_trace, AMFI_TRACE_SIZE, AMFI_TRACE_ENTS_OFF,
+        with_vm_lock_timeout, without_serial_arg, write_identity_tables_and_gdt, write_runtime_stub, AMFI_GLOBAL_PA,
         DEFAULT_ARGS,
     };
     use anathema_xboot::dt::{boot_uuid_arg, build_device_tree_with_display_props, display_pci_path, usb_map_node};
@@ -993,12 +997,40 @@ mod uefi_app {
         None
     }
 
+    // the machine's uuid (IOPlatformUUID): the board's, else one made once and kept in NVRAM. It used to be random at
+    // every boot, which gave the user a new data-protection keychain folder and a new key bag at every login
+    fn platform_uuid() -> [u8; 16] {
+        use anathema_xboot::platform_uuid::{choose, smbios_system_uuid, Source};
+        use uefi::runtime::{VariableAttributes, VariableVendor};
+        let vendor = VariableVendor(uefi::guid!("fcd2cebc-9dce-468e-944b-2a8ea37e48d6"));
+        let name = cstr16!("AnathemaPlatformUUID");
+        let mut buf = [0u8; 16];
+        let saved = uefi::runtime::get_variable(name, &vendor, &mut buf).ok().map(|(v, _)| &*v);
+        let (sa, sb) = unsafe { (rdrand64(), rdrand64()) };
+        let mut fresh = [0u8; 16];
+        fresh[..8].copy_from_slice(&sa.to_le_bytes());
+        fresh[8..].copy_from_slice(&sb.to_le_bytes());
+        let (u, src) = choose(smbios_table().and_then(smbios_system_uuid), saved, fresh);
+        let how = match src {
+            Source::Smbios => "smbios",
+            Source::Saved => "kept in nvram",
+            Source::New => match uefi::runtime::set_variable(
+                name,
+                &vendor,
+                VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS,
+                &u,
+            ) {
+                Ok(()) => "new, kept in nvram",
+                Err(_) => "new, NOT kept (nvram write failed): changes at the next boot",
+            },
+        };
+        println!("platform uuid: {}", how);
+        u
+    }
+
     fn device_tree(boot_uuid: Option<&str>, fsb_hz: u64, display_dp: Option<&[u8]>, display_extra: &[(&str, &[u8])], extra: &[Vec<u8>]) -> Vec<u8> {
         let seed = random_seed();
-        let (sa, sb) = unsafe { (rdrand64(), rdrand64()) };
-        let mut sysid = [0u8; 16];
-        sysid[..8].copy_from_slice(&sa.to_le_bytes());
-        sysid[8..].copy_from_slice(&sb.to_le_bytes());
+        let sysid = platform_uuid();
         let mut cfg_tables: Vec<([u8; 16], u64)> = Vec::new();
         if let Some(st) = uefi::table::system_table_raw() {
             unsafe {
@@ -1059,7 +1091,7 @@ mod uefi_app {
     static mut FB_STRIDE: u64 = 0;
     static mut SBX_VA: u64 = 0;
 
-    unsafe fn install_kc(blob: &[u8]) {
+    unsafe fn install_kc(blob: &[u8], amfi_trace: bool) {
         let base_va = rd64(blob, 8);
         let total = rd64(blob, 16);
         let blen = rd64(blob, 56) as usize;
@@ -1080,12 +1112,26 @@ mod uefi_app {
         // the last 8 KB of the plist reserve are unused and rwx: room for the stand-in sandbox policy's tables
         SBX_VA = sandbox_tables_va(blob);
         let amfi_va = base_va + blen as u64 - 0x1000;
-        write_amfi_standin(
-            core::slice::from_raw_parts_mut((amfi_va - KBASE) as *mut u8, 0x1000),
-            amfi_va,
-            Some(&AMFI_SYMS),
-        );
-        core::ptr::copy_nonoverlapping(amfi_va.to_le_bytes().as_ptr(), AMFI_GLOBAL_PA as *mut u8, 8);
+        write_amfi_standin(core::slice::from_raw_parts_mut((amfi_va - KBASE) as *mut u8, 0x1000), amfi_va);
+        let mut amfi_table = amfi_va;
+        // anx_amfi_trace=1: the call log goes in the plist reserve's unused tail, just below the sandbox tables, when the
+        // plist leaves room for it; `amfi` then points at the log's table, which hands every call on to the stand-in
+        let trace_va = SBX_VA - AMFI_TRACE_SIZE as u64;
+        if amfi_trace && base_va + rd64(blob, 24) + rd64(blob, 32) <= trace_va {
+            amfi_table = write_amfi_trace(
+                core::slice::from_raw_parts_mut((trace_va - KBASE) as *mut u8, AMFI_TRACE_SIZE),
+                trace_va,
+                amfi_va,
+            );
+            com1("anathema-xboot: amfi trace: table at pa ");
+            com1_hex(trace_va - KBASE);
+            com1(", entries at pa ");
+            com1_hex(trace_va - KBASE + AMFI_TRACE_ENTS_OFF as u64);
+            com1("\n");
+        } else if amfi_trace {
+            com1("anathema-xboot: amfi trace: no room after the plist, not installed\n");
+        }
+        core::ptr::copy_nonoverlapping(amfi_table.to_le_bytes().as_ptr(), AMFI_GLOBAL_PA as *mut u8, 8);
         com1("anathema-xboot: kext block installed\n");
     }
 
@@ -1742,6 +1788,20 @@ mod uefi_app {
         }
     }
 
+    // which of the two loader places the firmware started, for the update helper
+    fn started_from() -> Option<&'static str> {
+        use uefi::proto::device_path::media::FilePath;
+        let image = protocol::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle())?;
+        let mut path = String::new();
+        for node in image.file_path()?.node_iter() {
+            let Ok(file) = <&FilePath>::try_from(node) else { continue };
+            let name: Vec<u16> = file.path_name().to_vec();
+            path.push('/');
+            path.extend(char::decode_utf16(name.into_iter().take_while(|&c| c != 0)).filter_map(Result::ok));
+        }
+        anathema_xboot::update::place_of(&path)
+    }
+
     // a system update that never reached macos is undone here, before anything is read from the boot volume.
     fn check_update(note: &mut String) -> anathema_xboot::update::Outcome {
         let volume = boot::get_image_file_system(boot::image_handle()).and_then(|mut fs| fs.open_volume().map(|v| (fs, v)));
@@ -1768,6 +1828,7 @@ mod uefi_app {
             }
         }
         com1("anathema-xboot: start\n");
+        com1(anathema_xboot::update::TWO_PLACES);
         let prev = previous_run();
         let prev_log = prev.as_ref().map(|p| p.raw_log()).unwrap_or_default();
         println!("previous kernel log: {} bytes", prev_log.len());
@@ -1948,6 +2009,7 @@ mod uefi_app {
         };
         let (args, fwcfg_note) = fwcfg::with_scanout_arg(&args, &fwcfg_probe);
         println!("{}", fwcfg_note);
+        let args = anathema_xboot::update::with_started_arg(&args, started_from());
         let want_csr_internal = args.split_whitespace().any(|a| a == "anxcsrint=1");
         // \anathema\xwatchdog: panic this many seconds after the kernel starts, for runs that stall without one
         // \anathema\xwatchdog-try: the same, but only on a test boot, so an unattended test that hangs still ends in a
@@ -2065,6 +2127,18 @@ mod uefi_app {
         let cp2_blob: Vec<u8> = fs.read(cstr16!("\\anathema\\xcp2.bin")).unwrap_or_default();
         let cp3_blob: Vec<u8> = fs.read(cstr16!("\\anathema\\xcp3.bin")).unwrap_or_default();
         let mark_blob: Vec<u8> = fs.read(cstr16!("\\anathema\\xmark.bin")).unwrap_or_default();
+        // the AMFI interface: the loader's table refuses everything; AnathemaAMFI installs its own (the rules) when it
+        // starts, before anything asks
+        let amfi_why = match amfi_pairing(&kext_blob, have_kext) {
+            Ok(why) => why,
+            Err(why) => return fail(why),
+        };
+        println!("amfi interface: {}", amfi_why);
+        com1("anathema-xboot: amfi interface: ");
+        com1(amfi_why);
+        com1("\n");
+        // diagnostic: log every call the kernel makes through the AMFI interface (tools/amfi_trace.c); no answer changes
+        let amfi_trace = args.split_whitespace().any(|a| a == "anx_amfi_trace=1");
         let kern = match parse_kernel(&kernel_file) {
             Ok(k) => k,
             Err(e) => return fail(e),
@@ -2904,6 +2978,9 @@ mod uefi_app {
             LOG_SERIAL_LEN,
             PE_KPUTC_PA,
         );
+        // Apple T2 firmware can fail the boot-services handoff unless the target OS is
+        // advertised first. This is a no-op where the protocol does not exist.
+        crate::apple_set_os::set_os();
         let mmap = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
         probe(1);
         let raw = mmap.buffer();
@@ -2949,7 +3026,7 @@ mod uefi_app {
             paint_band(28, 0x0000_ff00); // green: kernel segments copied
             probe(2);
             if have_kext {
-                install_kc(&kext_blob);
+                install_kc(&kext_blob, amfi_trace);
             }
             paint_band(40, 0x00ff_ff00); // yellow: kext block installed
             if (want_amd_patch && is_amd) || want_intel_spoof {
