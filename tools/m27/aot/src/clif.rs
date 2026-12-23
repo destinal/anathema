@@ -10,6 +10,8 @@
 //! Inside a unit, x0..x30, sp and NZCV live in SSA variables: loaded from `c` at entry and after each call, stored
 //! back (only those written and not known to be unchanged) before each call and exit. Vector registers stay in `c`.
 
+mod whole;
+
 use crate::cfg::{Program, Resolved, Unit};
 use crate::decode::{Addr, AtomOp, BarKind, Ext, ExcKind, FOp, IOp, Insn, LogOp, Mode, Sh, SP, ZR};
 use crate::lift::Lifter;
@@ -98,6 +100,8 @@ struct Names<'m> {
     rt: Vec<FuncId>,
     img: DataId,
     cp_zero: DataId,
+    /// the program reads the FPSR somewhere: its saturating instructions have to set QC, which only the interpreter does
+    fpsr: bool,
 }
 
 pub struct Output {
@@ -217,8 +221,9 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
     let img = module.declare_data("__aot_img", Linkage::Import, false, false).map_err(|e| e.to_string())?;
     let cp_zero = module.declare_data("aot_cp_zero", Linkage::Import, false, false).map_err(|e| e.to_string())?;
     let fma3_flag = module.declare_data("aot_fma3", Linkage::Import, false, false).map_err(|e| e.to_string())?;
+    let fpsr = p.insns.values().any(|(w, _)| w & 0xffff_ffe0 == 0xd53b_4420);
     let module = Mutex::new(module);
-    let names = Names { module: &module, typed, unit, bridge, rt, img, cp_zero };
+    let names = Names { module: &module, typed, unit, bridge, rt, img, cp_zero, fpsr };
 
     // build and compile in parallel; define in the module (single-threaded) afterwards, in unit order
     let next = AtomicUsize::new(0);
@@ -495,7 +500,8 @@ fn lift_once(
         Ok("ssa") => false,
         Ok("ebb") => true,
         _ => u.addrs.iter().any(|a| {
-            matches!(lf.p.insns[a].1, Insn::Bl { .. } | Insn::Blr { .. } | Insn::Exc { .. } | Insn::VInterp { .. } | Insn::Crypto { .. })
+            matches!(lf.p.insns[a].1, Insn::Bl { .. } | Insn::Blr { .. } | Insn::Exc { .. } | Insn::Crypto { .. })
+                || matches!(lf.p.insns[a].1, Insn::VInterp { word } if n.fpsr || !whole::has_form(word))
         }),
     };
     let mut fx = Fx {
@@ -1892,7 +1898,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.b.ins().select(ge, up, tr)
     }
     fn vfp(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> R<()> {
-        if self.vfp_whole(op, sz, n, rd, rn, rm, idx).is_some() {
+        if self.vfp_whole(op, sz, n, rd, rn, rm, idx).is_some() || self.fp_whole(op, sz, n, rd, rn, rm, idx).is_some() {
             return Ok(());
         }
         let ft = if sz == 0 { F32 } else { F64 };
@@ -2804,6 +2810,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         if let Some(&n) = self.lf.wide.get(&pc) {
             let n = self.iconst(I64, n as i64);
             self.cst(n, OFF_XWORDS);
+        }
+        if self.whole(ins) {
+            return Ok(());
         }
         use Insn::*;
         match *ins {
