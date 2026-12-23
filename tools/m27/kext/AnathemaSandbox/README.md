@@ -62,7 +62,7 @@ here. What is asked, and about what:
 | access, attribute "user access" | file-read-data for R_OK, file-write-data for W_OK, process-exec* for X_OK on a file | the file. Nothing for F_OK, X_OK on a directory and the extended bits |
 | getxattr; listxattr | file-read-xattr; file-read-metadata | the file, and xattr = the name (getxattr) |
 | setxattr, removexattr | file-write-xattr | the file, and xattr = the name; also for com.apple.FinderInfo |
-| chmod | file-write-mode | the file. file-write-setugid is not asked: 27.3 does not refuse chmod 4755 for it |
+| chmod | file-write-mode | the file. Not done: with file-write-setugid refused 27.3 lets chmod 4755 succeed and quietly leaves the set-id bits out; here they are set |
 | chflags, and attribute "flags" | file-write-flags | the file |
 | utimes | file-write-times | the file (utimensat goes through setattrlist) |
 | chown | file-write-owner | the file |
