@@ -627,10 +627,24 @@ static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
     aot_crash(sig, si, uc_);
 }
 
+/* What this image registers points into it for good: the destructor of aot_key, the hook each thread calls when it starts
+ * and ends (nothing takes a hook out of libpthread's chain again), the signal handlers. So a library must stay loaded:
+ * WindowServer unloads the plug-ins of /System/Library/HIDPlugins when a mouse or keyboard is unplugged, and the next of
+ * its threads to end jumped to where one had been. Taking the registrations back would not do: a thread may still
+ * be in the hook, and those that ran this code would never free their arm stack.
+ * RTLD_NOLOAD finds the image itself, and the handle is never closed. Nothing unloads a program (MH_EXECUTE). */
+static void aot_stay_loaded(void) {
+    Dl_info di;
+    if (*(const u32 *)IMG(12) == 2 /* mach_header_64.filetype: MH_EXECUTE */) return;
+    if (!dladdr((void *)aot_free_cpu, &di) || !di.dli_fname || !dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE))
+        aot_err("m27aot[%s]: cannot stay loaded: unloading it will crash\n", aot_name);
+}
+
 static u64 aot_sigtramp; /* libsystem's _sigtramp, which calls every signal handler (aot_enter_c) */
 
 __attribute__((constructor)) static void aot_install_crash(void) {
     struct sigaction sa;
+    aot_stay_loaded(); /* before anything below is registered */
     aot_crash_detail_init();
     {
         const void *(*range)(size_t *) = dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range");
