@@ -41,14 +41,16 @@ QEMU, 26C62, standard VGA (WindowServer draws with the CPU), 4 CPUs, 6 GB unless
 
 | | standard | lite-test | lite | lite-min |
 |---|---|---|---|---|
-| launchd jobs switched off | 0 | 130 | 193 | 820 of about 900 |
-| processes, quiet desktop | 380 | 288 | 210 | 81 |
-| memory used (`top`) | 4.3 GB | 3.0 GB | 2.5 GB (of 3) | 1.5 GB (of 3) |
+| launchd jobs switched off | 0 | 130 | 193 | 810 of about 900 |
+| processes, quiet desktop | 380 | 288 | 210 | about 90 |
+| memory used (`top`) | 4.3 GB | 3.0 GB | 2.5 GB (of 3) | 1.65 GB (of 3) |
 | from the password to a usable desktop | 204 s | 66 s | 42 s | not taken the same way yet |
 | until the CPU is quiet (60 s below 0.3 threads) | 597 s | 153 s | 124 s | not taken the same way yet |
 | CPU seconds spent until then | 1239 | 182 | 104 | not taken the same way yet |
 | CPU over 10 quiet minutes, whole VM | 0.07 threads | 0.07 threads | 0.05 threads | not taken yet |
-| own memory of a copy of a saved VM: idle 2 min / with TextEdit / and Safari | | 584 / 1325 / 1406 MB | | 133 / 382 / 943 MB (first version) |
+| own memory of a copy of a saved VM (host load 3 to 24): idle 2 min | 248 MB | 388 MB | | 129 MB |
+| ... with TextEdit / with Safari too | 1779 / 2018 MB | 1425 / 1475 MB | | 629 MB / 1508 MB |
+| least memory that still ran all nine test apps | 3 GB, 48 MB left | not tried below 3 GB | | 2 GB (first version), 562 MB left |
 
 In December the standard image never became quiet (24.7 % idle after 10 minutes, 106 crash reports in 34 minutes). That is
 fixed: an idle standard system now needs as little CPU as a light one. What is left to gain is memory and the first ten
@@ -76,8 +78,9 @@ counted in each process, so the sum is more than the memory used).
 | crash reports | 8 | 33 | 1 |
 
 What lite-min drops beyond that, each measured in the running desktop: Control Center and clock 61 MB, wallpaper (agent and
-two extensions) 56 MB, AccessibilityUIServer 36 MB, SystemUIServer 34 MB, Wi-Fi agent and airportd 43 MB, talagentd 16 MB,
-kernelmanagerd and its helper 39 MB and 20 CPU seconds of every start.
+two extensions) 56 MB, AccessibilityUIServer 36 MB, SystemUIServer 34 MB, Wi-Fi agent
+and airportd 43 MB, talagentd 16 MB. kernelmanagerd and its helper (39 MB, 20 CPU seconds of every start) stay only for
+the pictures of disks: without them everything else worked.
 
 ### The way down to lite-min
 
@@ -95,7 +98,10 @@ Cold starts on a busy PC, 3 GB, 60 s after the login; processes without the meas
 | without secd, smd, Gatekeeper's question window | 76 | 1.5 GB | all there |
 | without names (mDNSResponder), fseventsd, coreauthd | 71 | | desktop there, no names in the network |
 | without MenuBarAgent | 69 | 1.85 GB | no menu bar |
-| **the list as it is**: network names, keychain, file coordination, versions, sound, save panels back | 81 | 1.5 GB | documents open and save, copy and paste, Safari with video |
+| without filecoordinationd | | | TextEdit can't open documents |
+| without ContainerMigrationService | | | Preview and other sandboxed apps end at once at their first start, without a crash report |
+| without kernelmanagerd | | | disks have no icon |
+| **the list as it is** (91 jobs): network names, keychain, file coordination, versions, sound, save panels, kernelmanagerd, the CPU renderer's compiler, spelling back | about 90 | 1.65 GB | documents open and save, copy and paste, Safari with video |
 
 Fewer than about 65 is not possible while Finder and Dock run: launchd, the log, security, disks and accounts are 30; six
 programs run once for each user id (`distnoted`, `cfprefsd`, `trustd`, `tccd`, `lsd`, `secinitd`, 17 in all); Finder, Dock, menu
@@ -108,12 +114,14 @@ The same scripts ran on the standard image and on lite-test (saved VMs, 2026-12-
 | Kind of test | lite-test | lite-min | must be the standard |
 |---|---|---|---|
 | an app's window, typing, menus, dragging, save panel | yes: same result | yes: same result | |
-| an app starts, works, crashes: nine apps (Finder, Terminal, TextEdit, System Settings, Calculator, Preview, Safari, one Intel, one translated) | yes: same verdict for all nine, the crashes of Preview and of the translated one too | not compared | |
+| an app starts, works, crashes: nine apps (Finder, Terminal, TextEdit, System Settings, Calculator, Preview, Safari, one Intel, one translated) | yes: same verdict for all nine, the crashes of Preview and of the translated one too | yes: same verdict but for Preview, which ended at once; fixed since | |
+| every app is started for 8 s (66 apps): stays or ends | same but Siri AI (ends) | same but Siri AI (ends) | windows that come late on a busy machine were not counted |
 | text in six scripts, image, video, WebGL in Safari (self-check page) | yes: same numbers | yes: same numbers | |
-| settings pages | being compared | no | |
+| a program that crashes leaves its report | yes | yes | |
+| settings pages | yes for 50 of 53 pages (each opened and photographed on both) | no | Spotlight (loads for ever), Software Update ("unable to check"), Screen Time (its extension crashes) |
 | screenshots compared with the standard | yes, but no widgets on the desktop | no: no wallpaper, other menu bar | |
 | graphics suites in one program | not run yet | not run yet | until they agree |
-| sound | not tried | not tried | until tried |
+| sound | not tried | not tried (the service is there) | until tried |
 | notifications | the service is there, not proven | no | until proven |
 | Spotlight, Siri, iCloud, App Store, AirDrop, widgets, Time Machine | no | no | yes |
 | first login, login time, idle CPU, memory | no | no | yes |
@@ -125,8 +133,11 @@ The same scripts ran on the standard image and on lite-test (saved VMs, 2026-12-
 
 - lite-test: Finder's Recents says "Loading ..." for ever and search finds nothing (Spotlight is off); no widgets; Siri,
   iCloud, App Store sign-in, Handoff, AirDrop, Time Machine do nothing.
-- lite-min, besides that: no wallpaper, clock, Control Center, notifications, printing, Wi-Fi menu; kexts can't be loaded
-  by hand (kernelmanagerd is off).
+- lite-test, settings: Spotlight and Software Update have no service to ask, the Screen Time extension crashes without its
+  agent; Login Items lists the test shell's own jobs.
+- lite-min, besides that: no wallpaper, clock, Control Center, notifications, printing, Wi-Fi menu.
+- Not theirs, the standard has it too: folders on the desktop without an icon, documents with only a corner of theirs,
+  example.com in Safari without three of its paragraphs.
 - lite: see the notes in `lite.list`; no crash reports, notifications, printing, cameras or game controllers; the Dock hides.
 - Tried and put back in lite: `com.apple.BTServer.cloudpairing`; without it audiomxd asks for a Bluetooth service in a tight
   loop (66 % of a CPU, launchd 27 %, configd 19 %).

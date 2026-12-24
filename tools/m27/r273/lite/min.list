@@ -3,8 +3,8 @@
 #   keep system|user LABEL      # what needs it, or what was seen without it
 #   keep? system|user LABEL     the same, but the system may lack the job
 #   pref system|user DOMAIN KEY TYPE VALUE    as in lite.list
-# "seen:" = tried without the job on 27.3 (26C62) in QEMU. Tried without and nothing was missed: kernelmanagerd and
-# its helper (all kexts are in the collection), colorsyncd, colorsync.displayservices, displaypolicyd, csuseragent,
+# "seen:" = tried without the job on 27.3 (26C62) in QEMU. Tried without and nothing was missed: colorsyncd,
+# colorsync.displayservices, displaypolicyd, csuseragent,
 # UserEventAgent-Aqua, UserEventAgent-LoginWindow, xpc.smd, sandboxd (it only reports), backgroundtaskmanagementd, apfsd.
 # launchd starts com.apple.logd_helper, com.apple.pluginkit.pkd and com.apple.mobile.softwareupdated although they are off.
 # It switches security daemons off like lite (docs/lite-profile.md). For test machines and small PCs, never a default
@@ -74,6 +74,11 @@ keep system com.apple.coreservices.sharedfilelistd                     # recent 
 keep system com.apple.audio.coreaudiod                                 # sound; WebKit asks for it a hundred times when a page has a video
 keep system com.apple.audio.AudioComponentRegistrar                    # sound plug-ins
 
+keep system com.apple.kernelmanagerd                                   # seen: disks have no icon (iconservicesagent asks it for the driver's picture)
+keep system com.apple.kernelmanager_helper                             # its helper
+keep system com.apple.cvmsServ                                         # programs for the CPU renderer (OpenGL, icons) are compiled by it
+keep system com.apple.ContainerMigrationService                        # the same for the system
+
 # --- the session of the user
 keep user com.apple.Dock.agent                                         # Dock, Mission Control, wallpaper window
 keep user com.apple.Finder                                             # Finder
@@ -95,6 +100,13 @@ keep user com.apple.secd                                               # keychai
 keep user com.apple.coreservices.uiagent                               # the questions of Gatekeeper and "app is damaged"
 keep user com.apple.coreservices.sharedfilelistd                       # the same
 keep user com.apple.FileProvider                                       # open and save panels, Finder
+
+keep user com.apple.cvmsCompAgent_x86_64                               # the compilers cvmsServ starts, one per kind
+keep user com.apple.cvmsCompAgent_x86_64_1                             # the same
+keep user com.apple.cvmsCompAgent3600_x86_64                           # the same
+keep user com.apple.cvmsCompAgent3600_x86_64_1                         # the same
+keep user com.apple.ContainerMigrationService                          # seen: Preview and other sandboxed apps end at once at their first start
+keep user com.apple.applespell                                         # spelling, capitals at the start of a sentence
 
 # --- preferences
 pref user com.apple.loginwindow LoginwindowLaunchesRelaunchApps bool false # no windows from last time
