@@ -287,10 +287,10 @@ fn a_kit_goes_out_without_the_kext_collection() {
     std::fs::write(p("BOOTX64.EFI"), b"MZ our loader").unwrap();
     let bootfix = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh")).unwrap();
     let made = sha_hex(b"Apple's program, translated");
-    let list = &r#"{"format":1,"version":"0.1.3","files":[{"path":"/bin/x.real","old":[],"new":"MADE"},{"path":"/c/cache","old":[],"new":"00"},{"path":"/l/b.plist","old":[],"new":"00"},{"path":"/usr/local/sbin/anathema-bootfix","old":[],"new":"00"},{"path":"/l/gone","old":["11"]}]}"#.replace("MADE", &made);
+    let list = &r#"{"format":1,"version":"0.1.3","files":[{"path":"/bin/x.real","old":[],"new":"MADE"},{"path":"/c/cache","old":[],"new":"00"},{"path":"/l/b.plist","old":[],"new":"00"},{"path":"/usr/local/sbin/anathema-bootfix","old":[],"new":"00"},{"path":"/l/ws.plist","old":[],"new":"00"},{"path":"/l/gone","old":["11"]}]}"#.replace("MADE", &made);
     std::fs::write(p("parts.json"), &list).unwrap();
     let recipe = serde_json::json!({"format":1,"source":"https://swcdn.apple.com/a/InstallAssistant.pkg","spare":1000,"download":50,
-        "translate":{"bin/x":70},"place":{"bin/x":"bin/x.real"},"minutes":45,"patch":{"/c/cache":[{"at":1,"new":"ff"}]},"copy":{"/l/b.plist":"/l/a.plist"}});
+        "translate":{"bin/x":70},"place":{"bin/x":"bin/x.real"},"minutes":45,"patch":{"/c/cache":[{"at":1,"new":"ff"}]},"insert":{"/l/ws.plist":[{"at":1,"new":"61"}]},"copy":{"/l/b.plist":"/l/a.plist"}});
     let index = format!("anathema file index 1\nbuild 26C62\nchunks 0\nfiles 2\n0\t30\t{0}\tbin/x\n30\t5\t{1}\tbin/other\n", "0".repeat(64), sha_hex(b"Apple's own"));
     let sums = |kit: &std::collections::BTreeMap<&str, Vec<u8>>| {
         let loader = std::iter::once(("BOOTX64.EFI", sha_hex(b"MZ our loader")));

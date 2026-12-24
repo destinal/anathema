@@ -36,6 +36,8 @@ struct Recipe {
     download: u64,
     /// a file of this Mac with other bytes in some places
     patch: BTreeMap<String, Vec<(u64, Vec<u8>)>>,
+    /// a text of this Mac with more in some places, by where they are in the old one (a switch in one of Apple's plists)
+    insert: BTreeMap<String, Vec<(u64, Vec<u8>)>>,
     /// a file of this Mac under another name
     copy: BTreeMap<String, String>,
 }
@@ -49,11 +51,10 @@ impl Recipe {
         let v: Value = serde_json::from_slice(b)?;
         ensure!(v["format"] == 1, "recipe.json has an unknown format");
         let map = |k: &str| v[k].as_object().with_context(|| format!("recipe.json has no {k}"));
-        let mut patch = BTreeMap::new();
-        for (p, l) in map("patch")? {
+        let bytes = |m: &serde_json::Map<String, Value>| -> Result<BTreeMap<_, _>> {
             let one = |x: &Value| Some((x["at"].as_u64()?, unhex(x["new"].as_str()?)?));
-            patch.insert(p.clone(), l.as_array().and_then(|l| l.iter().map(one).collect::<Option<Vec<_>>>()).with_context(|| format!("the patches of {p}"))?);
-        }
+            m.iter().map(|(p, l)| Ok((p.clone(), l.as_array().and_then(|l| l.iter().map(one).collect::<Option<Vec<_>>>()).with_context(|| format!("the patches of {p}"))?))).collect()
+        };
         let names = |v: &Value| v.as_object().and_then(|m| m.iter().map(|(k, n)| Some((k.clone(), n.as_str()?.to_string()))).collect::<Option<BTreeMap<_, _>>>());
         let place = if v["place"].is_null() { BTreeMap::new() } else { names(&v["place"]).context("place in recipe.json")? };
         Ok(Recipe {
@@ -62,7 +63,8 @@ impl Recipe {
             download: v["download"].as_u64().context("recipe.json has no download")?,
             source: v["source"].as_str().context("recipe.json has no source")?.to_string(),
             translate: map("translate")?.iter().map(|(k, n)| Some((k.clone(), n.as_u64()?))).collect::<Option<_>>().context("translate in recipe.json")?,
-            patch,
+            patch: bytes(map("patch")?)?,
+            insert: v["insert"].as_object().map_or_else(|| Ok(BTreeMap::new()), bytes)?,
             copy: names(&v["copy"]).context("copy in recipe.json")?,
         })
     }
@@ -127,6 +129,18 @@ fn part_name(to: &Path) -> PathBuf {
     let mut n = to.as_os_str().to_owned();
     n.push(".part");
     n.into()
+}
+
+fn inserted(old: &[u8], more: &[(u64, Vec<u8>)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, new) in more {
+        out.extend_from_slice(old.get(from..*at as usize).context("an insertion outside the file")?);
+        out.extend_from_slice(new);
+        from = *at as usize;
+    }
+    out.extend_from_slice(&old[from..]);
+    Ok(out)
 }
 
 /// Not finished until it has its last name, and on the disk by then.
@@ -315,6 +329,9 @@ pub fn run(a: &crate::Args) -> Result<()> {
             let f = fs::OpenOptions::new().write(true).open(&part)?;
             l.iter().try_for_each(|(at, b)| f.write_all_at(b, *at))?;
             f.sync_all()?;
+        } else if let Some(l) = recipe.insert.get(*p) {
+            let old = under(&system, p);
+            fs::write(&part, inserted(&fs::read(&old).with_context(|| old.display().to_string())?, l)?)?;
         } else {
             let from = match recipe.copy.get(*p) {
                 Some(q) => under(&system, q),
@@ -360,6 +377,14 @@ mod tests {
         assert_eq!((r.place_of("usr/libexec/ff"), r.place_of("usr/bin/x")), ("usr/libexec/ff.real", "usr/bin/x"));
         // our own script has Apple's name
         assert!(r.programs(&["/usr/libexec/ff"]).is_empty());
+    }
+
+    #[test]
+    fn a_switch_goes_into_a_text() {
+        let r = Recipe::parse(RECIPE.replace(r#""copy":{}"#, r#""copy":{},"insert":{"/a.plist":[{"at":1,"new":"58"},{"at":3,"new":"595a"}]}"#).as_bytes()).unwrap();
+        assert_eq!(inserted(b"abc", &r.insert["/a.plist"]).unwrap(), b"aXbcYZ");
+        assert!(inserted(b"ab", &r.insert["/a.plist"]).is_err() && inserted(b"abc", &[(2, vec![]), (1, vec![])]).is_err());
+        assert!(Recipe::parse(RECIPE.as_bytes()).unwrap().insert.is_empty());
     }
 
     #[test]
