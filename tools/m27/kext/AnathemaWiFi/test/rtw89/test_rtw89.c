@@ -496,6 +496,16 @@ static void test_join(void)
 	rtw_sta_leave(); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
 	OK(rtw_sta_join(&b) == 0); rtw_sta_leave();				/* and again */
+	/* in a crowded place: 200 other networks heard after this one, on a channel where only a network that was heard may be joined */
+	for (int i = 0; i < 1000; i++) {
+		u8 other[6] = { 2, 0x77, 0, 0, (u8)(i >> 8), (u8)i };
+		if (i == 200) { OK(rtw_sta_join(&b) == 0); rtw_sta_leave(); }
+		/* and 800 more, more than are remembered, while this one is heard now and then as in life */
+		if (i > 200 && i % 100 == 0)
+			rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", ap, ap, 1, beacon, sizeof beacon, 0, 5180));
+		rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", other, other, 1, beacon, sizeof beacon, 0, 5180));
+	}
+	OK(rtw_sta_join(&b) == 0); rtw_sta_leave();
 	{ static u8 ies24[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108, 3, 1, 11 }; u8 bc24[12 + sizeof ies24] = { 0 };
 	  b.channel = 11; b.ies = ies24; b.ies_len = sizeof ies24; memcpy(bc24 + 12, ies24, sizeof ies24);
 	  rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", ap, ap, 2, bc24, sizeof bc24, 0, 2462));

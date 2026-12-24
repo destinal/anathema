@@ -42,7 +42,7 @@ using namespace anxwifi;
 namespace {
 
 enum {
-	kMaxScan = 48,            /* scan results kept */
+	kMaxScan = 256,           /* scan results kept: the one not heard for longest goes first */
 	kMaxIes = 2048,           /* elements kept of each */
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */

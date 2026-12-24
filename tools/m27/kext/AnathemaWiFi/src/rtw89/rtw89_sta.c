@@ -20,7 +20,7 @@
 #define REORDER 256			/* the largest block ack window an HE station may offer */
 #define REORDER_MS 100			/* how long a missing frame is waited for */
 #define QUEUE_MAX 512			/* frames waiting for the driver */
-#define SEEN_MAX 48
+#define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
 void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
@@ -48,7 +48,7 @@ static struct sta_ctx {
 	struct ieee80211_scan_request *scan; struct cfg80211_ssid scan_ssid; u8 scan_ies[2][160];
 	struct ieee80211_channel *listen[64]; u32 nlisten; bool scanning, scan_abort; int scan_error; struct wiphy_work scan_work;
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
-	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; } seen[SEEN_MAX]; u32 nseen;
+	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
 } S;
 
@@ -860,8 +860,15 @@ static void note_seen(const struct ieee80211_hdr *h, const struct sk_buff *s, u1
 	for (u32 i = 0; i < min_t(u32, S.nseen, SEEN_MAX) && !e; i++)
 		if (ether_addr_equal(S.seen[i].bssid, h->addr3))
 			e = &S.seen[i];
-	if (!e)
-		e = &S.seen[S.nseen++ % SEEN_MAX];
+	if (!e && S.nseen < SEEN_MAX)
+		e = &S.seen[S.nseen++];
+	if (!e) {						/* full: the one not heard for longest goes */
+		e = &S.seen[0];
+		for (u32 i = 1; i < SEEN_MAX; i++)
+			if (S.seen[i].at < e->at)
+				e = &S.seen[i];
+	}
+	e->at = rtw_os_now_ns();
 	memcpy(e->bssid, h->addr3, 6);
 	e->freq = freq;
 	x = cfg80211_find_elem(WLAN_EID_EXT_CAPABILITY, s->data + 36, (int)s->len - 36);
