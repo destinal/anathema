@@ -527,6 +527,13 @@ fn refuse_other_halves(drives: &mut [Disk]) {
 }
 
 /// Every drive, usable or not, each with the reason when it is not.
+/// The drive with ready files of a TEST image (crates/anathema-core/src/ready.rs). It is not one of the PC's drives:
+/// shown as one, its contents count as another system nobody could read, and the installation puts the start menu in.
+fn ready_files(marker: &Path, drive: &Path) -> bool {
+    let mut b = [0u8; 28];
+    marker.exists() && File::open(drive).and_then(|f| f.read_exact_at(&mut b, 0)).is_ok() && &b == b"ANATHEMA-TEST ready files 1\n"
+}
+
 pub fn list() -> Vec<Disk> {
     let boot = rd("/run/anathema/boot-disk");
     let mut names: Vec<String> = fs::read_dir("/sys/block").map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
@@ -534,6 +541,9 @@ pub fn list() -> Vec<Disk> {
     names.sort();
     let (mut out, mut halves) = (vec![], false);
     for name in names {
+        if ready_files(Path::new("/etc/anathema/ready-files"), Path::new(&format!("/dev/{name}"))) {
+            continue;
+        }
         let base = format!("/sys/block/{name}");
         let size = rd_u64(format!("{base}/size")) * 512;
         if size == 0 {
@@ -848,6 +858,19 @@ mod tests {
         let (f, p) = image(|b| b[440..444].copy_from_slice(&[1, 2, 3, 4]));
         assert_eq!((table_guid(&f, "GPT"), table_guid(&f, "MBR")), (String::new(), "mbr-04030201".into()));
         fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn the_drive_of_a_test_image_is_no_drive_of_the_pc() {
+        let dir = std::env::temp_dir().join(format!("anathema-ready-drive-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (marker, drive, other) = (dir.join("marker"), dir.join("drive"), dir.join("other"));
+        fs::write(&drive, b"ANATHEMA-TEST ready files 1\n and more").unwrap();
+        fs::write(&other, [0u8; 512]).unwrap();
+        assert!(!ready_files(&marker, &drive), "a real image shows every drive");
+        fs::write(&marker, b"").unwrap();
+        assert!(ready_files(&marker, &drive) && !ready_files(&marker, &other));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
