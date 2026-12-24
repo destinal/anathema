@@ -156,6 +156,20 @@ pub fn link(ui: &mut Ui, label: &str) -> Response {
     link_styled(ui, label, true, true)
 }
 
+/// One line of a list to choose from: 34 px, the chosen one marked.
+pub fn row(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    register(ui, "row", label, rect, true, r.has_focus());
+    if selected || r.hovered() || r.has_focus() {
+        ui.painter().rect_filled(rect, 0, PALE);
+    }
+    ui.painter().text(pos2(rect.min.x + S12, rect.center().y - 1.0), egui::Align2::LEFT_CENTER, label, font(if selected { Type::SysBodyBold } else { Type::SysBody }), INK);
+    if selected {
+        ui.painter().text(pos2(rect.max.x - S16, rect.center().y - 1.0), egui::Align2::RIGHT_CENTER, "Selected", font(Type::SysLabelBold), INK);
+    }
+    r
+}
+
 /// A line of status text that is painted, not a control: listed for tests and the debug port all the same.
 pub fn status(ui: &Ui, text: &str, rect: Rect) {
     register(ui, "status", text, rect, false, false);
@@ -248,6 +262,16 @@ pub fn notice<R>(ui: &mut Ui, tone: Tone, title: &str, body: &str, extra: impl F
         }
     }
     inner.inner
+}
+
+/// A one-paragraph note whose words change while it is on the screen. It keeps the height of the longest of `others`, so
+/// what is under it stays where it is.
+pub fn notice_reserved(ui: &mut Ui, line: &str, others: &[&str]) {
+    let width = (ui.available_width() - S4 - S12).min(TEXT_W);
+    let rows = |ui: &Ui, s: &str| ui.painter().layout(s.to_string(), font(Type::Body), INK2, width).rows.len();
+    let (now, most) = (rows(ui, line), others.iter().map(|s| rows(ui, s)).max().unwrap_or(0));
+    notice(ui, Tone::Note, "", line, |_| {});
+    ui.add_space(most.saturating_sub(now) as f32 * leading(Type::Body));
 }
 
 // ---- fields (5.5) and ticks (5.4) --------------------------------------------------------------------------------
@@ -428,7 +452,7 @@ pub fn waiting(ui: &mut Ui, what: &str, how_long: &str) {
     text(ui, Type::Item, INK, what);
     progress(ui, None, false);
     if !how_long.is_empty() {
-        text(ui, Type::Small, MUTED, how_long);
+        text(ui, Type::Small, INK2, how_long);
     }
 }
 
@@ -636,6 +660,27 @@ pub fn modal<R>(ctx: &egui::Context, id: &str, caption: &str, width: f32, add: i
                 add(ui)
             })
             .inner
+        })
+        .inner
+}
+
+/// The part of a dialog above its buttons. It takes the height it needs and scrolls when the screen has less, so that
+/// the buttons under it are always on the screen (at 640x480 the erase question's were not).
+pub fn scroll_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // what is not the body: the title bar, the margins, one row of buttons, and a little air around the dialog
+    let around = TITLE_H + 2.0 * BORDER + 2.0 * S24 + BUTTON_H + 3.0 * S12 + 2.0 * S4;
+    let most = (ui.ctx().content_rect().height() - around).max(120.0);
+    let by_keys = ui.input(|i| f32::from(i.key_pressed(egui::Key::PageDown)) - f32::from(i.key_pressed(egui::Key::PageUp)));
+    egui::ScrollArea::vertical()
+        .max_height(most)
+        .min_scrolled_height(most)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(ui, |ui| {
+            if by_keys != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, -by_keys * (most - 40.0)));
+            }
+            add(ui)
         })
         .inner
 }

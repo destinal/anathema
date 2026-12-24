@@ -84,10 +84,6 @@ struct GAState {
 	// IOPresentment on (Metal team, std-iop A-E). Without a pipe CoreDisplay says "no display pipes are present" and goes
 	// back to the framebuffer by itself.
 	bool pipes;
-	// Any other display with anametal unset (std VGA, IONDRV: main's default path) keeps the display pipe the accelerator
-	// always offered there: capabilities, type-4 clients, a pipe per framebuffer. CoreDisplay does not use it while
-	// IOPresentment is off (fix39/fix40 on release disks). pipesOn() alone decides what is new (endpoint, gamma, flips).
-	bool legacyPipes;
 	bool nouveau;                   // an NVIDIA card AnathemaNouveau drives
 	bool metalOff;                  // "AnathemaMetalOff" seen on the PCI device: metal and pipes off from then on
 	bool layerLooked;               // the Metal layer was looked for (metal_policy.h anaPipeOpenLooksForLayer)
@@ -174,7 +170,10 @@ static bool metalTurnedOff(AnathemaGA *ga)
 }
 static bool pipesOn(AnathemaGA *ga) { return ga && ga->st.pipes && !metalTurnedOff(ga); }
 static bool metalOn(AnathemaGA *ga) { return ga && ga->st.metal && !metalTurnedOff(ga); }
-static bool pipesOffered(AnathemaGA *ga) { return ga && (pipesOn(ga) || ga->st.legacyPipes); }
+// No other display (std VGA, the firmware's framebuffer) is offered a pipe. It used to be, and nothing presents through that
+// one: on a disk with IOPresentment on (the cache and preference of `anathema-core --gpu`) CoreDisplay took it and the
+// screen stayed at the boot text, with AnathemaFB and with IONDRVFramebuffer.
+static bool pipesOffered(AnathemaGA *ga) { return pipesOn(ga); }
 
 static AnathemaGA *gaFor(IOService *pci)
 {
@@ -323,8 +322,10 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	// NVIDIA: only a card AnathemaNouveau drives, and only once every head's framebuffer exists (the display machine
 	// walks the framebuffers there are when this start runs). NVClean's cards and IONDRV's get nothing from us.
 	const bool nvidia = (pciID & 0xffff) == 0x10de;
-	const bool nouveau = nvidia && anathemaNouveauCard((IOService *)provider, 60000);
-	if (nvidia && !nouveau) {
+	// ... except a card without outputs that NVClean runs for GPU work only (NVCleanRender): the Metal layer, no pipes
+	const bool render = nvidia && pci->getProperty(kAnaRenderKey);
+	const bool nouveau = nvidia && !render && anathemaNouveauCard((IOService *)provider, 60000);
+	if (nvidia && !nouveau && !render) {
 		IOLog("anathema-ga: NVIDIA %08x is not an AnathemaNouveau card: no accelerator from us\n", pciID);
 		return false;
 	}
@@ -334,13 +335,13 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
 	// on virtio-gpu AnathemaFB publishes the 3D side unless anvgpu3d=0 (or anfb=0, which costs this wait)
 	const bool has3DArg = PE_parse_boot_argn("anvgpu3d", &anvgpu3d, sizeof anvgpu3d);
-	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, virtio && !(has3DArg && anvgpu3d == 0));
+	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || (virtio && !(has3DArg && anvgpu3d == 0)));
 	// anametal works on every display-path GPU without a 3D check, as it did on virtio-gpu before metal_policy.h
 	const AnaMetalWay way = anaMetalWay(hasMetal, anametal, has3D, path);
 	const bool metal = anaMetalOn(way);
 	IOLog("anathema-ga: Metal %s (PCI %08x%s, 3D side %s, anametal %s%u)\n", anaMetalWhy(way), pciID,
 	      nouveau ? ", AnathemaNouveau" : "", has3D ? "yes" : "no", hasMetal ? "" : "unset ", anametal);
-	if (way == kAnaMetalNoAccel) return false;
+	if (way == kAnaMetalNoAccel || (render && !metal)) return false;     // nothing to accelerate but Metal's work
 	// AnathemaFB takes WindowServer's accelerated state by this mark (metalOn)
 	if (pci) pci->setProperty("AnathemaMetal", metal);
 	st.pci = pci;
@@ -349,11 +350,10 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	st.metal = metal;
 	// virtio-gpu: per metal_policy.h (anaiop=0 off); an AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
 	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
-	st.legacyPipes = !metal && !path;
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",
-	      pipesOn(ga) ? "on" : st.legacyPipes ? "as before (not used while IOPresentment is off)" : "off", pciID,
+	      pipesOn(ga) ? "on" : "off", pciID,
 	      nouveau ? ", AnathemaNouveau" : "", metal ? "on" : "off", hasIop ? "" : "unset ", anaiop);
 	bool ok = ((start_fn)gaVT.family[2 + 184])(self, (IOService *)provider);
 	IOLog("anathema-ga: IOGraphicsAccelerator2::start -> %d, IOAccelIndex %s\n", ok,

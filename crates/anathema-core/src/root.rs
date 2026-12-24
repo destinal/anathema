@@ -78,6 +78,8 @@ pub(crate) struct Entry {
     pub target: String,
     /// the installer's time of the content, when known
     pub mtime: Option<u64>,
+    /// for another name of a file ('h'): the root-relative path of its first name
+    pub first: Option<String>,
     /// BSD flags and extended attributes as the installer has them (used only with --carry-meta)
     pub flags: u32,
     pub xattrs: Vec<(String, Vec<u8>)>,
@@ -94,7 +96,8 @@ fn read_part(part: &Part, out: &mut BTreeMap<String, Entry>, map: impl Fn(&str) 
         // a hard link is its first name's content
         let kind = if row.kind == 'h' { 'f' } else { row.kind };
         let mtime = if kind == 'f' { part.mtime(path, row) } else { row.mtime };
-        let e = Entry { kind, mode: row.mode, uid: row.uid, gid: row.gid, src: part.content(path, row), target: row.target.clone(), mtime, flags: row.flags, xattrs: row.xattrs.clone() };
+        let first = (row.kind == 'h').then(|| map(row.target.trim_start_matches('/'))).flatten();
+        let e = Entry { first, kind, mode: row.mode, uid: row.uid, gid: row.gid, src: part.content(path, row), target: row.target.clone(), mtime, flags: row.flags, xattrs: row.xattrs.clone() };
         out.insert(rel, e);
     }
     Ok(())
@@ -149,6 +152,24 @@ pub(crate) fn layers(inputs: &Path) -> Result<BTreeMap<String, Entry>> {
     Ok(out)
 }
 
+/// Apple's own files at the places the system has them, for the trust cache to compare changed programs with.
+pub(crate) struct AppleFiles(BTreeMap<String, Entry>);
+
+impl AppleFiles {
+    pub(crate) fn load(inputs: &Path) -> Result<Self> {
+        Ok(AppleFiles(layers(inputs)?))
+    }
+}
+
+impl anathema_media::trustcache::Originals for AppleFiles {
+    fn ident(&self, rel: &str) -> Result<Option<String>> {
+        match self.0.get(rel) {
+            Some(e) if e.kind == 'f' => Ok(anathema_media::trustcache::apple_ident(&e.src.read()?)),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub enum Slice {
     /// not a Mach-O
@@ -201,6 +222,15 @@ pub fn slice_of(head: &[u8]) -> Slice {
         return if arm { Slice::ArmOnly } else { Slice::AsIs };
     }
     Slice::No
+}
+
+/// Whether the volume holds a file's content as Apple ships it (or a slice of it), as far as its path and first bytes
+/// tell: not an arm64-only program, which is translated or left out, and not one the volume writer compresses. A wrong
+/// guess costs space or a copy, nothing else.
+pub(crate) fn stays_as_is(path: &str, size: u64, head: &[u8]) -> bool {
+    use anathema_media::compress::{compressible, excluded, MAX_SIZE};
+    let compressed = (4097..=MAX_SIZE).contains(&size) && !excluded(path) && compressible(path, head);
+    !compressed && slice_of(head) != Slice::ArmOnly
 }
 
 /// Opens a file for reading. Apple ships some programs execute-only (visudo is 0111), and the
@@ -289,14 +319,42 @@ pub(crate) fn x86_fma() -> bool {
     std::env::var_os("M27AOT_X86_FMA").is_some_and(|v| v == "1")
 }
 
+/// The names a file in `wanted` has beside the ones `wanted` gives, each with a listed name of the same file. Apple ships
+/// some programs under several names (hard links), and the root drops an arm64-only name that has no build: Phone and
+/// the incoming call window came without their FaceTime helper. Sorted by the added name.
+fn other_names(all: &BTreeMap<String, Entry>, wanted: &HashSet<String>) -> Vec<(String, String)> {
+    // one file: the names that point at one first name and have its content (a later layer may replace a name)
+    let file = |rel: &str, e: &Entry| (e.first.clone().unwrap_or_else(|| rel.to_string()), e.src.path.clone(), e.src.off);
+    let mut listed: HashMap<_, &str> = HashMap::new();
+    for (rel, e) in all.iter().filter(|(rel, e)| e.kind == 'f' && wanted.contains(*rel)) {
+        listed.entry(file(rel, e)).or_insert(rel);
+    }
+    all.iter()
+        .filter(|(rel, e)| e.kind == 'f' && !wanted.contains(*rel))
+        .filter_map(|(rel, e)| listed.get(&file(rel, e)).map(|as_| (rel.clone(), as_.to_string())))
+        .collect()
+}
+
 /// Builds every listed arm64-only binary with m27aot, several at a time. OUT/list.tsv names the ones that built;
 /// a build that already exists is kept, so an interrupted step resumes.
 /// `from` holds results of an earlier m27aot run (the same flat `<path>.x86` names), used instead of recompiling.
 pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
     let all = layers(&ctx.out.join("inputs"))?;
-    let wanted = aot_list(mode);
+    let mut wanted = aot_list(mode);
+    // test-only `list:FILE` stays exactly what the file names
+    let mut linked = if mode.starts_with("list:") { Vec::new() } else { other_names(&all, &wanted) };
+    // the keep list wins here too: a program left out on purpose does not come back under another name of it
+    if mode == "all" {
+        linked.retain(|(name, _)| !KEEP.lines().any(|l| l.split('\t').next() == Some(name.as_str())));
+    }
     let mut required: HashSet<String> = if mode.starts_with("list:") { HashSet::new() } else { aot_list("minimal") };
+    for (name, listed) in linked {
+        if all[&name].src.head(4096).is_ok_and(|h| slice_of(&h) == Slice::ArmOnly) {
+            ev::log(format!("{name} is another name of {listed}: translated too"));
+            wanted.insert(name);
+        }
+    }
     let mut queue = Vec::new();
     for rel in &wanted {
         let Some(e) = all.get(rel).filter(|e| e.kind == 'f') else { continue };
@@ -362,8 +420,8 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
     // 8 x 1 finished the 1,072 programs of 26C62 about 10 % sooner than 4 x 2 (ANATHEMA_AOT_THREADS overrides). The
     // biggest programs need ~1.2 GiB each, so no more run at once than the free memory holds.
     let per = std::env::var("ANATHEMA_AOT_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(1);
-    let by_memory = mem_available().map(|b| (b / AOT_MEM_EACH).max(1) as usize).unwrap_or(usize::MAX);
-    let workers = (ctx.jobs / per).max(1).min(by_memory).min(queue.len().max(1));
+    let workers = aot_workers(ctx.jobs, per, queue.len(), mem_available());
+    ev::log(format!("{workers} programs at a time"));
     // biggest programs first: the run ends with many small ones in parallel instead of one huge one alone
     // (ANATHEMA_AOT_ORDER=name: the old order). The outputs do not depend on the order.
     let mut order: Vec<usize> = (0..queue.len()).collect();
@@ -406,7 +464,12 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
     // per-program wall times, for finding what the stage waits on
     let _ = fs::write(out.join("times.tsv"), times.into_inner().unwrap());
     ev::log(format!("recompiling took {:.0} s on {workers} workers of {per} threads", t_all.elapsed().as_secs_f64()));
-    let failed: HashSet<String> = done.into_inner().unwrap().2.into_iter().collect();
+    // one that failed beside others may only have been short of memory (the kernel ends the biggest then): once more, alone
+    let failed = try_alone(done.into_inner().unwrap().2, |rel| {
+        let (_, src) = queue.iter().find(|(r, _)| r == rel).context("not in the queue")?;
+        let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref() };
+        one(&tool, &rt, how, rel, src, out, 1)
+    });
     if let Some(r) = failed.iter().find(|r| required.contains(*r)) {
         bail!("m27aot could not build {r}, which the desktop needs (log in {})", out.display());
     }
@@ -473,6 +536,12 @@ pub fn check_backend(tool: &Path, backend: &str) -> Result<()> {
     Ok(())
 }
 
+/// Our builds keep Apple's designated requirement (`anchor apple and identifier ...`): the trust cache made from the
+/// finished system is what lets them satisfy it (tools/m27/kext/README.md).
+pub(crate) fn keep_requirements(m27aot: &mut Command) {
+    m27aot.env("M27AOT_KEEP_REQS", "1");
+}
+
 /// How one program is translated.
 #[derive(Clone, Copy)]
 struct How<'a> {
@@ -491,6 +560,7 @@ fn aot_key(tool: &Path, rt: &Path, backend: &str, glue: &str) -> String {
     if x86_fma() {
         h.update(b"x86-fma");
     }
+    h.update(b"keep-reqs");
     h.update(format!("{backend} {glue}\n"));
     h.update(fs::read(tool).unwrap_or_default());
     for f in crate::rt::FILES {
@@ -600,10 +670,33 @@ impl Early {
 const AOT_MEM_EACH: u64 = 1536 << 20;
 
 /// Free memory as the kernel counts it (MemAvailable), when it says.
-fn mem_available() -> Option<u64> {
+pub(crate) fn mem_available() -> Option<u64> {
     let m = fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = m.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
     Some(kb * 1024)
+}
+
+/// How many m27aot run side by side: `per` jobs each, and no more than the free memory holds.
+pub(crate) fn aot_workers(jobs: usize, per: usize, programs: usize, available: Option<u64>) -> usize {
+    let by_memory = available.map_or(usize::MAX, |b| (b / AOT_MEM_EACH).max(1) as usize);
+    (jobs / per).max(1).min(by_memory).min(programs.max(1))
+}
+
+/// Tries each of `failed` once more, one after the other. What fails again.
+fn try_alone(failed: Vec<String>, mut again: impl FnMut(&str) -> Result<()>) -> HashSet<String> {
+    failed
+        .into_iter()
+        .filter(|rel| match again(rel) {
+            Ok(()) => {
+                ev::log(format!("m27aot: {rel}: worked on its own"));
+                false
+            }
+            Err(e) => {
+                ev::warn(format!("m27aot: {rel}, on its own: {e:#}"));
+                true
+            }
+        })
+        .collect()
 }
 
 fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
@@ -636,6 +729,7 @@ fn one_from(tool: &Path, rt: &Path, how: How, rel: &str, src: &Path, out: &Path,
     let ents = Command::new(tool).arg("--dump-ents").arg(src).output()?.stdout;
     let mut cmd = Command::new(tool);
     cmd.env("M27AOT_X86_FMA", if x86_fma() { "1" } else { "0" });
+    keep_requirements(&mut cmd);
     cmd.arg(src).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--jobs").arg(jobs.to_string()).arg("--portable").arg("--rt-objs").arg(rt);
     // the program's name goes into the build (its logs, its watch file): never a blob's number
     cmd.arg("--name").arg(rel.rsplit('/').next().unwrap_or(rel));
@@ -750,7 +844,7 @@ pub fn assemble(inputs: &Path, aot_dir: &Path, tree: &Path, base: &Path) -> Resu
     let rebuilt: HashSet<String> = fs::read_to_string(aot_dir.join("list.tsv"))?.lines().filter_map(|l| l.split('\t').next()).map(str::to_string).collect();
     for d in MOUNT_POINTS {
         if !all.get(d).is_some_and(|e| e.kind == 'd') {
-            all.insert(d.into(), Entry { kind: 'd', mode: 0o755, uid: 0, gid: 0, src: Loc::whole(PathBuf::new()), target: String::new(), mtime: None, flags: 0, xattrs: Vec::new() });
+            all.insert(d.into(), Entry { kind: 'd', mode: 0o755, uid: 0, gid: 0, src: Loc::whole(PathBuf::new()), target: String::new(), mtime: None, flags: 0, xattrs: Vec::new(), first: None });
         }
     }
     // the stock x86 caches stay out: the payload brings the patched ones
@@ -846,6 +940,50 @@ mod tests {
         assert_eq!(got, HashSet::from(["usr/bin/one".to_string(), "usr/bin/two".to_string()]));
     }
 
+    /// Apple ships each of these as one file under several names. The build writes a new file over a name it
+    /// translates, so a name left off the list stays arm64 only (Phone could not load its helper and crashed).
+    #[test]
+    fn every_name_of_a_translated_file_is_listed() {
+        let helper = "Contents/PlugIns/FaceTimeMacHelper.bundle/Contents/MacOS/FaceTimeMacHelper";
+        let picker = "Contents/PlugIns/RemotePeoplePicker.appex/Contents/MacOS/RemotePeoplePicker";
+        let [phone, facetime] = ["System/Applications/Phone.app", "System/Applications/FaceTime.app"];
+        let groups = [
+            vec![format!("{facetime}/{helper}"), format!("{phone}/{helper}"), format!("System/Library/CoreServices/MacInCallService.app/{helper}")],
+            vec![format!("{facetime}/{picker}"), format!("{phone}/{picker}")],
+            vec!["usr/sbin/quotaoff".to_string(), "usr/sbin/quotaon".to_string()],
+        ];
+        let listed = aot_list("converted");
+        for name in groups.iter().flatten() {
+            assert!(listed.contains(name), "{name} is not in aot_targets.txt");
+        }
+    }
+
+    #[test]
+    fn every_name_of_a_listed_file_is_translated() {
+        let d = std::env::temp_dir().join(format!("anathema-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let tsv = |name: &str, rows: &[(&str, char, &str)]| {
+            let mut s = String::from("path\ttype\tmode\tuid\tgid\tflags\tsize\tino\ttarget\txattrs\n");
+            for (p, k, t) in rows {
+                s.push_str(&format!("/{p}\t{k}\t755\t0\t0\t0\t1\t1\t{t}\t\n"));
+            }
+            fs::write(d.join(format!("{name}.tsv")), s).unwrap();
+        };
+        tsv("system", &[("usr/bin/one", 'f', ""), ("usr/bin/two", 'h', "/usr/bin/one"), ("usr/bin/three", 'h', "/usr/bin/one"), ("usr/bin/other", 'f', "")]);
+        tsv("cryptex-app", &[("Applications/a", 'f', ""), ("Applications/b", 'h', "/Applications/a")]);
+        tsv("cryptex-rosetta", &[]);
+        let all = layers(&d).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        let got = |listed: &[&str]| other_names(&all, &listed.iter().map(|s| s.to_string()).collect());
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // from the first name and from a later one; a file of its own brings nothing
+        assert_eq!(got(&["usr/bin/one", "usr/bin/other"]), [pair("usr/bin/three", "usr/bin/one"), pair("usr/bin/two", "usr/bin/one")]);
+        assert_eq!(got(&["usr/bin/two"]), [pair("usr/bin/one", "usr/bin/two"), pair("usr/bin/three", "usr/bin/two")]);
+        let app = format!("{APP_CRYPTEX}Applications/");
+        assert_eq!(got(&[&format!("{app}a")]), [pair(&format!("{app}b"), &format!("{app}a"))]);
+    }
+
     #[test]
     fn slices() {
         let fat = |cpus: &[u32]| {
@@ -914,6 +1052,38 @@ mod tests {
         assert!(aot_list("all").len() > 900);
         assert!(!aot_list("all").contains("usr/bin/shortcuts"));
         assert!(aot_list("none").is_empty());
+    }
+
+    #[test]
+    fn no_more_translators_run_than_the_memory_holds() {
+        let gib = |n: u64| Some(n << 30);
+        // 4 GB with 8 threads, 8 GB with 16: half the threads would not fit
+        assert_eq!(aot_workers(8, 2, 1072, gib(3)), 2);
+        assert_eq!(aot_workers(16, 2, 1072, gib(6)), 4);
+        // enough memory, or none known: as before
+        assert_eq!(aot_workers(16, 2, 1072, gib(28)), 8);
+        assert_eq!(aot_workers(16, 2, 1072, None), 8);
+        // never none
+        assert_eq!(aot_workers(8, 2, 1072, Some(200 << 20)), 1);
+        assert_eq!(aot_workers(1, 2, 1072, gib(3)), 1);
+        assert_eq!(aot_workers(8, 2, 0, gib(28)), 1);
+        assert_eq!(aot_workers(8, 2, 3, gib(28)), 3);
+        // one thread each, what a build uses unless ANATHEMA_AOT_THREADS says otherwise
+        assert_eq!(aot_workers(8, 1, 1072, gib(28)), 8);
+        assert_eq!(aot_workers(8, 1, 1072, gib(6)), 4);
+    }
+
+    #[test]
+    fn a_program_that_failed_is_tried_once_more_alone() {
+        let mut asked = vec![];
+        let still = try_alone(vec!["a".into(), "b".into(), "c".into()], |rel| {
+            asked.push(rel.to_string());
+            ensure!(rel == "b", "exit None");
+            Ok(())
+        });
+        assert_eq!(asked, ["a", "b", "c"], "each once, one after the other");
+        assert_eq!(still, HashSet::from(["a".to_string(), "c".to_string()]));
+        assert!(try_alone(vec![], |_| panic!("nothing failed")).is_empty());
     }
 
     #[test]

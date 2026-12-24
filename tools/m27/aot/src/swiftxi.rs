@@ -385,6 +385,13 @@ mod tests {
         // throwing, and a K before the F that is a substitution's letter (AK)
         assert_eq!(xi_call("_$s1T2f8yAA1KCSgSgAFKF"), x(0b1, 0b1));
     }
+
+    // bridge::classify looks a function up in the packed stack table first, and that bridge converts no references
+    #[test]
+    fn no_function_needs_both_rules() {
+        let both: Vec<&str> = crate::swiftpk_db::SWIFT_PK.iter().map(|e| e.0).filter(|n| xi_call(&format!("_{n}")).is_some()).collect();
+        assert!(both.is_empty(), "packed stack arguments and nested optionals of references: {both:#?}");
+    }
 }
 
 #[cfg(test)]

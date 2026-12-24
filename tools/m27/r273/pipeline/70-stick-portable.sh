@@ -13,7 +13,10 @@
 #            the loader: LOADER_EFI=path or $WORK/prebuilt/BOOTX64.EFI, else built with cargo (needs the
 #            x86_64-unknown-uefi rust target),
 #            $WORK/target_uuid if it exists (else a placeholder: the stick is not bootable until --set-uuid)
+#            $WORK/trustcache.bin from step 81 if it exists (compiled into AnathemaAMFI; its build UUID must be the
+#            boot-uuid's: a list from another build is refused)
 #   env    : M27_CPUS=0 leaves cpus=1 out of the boot-args (every processor starts)
+#            M27_TRUST_CACHE=0 builds AnathemaAMFI without the trust cache (anchor apple fails for m27aot builds)
 #   outputs: $WORK/stick/{xkernel,xkc.bin,BOOTX64.EFI,xcp*.bin,xmark.bin,xargs.txt,xpatch-amd,stick.img}
 # Needs: python3 mkfs.vfat mmd mcopy mdir md5sum (+ cargo when no prebuilt loader). DEB=local: DEBDIR is a local path.
 set -euo pipefail
@@ -67,6 +70,10 @@ if [ "${1:-}" = --set-uuid ]; then
   [ "$(mcopy -n -i "$IMG" ::/anathema/xargs.txt - | md5f /dev/stdin)" = "$(md5f "$T")" ] || die "xargs.txt read-back mismatch"
   printf '%s' "$NEW" >"$S/xargs.txt"
   echo "$U" >"$WORK/target_uuid"
+  # the collection's trust cache (if any) names the volume it was made for: a new volume needs a new stick
+  if [ -f "$WORK/trustcache.bin" ] && ! "$(media_bin)" trust-cache-info "$WORK/trustcache.bin" --uuid "$U" >/dev/null 2>&1; then
+    log "warning: $WORK/trustcache.bin is not for volume $U: run step 81 and this step again, or the stick's trust cache lists another build"
+  fi
   log "boot-uuid set to $U ($WORK/target_uuid and anathema/xargs.txt in $IMG)"
   echo "xargs.txt: $NEW"
   exit 0
@@ -90,6 +97,7 @@ esac; }
 need python3 mkfs.vfat mmd mcopy mdir
 command -v md5sum >/dev/null || command -v md5 >/dev/null || die "missing tool: md5sum"
 require_target_kdk
+LIST_ARGS=$(stick_list_args later)
 if [ -f "$WORK/target_uuid" ]; then
   BOOT_UUID=$(head -n1 "$WORK/target_uuid" | tr -d '[:space:]')
   [[ $BOOT_UUID =~ $UUID_RE ]] || die "$WORK/target_uuid does not hold a uuid: '$BOOT_UUID'"
@@ -114,7 +122,7 @@ KEXT_HOW="a Mac-built one, or M27_KEXT_LINUX=1 to build it here (needs tools/m27
 # kext_build NAME: build kext/NAME in a copy (the repo stays clean) and put NAME.kext in $S/ext_ana
 kext_build() {
   local src=$S/${1}_src
-  rm -rf "$src"; cp -R "$M27T/kext/$1" "$src"
+  rm -rf "$src"; cp -R "$M27T/kext/$1" "$src"; cp -R "$M27T/kext/shared" "$S/"     # some include ../shared/
   if [ "$KEXT_BUILD" = native ]; then (cd "$src" && bash ./build.sh) >"$S/${1}_build.log" 2>&1
   else SDK=$KEXT_SDK bash "$M27T/kext/portable/build.sh" "$src" >"$S/${1}_build.log" 2>&1; fi ||
     { grep -m10 -E 'error|anathema-kextld' "$S/${1}_build.log" >&2; die "$1 build failed (log: $S/${1}_build.log)"; }
@@ -158,6 +166,7 @@ python3 -I "$P/gen_ahci_override.py" "$S/ext_ovr/AppleAHCIPort.kext" "$KDK273/Ex
 
 # ---- 3. AnathemaAccel: the prebuilt kext goes into $S/ext_ana (checked: Info.plist, a Mach-O kext binary, our bundle id)
 log "AnathemaAccel ($ACCEL_SRC)"
+rm -rf "$S/shared"; cp -R "$M27T/kext/shared" "$S/shared"   # the kext copies next to it include ../shared/*.h
 rm -rf "$S/accel_src" "$S/ext_ana"; mkdir -p "$S/ext_ana"
 if [ "$ACCEL_SRC" = BUILD ]; then
   kext_build AnathemaAccel
@@ -177,11 +186,26 @@ elif [ -n "$KEXT_BUILD" ]; then log "AnathemaUSBMap ($KEXT_BUILD build)"; kext_b
 else log "no AnathemaUSBMap.kext (USBMAP_KEXT unset, M27_KEXT_LINUX not 1): USB keeps Apple's first 15 root ports"; fi
 # AnathemaAMFI (kext/AnathemaAMFI): answers dyld's launch policy question, which nothing does while Apple's AMFI is
 # codeless. Without it dyld denies @executable_path/@rpath loads, so ordinary third-party apps do not start.
-# It relaxes a security check (see its policy.c). M27_AMFI_POLICY=0 leaves it out.
-AMFI_ROOT=
-if [ "${M27_AMFI_POLICY:-1}" != 1 ]; then log "no AnathemaAMFI (M27_AMFI_POLICY=0): dyld denies @rpath loads"
-elif [ -n "$KEXT_BUILD" ]; then log "AnathemaAMFI ($KEXT_BUILD build)"; kext_build AnathemaAMFI; AMFI_ROOT=net.summyt.anathema.amfi
-else log "no AnathemaAMFI ($KEXT_HOW): dyld denies @rpath loads, third-party apps do not start"; fi
+# It also answers Security.framework's trust cache query (AMFI call 0x5f, what `anchor apple` asks first) from the
+# list step 81 made of this build's m27aot outputs and unchanged Apple binaries, compiled into the kext here, so the
+# list is inside the kext collection.
+# Both relax a security check (see its policy.c and kext/README.md). It also answers the kernel's entitlement queries
+# (it takes over the AMFI interface); the loader refuses a kext collection without it (boot_data.rs amfi_pairing).
+AMFI_ROOT=; TC=
+if [ "${M27_AMFI_POLICY:-1}" != 1 ]; then die "M27_AMFI_POLICY=0: without AnathemaAMFI nothing answers the kernel's entitlement queries, and the loader refuses such a kext collection"
+elif [ -n "$KEXT_BUILD" ]; then
+  if [ "${M27_TRUST_CACHE:-1}" = 1 ] && [ -f "$WORK/trustcache.bin" ]; then
+    TC=$WORK/trustcache.bin
+    [ "$BOOT_UUID" != "$PLACEHOLDER_UUID" ] || die "$TC exists but there is no target_uuid to check it against (run step 81 again, or M27_TRUST_CACHE=0)"
+    "$(media_bin)" trust-cache-info "$TC" --uuid "$BOOT_UUID" >&2 || die "$TC does not belong to volume $BOOT_UUID (run step 81 again, or M27_TRUST_CACHE=0)"
+    log "AnathemaAMFI ($KEXT_BUILD build) with the trust cache of volume $BOOT_UUID"
+  else
+    log "AnathemaAMFI ($KEXT_BUILD build) without a trust cache (no $WORK/trustcache.bin or M27_TRUST_CACHE=0): call 0x5f answers 0 for every cdhash"
+  fi
+  ANX_TRUST_CACHE=$TC; export ANX_TRUST_CACHE
+  kext_build AnathemaAMFI; AMFI_ROOT=net.summyt.anathema.amfi
+  unset ANX_TRUST_CACHE
+else die "no kext compiler for AnathemaAMFI ($KEXT_HOW): the loader refuses a kext collection without it, so this stick would not start macOS"; fi
 # the platform driver: 27.3 has no x86 AppleACPIPlatform/APIC/RTC, ours replaces them (kext/AnathemaACPIPlatform, with
 # Intel's ACPICA under its BSD licence, see THIRD_PARTY.md). Without it the kernel panics "Unable to find driver for
 # this platform", so it is required: ACPI_KEXT=prebuilt .kext dir, else built.
@@ -243,15 +267,18 @@ if [ "${M27_NET_RE:-0}" = 1 ]; then
   log "AnathemaRE ($KEXT_BUILD build)"; kext_build AnathemaRE
   NET_ROOTS="$NET_ROOTS net.summyt.anathema.re"
 fi
-# M27_NET_RGE=1 (experimental, needs M27_NET=1; tested only on QEMU's rtl8125 model): AnathemaRGE, a port of OpenBSD's
-# rge(4) for the Realtek RTL8125A/B/D. Realtek's MAC and PHY microcode is compiled in: kext/AnathemaRGE/fetch_firmware.py
-# downloads OpenBSD's rgemcode.h at a pinned revision (hash checked; RGE_MCODE=path for a local copy) when the kext is
-# built, and Realtek's notice is copied next to the stick. The RTL8125CP is left to Apple's AppleEthernetRL, which
-# M27_NET=1 already carries.
-if [ "${M27_NET_RGE:-0}" = 1 ]; then
-  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_RGE=1 needs M27_NET=1 (AnathemaRGE sits on IONetworkingFamily)"
+# AnathemaRGE, a port of OpenBSD's rge(4) for the Realtek RTL8125A/B/BP/D and RTL8126 (one real
+# RTL8125B board at 1 Gbit, the rest on QEMU's rtl8125 model). On every M27_NET=1 stick: Apple's AppleEthernetRL matches those chips too but refuses every revision except the
+# RTL8125CP, so without this one they have no en0. AnathemaRGE's probe reads the revision and leaves the CP to Apple's.
+# Realtek's MAC and PHY microcode is compiled in: kext/AnathemaRGE/fetch_firmware.py downloads OpenBSD's rgemcode.h at a
+# pinned revision (hash checked; RGE_MCODE=path for a local copy) when the kext is built, and Realtek's notice is copied
+# next to the stick. M27_NET_RGE=0 leaves it out.
+if [ "${M27_NET:-0}" != 1 ]; then
+  [ "${M27_NET_RGE:-0}" != 1 ] || die "M27_NET_RGE=1 needs M27_NET=1 (AnathemaRGE sits on IONetworkingFamily)"
+elif [ "${M27_NET_RGE:-1}" = 1 ]; then
   log "AnathemaRGE ($KEXT_BUILD build)"; kext_build AnathemaRGE
   cp "$S/AnathemaRGE_src/rge-license" "$S/LICENCE.rge_firmware"
+  grep -q 'Realtek Semiconductor' "$S/LICENCE.rge_firmware" || die "no Realtek notice for AnathemaRGE's microcode (rge-license)"
   NET_ROOTS="$NET_ROOTS net.summyt.anathema.rge"
 fi
 # M27_NET_IX=1 (experimental, needs M27_NET=1; tested only on QEMU's emulated X550/X540/82599, no real card yet): AnathemaIX,
@@ -370,19 +397,26 @@ case ${M27_WIFI:-} in
   *) die "M27_WIFI must be native or intel, not '$M27_WIFI'" ;;
 esac
 
-# M27_LAPTOP=1 (experimental, off by default; as in 70-stick.sh): Anathema's own laptop drivers. PS/2 keyboard and
-# touchpad (kext/AnathemaPS2), ACPI battery, AC, lid, backlight and embedded controller (kext/AnathemaPlatform) and HID
-# over I2C touchpads (kext/AnathemaI2CHID), with the AMD GPIO controller their interrupt comes through on AMD laptops
-# (kext/AnathemaAMDGPIO). Each stays unloaded, or finds nothing to do, without the hardware.
-# Boot-arg anacpi_events=1 gives them the firmware's ACPI events (Notify()); without it they poll.
+# A laptop's own keyboard and touchpad, in by default where kexts are built from source (M27_INPUT=0 leaves them out):
+# PS/2 (kext/AnathemaPS2) and HID over I2C (kext/AnathemaI2CHID), with the AMD GPIO controller a touchpad's interrupt
+# comes through on AMD laptops (kext/AnathemaAMDGPIO). They look for their devices in ACPI and touch nothing without them.
+# M27_LAPTOP=1 (experimental, off by default; as in 70-stick.sh) adds ACPI battery, AC, lid, backlight and embedded
+# controller (kext/AnathemaPlatform), and boot-arg anacpi_events=1, which gives it the firmware's ACPI events (Notify());
+# without it it polls. It also adds AMD's hardware P-states (kext/AnathemaCPPC, boot-arg anxcppc=0 turns it off).
 LAPTOP_ROOTS=; LAPTOP_ARGS=
+if [ -n "$KEXT_BUILD" ] && [ "${M27_INPUT:-1}" = 1 ]; then
+  for k in AnathemaPS2 AnathemaI2CHID AnathemaAMDGPIO; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
+  LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.i2chid net.summyt.anathema.amdgpio"
+fi
 if [ "${M27_LAPTOP:-0}" = 1 ]; then
   [ -n "$KEXT_BUILD" ] || die "M27_LAPTOP=1 builds its drivers from source: on Linux that needs M27_KEXT_LINUX=1 (and tools/m27/kext/fetch_kernel_headers.py)"
-  for k in AnathemaPS2 AnathemaPlatform AnathemaI2CHID AnathemaAMDGPIO; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
-  LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.platform net.summyt.anathema.i2chid net.summyt.anathema.amdgpio"; LAPTOP_ARGS=" anacpi_events=1"
+  for k in AnathemaPlatform AnathemaCPPC; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
+  LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.platform net.summyt.anathema.cppc"; LAPTOP_ARGS=" anacpi_events=1"
 fi
 
 # ---- 4. kext collection (+ the IONDRV timing patch)
+# AppleKeyStore, as in anathema-core's kc.rs: the software key bag of a Mac without a Secure Enclave. Without it the
+# keychain cannot encrypt a data protection item (0xe00002bc), and routined ends and starts again every 10 s
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
 python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
@@ -402,12 +436,20 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT $ACPI_ROOTS $NET_ROOTS $LAPTOP_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT com.apple.driver.AppleKeyStore $ACPI_ROOTS $NET_ROOTS $LAPTOP_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
 # a symbol of one of our own kexts that nothing defines is a call to address 0 at run time (seen: a C header without
 # extern "C" for a C++ caller), and kcbuild only lists it: stop here (Apple's AMFI entries are expected)
 if grep -A200 '^UNRESOLVED' "$S/kcbuild.log" | grep -q "\['net\.summyt\."; then
   grep -A200 '^UNRESOLVED' "$S/kcbuild.log" | grep "net\.summyt\." >&2; die "unresolved symbols in our kexts (log: $S/kcbuild.log)"
 fi
+# the trust cache must have come through kextld and kcbuild byte for byte (the kext checks it again at start)
+if [ -n "$TC" ]; then
+  python3 -I -c 'import sys; k = open(sys.argv[1], "rb").read(); t = open(sys.argv[2], "rb").read(); n = k.count(t); sys.exit(0 if n == 1 else "trust cache found %d times in the kext collection, expected 1" % n)' "$S/xkc_raw.bin" "$TC" ||
+    die "the kext collection does not carry the trust cache intact"
+  log "trust cache in the collection: $(($(sizef "$TC") - 64)) bytes of entries"
+fi
+# AnathemaAMFI answers its entitlement question; bound to the stub it would refuse every caller (0xe00002c1)
+! grep -A200 '^UNRESOLVED' "$S/kcbuild.log" | grep -q AMFIEntitlementGetBoolEP5ucredPKcPb || die "AppleKeyStore's entitlement question is unresolved (log: $S/kcbuild.log)"
 python3 -I - "$S/xkc_raw.bin" "$S/xkc.bin" <<'PY'
 import sys
 d = bytearray(open(sys.argv[1], 'rb').read())
@@ -418,6 +460,10 @@ while i >= 0:
 open(sys.argv[2], 'wb').write(d); print('timing patched', n, file=sys.stderr)
 if n != 2: sys.exit('expected 2 IONDRV timing hits, got %d' % n)
 PY
+# the loader refuses a kext collection whose AnathemaAMFI does not take over the AMFI interface (anathema-xboot
+# boot_data.rs amfi_pairing, the same text): a stick with one would never start macOS, so none is made
+grep -aqF "AnathemaAMFI: takes over the AMFI interface" "$S/xkc.bin" ||
+  die "the kext collection has no AnathemaAMFI that takes over the AMFI interface: the loader would refuse this stick"
 
 # ---- 5. UEFI loader
 if [ -n "$LOADER" ]; then
@@ -425,7 +471,7 @@ if [ -n "$LOADER" ]; then
   cp "$LOADER" "$S/BOOTX64.EFI"
 else
   log "anathema-xboot loader"
-  (cd "$REPO" && CARGO_TARGET_DIR="$S/target" cargo build --release --locked --target x86_64-unknown-uefi -p anathema-xboot) >"$S/loader_build.log" 2>&1 \
+  CARGO_TARGET_DIR="$S/target" "$REPO/tools/build-loader.sh" --locked >"$S/loader_build.log" 2>&1 \
     || { tail -20 "$S/loader_build.log" >&2; die "loader build failed (log: $S/loader_build.log)"; }
   cp "$S/target/x86_64-unknown-uefi/release/anathema-xboot.efi" "$S/BOOTX64.EFI"
 fi
@@ -437,7 +483,7 @@ cp "$M27T/debian/xmark-273.bin" "$S/xmark.bin"
 # since whoever boots one wants them; M27_CRASH_DETAIL=0 leaves only the two-line summary. Nothing leaves the machine.
 CRASH_ARGS=" m27aot_crash_detail=1"; [ "${M27_CRASH_DETAIL:-1}" = 0 ] && CRASH_ARGS=""
 CPU_ARGS=" cpus=1"; [ "${M27_CPUS:-1}" = 0 ] && CPU_ARGS=""
-printf '%s' "-v keepsyms=1 debug=0x14e npci=0x3000 dart=0${CPU_ARGS} kt_fixed_zones=200 kt_var_heaps=6 rd=uuid boot-uuid=${BOOT_UUID} ipc_control_port_options=0 serial=3 anxlog=1 dk=0x8001 anxcsrint=1${CRASH_ARGS}${LAPTOP_ARGS}" >"$S/xargs.txt"
+printf '%s' "-v keepsyms=1 debug=0x14e npci=0x3000 dart=0${CPU_ARGS} kt_fixed_zones=200 kt_var_heaps=6 rd=uuid boot-uuid=${BOOT_UUID} ipc_control_port_options=0 serial=3 anxlog=1 dk=0x8001 anxcsrint=1${CRASH_ARGS}${LAPTOP_ARGS}${LIST_ARGS}" >"$S/xargs.txt"
 printf '1' >"$S/xpatch-amd"
 
 # ---- 9. the stick image: 200 MiB FAT32 superfloppy, written with mkfs.vfat + mtools (no mount, no root)

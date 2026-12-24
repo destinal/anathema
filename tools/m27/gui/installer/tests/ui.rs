@@ -36,14 +36,25 @@ fn to_disk_screen(st: &mut Stage) {
     st.wait("the disks", |s| s.disks_loaded).unwrap();
 }
 
+/// "Install…" on the drive screen. Choosing a drive starts a look for other systems on it, and until that ends the
+/// button asks a different question, so a busy PC is waited for.
+fn press_install(st: &mut Stage) {
+    st.wait("the look for other systems", |s| !matches!(s.other, OtherSystem::Looking)).unwrap();
+    assert!(st.click("Install…"));
+}
+
 /// From the disk screen to the running installation.
 fn confirm_and_fill_account(st: &mut Stage) {
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
-    // the question has to be on the screen for a moment before "erase" is taken
+    // the question has to be on the screen for a moment before "erase" is taken; the further frames are for a busy PC,
+    // where the one right after the wait can still be without the question's buttons
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("Full name"));
     st.type_text("Ada Lovelace");
@@ -125,10 +136,11 @@ fn a_swapped_disk_is_not_erased() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     // between the choice and the confirmation the disk is replaced by another with the same name
     st.sim.swap_disk();
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
     st.wait("the refusal", |s| s.install.phase == Phase::Failed).unwrap();
     let f = st.app.backend.state(|s| s.install.failure.clone()).unwrap();
@@ -143,8 +155,9 @@ fn failed_start(scenario: &str) -> Stage {
     let mut st = stage(scenario);
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
     st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
     st
@@ -204,7 +217,7 @@ fn a_hasty_answer_does_not_erase() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     // Enter, Space and a click on the red button, all within the first second
     for _ in 0..3 {
         st.key(Key::Enter, 0.05);
@@ -213,7 +226,7 @@ fn a_hasty_answer_does_not_erase() {
     }
     assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Idle);
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
-    assert_ne!(st.app.screen, Screen::Account);
+    assert_ne!(st.app.screen, Screen::Region);
 }
 
 /// A tiny deterministic generator: the fuzz must be the same on every run.
@@ -295,13 +308,23 @@ fn stray_input_during_an_installation_does_not_change_its_outcome() {
     assert!(dialogs_seen > 0, "the stray input never even opened a question: the test proves nothing");
 }
 
-#[test]
-fn a_held_key_cannot_stop_the_installation_but_a_person_can() {
-    let mut st = stage("speed=20");
-    to_disk_screen(&mut st);
-    confirm_and_fill_account(&mut st);
+/// Opens "Stop installing?" and waits until its answer is taken. The question is longer once the drive has been written
+/// to, and its buttons move down with it: it is opened after that, or on a busy PC "Stop" moves between the frame a
+/// click is aimed by and the click, and the installation runs on.
+fn open_stop_question(st: &mut Stage) {
+    st.wait("the first write", |s| !s.written.is_empty()).unwrap();
     assert!(st.click("Stop installing"));
     assert_eq!(st.app.dialog, Dialog::Stop);
+    st.step_dt(vec![], 2.5);
+    st.settle();
+}
+
+#[test]
+fn a_held_key_cannot_stop_the_installation_but_a_person_can() {
+    let mut st = stage("speed=4");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    open_stop_question(&mut st);
     // the safe answer has the focus; Tab moves to "Stop", then Enter is leaned on for ten seconds
     st.key(Key::Tab, 0.1);
     let m = egui::Modifiers::default();
@@ -313,9 +336,10 @@ fn a_held_key_cannot_stop_the_installation_but_a_person_can() {
     assert!(!log_text(&st).contains("stopping the installation was confirmed"));
     // a person: opens the question, reads it, and answers
     if st.app.dialog == Dialog::None {
-        assert!(st.click("Stop installing"));
+        open_stop_question(&mut st);
     }
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Stop"), "after two quiet seconds the answer is taken");
     st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
 }
@@ -372,9 +396,11 @@ fn a_shown_password_is_still_hidden_from_the_debug_port() {
     let mut st = stage("speed=4");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert!(st.click("Next"));
     assert!(st.click("Password"));
     st.type_text(PASSWORD);
     // the user chooses to see what they type: on their screen it shows
@@ -440,6 +466,179 @@ fn the_network_wizard_appears_only_when_the_cable_fails() {
     assert!(st.click("Use these settings"));
     st.wait("the network", |s| s.net.ready()).unwrap();
     assert_eq!(st.app.backend.state(|s| s.net.ip.dns.clone()), "10.20.0.1", "an empty DNS field means the router");
+}
+
+/// The router restarts: the link is back long before anything hands out addresses. The installer goes on asking and is
+/// connected again without anybody touching it, by cable and by Wi-Fi.
+#[test]
+fn a_connection_that_was_lost_comes_back_by_itself() {
+    for net in ["wired", "wifi"] {
+        let mut st = stage(&format!("net={net},speed=900"));
+        if net == "wifi" {
+            st.wait("the scan", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.nets.is_empty()).unwrap();
+            assert!(st.click("Begin"));
+            assert!(st.click("FRITZ!Box 7590 KL"));
+            assert!(st.click("Password"));
+            st.type_text("correct horse");
+            assert!(st.click("Join"));
+        }
+        st.wait("the network", |s| s.net.ready()).unwrap();
+        st.sim.no_link.store(true, Ordering::SeqCst);
+        st.sim.no_answer.store(true, Ordering::SeqCst);
+        st.wait("the loss", |s| s.net.phase == NetPhase::Offline).unwrap();
+        st.sim.no_link.store(false, Ordering::SeqCst);
+        st.wait("the attempt without an answer", |s| s.net.phase == NetPhase::Offline && s.net.problem.as_deref().is_some_and(|p| p.contains("keeps asking"))).unwrap();
+        st.sim.no_answer.store(false, Ordering::SeqCst);
+        st.wait("the late answer", |s| s.net.ready()).unwrap();
+        if net == "wifi" {
+            assert_eq!(st.app.backend.state(|s| s.net.wifi.connected.clone()).as_deref(), Some("FRITZ!Box 7590 KL"));
+        }
+        // a short drop, with an answer at once
+        st.sim.no_link.store(true, Ordering::SeqCst);
+        st.wait("the second loss", |s| s.net.phase == NetPhase::Offline).unwrap();
+        st.sim.no_link.store(false, Ordering::SeqCst);
+        st.wait("the connection", |s| s.net.ready()).unwrap();
+    }
+}
+
+/// The drive could not be prepared and another one is chosen: the login typed for it is the one that is installed.
+#[test]
+fn a_login_typed_again_for_another_drive_is_the_one_that_counts() {
+    let mut st = stage("speed=900,prepare=late");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
+    st.sim.swap_disk();
+    assert!(st.click("Try again"));
+    st.wait("the drive to be refused", |s| s.install.failure.as_ref().is_some_and(|f| f.code == "prepare-check")).unwrap();
+    assert!(st.click("Choose another drive"));
+    st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    assert!(st.click("Look again"));
+    st.settle();
+    if st.app.disk_choice.is_none() {
+        assert!(st.click("500 GB Samsung drive"));
+    }
+    press_install(&mut st);
+    st.step_dt(vec![], 2.5);
+    st.settle();
+    assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
+    assert_eq!(st.app.screen, Screen::Account);
+    assert!(st.click("User name"));
+    st.key(Key::End, 0.05);
+    st.type_text("2");
+    assert!(st.click("Install"));
+    st.wait("the new login", |s| s.install.user == "ada2").unwrap();
+}
+
+/// The plug falls out in the middle of an installation, and is put back.
+#[test]
+fn a_laptop_that_loses_its_power_adapter_says_so_while_it_installs() {
+    let mut st = stage("speed=20");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    assert_eq!(st.app.screen, Screen::Install);
+    st.sim.unplugged.store(true, Ordering::SeqCst);
+    st.wait("the battery to be noticed", |s| s.hw.on_battery == Some(true)).unwrap();
+    assert!(st.app.backend.state(|s| s.install.phase == Phase::Running));
+    st.sim.unplugged.store(false, Ordering::SeqCst);
+    st.wait("the power to be noticed", |s| s.hw.on_battery != Some(true)).unwrap();
+}
+
+/// The router is away for a while in the middle of the download: the installation waits, goes on by itself and finishes,
+/// by cable and by Wi-Fi.
+#[test]
+fn a_download_outlasts_a_lost_connection_without_a_click() {
+    for net in ["wired", "wifi"] {
+        let mut st = stage(&format!("net={net},speed=100"));
+        if net == "wifi" {
+            st.wait("the scan", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.nets.is_empty()).unwrap();
+            assert!(st.click("Begin"));
+            assert!(st.click("FRITZ!Box 7590 KL"));
+            assert!(st.click("Password"));
+            st.type_text("correct horse");
+            assert!(st.click("Join"));
+            st.wait("the network", |s| s.net.ready()).unwrap();
+            st.app.go(Screen::Welcome);
+        }
+        to_disk_screen(&mut st);
+        confirm_and_fill_account(&mut st);
+        st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
+        st.sim.set_internet(false);
+        st.sim.no_link.store(true, Ordering::SeqCst);
+        let waiting = |s: &State| s.install.stages.iter().any(|x| x.id == "download" && x.note == anathema_installer::backend::NO_NET);
+        st.wait("the wait", waiting).unwrap();
+        // far longer than it asks a server that does not answer: 10 minutes are 6 seconds here
+        st.wait("the loss to be seen", |s| s.net.phase == NetPhase::Offline).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        st.settle();
+        assert!(st.app.backend.state(waiting) && st.app.backend.state(|s| s.install.phase == Phase::Running));
+        assert!(st.widget("Network settings").is_some());
+        st.sim.set_internet(true);
+        st.sim.no_link.store(false, Ordering::SeqCst);
+        st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+        assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done, "{:?}", st.app.backend.state(|s| s.install.failure.clone()));
+        assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// The link is there, but nothing beyond the router answers: it asks for ten minutes and then says so, and the way to the
+/// network page leads back.
+#[test]
+fn a_connection_without_an_answer_is_given_up_after_a_while() {
+    let mut st = stage("speed=100");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
+    st.sim.set_internet(false);
+    st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.install.failure.clone()).unwrap().code, "fetch");
+    assert!(st.click("Network settings"));
+    assert_eq!(st.app.screen, Screen::Network);
+    assert!(st.click("Next"));
+    assert_eq!(st.app.screen, Screen::Install);
+    st.sim.set_internet(true);
+    assert!(st.click("Try again"));
+    // until the answer to the click is taken up, the installation still counts as failed
+    st.wait("the end", |s| s.install.phase == Phase::Done).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done);
+}
+
+/// Stopping works while it waits.
+#[test]
+fn an_installation_that_waits_for_the_network_can_be_stopped() {
+    let mut st = stage("speed=100");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
+    st.sim.set_internet(false);
+    st.sim.no_link.store(true, Ordering::SeqCst);
+    st.wait("the loss", |s| s.net.phase == NetPhase::Offline).unwrap();
+    st.app.backend.send(Cmd::InstallStop);
+    st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+}
+
+/// Settings made by hand are used again when the cable is back, not thrown away for automatic ones.
+#[test]
+fn settings_by_hand_survive_a_lost_link() {
+    let mut st = stage("net=nodhcp,speed=900");
+    st.wait("the attempt", |s| s.net.phase == NetPhase::Offline).unwrap();
+    assert!(st.click("Begin"));
+    assert!(st.click("Settings by hand"));
+    assert!(st.click("IP address"));
+    st.type_text("10.20.0.57");
+    assert!(st.click("Router"));
+    st.type_text("10.20.0.1");
+    assert!(st.click("Use these settings"));
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    // the watch looks every two seconds
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    st.sim.no_link.store(true, Ordering::SeqCst);
+    st.wait("the loss", |s| s.net.phase == NetPhase::Offline).unwrap();
+    st.sim.no_link.store(false, Ordering::SeqCst);
+    st.wait("the network again", |s| s.net.ready()).unwrap();
+    assert_eq!(st.app.backend.state(|s| (s.net.ip.address.clone(), s.net.manual)), ("10.20.0.57".to_string(), true));
 }
 
 /// Settings by hand are taken while the installer is still looking for Wi-Fi networks. (They were dropped without a
@@ -592,7 +791,7 @@ fn a_processor_the_kernel_does_not_know_gets_a_warning_and_a_safe_main_button() 
     st.wait("the hardware check", |s| s.hw.done).unwrap();
     st.settle();
     let warn = st.app.wont_start().expect("a warning for this processor");
-    assert!(warn.why.contains("doesn’t know this PC’s processor") && warn.why.contains("12th generation") && warn.why.contains("macOS won’t start"), "{}", warn.why);
+    assert!(warn.why.starts_with("macOS most likely doesn’t start on this processor"), "{}", warn.why);
     assert!(warn.why.contains("i5-13400"), "the processor is named: {}", warn.why);
     // there is no plain "Next": the two buttons are the safe one and the deliberate one
     assert!(st.widget("Next").is_none());
@@ -627,7 +826,7 @@ fn try_anyway_goes_on_is_recorded_and_the_erase_question_says_it_again() {
     assert_eq!(st.app.screen, Screen::Disk);
     st.wait("the disks", |s| s.disks_loaded).unwrap();
     // the warning is still what the erase question will say
-    assert_eq!(st.app.wont_start().map(|w| w.short), Some("macOS probably won’t start on this PC’s processor.".to_string()));
+    assert_eq!(st.app.wont_start().map(|w| w.short), Some("macOS most likely doesn’t start on this PC’s processor.".to_string()));
 }
 
 /// The sample PC (a Haswell Intel) sees no warning and the plain "Next".
@@ -650,9 +849,12 @@ fn a_full_name_the_core_would_refuse_is_refused_on_the_account_screen() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("Full name"));
     // a control character, as a paste could bring one in
@@ -677,6 +879,39 @@ fn a_full_name_the_core_would_refuse_is_refused_on_the_account_screen() {
     assert_eq!(st.app.screen, Screen::Install);
 }
 
+/// Apple's own names are taken in any spelling: the drive does not tell Shared from shared, and the core would stop at the
+/// very end.
+#[test]
+fn a_user_name_macos_has_already_is_refused_on_the_account_screen() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account_as(&mut st, "Shared");
+    assert_eq!(st.app.screen, Screen::Account);
+    assert!(st.click("User name"));
+    st.key(Key::End, 0.05);
+    st.type_text("1");
+    assert!(st.click("Install"));
+    assert_eq!(st.app.screen, Screen::Install);
+}
+
+fn confirm_and_fill_account_as(st: &mut Stage, user: &str) {
+    assert!(st.click("500 GB Samsung drive"));
+    press_install(st);
+    st.step_dt(vec![], 2.5);
+    st.settle();
+    assert!(st.click("Erase and install"));
+    assert!(st.click("Next"));
+    assert!(st.click("User name"));
+    st.type_text(user);
+    assert!(st.click("Full name"));
+    st.type_text("Ada Lovelace");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Repeat password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Install"));
+}
+
 // ---- installing beside other systems, starting over, the log on the stick, a blank USB drive -------------------------
 
 /// A taller window, for the scenarios that list more drives than fit in 800 pixels.
@@ -688,6 +923,8 @@ fn tall_stage(scenario: &str) -> Stage {
 }
 
 fn fill_account(st: &mut Stage) {
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("Full name"));
     st.type_text("Ada Lovelace");
@@ -710,10 +947,11 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
     assert_eq!(region.partition, None);
     assert!(region.size >= REGION_MIN);
     assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     let Dialog::Beside(d, r) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
     assert_eq!((d.id.as_str(), r), ("nvme0n1", region));
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Install next to it"));
     fill_account(&mut st);
     st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
@@ -725,7 +963,7 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
     assert!(log_text(&st).contains("installing beside what is on"));
     // the firmware took our entry at the end of its boot order: the Done screen names it in the boot menu
     assert_eq!(i.boot_entry, Some(BootEntry::Listed { number: 4 }));
-    assert_eq!(after_beside_text(i.boot_entry.as_ref()), "Everything else on the drive was left as it was. macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did.");
+    assert_eq!(after_beside_text(i.boot_entry.as_ref()), "Everything else on the drive was left as it was. macOS starts now. Later, pick it in your PC’s boot menu (F12 on most PCs). After this, your PC may start macOS first. To keep your other system as the default, put it first in the BIOS boot order.");
 }
 
 #[test]
@@ -737,8 +975,9 @@ fn the_done_screen_says_what_the_firmware_really_took() {
         let mut st = stage(scenario);
         to_disk_screen(&mut st);
         assert!(st.click("500 GB Samsung drive"));
-        assert!(st.click("Install…"));
+        press_install(&mut st);
         st.step_dt(vec![], 2.5);
+        st.settle();
         assert!(st.click("Install next to it"));
         fill_account(&mut st);
         st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
@@ -747,6 +986,7 @@ fn the_done_screen_says_what_the_firmware_really_took() {
         assert_eq!(i.phase, Phase::Done, "{scenario}: {:?}", i.failure);
         let text = after_beside_text(i.boot_entry.as_ref());
         assert!(text.starts_with("Everything else on the drive was left as it was.") && text.contains(expect) && !text.contains(never), "{scenario}: {text}");
+        assert!(text.ends_with(anathema_installer::model::AFTER_BESIDE) && !text.contains("always did"), "{scenario}: {text}");
     }
 }
 
@@ -778,7 +1018,7 @@ fn the_whole_drive_is_still_a_choice_and_asks_its_own_question() {
     assert!(st.click("500 GB Samsung drive"));
     assert!(st.click("Erase the whole drive and use all of it. Everything on it is deleted."));
     assert_eq!(st.app.chosen_place(), Place::Whole);
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
 
@@ -789,7 +1029,7 @@ fn a_drive_without_enough_free_space_is_only_offered_as_a_whole_drive() {
     assert!(st.click("500 GB Samsung drive"));
     assert_eq!(st.app.chosen_place(), Place::Whole);
     assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_none(), "nothing to choose between");
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
 
@@ -806,6 +1046,7 @@ fn an_unfinished_installation_can_be_erased_after_a_confirmation_and_nothing_els
     assert!(st.click("Erase it"));
     assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 0, "a click straight after the question opens is not an answer");
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase it"));
     st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_) | StartOver::Failed(..))).unwrap();
     assert_eq!(st.app.backend.state(|s| s.start_over.clone()), StartOver::Done("sdb".into()));
@@ -844,7 +1085,7 @@ fn a_drive_with_unrecognised_data_is_not_called_empty_and_can_still_be_erased_af
     assert!(what_is_lost(&d)[0].contains("may be encrypted"));
     assert!(st.click(&d.friendly()));
     st.step_dt(vec![], 0.1);
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)), "{:?}", st.app.dialog);
 }
 
@@ -857,7 +1098,7 @@ fn only_a_blank_usb_drive_is_a_target_and_the_installer_stick_never() {
     assert_eq!(by("sdd").refusal, Some(Refusal::BootMedium), "the stick the installer started from never is");
     assert!(st.click("128 GB Kingston USB drive"));
     assert_eq!(st.app.chosen_place(), Place::Whole);
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
 
@@ -879,11 +1120,10 @@ fn the_log_is_copied_to_the_stick_when_it_ends_and_has_no_password_in_it() {
 
 #[test]
 fn a_stopped_installation_also_leaves_its_log_on_the_stick() {
-    let mut st = stage("speed=20");
+    let mut st = stage("speed=4");
     to_disk_screen(&mut st);
     confirm_and_fill_account(&mut st);
-    assert!(st.click("Stop installing"));
-    st.step_dt(vec![], 2.5);
+    open_stop_question(&mut st);
     assert!(st.click("Stop"));
     st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
     assert!(st.app.stopped_note().starts_with("The drive was erased") && st.app.power_question().starts_with("The drive was erased"));
@@ -904,4 +1144,434 @@ fn a_pc_without_a_stick_finishes_all_the_same() {
     assert_eq!(i.phase, Phase::Done);
     assert!(matches!(i.log_copy, Some(Err(_))));
     assert!(log_text(&st).contains("the log could not be copied to the installer's USB drive"));
+}
+
+/// Somebody who presses the button slowly, or a PC that takes a second to draw a picture: it is a press all the same.
+#[test]
+fn a_button_held_down_for_a_while_is_still_pressed() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    press_install(&mut st);
+    st.step_dt(vec![], 2.5);
+    st.settle();
+    let w = st.widget("Erase and install").unwrap();
+    let p = egui::pos2((w.x + w.w / 2.0) / st.ppp, (w.y + w.h / 2.0) / st.ppp);
+    st.click_at(p, 1.5);
+    assert_eq!(st.app.screen, Screen::Region);
+}
+
+/// The line about the download changes its words while somebody fills in the fields under it. A field that moves away from
+/// under the mouse sends the password into another one.
+#[test]
+fn the_login_fields_stay_where_they_are_while_the_download_goes_on() {
+    for (scenario, w, h) in [("speed=300", 1280, 800), ("speed=300", 1024, 768), ("media,speed=300", 1280, 800), ("media,speed=300", 1024, 768)] {
+        let mut st = Stage::new(scenario, w, h).expect("scenario");
+        st.app.backend.send(Cmd::NetAuto);
+        st.settle();
+        to_disk_screen(&mut st);
+        assert!(st.click("500 GB Samsung drive"));
+        press_install(&mut st);
+        st.step_dt(vec![], 2.5);
+        st.settle();
+        assert!(st.click("Erase and install"));
+        assert!(st.click("Next"));
+        let at = |st: &Stage| st.widget("Password").map(|w| (w.x, w.y)).expect("the password field");
+        let (first, mut looks) = (at(&st), 0);
+        let done = |s: &State| s.install.stages.iter().any(|s| s.id == "download" && s.state == StageState::Done);
+        while !st.app.backend.state(done) {
+            assert_ne!(st.app.backend.state(|s| s.install.phase), Phase::Failed);
+            st.step_dt(vec![], 0.05);
+            assert_eq!(at(&st), first, "{scenario} {w}x{h}: moved after {looks} pictures");
+            looks += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        st.settle();
+        assert_eq!(at(&st), first, "{scenario} {w}x{h}: moved at the end");
+    }
+}
+
+/// The USB drive has a copy of macOS: a PC with no network at all installs from it.
+#[test]
+fn a_copy_on_the_usb_drive_installs_without_a_network() {
+    let mut st = stage("net=none,media,speed=900");
+    st.wait("the network attempt", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.scanning).unwrap();
+    assert!(st.click("Begin"));
+    assert_eq!(st.app.screen, Screen::Network);
+    assert!(st.widget(anathema_installer::screens::OFFLINE_OK).is_some());
+    assert_eq!(st.app.headline(), "Internet is optional.");
+    assert!(st.widget("Next").unwrap().enabled);
+    assert!(st.click("Next"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    assert!(st.click("Next"));
+    st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
+    assert!(st.click("Agree"));
+    st.wait("the disks", |s| s.disks_loaded).unwrap();
+    // the drive it started from is still no target
+    assert!(st.app.backend.state(|s| s.disks.iter().any(|d| d.refusal == Some(Refusal::BootMedium))));
+    confirm_and_fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!(i.phase, Phase::Done, "{:?}", i.failure);
+    let log = log_text(&st);
+    // both fetches were given the drive: the licence preview and the installation's
+    assert_eq!(log.matches("fake core: taking macOS from /dev/sim-usb").count(), 2, "{log}");
+    assert!(log.contains("--accept-license --license-sha256") && log.contains("--media /dev/sim-usb"), "{log}");
+    assert!(log.contains("stage: Copying macOS from the USB drive…"), "{log}");
+    assert_eq!(i.stages.iter().find(|s| s.id == "download").unwrap().title, "Copying macOS from the USB drive…");
+}
+
+#[test]
+fn without_a_copy_the_network_is_still_needed() {
+    let mut st = stage("net=none,speed=900");
+    st.wait("the network attempt", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.scanning).unwrap();
+    assert!(st.click("Begin"));
+    assert_eq!(st.app.screen, Screen::Network);
+    assert!(st.widget(anathema_installer::screens::OFFLINE_OK).is_none());
+    assert_eq!(st.app.headline(), "Get online.");
+    assert!(!st.widget("Next").unwrap().enabled);
+}
+
+/// With a connection the network screen is passed over as ever, and the drive is used all the same.
+#[test]
+fn a_connected_pc_still_copies_from_the_drive() {
+    let mut st = stage("media,speed=900");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done);
+    assert!(log_text(&st).contains("--media /dev/sim-usb"));
+}
+
+/// The core's plain failure says nothing about the network: without one, "try again" alone would go round in circles.
+#[test]
+fn an_unexplained_failure_without_a_network_asks_for_one() {
+    use anathema_installer::screens::offline_retry;
+    let f = |code: &str| Failure { code: code.into(), ..Default::default() };
+    assert!(offline_retry(Some(&f("failed"))).unwrap().contains("Ethernet"));
+    assert!(offline_retry(Some(&f("space"))).is_none());
+    assert!(offline_retry(Some(&f("media"))).is_none(), "that one says it already");
+}
+
+/// With another system in the PC the person says which one starts, before the last confirmation, and the Done screen
+/// says what the PC kept of it.
+#[test]
+fn another_system_is_named_and_the_person_chooses_which_one_starts() {
+    for (pick_mac, never) in [(false, "starts when you turn on this PC. For Windows"), (true, "as before")] {
+        let mut st = stage("speed=900,room,other");
+        to_disk_screen(&mut st);
+        assert!(st.click("500 GB Samsung drive"));
+        st.wait("the look for other systems", |s| matches!(s.other, anathema_installer::model::OtherSystem::Named { .. })).unwrap();
+        st.settle();
+        press_install(&mut st);
+        assert!(matches!(st.app.dialog, Dialog::Which(_)), "{:?}", st.app.dialog);
+        assert_eq!(st.app.start_choice, anathema_installer::model::Start::Other, "keeping what starts today is preselected");
+        if pick_mac {
+            assert!(st.click("macOS. Pick Windows on Samsung SSD 870 in the boot menu when you want it."));
+        }
+        assert!(st.click("Continue"));
+        assert!(matches!(st.app.dialog, Dialog::Beside(..)), "{:?}", st.app.dialog);
+        st.step_dt(vec![], 2.5);
+        st.settle();
+        assert!(st.click("Install next to it"));
+        fill_account(&mut st);
+        st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+        let i = st.app.backend.state(|s| s.install.clone());
+        let o = i.outcome.expect("an outcome");
+        assert_eq!(o.asked == anathema_installer::model::Start::MacOs, pick_mac);
+        let first = anathema_installer::model::installed_other_first(&o, "HP");
+        assert_eq!(first.is_some(), !pick_mac, "its own words only where the other system still starts first");
+        let said = first.unwrap_or_else(|| anathema_installer::model::start_text(&o, "HP"));
+        assert!(said.contains("press Esc, then F9") && !said.contains(never), "{said}");
+        if !pick_mac {
+            assert!(said.starts_with("When you restart, this PC starts Windows on Samsung SSD 870, as before. To start macOS: turn on the PC, press Esc, then F9, choose Anathema, and then choose macOS before the five seconds are over."), "{said}");
+        }
+        assert_eq!(said.contains("If your PC starts Windows on Samsung SSD 870 anyway"), pick_mac, "only with macOS first: {said}");
+    }
+}
+
+#[test]
+fn a_copy_of_the_chosen_drive_is_pointed_out() {
+    use anathema_installer::screens::copy_note;
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    let all = st.app.snap.disks.clone();
+    assert!(all.iter().all(|d| copy_note(&all, d).is_none()), "drives without an id are not copies of each other");
+    st.app.backend.sh.set(|s| s.disks.iter_mut().take(2).for_each(|d| d.guid = "A".into()));
+    st.settle();
+    let all = st.app.snap.disks.clone();
+    assert!(copy_note(&all, &all[0]).unwrap().contains("D1A7C4") && copy_note(&all, &all[1]).unwrap().contains("512345") && copy_note(&all, &all[2]).is_none());
+}
+
+/// "beta 1" alone does not say which build somebody has: the version is shown with it, in the corner and on the
+/// last page (both are made from these words).
+#[test]
+fn the_version_is_shown_with_the_name_of_the_release() {
+    let st = stage("speed=900");
+    let v = st.app.backend.state(|s| s.versions.clone());
+    let wanted = format!("beta 1, version {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(v.version_words(), wanted);
+    assert!(v.plain_line().starts_with(&format!("Anathema {wanted}, macOS ")), "{}", v.plain_line());
+}
+
+/// "Shut down" after changing which system starts first must not say that nothing was changed.
+#[test]
+fn shutting_down_after_changing_what_starts_first_does_not_say_nothing_changed() {
+    let mut st = stage("speed=900,other");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    st.app.backend.send(Cmd::Disks);
+    st.wait("the disks", |s| s.disks_loaded).unwrap();
+    assert_eq!(st.app.power_question(), "Nothing on this PC has been changed.");
+    let d = st.app.backend.state(|s| s.disks[0].clone());
+    st.app.backend.send(Cmd::BootMove(d, Some(Start::MacOs)));
+    st.wait("the change", |s| matches!(s.boot_move, BootMove::Done(_))).unwrap();
+    let said = st.app.power_question();
+    assert!(said.starts_with("Your change to which system starts first is kept."), "{said}");
+}
+
+/// Two drives of one model: the list and the sentence before the installation say which is which.
+#[test]
+fn two_drives_of_one_model_are_told_apart_by_their_serial_numbers() {
+    let mut st = stage("speed=900,other,twins");
+    to_disk_screen(&mut st);
+    for label in ["500 GB Samsung drive (serial ending 512345)", "500 GB Samsung drive (serial ending 777777)"] {
+        assert!(st.widget(label).is_some(), "{label}");
+    }
+    assert!(st.click("500 GB Samsung drive (serial ending 512345)"));
+    st.settle();
+    st.wait("the look for other systems", |s| !matches!(s.other, OtherSystem::Looking)).unwrap();
+    let named = st.app.backend.state(|s| match &s.other {
+        OtherSystem::Named { name, .. } => name.clone(),
+        o => panic!("{o:?}"),
+    });
+    assert_eq!(named, "Ubuntu on 500 GB Samsung drive (serial ending 777777)");
+    // a drive that nothing could be mixed up with keeps its short name
+    let all = st.app.backend.state(|s| s.disks.clone());
+    let hdd = all.iter().find(|d| d.id == "sdb").unwrap();
+    assert_eq!(drive_name(&all, hdd), hdd.friendly());
+    // six characters that are the same on both are not enough
+    let mut twins = vec![all[0].clone(), all[1].clone()];
+    twins[0].serial = "AAAA1512345".into();
+    twins[1].serial = "AAAA2512345".into();
+    assert_eq!(serial_end(&twins, &twins[0]), "1512345");
+}
+
+/// The smallest screen: the two answers of the erase question, and of the one beside another system, are on it.
+#[test]
+fn at_640_by_480_the_answers_of_the_erase_question_are_on_the_screen() {
+    for (scenario, label) in [("speed=900,newcpu", "Erase and install"), ("speed=900,room,newcpu", "Install next to it")] {
+        let mut st = Stage::new(scenario, 640, 480).expect("scenario");
+        st.app.backend.send(Cmd::NetAuto);
+        st.settle();
+        st.wait("the network", |s| s.net.ready()).unwrap();
+        st.wait("the hardware check", |s| s.hw.done).unwrap();
+        st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
+        st.app.agreed_sha256 = st.app.backend.state(|s| match &s.licence {
+            Licence::Ready { sha256, .. } => Some(sha256.clone()),
+            _ => None,
+        });
+        st.app.go(Screen::Disk);
+        st.app.backend.send(Cmd::Disks);
+        st.wait("the disks", |s| s.disks_loaded).unwrap();
+        let d = st.app.backend.state(|s| s.disks[0].clone());
+        assert!(st.click("500 GB Samsung drive") || st.widget("500 GB Samsung drive").is_some());
+        assert_eq!(st.app.chosen_disk().map(|c| c.id), Some(d.id));
+        assert!(st.click("Install…"), "{scenario}");
+        st.settle();
+        for answer in ["Cancel", label] {
+            let w = st.widget(answer).unwrap_or_else(|| panic!("{scenario}: {answer} is not there"));
+            assert!(w.x >= 0.0 && w.y >= 0.0 && w.x + w.w <= 640.0 && w.y + w.h <= 480.0, "{scenario}: {answer} at {},{} {}x{}", w.x, w.y, w.w, w.h);
+        }
+    }
+}
+
+/// The same for "Change which system starts first", the longest of the questions.
+#[test]
+fn at_640_by_480_change_which_system_starts_first_keeps_its_answers_on_the_screen() {
+    let mut st = Stage::new("speed=900,other", 640, 480).expect("scenario");
+    st.app.backend.send(Cmd::NetAuto);
+    st.settle();
+    st.app.go(Screen::Disk);
+    st.app.backend.send(Cmd::Disks);
+    st.wait("the disks", |s| s.disks_loaded).unwrap();
+    let d = st.app.backend.state(|s| s.disks[0].clone());
+    st.app.backend.send(Cmd::BootPlan(d.clone()));
+    st.wait("the plan", |s| matches!(s.boot_move, BootMove::Plan(_))).unwrap();
+    st.app.dialog = Dialog::PutFirst(Box::new(d));
+    st.settle();
+    for answer in ["Cancel", "Change"] {
+        let w = st.widget(answer).unwrap_or_else(|| panic!("{answer} is not there"));
+        assert!(w.y >= 0.0 && w.y + w.h <= 480.0, "{answer} at {} {}", w.y, w.h);
+    }
+}
+
+/// The words of the notices on "Check this PC" and on the last page.
+fn said_before_and_after(scenario: &str) -> (String, String) {
+    let mut st = tall_stage(scenario);
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    assert_eq!(st.app.screen, Screen::ThisPc);
+    let words = |st: &Stage| st.app.last_widgets.iter().filter(|w| w.kind == "status").map(|w| w.label.clone()).collect::<Vec<_>>().join("\n");
+    let before = words(&st);
+    st.app.go(Screen::Done);
+    st.settle();
+    (before, words(&st))
+}
+
+/// Resize BAR: the loader shrinks the window now, but no real PC has shown that yet. The check page speaks of it only
+/// where it is seen to be on, and the last page names it first to everyone.
+#[test]
+fn resize_bar_is_a_note_where_seen_on_and_the_first_thing_to_try_on_the_last_page() {
+    for (scenario, on) in [("speed=900", false), ("speed=900,rebar", true)] {
+        let (before, after) = said_before_and_after(scenario);
+        assert_eq!(before.contains("Resize BAR is on."), on, "{scenario}: {before}");
+        assert_eq!(before.contains("Resize BAR"), on, "{scenario}: {before}");
+        if on {
+            assert!(before.contains("first thing to try") && before.contains("Smart Access Memory"), "{before}");
+        }
+        for words in ["try this first: turn off Resize BAR", "Re-Size BAR", "Smart Access Memory", "Above 4G Decoding"] {
+            assert!(after.contains(words), "{scenario}: {words}: {after}");
+        }
+        assert!(!after.contains("Turn it off first"), "{after}");
+    }
+}
+
+/// Some PCs only started with one screen: said as a tip, before and after.
+#[test]
+fn more_than_one_screen_is_a_tip_before_and_after() {
+    let (before, after) = said_before_and_after("speed=900");
+    for page in [before, after] {
+        assert!(page.contains("Tip: some PCs only start with one screen"), "{page}");
+    }
+}
+
+/// A laptop is told before the installation that it may need a USB keyboard and mouse. A desktop is not.
+#[test]
+fn a_laptop_is_told_about_a_usb_keyboard_and_mouse() {
+    for (scenario, laptop) in [("speed=900,laptop", true), ("speed=900", false)] {
+        let (before, after) = said_before_and_after(scenario);
+        for page in [before, after] {
+            assert_eq!(page.contains("USB keyboard and mouse"), laptop, "{scenario}: {page}");
+        }
+    }
+}
+
+/// From the disk screen to the region page.
+fn to_region_page(st: &mut Stage) {
+    to_disk_screen(st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Install…"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+}
+
+fn finish_login(st: &mut Stage) {
+    assert!(st.click("Full name"));
+    st.type_text("Ada Lovelace");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Repeat password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Install"));
+}
+
+#[test]
+fn a_person_can_simply_go_on_and_the_guess_reaches_the_engine() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    for said in ["Time zone: New York, United States", "Region: United States", "Language: English"] {
+        assert!(st.widget(said).is_some(), "{said}");
+    }
+    // Return is enough
+    st.key(Key::Enter, 0.05);
+    assert_eq!(st.app.screen, Screen::Account);
+    finish_login(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    let log = log_text(&st);
+    assert!(log.contains("--timezone America/New_York --region US --language en"), "{log}");
+}
+
+#[test]
+fn the_zone_of_the_other_system_is_the_first_guess() {
+    let mut st = stage("speed=900,zone=W. Europe Standard Time");
+    to_region_page(&mut st);
+    assert!(st.widget("Time zone: Berlin, Germany").is_some());
+    assert!(st.widget("Region: Germany").is_some());
+    // the keyboard is still the U.S. one, so the language is English
+    assert!(st.widget("Language: English").is_some());
+}
+
+#[test]
+fn zone_region_and_language_are_searched_and_chosen_by_keyboard() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    for (link, typed, said) in [
+        ("Change the time zone", "sydney", "Time zone: Sydney, Australia"),
+        ("Change the region", "united king", "Region: United Kingdom"),
+        ("Change the language", "deutsch", "Language: German (Deutsch)"),
+    ] {
+        assert!(st.click(link), "{link}");
+        st.settle();
+        st.type_text(typed);
+        st.key(Key::Enter, 0.05);
+        st.settle();
+        assert_eq!(st.app.dialog, Dialog::None, "{link}");
+        assert_eq!(st.app.screen, Screen::Region, "Return in the list does not leave the page");
+        assert!(st.widget(said).is_some(), "{said}");
+    }
+    // a row is clicked too, and Escape changes nothing
+    assert!(st.click("Change the time zone"));
+    st.settle();
+    st.type_text("tokyo");
+    assert!(st.click("Tokyo, Japan"));
+    assert!(st.widget("Time zone: Tokyo, Japan").is_some());
+    assert!(st.click("Change the time zone"));
+    st.settle();
+    st.key(Key::Escape, 0.05);
+    assert!(st.widget("Time zone: Tokyo, Japan").is_some());
+    // the region that was chosen stays when the zone changes
+    assert!(st.widget("Region: United Kingdom").is_some());
+    assert!(st.click("Next"));
+    assert!(st.click("Back"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
+    finish_login(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    assert!(log_text(&st).contains("--timezone Asia/Tokyo --region GB --language de"), "{}", log_text(&st));
+}
+
+#[test]
+fn a_zone_chosen_by_hand_takes_the_region_with_it() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    assert!(st.click("Change the time zone"));
+    st.settle();
+    st.type_text("paris");
+    st.key(Key::Enter, 0.05);
+    st.settle();
+    assert!(st.widget("Region: France").is_some());
+}
+
+#[test]
+fn the_list_is_walked_with_the_arrow_keys() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    assert!(st.click("Change the region"));
+    st.settle();
+    st.type_text("united");
+    // "United Arab Emirates", then the one below it
+    st.key(Key::ArrowDown, 0.05);
+    st.key(Key::Enter, 0.05);
+    st.settle();
+    assert!(st.widget("Region: United Kingdom").is_some());
+    // opened again with nothing typed, the arrows start at what is chosen
+    assert!(st.click("Change the region"));
+    st.settle();
+    st.key(Key::ArrowDown, 0.05);
+    st.key(Key::Enter, 0.05);
+    st.settle();
+    assert!(st.widget("Region: United States").is_some());
 }
