@@ -21,6 +21,7 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/SSAUpdater.h>
+#include <algorithm>
 #include <functional>
 #include <set>
 
@@ -309,12 +310,12 @@ unsigned Merger::mergeGroups(Function *g)
 unsigned Merger::run(ModuleAnalysisManager &MAM)
 {
 	look(&F);
-	std::set<Function *> big;
-	for (auto &[g, k] : facts)
-		if (g != &F && k.merge && k.size >= kMergeBody) {
-			big.insert(g);
-			g->removeFnAttr(Attribute::AlwaysInline);
-			g->addFnAttr(Attribute::NoInline);
+	std::vector<Function *> big; // in the module's order: by address, the same shader came out one way or another
+	for (Function &g : M)
+		if (auto it = facts.find(&g); &g != &F && it != facts.end() && it->second.merge && it->second.size >= kMergeBody) {
+			big.push_back(&g);
+			g.removeFnAttr(Attribute::AlwaysInline);
+			g.addFnAttr(Attribute::NoInline);
 		}
 	if (big.empty())
 		return 0;
@@ -338,7 +339,7 @@ unsigned Merger::run(ModuleAnalysisManager &MAM)
 			InlineFunctionInfo ifi;
 			InlineFunction(*c, ifi);
 		}
-		big.erase(next);
+		big.erase(std::find(big.begin(), big.end(), next));
 		next->removeFnAttr(Attribute::NoInline);
 		next->addFnAttr(Attribute::AlwaysInline);
 	}

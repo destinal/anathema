@@ -242,22 +242,25 @@ case("t1_int_signed", "convert.metal", "int_signed_ops", ("threads", 64, 1, 1), 
 rng2 = np.random.default_rng(77) # their own numbers: the cases below keep theirs
 mk = (rng2.integers(-8, 9, 40) / 8).astype(np.float32); ma = (rng2.integers(-64, 65, 64) / 16).astype(np.float32)
 def large(x, mode):
-    f = np.float32
+    f = np.float32; steps = range(24)
+    if mode == "two": steps = [*range(24, 32), *range(4, 20)]
     if mode in (1, 2, 3): return f(x * f(2)) if mode == 1 else f(x + f(3)) if mode == 2 else f(x * x)
-    for n in range(24):
+    for n in steps:
         x = f(f(x * mk[n]) + mk[n + 1]); x = f(x - f(mk[n + 3] * f(n + 1))) if x > mk[n + 2] else f(x + mk[n + 4])
-    return x
+    return f(x * f(0.25)) if mode == "two" else x
 def merge_want(modes, before):
     r = []
     for i, x in enumerate(ma):
-        for k in range(3):
+        for k in range(len(modes)):
             if i >> k & 1: x = large(before[k](x), modes[k])
         r.append(x)
     return np.array(r, np.float32)
-same = lambda x: x
+same = lambda x: x; plus1 = lambda x: np.float32(x + 1); half = lambda x: np.float32(x * np.float32(0.5))
 case("merge_same", "shrink.metal", "merge_same", ("threads", 64, 1, 1), (64, 1, 1),
-     [inp(0, ma), inp(1, mk), inp(2, np.array([0], np.uint32)), out(3, merge_want((0, 0, 0), (same, lambda x: np.float32(x + 1), lambda x: np.float32(x * np.float32(0.5)))), "f32r", 1e-4)])
+     [inp(0, ma), inp(1, mk), inp(2, np.array([0], np.uint32)), out(3, merge_want((0, 0, 0), (same, plus1, half)), "f32r", 1e-4)])
 case("merge_modes", "shrink.metal", "merge_modes", ("threads", 64, 1, 1), (64, 1, 1), [inp(0, ma), inp(1, mk), out(2, merge_want((1, 2, 3), (same,) * 3), "f32r", 1e-6)])
+case("merge_two", "shrink.metal", "merge_two", ("threads", 64, 1, 1), (64, 1, 1),
+     [inp(0, ma), inp(1, mk), out(2, merge_want((0, "two") * 3, (same, same, plus1, plus1, half, half)), "f32r", 1e-3)])
 
 # ---- 03-T1-18..23 math ----
 dv = np.array([[3, 3], [1, 3], [1e30, 2.0**127], [-7, 0.1]], np.float32)
