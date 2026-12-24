@@ -44,7 +44,8 @@ pub struct Program {
     /// A Go program (`__go_buildinfo`): Go saves return addresses (gobuf.pc, the morestack caller) and later branches
     /// to them, so every call's return site can be resumed (`resume`, Lifter::go_check, the runtime's aot_go_after).
     pub go: bool,
-    /// the program can look at the floating-point exception flags: `fcmpe` of a quiet NaN raises invalid only then
+    /// the program can look at the floating-point exception flags (an import, or `mrs xN, fpsr`): `fcmpe` of a quiet NaN
+    /// raises invalid only then
     pub fpflags: bool,
     /// per unit, in Go programs: the return sites of its calls that are in the unit (labels the unit can be entered at)
     pub resume: Vec<Vec<u64>>,
@@ -103,7 +104,8 @@ impl Program {
         }
         // SQADD, UQADD, SQSUB and UQSUB are lowered without FPSR.QC, the "something saturated" flag. A program that reads
         // FPSR gets them from the interpreter, which sets it as the other saturating instructions do.
-        if insns.values().any(|x: &(u32, Insn)| matches!(x.1, Insn::Mrs { id: FPSR, .. })) {
+        let reads_fpsr = insns.values().any(|x: &(u32, Insn)| matches!(x.1, Insn::Mrs { id: FPSR, .. }));
+        if reads_fpsr {
             for x in insns.values_mut() {
                 if matches!(x.1, Insn::VInt { op: IOp::Sqadd | IOp::Uqadd | IOp::Sqsub | IOp::Uqsub, .. }) {
                     x.1 = Insn::VInterp { word: x.0 };
@@ -122,7 +124,7 @@ impl Program {
             data: dic.iter().map(|&(a, l)| (a, a + l)).collect(),
             eh: crate::eh::EhInfo::parse(m),
             go: is_go(m),
-            fpflags: reads_fpflags(m),
+            fpflags: reads_fpsr || reads_fpflags(m),
             resume: vec![],
         };
         // Function starts.
@@ -478,6 +480,7 @@ impl Program {
                 joins.insert((a as i64 + off) as u64);
             }
         }
+        let mut reads: Vec<(u64, u64)> = vec![];
         for &s in &starts {
             let e = self.range_end(s);
             // Which paths reach a join depends on where the range's jump tables go, and those are what the scan finds.
@@ -496,9 +499,10 @@ impl Program {
             let mut known: HashMap<u64, Vec<u64>> = HashMap::new();
             let mut stops: BTreeSet<u64> = BTreeSet::new();
             let mut same: DefVals = HashMap::new();
+            let mut now = vec![]; // what the scan's loads read from the code
             for round in 0.. {
                 let mut passed = std::collections::HashSet::new();
-                let (r, t, vals, retry) = self.scan_range(m, s, e, &joins, &known, &stops, &mut passed, &same, &calls);
+                let (r, t, vals, retry) = self.scan_range(m, s, e, &joins, &known, &stops, &mut passed, &same, &calls, &mut now);
                 same = vals;
                 let n = stops.len();
                 stops.extend(t.iter().map(|&(tab, _)| tab));
@@ -531,13 +535,55 @@ impl Program {
                     }
                     res.extend(r);
                     tabs.extend(t);
+                    reads.append(&mut now);
                     break;
                 }
             }
         }
         self.resolved = res;
         self.data.extend(tabs);
+        self.constants_in_code(m, reads, joins);
         self.data.sort();
+    }
+
+    /// Constants between functions that hand-written assembly loads by address (`adr x2, coeffs; ld1 {v0.4s-v3.4s}, [x2]`),
+    /// without a data-in-code entry. Their label is in LC_FUNCTION_STARTS like any other, and the jump written over a
+    /// function's entry (link.rs) turned the first coefficient of tract's sigmoid and tanh into the jump's distance:
+    /// wrong or not by where the stub lay. `reads`: what loads read, address and length; `jumps`: branch targets.
+    fn constants_in_code(&mut self, m: &Macho, reads: Vec<(u64, u64)>, jumps: BTreeSet<u64>) {
+        // (jump tables are data already)
+        let known = |t: u64| self.data.iter().any(|&(s, e)| t >= s && t < e);
+        let reads: BTreeSet<(u64, u64)> = reads.into_iter().filter(|r| r.0 % 4 == 0 && self.insns.contains_key(&r.0) && !known(r.0)).collect();
+        if reads.is_empty() {
+            return;
+        }
+        let mut code = jumps;
+        code.extend(self.eh.pads.iter().copied());
+        code.extend(self.insns.iter().filter_map(|(&a, (_, i))| if let Insn::Bl { off } = i { Some((a as i64 + off) as u64) } else { None }));
+        code.extend(m.fixups.iter().filter_map(|(_, f)| if let Fixup::Rebase { target, .. } = f { Some(*target) } else { None }));
+        code.extend(self.resolved.values().flat_map(|r| if let Resolved::Table(ts) = r { ts.clone() } else { vec![] }));
+        let mut found = vec![];
+        for (t, len) in reads {
+            // nothing gets there as code: no jump, call or pointer, and what comes before does not run on into it
+            let before = self.insns.range(..t).rev().map(|(&a, (w, i))| (a, *w, i)).find(|&(_, w, _)| w != 0xd503_201f && w != 0);
+            let ends = before.map_or(true, |(_, _, i)| matches!(i, Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. }));
+            if code.contains(&t) || !ends {
+                continue;
+            }
+            let next = |s: &BTreeSet<u64>| s.range(t + 1..).next().copied().unwrap_or(u64::MAX);
+            let sect = self.code.iter().find(|c| t >= c.0 && t < c.1).map_or(t, |c| c.1);
+            let end = next(&self.starts).min(next(&code)).max(t + len).min(sect);
+            found.push((t, end));
+        }
+        for &(t, end) in &found {
+            let gone: Vec<u64> = self.insns.range(t..end).map(|(&a, _)| a).collect();
+            gone.iter().for_each(|a| drop(self.insns.remove(a)));
+        }
+        if !found.is_empty() {
+            let n = found.iter().filter(|f| self.starts.contains(&f.0)).count();
+            eprintln!("m27aot: constants in the code read by loads: {} places, {n} of them listed as functions, first {:x}", found.len(), found[0].0);
+        }
+        self.data.extend(found);
     }
 
     /// One scan of [s, e) for resolve_indirect. `known`: jump tables of the range (br address -> targets) whose cases
@@ -555,7 +601,9 @@ impl Program {
         passed: &mut std::collections::HashSet<u64>,
         same: &DefVals,
         calls: &Calls,
+        reads: &mut Vec<(u64, u64)>,
     ) -> (HashMap<u64, Resolved>, Vec<(u64, u64)>, DefVals, bool) {
+        reads.clear();
         let mut res: HashMap<u64, Resolved> = HashMap::new();
         let mut tabs: Vec<(u64, u64)> = vec![];
         // At a join a register keeps its value if the write that gave it (D) reaches the join on every path: no path
@@ -688,6 +736,12 @@ impl Program {
                                 res.insert(a, Resolved::Table(ts));
                             }
                         }
+                        V::Row { base } if matches!(ins, Insn::Br { .. }) => {
+                            let ts = self.branch_row(base);
+                            if ts.len() > 1 {
+                                res.insert(a, Resolved::Table(ts));
+                            }
+                        }
                         _ => {}
                     }
                     if let Insn::Blr { .. } = ins {
@@ -697,7 +751,16 @@ impl Program {
                         r[30] = V::Unk;
                     }
                 }
-                _ => self.transfer(m, a, ins, &mut r, calls),
+                _ => {
+                    if let Some((rn, off, len)) = loads(ins) {
+                        match (rn, get(&r, rn.unwrap_or(ZR))) {
+                            (None, _) => reads.push(((a as i64 + off) as u64, len)),
+                            (Some(_), V::Const(b)) => reads.push(((b as i64 + off) as u64, len)),
+                            _ => {}
+                        }
+                    }
+                    self.transfer(m, a, ins, &mut r, calls)
+                }
             }
             for &d in &defs {
                 if r[d as usize] != V::Unk {
@@ -971,6 +1034,7 @@ impl Program {
                 let v = match (get(r, rn), get(r, rm)) {
                     (V::Const(b), V::Ent { tab, lg, signed }) => V::Tgt { base: b, tab, lg, signed, sh: amt },
                     (V::Ent { tab, lg, signed }, V::Const(b)) if amt == 0 => V::Tgt { base: b, tab, lg, signed, sh: 0 },
+                    (V::Const(base), V::Unk) if amt == 2 => V::Row { base },
                     _ => V::Unk,
                 };
                 set(r, rd, v)
@@ -1087,6 +1151,13 @@ impl Program {
             _ => false,
         });
         adds && back.iter().any(|i| matches!(**i, Insn::Ld { size, addr: Addr::Reg { .. }, .. } if size <= 2))
+    }
+
+    /// The cases of a `br` into a row of `b` instructions, as hand-written assembly has them (tract's kernels, in every
+    /// Rust program that runs a network with it: `adr x3, row; add x3, x3, x2, lsl #2; br x3`). There is no table to
+    /// read: the row is code, and ends at the first instruction that is not a `b`.
+    fn branch_row(&self, base: u64) -> Vec<u64> {
+        (0..1024).map(|i| base + 4 * i).take_while(|a| matches!(self.insns.get(a), Some((_, Insn::B { .. })))).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1490,6 +1561,25 @@ enum V {
     Ent { tab: u64, lg: u8, signed: bool },
     /// base + (entry << sh)
     Tgt { base: u64, tab: u64, lg: u8, signed: bool, sh: u8 },
+    /// code address + (unknown index << 2): one of the instructions from there on
+    Row { base: u64 },
+}
+
+/// What a load reads: base register (None: the pc), offset, bytes (one element for an indexed one).
+fn loads(i: &Insn) -> Option<(Option<u8>, i64, u64)> {
+    let at = |rn: u8, addr: &Addr, len: u64| match *addr {
+        Addr::Imm { off, mode } => Some((Some(rn), if mode == Mode::Post { 0 } else { off }, len)),
+        Addr::Reg { .. } => Some((Some(rn), 0, len)),
+        Addr::Lit { off } => Some((None, off, len)),
+    };
+    match i {
+        Insn::Ld { size, rn, addr, .. } | Insn::VLd { size, rn, addr, .. } => at(*rn, addr, 1 << size),
+        Insn::VLdp { sz, rn, off, mode, .. } => Some((Some(*rn), if *mode == Mode::Post { 0 } else { *off }, 2 << sz)),
+        Insn::Ldp { rn, off, mode, .. } => Some((Some(*rn), if *mode == Mode::Post { 0 } else { *off }, 8)),
+        Insn::LdMul { store: false, selem, rpt, q, rn, .. } => Some((Some(*rn), 0, (*selem as u64 * *rpt as u64) << (3 + *q as u8))),
+        Insn::LdRep { selem, size, rn, .. } | Insn::LdLane { store: false, selem, size, rn, .. } => Some((Some(*rn), 0, (*selem as u64) << size)),
+        _ => None,
+    }
 }
 
 /// The value each write (address, register) left, from one scan of resolve_indirect.
@@ -1961,6 +2051,41 @@ pub(crate) mod tests {
             other => panic!("br x10 not resolved to the table: {:?}", other.is_some()),
         }
         assert_ne!(p.unit_of[&CODE], p.unit_of[&(CODE + 32)]);
+    }
+
+    #[test]
+    fn constants_a_load_reads_are_no_function() {
+        // tract's sigmoid: 0: adr x2, 4  1: ld1 {v0.4s-v3.4s}, [x2]  2: ret  3: nop  4..: 16 floats, listed as a function
+        let mut code = vec![0x1000_0082, 0x4c40_2840, RET, 0xd503_201f];
+        code.extend([0xc194_cccd; 16]);
+        code.push(RET);
+        let mut m = image(&code);
+        m.func_starts.extend([CODE + 16, CODE + 80]);
+        let p = Program::build(&m);
+        assert!(!p.starts.contains(&(CODE + 16)) && p.starts.contains(&(CODE + 80)));
+        assert!(p.data.contains(&(CODE + 16, CODE + 80)));
+        // the same bytes where a call goes: a function that something reads, and it stays one
+        code[3] = 0x9400_0001;
+        code[4] = RET;
+        code[2] = 0xd503_201f;
+        let mut m = image(&code);
+        m.func_starts.push(CODE + 16);
+        assert!(Program::build(&m).starts.contains(&(CODE + 16)));
+    }
+
+    #[test]
+    fn a_row_of_branches_is_a_jump_table() {
+        // tract's matrix kernels: 0: adr x3, 3  1: add x3, x3, x2, lsl #2  2: br x3  3: b 6  4: b 7  5: b 6  6: ret  7: ret
+        let row = [0x1000_0063, 0x8b02_0863, 0xd61f_0060, 0x1400_0003, 0x1400_0003, 0x1400_0001, RET, RET];
+        let p = Program::build(&image(&row));
+        match p.resolved.get(&(CODE + 8)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 12, CODE + 16, CODE + 20]),
+            other => panic!("br x3 not resolved to the row: {:?}", other.is_some()),
+        }
+        // the same into other code: nothing says where that ends
+        let mut other = row;
+        other[3] = 0xd503_201f;
+        assert!(!p.resolved.is_empty() && Program::build(&image(&other)).resolved.get(&(CODE + 8)).is_none());
     }
 
     #[test]

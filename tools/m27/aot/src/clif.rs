@@ -1507,6 +1507,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         if n < 2 || !(bytes == 8 || bytes == 16) {
             return None;
         }
+        // the upper half would raise flags for lanes that the instruction doesn't use
+        if self.lf.p.fpflags && bytes == 8 {
+            return None;
+        }
         let vt = if sz == 0 { F32X4 } else { F64X2 };
         // (FMAX/FMIN stay lane by lane: the vector forms give another NaN than arm64 for fmax v, v, v with a NaN lane)
         let binary = matches!(op, FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Eq | FOp::Gt | FOp::Ge);
@@ -3651,8 +3655,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let v = match Self::sysreg(id) {
             (3, 3, 13, 0, 3) => self.rt("aot_tsd_base", &[]).unwrap(),
             (3, 3, 13, 0, 2) => self.cld(I64, OFF_TPIDR),
-            (3, 3, 4, 4, 0) => self.rt("aot_fpcr_get", &[self.c]).unwrap(),
-            (3, 3, 4, 4, 1) => self.rt("aot_fpsr_get", &[self.c]).unwrap(),
+            (3, 3, 4, 4, 0) => self.fpenv("aot_fpcr_get", None).unwrap(),
+            (3, 3, 4, 4, 1) => self.fpenv("aot_fpsr_get", None).unwrap(),
             (3, 3, 4, 2, 0) => {
                 let mut acc = self.iconst(I64, 0);
                 for k in 0..4 {
@@ -3676,6 +3680,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.setx(rt, v);
         Ok(())
     }
+    /// Reading or writing FPCR and FPSR. Cranelift computes a value where it is first used and only once, so without the
+    /// registers written before and read again after, an addition could get the rounding mode set after it, or raise its
+    /// flags after they were read.
+    fn fpenv(&mut self, f: &'static str, v: Option<Value>) -> Option<Value> {
+        self.fsave();
+        self.sync();
+        let args: Vec<Value> = std::iter::once(self.c).chain(v).collect();
+        let r = self.rt(f, &args);
+        self.reload();
+        r
+    }
     fn msr(&mut self, pc: u64, word: u32, rt: u8, id: u16) -> R<()> {
         let v = self.x(rt);
         match Self::sysreg(id) {
@@ -3683,12 +3698,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.cst(v, OFF_TPIDR);
             }
             (3, 3, 4, 4, 0) => {
-                let c = self.c;
-                self.rt("aot_fpcr_set", &[c, v]);
+                self.fpenv("aot_fpcr_set", Some(v));
             }
             (3, 3, 4, 4, 1) => {
-                let c = self.c;
-                self.rt("aot_fpsr_set", &[c, v]);
+                self.fpenv("aot_fpsr_set", Some(v));
             }
             (3, 3, 4, 2, 0) => {
                 let mut f = [v; 4];
