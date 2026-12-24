@@ -1,6 +1,6 @@
 # Driver manager: the interface between the engine and its users (app page, Terminal)
 
-Version 1, 2026-12-24, a draft: the engine is being written against it. Changes are listed at the end. **All answers are codes**; the app writes its own words, the
+Version 1, draft 3 of 2026-12-24. The engine (crates/anathema-driver) is being tested; it isn't in main yet. Changes are listed at the end. **All answers are codes**; the app writes its own words, the
 suggested English is only what the Terminal tool prints.
 
 ## 1. Pieces
@@ -175,3 +175,13 @@ While something is on trial, or a notice is from this start, the service keeps `
   5. Names of the page: waiting = `waiting-for-restart`, trying = `on-trial`, kept = `kept`, leaving = `removing`, left out = `off-bad-starts`. The page also has to show `trial-over`, `trial-failed` and `off-after-update`: listed, not in use.
   6. This start is the trial: `this_start` = "trial", and the driver is `on-trial`. A trial that failed: `notice.code` = `trial-failed`, and the driver has this state.
   7. No switch for "off, but still there": remove it, add the file again. Double click opens `.kext` only; `.zip` and `.dmg` come through "Add a Driver" or by dropping them.
+- 12-24, 7 (additions): a start with added drivers that ends suddenly (no shutdown in order) within 15 minutes counts as failed: a trial becomes `trial-failed`, not `trial-over`; three such starts in a row with kept drivers make them
+  `off-bad-starts` with `reason` = `ended-suddenly`. The start that notices it still runs them: `running:true`, `restart_needed:true`; the next one is without. `state` also has `session` and `notice_new` (the notice is from this start).
+- 12-24, 8 (addition): every driver in `state.drivers` has `in_use`: true/false/null like in `builtin`. `running:true` with `in_use:false` = loaded, but no device of this PC uses it (another driver has the device, or there is none).
+- 12-24, 9 (additions): **an added driver goes first.** If it and one of ours are for the same device, macOS offers the device to the added one, whatever probe scores the two give themselves; ours gets the device if the added one
+  refuses it or fails at its start. Of several added drivers the latest goes first. (Its copy in the collection gets 1,000,000 more per added driver; a new version of a driver of ours, with the same id, keeps its own score.
+  Not for drivers with a match category of their own (`IOMatchCategory`): macOS starts one driver of EACH category for a device.)
+  1. `check` gets `"instead_of":[{"id","name","version"}]`: drivers for the same device of this PC, ours and those kept already. Unlike `replaces` they stay in the system.
+  2. Every driver in `state.drivers` gets `"instead_of":["<id>", ...]` and `"device_has": null|{"id","name"}`: who runs the device in this start, the driver itself or one of `instead_of`. With `in_use:false` and `device_has` another one,
+     say so: the added driver is loaded, but it didn't take its device, so nothing was tried.
+  3. A driver that hangs: one press of the power button (hold it until the PC is off). The PC doesn't restart by itself then, as it does after a panic.
