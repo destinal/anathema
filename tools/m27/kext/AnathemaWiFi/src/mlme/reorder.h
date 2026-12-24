@@ -114,6 +114,18 @@ static inline int anx_reorder_tick(struct anx_reorder *r, uint64_t now)
 	return 0;
 }
 
+/* No more waiting for what is missing: up to the last frame that is here. The session goes on */
+static inline void anx_reorder_flush(struct anx_reorder *r)
+{
+	for (uint16_t i = r->size; r->on && r->kept && i-- > 0;) {
+		uint16_t sn = (uint16_t)((r->head + i) & 0xfff), at = sn & r->mask;
+		if (r->have[at / 32] >> (at % 32) & 1) {
+			anx_reorder_move(r, sn);         /* pop takes it along */
+			return;
+		}
+	}
+}
+
 /* The session is over: DRAIN hands on what is left, and frames pass from now on */
 static inline void anx_reorder_stop(struct anx_reorder *r)
 {

@@ -36,6 +36,9 @@ clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 clang $CF -Isrc test/test_mlme.c -o "$t/test_mlme"
 "$t/test_mlme"
 bash test/mutants_mlme.sh
+clang $CF test/test_rx_ba.c -o "$t/test_rx_ba"
+"$t/test_rx_ba"
+bash test/mutants_rx_ba.sh
 clang $CF test/test_tx_done.c -o "$t/test_tx_done"
 "$t/test_tx_done"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"

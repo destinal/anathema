@@ -70,9 +70,10 @@ static void frames(void)
 	a.window = 0; CHECK(anx_ba_window(&a, 64) == 64);
 	a.window = 8; CHECK(anx_ba_window(&a, 64) == 8);
 	a.tid = 5;
-	CHECK(anx_addba_answer(o, &a, 0, 64) == 9 && o[2] == 0x5a && !o[3] && !o[4] && o[5] == 0x16 && o[6] == 0x10 && !o[7] && !o[8]);
+	CHECK(anx_addba_answer(o, &a, 0, 64, 1) == 9 && o[5] == 0x17); a.amsdu = 0; CHECK(anx_addba_answer(o, &a, 0, 64, 1) == 9 && o[5] == 0x16); a.amsdu = 1;
+	CHECK(anx_addba_answer(o, &a, 0, 64, 0) == 9 && o[2] == 0x5a && !o[3] && !o[4] && o[5] == 0x16 && o[6] == 0x10 && !o[7] && !o[8]);
 	CHECK(anx_ba_parse(&a, o, 9) == ANX_ADDBA_RESP && !a.amsdu && a.immediate && a.tid == 5 && a.window == 64 && !a.status);
-	anx_addba_answer(o, &a, ANX_BA_DECLINED, 64); anx_ba_parse(&a, o, 9); CHECK(a.status == 37);
+	anx_addba_answer(o, &a, ANX_BA_DECLINED, 64, 1); anx_ba_parse(&a, o, 9); CHECK(a.status == 37);
 	CHECK(anx_delba_put(o, 6, 0, 39) == 6 && anx_ba_parse(&a, o, 6) == ANX_DELBA && a.tid == 6 && !a.initiator && a.status == 39);
 	anx_delba_put(o, 6, 1, 1); anx_ba_parse(&a, o, 6); CHECK(a.initiator);
 	CHECK(anx_ba_parse(&a, o, 5) == ANX_BA_NONE);

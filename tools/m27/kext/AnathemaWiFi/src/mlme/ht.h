@@ -162,10 +162,10 @@ static inline uint16_t anx_ba_window(const struct anx_ba *req, uint16_t most)
 	return req->window && req->window < most ? req->window : most;
 }
 
-/* The answer to REQ. Never an A-MSDU in the aggregates (they are not taken apart here), no inactivity time-out */
-static inline uint32_t anx_addba_answer(uint8_t *o, const struct anx_ba *req, uint16_t status, uint16_t window)
+/* The answer to REQ, without an inactivity time-out. AMSDU: the driver takes A-MSDUs in the aggregates, if they were asked for */
+static inline uint32_t anx_addba_answer(uint8_t *o, const struct anx_ba *req, uint16_t status, uint16_t window, int amsdu)
 {
-	uint16_t par = (uint16_t)(1u << 1 | (req->tid & 15u) << 2 | (uint32_t)window << 6);
+	uint16_t par = (uint16_t)((amsdu && req->amsdu ? 1u : 0) | 1u << 1 | (req->tid & 15u) << 2 | (uint32_t)window << 6);
 	o[0] = 3; o[1] = ANX_ADDBA_RESP; o[2] = req->token;
 	o[3] = (uint8_t)status; o[4] = (uint8_t)(status >> 8);
 	o[5] = (uint8_t)par; o[6] = (uint8_t)(par >> 8);

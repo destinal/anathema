@@ -233,6 +233,8 @@ struct iwl_cmd_header_wide {
 #define REMOVE_STA                      0x19
 #define TX_CMD                          0x1c
 #define BA_NOTIF                        0xc5
+#define BAR_FRAME_RELEASE               0xc2
+#define FRAME_RELEASE                   0xc3
 #define TXPATH_FLUSH                    0x1e
 #define MAC_CONTEXT_CMD                 0x28
 #define BINDING_CONTEXT_CMD             0x2b
@@ -301,6 +303,18 @@ static_assert(sizeof(iwl_beacon_filter_cmd) == 60, "beacon filter v4");
 #define SESSION_PROTECTION_NOTIF        0xfb    /* MAC_CONF_GROUP */
 #define SCD_QUEUE_CONFIG_CMD            0x17    /* DATA_PATH_GROUP */
 #define SEC_KEY_CMD                     0x18    /* DATA_PATH_GROUP */
+#define RX_BAID_ALLOCATION_CONFIG_CMD   0x16    /* DATA_PATH_GROUP */
+#define IWL_MAX_BAID                    32
+#define IWL_RX_BAID_ACTION_ADD          0
+#define IWL_RX_BAID_ACTION_REMOVE       2
+/* RX_BAID_ALLOCATION_CONFIG_CMD_API_S_VER_2 (if_iwxreg.h, iwx_rx_baid_cfg_cmd) */
+struct iwl_rx_baid_cfg_cmd {
+	uint32_t action;
+	union {
+		struct { uint32_t sta_id_mask; uint8_t tid, reserved[3]; uint16_t ssn, win_size; } __attribute__((packed)) alloc;
+		struct { uint32_t sta_id_mask, tid; } __attribute__((packed)) remove;
+	};
+} __attribute__((packed));
 #define RLC_CONFIG_CMD                  0x08    /* DATA_PATH_GROUP */
 #define TLC_MNG_CONFIG_CMD              0x0f    /* DATA_PATH_GROUP; cc-a0-77 has v4 */
 #define NVM_ACCESS_COMPLETE             0x00    /* REGULATORY_AND_NVM_GROUP */
@@ -608,6 +622,9 @@ struct iwl_tx_cmd_gen2 {
 #define RX_MPDU_CHANNEL_OFF             34
 #define RX_MPDU_GP2_OFF                 36      /* the device's clock when the frame came, microseconds */
 #define IWL_RX_MPDU_MFLG2_PAD           0x20
+#define IWL_RX_MPDU_MFLG2_AMSDU         0x40    /* a part of an A-MSDU, which the card takes apart */
+#define RX_MPDU_AMSDU_INFO_OFF          4       /* its index, 0x80: the last one */
+#define RX_MPDU_REORDER_OFF             16      /* next number waited for 0-11, this frame's 12-23, BAID 24-30, 31: older than the window */
 #define IWL_RX_MPDU_STATUS_CRC_OK       IWL_BIT(0)
 #define IWL_RX_MPDU_STATUS_OVERRUN_OK   IWL_BIT(1)
 #define IWL_RX_MPDU_STATUS_MIC_OK       IWL_BIT(6)

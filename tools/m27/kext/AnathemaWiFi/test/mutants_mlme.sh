@@ -28,7 +28,8 @@ m ht.h '(a[0] & 15) < 2' '0'
 m ht.h '(a[1] & 15) > (a[1] >> 4)' '0'
 m ht.h 'p->mcs[0] == 0xff' '1'
 m ht.h 'o[6] = c->streams > 1 ? 0xff : 0' 'o[6] = 0xff'
-m ht.h '1u << 1 | (req->tid' '3u | (req->tid'
+m ht.h 'amsdu && req->amsdu' 'req->amsdu'
+m ht.h 'amsdu && req->amsdu' 'amsdu'
 m ht.h 'req->window && ' ''
 m ht.h '>> 4);
 	a->amsdu' ');

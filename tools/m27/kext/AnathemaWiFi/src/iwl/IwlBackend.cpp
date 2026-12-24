@@ -51,6 +51,8 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "rx_frame.h"
 #include "tx_done.h"
 #include "../mlme/assoc.h"
+#include "../mlme/amsdu.h"
+#include "rx_ba.h"
 #include "gen3/iwl_gen3.h"
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
@@ -66,6 +68,7 @@ namespace {
 enum {
 	kRxQueueSize = 256,       /* RBDs (power of two) */
 	kRbSize = 4096,
+	kHoleTickMs = 10,         /* how often to look for frames that waited too long, while some wait */
 	kCmdQueueSize = 32,       /* TFDs in the command queue */
 	kCmdBufSize = 4096,       /* per command slot: header + payload */
 	kDataQueueSize = 256,     /* TFDs in the data queue */
@@ -126,6 +129,7 @@ enum : uint32_t {
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
+	EV_BLOCK_ACK = 1u << 17,  /* the access point asked for a block ack session, or ended it */
 	EV_QUIT = 1u << 31,
 };
 
@@ -338,6 +342,17 @@ public:
 	struct anx_ccmp_replay rxPtk = {};
 	struct anx_ccmp_replay rxGtk[4] = {};
 
+	/* Block ack session of the access point's (TID 0): the frames are put in order before they are handed on. The RX path starts it with the
+	 * request itself, so that no frame is missed; the control thread then has the firmware make its half (a BAID) and answers. rxBa, rxBaid and
+	 * rxParts belong to the work loop's gate, baAsk, baAsked and baEnded to evLock, baMade to the control thread */
+	struct anx_rx_ba rxBa = {};
+	int rxBaid = -1;                      /* the firmware's number for it: its "waits for next" counts only with this one */
+	struct anx_rx_parts rxParts = {};
+	struct anx_ba baAsk = {};
+	bool baAsked = false, baEnded = false;
+	bool baMade = false;
+	volatile bool newPtk = false;         /* a pairwise key is on its way to the firmware: its answer starts the packet numbers anew */
+
 	WiFiStats stats{};
 
 	/* Scratch buffers that are too big for a kernel stack. They belong to the object (a second card gets its own)
@@ -385,13 +400,24 @@ public:
 	void rxHandle();
 	virtual void handlePacket(const uint8_t *pkt, uint32_t len);
 	void handleRxMpdu(const uint8_t *p, uint32_t len);
-	void handleData(const uint8_t *f, uint32_t len, uint32_t status);
+	void handleData(const uint8_t *f, uint32_t len, uint32_t status, int part);
+	static void handOn(void *self, const uint8_t *f, uint32_t len, uint32_t status, int part)
+	{
+		((IwlBackend *)self)->handleData(f, len, status, part);
+	}
+	bool inOrder(const uint8_t *f, uint32_t len, uint32_t status) const;
+	void handlePacketUp(const uint8_t *da, const uint8_t *sa, const uint8_t *llc, uint32_t len, bool sealed);
+	int baidConfig(const anx_ba *add);
+	void sendBaAnswer(const anx_ba &q, uint16_t status);
+	void serveBlockAck();
+	void endBlockAck(bool tell);
+	uint32_t waitServing(uint32_t mask, uint32_t ms);
 	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel);
 	virtual void handleTxResp(uint32_t queue, const uint8_t *p, uint32_t len);
 	virtual bool canHt() const { return true; }
 	void handleBlockAck(const uint8_t *p, uint32_t len);
 	bool txDone(uint32_t queue, uint32_t to);
-	void answerBlockAck(const uint8_t *body, uint32_t len);
+	void handleBaAction(const uint8_t *body, uint32_t len);
 	void agreeHt(const uint8_t *ies, uint32_t n);
 	anx_ht_own ownHt() const;
 	/* AC as the commands count: BK, BE, VI, VO */
@@ -894,6 +920,8 @@ IwlBackend::~IwlBackend()
 		freeDma(*b);
 	for (auto &b : pnvmSeg)
 		freeDma(b);
+	if (rxBa.hold) IOFree(rxBa.hold, ANX_HOLD_PLACES * ANX_HOLD_SIZE);
+	rxBa.hold = nullptr;
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
@@ -1163,7 +1191,8 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 		if (rxRead != before)
 			pollFound++;
 	}
-	t->setTimeoutMS(irq ? 100 : 5);
+	anx_rx_ba_tick(&rxBa, nowMs(), handOn, this);
+	t->setTimeoutMS(!irq ? 5 : rxBa.r.kept ? kHoleTickMs : 100);
 }
 
 /* ---- commands --------------------------------------------------------------------------------------------- */
@@ -1299,6 +1328,15 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 				handleTxResp(SEQ_TO_QUEUE(seq), p, plen);
 			return;
 		}
+		if (newPtk && seq == cmdWaitSeq && WIDE_ID(group, cmd) == WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD)) {
+			/* From here on frames come under the new pairwise key, whose packet numbers start at 1. Not a moment earlier: a frame of the old
+			 * key after the reset would raise the count again, and all of the new key's were replays. What waits for its turn is the old key's */
+			newPtk = false;
+			anx_rx_ba_flush(&rxBa, nowMs(), handOn, this);
+			IOSimpleLockLock(pnLock);
+			anx_ccmp_replay_reset(&rxPtk, 0);
+			IOSimpleLockUnlock(pnLock);
+		}
 		IOLockLock(evLock);
 		if (cmdWaiting && seq == cmdWaitSeq) {
 			cmdRespLen = plen < sizeof cmdResp ? plen : sizeof cmdResp;
@@ -1313,6 +1351,13 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 	case WIDE_ID(LEGACY_GROUP, BA_NOTIF):
 		handleBlockAck(p, plen);
 		break;
+	case WIDE_ID(LEGACY_GROUP, BAR_FRAME_RELEASE):  /* the access point gave up on frames; the firmware gave up waiting */
+	case WIDE_ID(LEGACY_GROUP, FRAME_RELEASE): {
+		uint32_t baid, nssn;
+		if (iwl_frame_release(cmd == BAR_FRAME_RELEASE, p, plen, &baid, &nssn) && rxBaid >= 0 && baid == (uint32_t)rxBaid)
+			anx_rx_ba_release(&rxBa, (uint16_t)nssn, nowMs(), handOn, this);
+		break;
+	}
 	case WIDE_ID(LEGACY_GROUP, UCODE_ALIVE_NTFY):
 		if (plen >= 2 && le16(p) == IWL_ALIVE_STATUS_OK) {
 			LOG("firmware ALIVE (status 0x%04x, lmac %u.%u, umac %u.%u)", le16(p), plen >= 12 ? le32(p + 4) : 0,
@@ -1481,9 +1526,52 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 			cur.r.rssi = rssi;
 			stats.rssi = rssi;
 		}
-		handleData(f, mpduLen, status);
+		{
+			const int part = p[RX_MPDU_MAC_FLAGS2_OFF] & IWL_RX_MPDU_MFLG2_AMSDU ? p[RX_MPDU_AMSDU_INFO_OFF] : -1;
+			if (!rxBa.r.on || !inOrder(f, mpduLen, status)) {
+				handleData(f, mpduLen, status, part);
+				break;
+			}
+			const uint16_t sn = le16(f + 22) >> 4;
+			const uint32_t ro = le32(p + RX_MPDU_REORDER_OFF);
+			const uint64_t pn = f[1] & 0x40 ? anx_ccmp_hdr_pn(f + (f[1] & 0x80 ? 30 : 26)) : 0, now = nowMs();
+			if (part <= 0 || !(part & ANX_PART_INDEX)) {
+				/* not above what was handed on already: a replay for certain, whatever its number says (that is not protected). It may not take
+				 * the place of the real frame with this number */
+				if ((f[1] & 0x40) && anx_sn_ahead(sn, rxBa.r.head) < 2048) {
+					IOSimpleLockLock(pnLock);
+					bool old = pn <= rxPtk.last[0];
+					IOSimpleLockUnlock(pnLock);
+					if (old) {
+						stats.rxDropped++;
+						stats.dropReplayed++;
+						break;
+					}
+				}
+			}
+			const uint32_t twice = rxBa.twice, orphans = rxBa.orphans;
+			const uint16_t kept = rxBa.r.kept;
+			anx_rx_ba_frame(&rxBa, now, f, mpduLen, status, part, sn, pn,
+			    rxBaid >= 0 && (ro >> 24 & 0x7f) == (uint32_t)rxBaid ? (int)(ro & 0xfff) : -1, handOn, this);
+			stats.dropTwice += rxBa.twice - twice;
+			stats.dropPieces += rxBa.orphans - orphans;
+			stats.rxDropped += rxBa.twice - twice + rxBa.orphans - orphans;
+			if (!kept && rxBa.r.kept && irq && poller)
+				poller->setTimeoutMS(kHoleTickMs);
+		}
 		break;
 	}
+}
+
+/* a frame that the session puts in order: QoS data for us alone from our access point, whole, on TID 0, and genuine: with keys set, one that did not
+ * decrypt may not move the window */
+bool IwlBackend::inOrder(const uint8_t *f, uint32_t len, uint32_t status) const
+{
+	const uint32_t hl = f[1] & 0x80 ? 30 : 26, ok = IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK;
+	if (len < hl + 8 || (f[0] & 0xcc) != 0x88 || (f[1] & 3) != 2 || (f[1] & 4) || (f[22] & 15) || (f[24] & 15) || memcmp(f + 4, mac, 6) ||
+	    memcmp(f + 10, cur.r.bssid, 6))
+		return false;
+	return f[1] & 0x40 ? (status & ok) == ok : !keysSet;
 }
 
 static uint32_t parseSecurity(const uint8_t *ies, uint32_t n, uint16_t cap)
@@ -1600,26 +1688,144 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		anx_bss_params_parse(&p, f + 26, len - 26, 0, channel);
 		announceSwitch(p);
 	} else if (sub == 0xd0 && assocDone) {
-		answerBlockAck(f + 24, len - 24);
+		handleBaAction(f + 24, len - 24);
 	}
 }
 
-/* the access point wants to send aggregates. They are not put back in order here yet, so it is told no; it has to be told
- * something, else it waits and asks again */
-void IwlBackend::answerBlockAck(const uint8_t *body, uint32_t len)
+/* The access point wants to send aggregates, or ends that. In the RX path: the order is kept from the very next frame on */
+void IwlBackend::handleBaAction(const uint8_t *body, uint32_t len)
 {
 	anx_ba q;
-	if (anx_ba_parse(&q, body, len) != ANX_ADDBA_REQ)
+	int kind = anx_ba_parse(&q, body, len);
+	if (kind == ANX_ADDBA_REQ && (q.tid || !q.immediate || !htOn || !rxBa.hold)) {
+		sendBaAnswer(q, ANX_BA_DECLINED);       /* it has to be told something, else it waits and asks again */
 		return;
+	}
+	if (kind != ANX_ADDBA_REQ && !(kind == ANX_DELBA && q.initiator && !q.tid))
+		return;
+	anx_rx_ba_stop(&rxBa, nowMs(), handOn, this);
+	rxBaid = -1;
+	if (kind == ANX_ADDBA_REQ)
+		anx_rx_ba_start(&rxBa, q.ssn, anx_ba_window(&q, ANX_BA_WINDOW));
+	else
+		LOG("block ack session ended by the access point, reason %u", q.status);
+	IOLockLock(evLock);
+	baAsked = kind == ANX_ADDBA_REQ;
+	baAsk = q;
+	baEnded = true;                         /* the one before, if there is one */
+	events |= EV_BLOCK_ACK;
+	IOLockWakeup(evLock, &events, false);
+	IOLockUnlock(evLock);
+}
+
+void IwlBackend::sendBaAnswer(const anx_ba &q, uint16_t status)
+{
 	uint8_t hdr[24], b[ANX_ADDBA_LEN];
 	wle16(hdr, 0x00d0);
 	wle16(hdr + 2, 0);
 	memcpy(hdr + 4, cur.r.bssid, 6);
 	memcpy(hdr + 10, mac, 6);
 	memcpy(hdr + 16, cur.r.bssid, 6);
-	uint32_t n = anx_addba_answer(b, &q, ANX_BA_DECLINED, anx_ba_window(&q, ANX_BA_WINDOW));
+	uint32_t n = anx_addba_answer(b, &q, status, anx_ba_window(&q, ANX_BA_WINDOW), 1);
 	int r = sendFrame(hdr, 24, b, n, false, true);
-	LOG("block ack session for TID %u asked for by the access point: declined%s", q.tid, r ? ", but the answer was not sent" : "");
+	LOG("block ack session for TID %u asked for by the access point: %s%s", q.tid, status ? "declined" : "made", r ? ", but the answer was not sent" : "");
+}
+
+/* the firmware's half of the session: ADD's number, or -1. Without ADD: remove it */
+int IwlBackend::baidConfig(const anx_ba *add)
+{
+	iwl_rx_baid_cfg_cmd c;
+	bzero(&c, sizeof c);
+	if (add) {
+		c.action = IWL_RX_BAID_ACTION_ADD;
+		c.alloc.sta_id_mask = 1u << kStaId;
+		c.alloc.tid = 0;
+		c.alloc.ssn = add->ssn;
+		c.alloc.win_size = anx_ba_window(add, ANX_BA_WINDOW);
+	} else {
+		c.action = IWL_RX_BAID_ACTION_REMOVE;
+		c.remove.sta_id_mask = 1u << kStaId;
+		c.remove.tid = 0;
+	}
+	uint32_t baid = 0, n = sizeof baid;
+	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, RX_BAID_ALLOCATION_CONFIG_CMD), 2, &c, sizeof c, &baid, &n);
+	if (!add)
+		return 0;
+	if (r || n < sizeof baid || baid >= IWL_MAX_BAID) {
+		LOG("no block ack session from the firmware (%d, %u)", r, baid);
+		return -1;
+	}
+	return (int)baid;
+}
+
+/* in the control thread: what handleBaAction() left to do. The access point waits 300 ms or so for its answer */
+void IwlBackend::serveBlockAck()
+{
+	IOLockLock(evLock);
+	anx_ba q = baAsk;
+	bool ask = baAsked, end = baEnded;
+	baAsked = baEnded = false;
+	IOLockUnlock(evLock);
+	if (end && baMade) {
+		baidConfig(nullptr);
+		baMade = false;
+	}
+	if (!ask)
+		return;
+	int baid = staAdded && htOn && assocDone ? baidConfig(&q) : -1;
+	baMade = baid >= 0;
+	/* unless the access point changed its mind meanwhile: then the next round sees to it */
+	IOReturn now = wl->runAction([](OSObject *o, void *id, void *, void *, void *) -> IOReturn {
+		IwlBackend *b = ((AnxIwlTarget *)o)->be;
+		IOLockLock(b->evLock);
+		bool other = b->baEnded;
+		IOLockUnlock(b->evLock);
+		if (other)
+			return kIOReturnAborted;
+		b->rxBaid = (int)(intptr_t)id;
+		if (b->rxBaid < 0)
+			anx_rx_ba_stop(&b->rxBa, nowMs(), handOn, b);
+		return kIOReturnSuccess;
+	}, target, (void *)(intptr_t)baid);
+	if (now == kIOReturnSuccess)
+		sendBaAnswer(q, baid < 0 ? ANX_BA_DECLINED : ANX_BA_OK);
+}
+
+/* leaving, or the firmware is gone (TELL false: its sessions went with it). What still waits for its turn is thrown away */
+void IwlBackend::endBlockAck(bool tell)
+{
+	if (wl && target)
+		wl->runAction([](OSObject *o, void *, void *, void *, void *) -> IOReturn {
+			IwlBackend *b = ((AnxIwlTarget *)o)->be;
+			if (b->rxBa.r.on)
+				LOG("block ack session over: %u frames had to wait for an earlier one, %u times it never came", b->rxBa.waited,
+				    b->rxBa.holes);
+			b->rxBa.waited = b->rxBa.holes = 0;
+			anx_rx_ba_stop(&b->rxBa, 0, nullptr, nullptr);
+			b->rxBaid = -1;
+			b->rxParts.ok = 0;
+			IOLockLock(b->evLock);
+			b->baAsked = b->baEnded = false;
+			IOLockUnlock(b->evLock);
+			return kIOReturnSuccess;
+		}, target);
+	if (tell && baMade)
+		baidConfig(nullptr);
+	baMade = false;
+}
+
+/* waitEvents() for the long waits of a joined station: the access point's request is answered meanwhile */
+uint32_t IwlBackend::waitServing(uint32_t mask, uint32_t ms)
+{
+	uint64_t end = nowMs() + ms;
+	for (;;) {
+		uint64_t now = nowMs();
+		uint32_t got = waitEvents(mask | EV_BLOCK_ACK, now < end ? (uint32_t)(end - now) : 0);
+		if (got & EV_BLOCK_ACK)
+			serveBlockAck();
+		if ((got & mask) || !got)
+			return got & mask;
+	}
 }
 
 /* a beacon of the AP we are with: what it asks of its clients now, and its clock */
@@ -1661,19 +1867,19 @@ void IwlBackend::announceSwitch(const anx_bss_params &p)
 }
 
 /* a data frame from the AP: 802.11 header (+ CCMP header) + LLC/SNAP -> Ethernet II */
-void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
+/* PART: see rx_ba.h. In a block ack session the frames come here in order */
+void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status, int part)
 {
-	uint8_t *const eth = rxEth;             /* gate-confined, like the rest of the RX path (see rxPad) */
 	uint16_t fc = le16(f);
 	bool qos = f[0] & 0x80;
 	/* QoS data adds the QoS control field, and with the order bit set the HT control field after it */
 	uint32_t hl = qos ? ((fc & 0x8000) ? 30 : 26) : 24;
 	if (len < hl)
 		return;
-	/* neither fragments nor A-MSDUs are reassembled or split here (no HT is negotiated, so a conforming AP sends
-	 * neither): drop them instead of reading one as a single MSDU, the mix-up the 2021 fragmentation and
-	 * aggregation attacks rely on */
-	if ((fc & 0x0400) || (le16(f + 22) & 0x000f) || (qos && (f[24] & 0x80))) {
+	/* fragments are not put together here: dropped instead of being read as whole packets, the mix-up the 2021 fragmentation attacks rely on.
+	 * A-MSDUs only come with 802.11n. The card takes them apart (PART); one that it left whole is taken apart below */
+	const bool pieces = part >= 0 || (qos && (f[24] & 0x80));
+	if ((fc & 0x0400) || (le16(f + 22) & 0x000f) || (pieces && (!htOn || !qos || (f[4] & 1)))) {
 		stats.rxDropped++;
 		stats.dropPieces++;
 		return;
@@ -1692,7 +1898,16 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 	 * else's and give its address up (net80211 ieee80211_inputm, is_rx_mcastecho) */
 	if ((f[4] & 1) && !memcmp(f + 16, mac, 6))
 		return;
-	if (anx_rx_duplicate(lastSeq, f)) {     /* sent again because our acknowledgement was lost */
+	const uint16_t seq = le16(f + 22) >> 4;
+	const uint64_t pn = (fc & 0x4000) && len >= hl + 8 ? anx_ccmp_hdr_pn(f + hl) : 0;
+	const bool later = part >= 0 && (part & ANX_PART_INDEX);
+	if (later && !anx_rx_part_follows(&rxParts, part, seq, pn)) {
+		stats.rxDropped++;
+		return;
+	}
+	if (!later)
+		rxParts.ok = 0;
+	if (!later && anx_rx_duplicate(lastSeq, f)) {   /* sent again because our acknowledgement was lost */
 		stats.rxDropped++;
 		stats.dropTwice++;
 		return;
@@ -1708,7 +1923,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
 		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;
 		IOSimpleLockLock(pnLock);
-		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
+		int fresh = later || anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), pn);
 		IOSimpleLockUnlock(pnLock);
 		if (!fresh) {
 			stats.rxDropped++;
@@ -1724,17 +1939,45 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 			return;
 		}
 	}
-	if (len < hl + 8 || f[hl] != 0xaa || f[hl + 1] != 0xaa || f[hl + 2] != 0x03)
+	if (pieces && part < 0) {
+		const uint8_t *d;
+		uint32_t n, at = 0;
+		if (!anx_amsdu_check(f + hl, len - hl, mac)) {
+			stats.rxDropped++;
+			stats.dropPieces++;
+			return;
+		}
+		while (anx_amsdu_next(f + hl, len - hl, at, &d, &n, &at) > 0)
+			handlePacketUp(d - 14, d - 8, d, n, (fc & 0x4000) != 0);
 		return;
-	uint32_t payload = len - hl - 8;
+	}
+	if (part >= 0 && ((!later && anx_amsdu_forged_sa(f + 16)) || (len >= hl + 8 && f[hl + 6] == 0x88 && f[hl + 7] == 0x8e))) {
+		stats.rxDropped++;                      /* the rest of it is dropped as well: rxParts.ok is 0 */
+		stats.dropPieces++;
+		rxParts.ok = 0;
+		return;
+	}
+	if (!later)
+		anx_rx_part_first(&rxParts, part, seq, pn);
+	handlePacketUp(f + 4, f + 16, f + hl, len - hl, (fc & 0x4000) != 0);
+}
+
+/* one packet, from its LLC header on, to whom it is for. SEALED: it came encrypted */
+void IwlBackend::handlePacketUp(const uint8_t *da, const uint8_t *sa, const uint8_t *llc, uint32_t len, bool sealed)
+{
+	uint8_t *const eth = rxEth;             /* gate-confined, like the rest of the RX path (see rxPad) */
+	const bool early = linkState < kLinkKeying;
+	if (len < 8 || llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03)
+		return;
+	uint32_t payload = len - 8;
 	if (14 + payload > sizeof rxEth)
 		return;
-	memcpy(eth, f + 4, 6);                                  /* DA = addr1 */
-	memcpy(eth + 6, f + 16, 6);                             /* SA = addr3 */
-	memcpy(eth + 12, f + hl + 6, 2);
-	memcpy(eth + 14, f + hl + 8, payload);
+	memcpy(eth, da, 6);
+	memcpy(eth + 6, sa, 6);
+	memcpy(eth + 12, llc + 6, 2);
+	memcpy(eth + 14, llc + 8, payload);
 	if (eth[12] == 0x88 && eth[13] == 0x8e)
-		eapolProtected = (fc & 0x4000) != 0;
+		eapolProtected = sealed;
 	if (eth[12] == 0x88 && eth[13] == 0x8e && externalSupplicant && early) {
 		/* the front end's supplicant starts on kLinkKeying: hand this over right after that (join()) */
 		IOLockLock(evLock);
@@ -2191,6 +2434,7 @@ void IwlBackend::powerOff()
 	scanning = false;
 	irqSwitch(false);
 	staAdded = macAdded = phyAdded = bound = keysSet = macAssoc = sessionOn = false;
+	endBlockAck(false);
 }
 
 void IwlBackend::getCapabilities(WiFiCapabilities *c) const
@@ -2310,7 +2554,7 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 /* wait for a scan the firmware has taken, and count what came in since it started */
 int IwlBackend::finishScan(uint64_t scanStart)
 {
-	uint32_t got = waitEvents(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
+	uint32_t got = waitServing(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
 	scanning = false;
 	if (!(got & EV_SCAN_DONE)) {
 		iwl_umac_scan_abort ab = { scanUid, 0 };
@@ -2650,13 +2894,14 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 		memcpy(&k.u.add.rx_seq, rsc, 6);
 	/* a new key starts its packet numbers again, on every TID: a pairwise key (first, or a rekey) from 0, a
 	 * group key from the RSC the AP gave with it */
-	IOSimpleLockLock(pnLock);
-	if (pairwise)
-		anx_ccmp_replay_reset(&rxPtk, 0);
-	else
+	if (!pairwise) {
+		IOSimpleLockLock(pnLock);
 		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
-	IOSimpleLockUnlock(pnLock);
+		IOSimpleLockUnlock(pnLock);
+	}
+	newPtk = pairwise;                      /* done by handlePacket(), at the firmware's answer */
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
+	newPtk = false;
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	keyTaken(pairwise, idx, key, len, !r);
 	return r;
@@ -2860,6 +3105,8 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	anx_ht_parse(&ht, cur.ies, cur.r.iesLen);
 	htAsked = canHt() && anx_ht_usable(&ht, 1);
 	qosOn = htOn = false;
+	if (htAsked && !rxBa.hold)              /* without it the access point is told no */
+		rxBa.hold = (uint8_t *)IOMalloc(ANX_HOLD_PLACES * ANX_HOLD_SIZE);
 	IOLockLock(evLock);
 	bssNow = bssTold;
 	bcnSeen = timingTold = false;
@@ -3004,7 +3251,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	/* the 4-way handshake */
 	uint64_t deadline = nowMs() + 5000;
 	while (nowMs() < deadline && !wpa.done) {
-		uint32_t got = waitEvents(EV_EAPOL | EV_DEAUTH | EV_QUIT, 500);
+		uint32_t got = waitServing(EV_EAPOL | EV_DEAUTH | EV_QUIT, 500);
 		if (got & (EV_DEAUTH | EV_QUIT)) {
 			doDisconnect(deauthReason, false);
 			return kWiFiErrAuth;
@@ -3081,6 +3328,7 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 	txQuiet = false;
 	IOLockUnlock(evLock);
 	closeTx(true);
+	endBlockAck(!fwDead);                   /* before the station it belongs to */
 	if (staAdded && dataQueue >= 0)
 		flushStation();
 	if (macAdded && macAssoc)
@@ -3300,7 +3548,7 @@ void IwlBackend::ctlLoop()
 		if (sw)
 			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
-		    EV_CT_KILL | EV_COUNTRY | EV_WOKE, wait);
+		    EV_CT_KILL | EV_COUNTRY | EV_WOKE | EV_BLOCK_ACK, wait);
 		if (quitting || (got & EV_QUIT))
 			break;
 		if (got & EV_WOKE) {
@@ -3349,6 +3597,8 @@ void IwlBackend::ctlLoop()
 		if ((got & EV_DEAUTH) && linkState != kLinkDown) {
 			doDisconnect(deauthReason, false);
 		}
+		if (got & EV_BLOCK_ACK)
+			serveBlockAck();
 		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
 			groupRekey();
 		if (got & EV_BSS_CHANGED)
@@ -3426,6 +3676,7 @@ void IwlBackend::dropDevice(int reason)
 		setLink(kLinkDown, reason);
 	transStop();
 	staAdded = macAdded = phyAdded = bound = keysSet = macAssoc = sessionOn = false;
+	endBlockAck(false);
 	tlcSet = false;
 	scanning = false;
 	IOLockLock(evLock);
