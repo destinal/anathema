@@ -1,4 +1,5 @@
 import CryptoKit
+import Observation
 import XCTest
 import AnathemaKit
 @testable import AnathemaCompanion
@@ -416,6 +417,19 @@ final class WholeUpdateTests: XCTestCase {
         // half done: what is there takes room already, and the helper knows how much
         r.model.prefs.startedWhole = "0.2.0"
         XCTAssertNil(r.model.roomToFree)
+    }
+
+    func testAClickSaysSoWhenTheDiskFilledUpMeanwhile() async {
+        final class Box: @unchecked Sendable { var free = 10_000_000; var drawn = false }
+        let box = Box(), r = await rig()
+        r.model.services?.stager.freeSpace = { _ in box.free }
+        withObservationTracking { XCTAssertNil(r.model.roomToFree) } onChange: { box.drawn = true }
+        box.free = 5_000_000
+        await r.model.installUpdate()
+        XCTAssertEqual(r.model.install, .idle)
+        XCTAssertTrue(r.requestFiles().isEmpty)
+        XCTAssertTrue(box.drawn, "the page still offers the button that does nothing")
+        XCTAssertEqual(r.model.roomToFree, 4_000_000)
     }
 
     func testPrepareThenReadyThenInstallAndRestartAtOnce() async throws {

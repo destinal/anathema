@@ -16,6 +16,7 @@ extension CompanionModel {
     /// How much has to be freed before a whole update can start. nil: enough, not known, or partly done already, when the
     /// files that are there count and only the helper knows them.
     var roomToFree: Int? {
+        _ = roomLookedAt
         guard let m = wholeOffer, let need = m.prepare?.room, prefs.startedWhole != m.version,
               let free = services?.stager.freeSpace(home), free < need else { return nil }
         return need - free

@@ -159,6 +159,8 @@ final class CompanionModel {
     /// The last thing asked of the helper for each, which is what "Continue" and "Try again" repeat.
     @ObservationIgnored var driversAction: HelperAction = .stageDrivers
     @ObservationIgnored var buildAction: HelperAction = .wantBuild
+    /// Counts up when the free space has to be looked at again (roomToFree), which draws the page anew.
+    var roomLookedAt = 0
     /// macOS would not open the installer.
     var installerOpenFailed = false
     /// Anything the root helper is being asked to do, or about to be.
@@ -336,7 +338,9 @@ final class CompanionModel {
     /// Downloads, verifies and installs the available update through the root helper.
     func installUpdate() async {
         // another macOS build is never installed as an ordinary update, the screen says why
-        guard let services, case .available(let u) = update, !busy, buildOffer == nil, roomToFree == nil else { return }
+        guard let services, case .available(let u) = update, !busy, buildOffer == nil else { return }
+        // the disk may have filled up since the page was drawn, and tells nobody: without this the click did nothing at all
+        guard roomToFree == nil else { roomLookedAt += 1; return }
         restartFailed = false
         notice = nil
         install = .preparing
