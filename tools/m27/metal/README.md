@@ -12,7 +12,7 @@ and the boot-arg `anametal` is set.
 | Runtime: `_MTLDevice` subclass, buffers (sub-allocated), textures (IOSurface-backed too), samplers, compute and render pipelines, command queues and buffers, blit/compute/render encoders, events and shared events, reflection, a pipeline cache | `runtime/*.mm` |
 | The gate: the bundle's only code, decides per process who gets the device | `runtime/gate.m` |
 | Build: the bundle with `libanametal.dylib`, cross-built on Linux with LLVM clang and ld64.lld | `build-macos.sh`; `air2spv/build-linux.sh` for the translator on the host |
-| Tests: Metal API conformance (`mtltest`, `rttest`, `r2test`), a window (`mtlwin`), shared events across processes (`sevtest`), native Vulkan baselines (`vkrun`, `vkdraw`, `tests/native`), numpy references (`tests/cases.py`, `gen.py`) | `harness/`, `tests/` |
+| Tests: Metal API conformance (`mtltest`, `rttest`, `r2test`), how programs end (`exittest`), a window (`mtlwin`), shared events across processes (`sevtest`), native Vulkan baselines (`vkrun`, `vkdraw`, `tests/native`), numpy references (`tests/cases.py`, `gen.py`) | `harness/`, `tests/` |
 | Shader fixtures: our MSL; the AIR made from it by Apple's compiler in a VM is local test input and never committed | `fixtures/` |
 
 ## Who gets the device
@@ -67,6 +67,7 @@ Each harness file's header says how it runs. The AIR fixtures are made in a gues
 
     mtltest -n N CASE.mf      a compute case through Metal, checked against its numpy reference
     rttest                    runtime cases (queues, command buffers, events, shared events, lifetimes, errors)
+    exittest                  programs that end, crash or fork while the GPU works for them; 100 short programs
     r2test                    rendering cases (pipelines, textures, IOSurfaces, depth/stencil, blending, MSAA)
     mtlwin                    a triangle in a CAMetalLayer window
     tests/run.py              the same cases on the host: AIR -> SPIR-V -> spirv-val -> vkrun on a Vulkan device

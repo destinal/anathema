@@ -274,8 +274,12 @@ static int childMain(int argc, char **argv)
 		return cb.status == MTLCommandBufferStatusError && cb.error.code == MTLCommandBufferErrorTimeout && handler &&
 		               work.status == MTLCommandBufferStatusCompleted && o[0] == 0x5a && o[4095] == 0x5a ? 0 : 1;
 	}
-	if ([mode isEqualToString:@"--child43"]) { // ~2 s of GPU work in flight, then exit at once
+	if ([mode isEqualToString:@"--child43"] || [mode isEqualToString:@"--child43s"]) { // GPU work in flight, then exit at once
 		uint32_t iters = (uint32_t)strtoul(argv[2], NULL, 10);
+		id<MTLCommandBuffer> first = [queue commandBuffer]; // lavapipe compiles at the first use, with an LLVM of its own that is destroyed at exit
+		encodeBusy(first, buf(64), 1);
+		[first commit];
+		[first waitUntilCompleted];
 		id<MTLCommandBuffer> cb = [queue commandBuffer];
 		encodeBusy(cb, buf(64), iters);
 		[cb commit];
@@ -291,8 +295,13 @@ static int childMain(int argc, char **argv)
 
 static BOOL want(NSSet *only, int n) { return !only.count || [only containsObject:@(n)]; }
 
+// work that ends while the process is in its exit handlers: this one is registered before Metal is loaded, so it runs last,
+// after the static objects of every library are gone
+static void lastHandler(void) { usleep(1500000); }
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "--child43s")) atexit(lastHandler);
 	@autoreleasepool {
 		NSMutableSet *only = [NSMutableSet set];
 		for (int i = 1; i < argc; i++) [only addObject:@(atoi(argv[i]))];
@@ -1012,16 +1021,20 @@ int main(int argc, char **argv)
 			       [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "], secs2, [o2 stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
 		}
 		if (want(only, 43)) {
+			if (!busyIters) calibrate(); // the case by itself
 			NSUInteger before = crashReports();
 			int st = 0, st2 = 0;
 			double secs = 0, secs2 = 0;
 			NSString *o1 = child(@[@"--child43", [NSString stringWithFormat:@"%u", busyIters * 40]], @{}, 30, &st, &secs);
+			int st3 = 0;
+			double secs3 = 0;
+			(void)child(@[@"--child43s", [NSString stringWithFormat:@"%u", busyIters * 10]], @{}, 30, &st3, &secs3);
 			sleep(3); // crash reports are written after the fact
 			NSUInteger after = crashReports();
 			(void)child(@[@"--child43b"], @{}, 30, &st2, &secs2);
-			BOOL ok = WIFEXITED(st) && !WEXITSTATUS(st) && secs < 5 && after == before && WIFEXITED(st2) && !WEXITSTATUS(st2);
-			result(43, ok, @"exit with ~2 s in flight: %s after %.2f s (%@), crash reports %lu -> %lu; next process %s",
-			       WIFEXITED(st) ? "exited" : "killed/signalled", secs, [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "],
+			BOOL ok = WIFEXITED(st) && !WEXITSTATUS(st) && secs < 5 && WIFEXITED(st3) && !WEXITSTATUS(st3) && after == before && WIFEXITED(st2) && !WEXITSTATUS(st2);
+			result(43, ok, @"exit with ~2 s in flight: %s after %.2f s, with work that ends in the last exit handler: %s (%@), crash reports %lu -> %lu; next process %s",
+			       WIFEXITED(st) ? "exited" : "killed/signalled", secs, WIFEXITED(st3) ? "exited" : "killed/signalled", [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "],
 			       (unsigned long)before, (unsigned long)after, WIFEXITED(st2) && !WEXITSTATUS(st2) ? "works" : "FAILS");
 		}
 		if (want(only, 56)) { // T-AIR-56: reflection from the AIR metadata, air.arg_unused -> isUsed NO

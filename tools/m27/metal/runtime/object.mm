@@ -10,6 +10,11 @@
 #include <set>
 #include <string>
 
+// Static objects of this library are never destroyed, LLVM's in it included: every destructor of one is registered here, not
+// with the system. The layer's threads finish command buffers and make pipelines until the process is gone, exit handlers
+// included; a lock destroyed there ended the program with an exception (harness/exittest.m). The process's memory goes anyway.
+extern "C" __attribute__((visibility("hidden"))) int __cxa_atexit(void (*)(void *), void *, void *) { return 0; }
+
 NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...)
 {
 	va_list ap;

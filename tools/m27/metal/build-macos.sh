@@ -82,6 +82,8 @@ for p in mtltest; do
 done
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/rttest.m" -o "$OUT/obj/rttest.o"
 $LD -execute -o "$OUT/rttest" "$OUT/obj/rttest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
+clang $T -O2 -fobjc-arc -Wall -c "$here/harness/exittest.m" -o "$OUT/obj/exittest.o"
+$LD -execute -o "$OUT/exittest" "$OUT/obj/exittest.o" -framework Foundation -framework Metal -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/r2test.m" -o "$OUT/obj/r2test.o"
 $LD -execute -o "$OUT/r2test" "$OUT/obj/r2test.o" -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework QuartzCore -framework IOSurface -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtlwin.m" -o "$OUT/obj/mtlwin.o"
