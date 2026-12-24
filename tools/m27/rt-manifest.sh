@@ -20,7 +20,7 @@ rm -rf "$out"
 	echo "format 1"
 	echo "built macos-sdk"
 	echo "commit $commit"
-	for f in aot_rt.c.o aot_abi.c.o aot_eh.c.o aot_x86.s.o aot_cxx.cpp.o aot_swlayout.c.o aot_swhook.c.o rt.stamp; do
+	for f in aot_rt.c.o aot_abi.c.o aot_eh.c.o aot_x86.s.o aot_cxx.cpp.o aot_swlayout.c.o aot_swhook.c.o aot_spatial.s.o rt.stamp; do
 		echo "sha256 $(shasum -a 256 "$out/$f" | cut -d' ' -f1) $f"
 	done
 } >"$out/rt.manifest"

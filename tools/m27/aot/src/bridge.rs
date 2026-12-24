@@ -436,6 +436,29 @@ pub const OBJC_VARIADIC_PRIVATE: &[(&str, u8, u8, u8)] = &[
     // LoggingSupport's OSLogTermDumper -format: (a C printf format); `log stream` and `log show` print their
     // header through it and crashed in strlen on the first %-*s width
     ("format:", 1, 1, 1),
+    // found with --dump-variadic-sends over 27.3's programs; in the libraries they load no class has a plain method of such a name.
+    // Photos and Notes: error descriptions, strings, a database activity's reason
+    ("localizedStringWithValidatedFormat:validFormatSpecifiers:", 2, 1, 2),
+    ("stringWithValidatedFormat:validFormatSpecifiers:", 2, 1, 2),
+    ("msv_errorWithDomain:code:debugDescription:", 3, 3, 2),
+    ("px_errorWithDomain:code:debugDescription:", 3, 3, 2),
+    ("px_errorWithDomain:code:underlyingError:debugDescription:", 4, 4, 2),
+    ("px_errorWithDomain:code:underlyingError:userInfo:debugDescription:", 5, 5, 2),
+    ("px_genericErrorWithDebugDescription:", 1, 1, 2),
+    ("databaseActivityWithReason:", 1, 1, 2),
+    ("ic_saveWithLogDescription:", 1, 1, 2),
+    // prequelite (revisiond)
+    ("formatInjection:", 1, 1, 2),
+    // objects, classes or C strings up to a nil: UIKit, AccessibilityUtilities (the entitlements one of which a message's
+    // sender must have), AXCoreUtilities, ContactsFoundation, iWork
+    ("appearanceWhenContainedIn:", 1, 0, 0),
+    ("appendNamesAndObjects:", 1, 0, 0),
+    ("setHandlerWithTarget:selector:forKey:possibleRequiredEntitlements:", 4, 0, 0),
+    ("validateClass:hasInstanceMethod:withFullSignature:", 3, 0, 0),
+    ("allowSimultaneousRecognitionByRecognizers:", 1, 0, 0),
+    ("tsu_addObjects:", 1, 0, 0),
+    // ScreenReaderCore: as many objects as `count` says; the wait time is a double, so five arguments are in x registers
+    ("performSelector:withThreadKey:waitTime:cancelMask:count:objects:", 5, 0, 0),
 ];
 
 /// Variadic C functions with a typed fixed part: name, fixed arg count, signature. The signature lists the
@@ -607,6 +630,14 @@ const SWIFT_ARGS: &[(&str, &str)] = &[
     (
         "$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC",
         "w w ww w b b w d i b d b b b",
+    ),
+    // AppSubscriptions.UserSubscriptionContextData.init: subscriptionStatus (by address, its library may still change it),
+    // subscriptionIAPId, isAutoRenewEnabled, isSubscriptionPurchaser and three ages in x0..x7, then four Int32 packed in two
+    // words and the address of an OfferType?. Freeform writes one into its usage data: the case number was junk and the
+    // library jumped through the end of its table while encoding it, some seconds after every start.
+    (
+        "$s16AppSubscriptions27UserSubscriptionContextDataV18subscriptionStatus0G5IAPId18isAutoRenewEnabled0jD9Purchaser0G6AgeMos07currentdoP005trialoP00R10StartMonth0rS4Year0gsT00gsU09offerTypeAcA0dH0O_SSSgSbSgSbs5Int32VA6uA05OfferW0OSgtcfC",
+        "w ww b b i i i i i i i w",
     ),
 ];
 
@@ -1732,6 +1763,9 @@ mod csig_db_tests {
         let mb = "_$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC";
         let super::Kind::SwiftPk(pk) = super::classify(mb) else { panic!("MenuBar.init copied word by word") };
         assert_eq!(pk, [(2, 0, 4), (3, 4, 1), (4, 5, 1), (5, 6, 1), (6, 7, 1)]);
+        // UserSubscriptionContextData.init: four Int32 in two arm words, then the address of an OfferType?
+        let usage = super::SWIFT_ARGS.iter().find(|e| e.0.contains("27UserSubscriptionContextDataV")).unwrap();
+        assert_eq!(super::swift_stack(usage.1), [(2, 0, 4), (3, 4, 4), (4, 8, 4), (5, 12, 4), (6, 16, 8)]);
         for (n, p) in super::SWIFT_ARGS {
             assert!(!crate::swiftpk_db::SWIFT_PK.iter().any(|e| e.0 == *n), "{n} is in both tables");
             let super::Kind::SwiftPk(pk) = super::classify(&format!("_{n}")) else { panic!("{n}") };
