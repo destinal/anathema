@@ -196,14 +196,15 @@ struct IOTimerEventSource : IOEventSource {
 	static IOTimerEventSource *timerEventSource(OSObject *o, Action a) { auto *t = new IOTimerEventSource; t->owner = (IOService *)o; t->act = a; return t; }
 	IOReturn setTimeoutMS(UInt32 ms); IOReturn setTimeoutUS(UInt32 us); void cancelTimeout() { due = 0; }
 };
+void macosRegistersInterrupt(IOService *provider);   // as 27.3 does: a message interrupt switches the card's bus mastering on
 struct IOInterruptEventSource : IOEventSource {
 	typedef void (*Action)(OSObject *, IOInterruptEventSource *, int); Action act; IOService *prov = NULL; int index = 0; bool pending = false;
-	static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *p = NULL, int i = 0) { auto *t = new IOInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->prov = p; t->index = i; t->enabled = !p; return t; }
+	static IOInterruptEventSource *interruptEventSource(OSObject *o, Action a, IOService *p = NULL, int i = 0) { auto *t = new IOInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->prov = p; t->index = i; t->enabled = !p; macosRegistersInterrupt(p); return t; }
 	void interruptOccurred(void *, IOService *, int) { pending = true; }
 };
 struct IOFilterInterruptEventSource : IOInterruptEventSource {
 	typedef bool (*Filter)(OSObject *, IOFilterInterruptEventSource *); Filter filt;
-	static IOFilterInterruptEventSource *filterInterruptEventSource(OSObject *o, IOInterruptEventSource::Action a, Filter f, IOService *p, int i = 0) { auto *t = new IOFilterInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->filt = f; t->prov = p; t->index = i; t->enabled = false; return t; }
+	static IOFilterInterruptEventSource *filterInterruptEventSource(OSObject *o, IOInterruptEventSource::Action a, Filter f, IOService *p, int i = 0) { auto *t = new IOFilterInterruptEventSource; t->owner = (IOService *)o; t->act = a; t->filt = f; t->prov = p; t->index = i; t->enabled = false; macosRegistersInterrupt(p); return t; }
 	void enable() override; void signalInterrupt() { pending = true; } bool getAutoDisable() { return false; }
 };
 typedef IOInterruptEventSource::Action IOInterruptEventAction; typedef IOFilterInterruptEventSource::Filter IOFilterInterruptAction;

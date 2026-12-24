@@ -71,10 +71,11 @@ static uint32_t ccfg(unsigned off, int size) { qt("outl 0xcf8 0x%x", 0x80002000u
 static void ccfgw(unsigned off, uint32_t v, int size) { qt("outl 0xcf8 0x%x", 0x80002000u | (off & 0xfc)); qt("out%c 0x%x 0x%x", rw[size], 0xcfc + (off & 3), v); }
 static bool master() { return ccfg(4, 2) & 4; }
 static bool ours(uint64_t pa) { auto i = live.upper_bound(pa); return i != live.begin() && pa < std::prev(i)->first + std::prev(i)->second; }
-static void rule(const char *when) {   // the one rule: may transfer only with our own addresses in
+static void rule(const char *when, bool noneIsFine = false) {   // the one rule: may transfer only with our own addresses in
 	if (chip->keeps) return;
 	for (auto &r : chip->ring) if (r.lo) {
 		uint64_t a = mrd(barPA + r.lo, 4) | mrd(barPA + r.hi, 4) << 32;
+		if (noneIsFine && !a) continue;      // fresh from its reset: receiver and transmitter off, no address in
 		check(ours(a), "bus mastering on (%s) while the ring at %#x points to %#llx, not our memory", when, r.lo, (unsigned long long)a);
 	}
 }
@@ -155,6 +156,11 @@ IODeviceMemory *IOPCIDevice::getDeviceMemoryWithRegister(int reg) { int b = (reg
 IOReturn IOTimerEventSource::setTimeoutMS(UInt32 ms) { due = now + ms * 1000000ull + 1; return 0; }
 IOReturn IOTimerEventSource::setTimeoutUS(UInt32 us) { due = now + us * 1000ull + 1; return 0; }
 void IOFilterInterruptEventSource::enable() { enabled = true; }
+
+// Seen in macOS 27.3 with AnathemaEM and AnathemaRE (command 0x2 before filterInterruptEventSource(), 0x406 after it): the system
+// itself switches bus mastering on for a message interrupt, whatever the driver had set. The driver can only see to it that
+// the chip was reset by then, and switch it off again.
+void macosRegistersInterrupt(IOService *p) { if (!p || !irqMsi) return; uint32_t c = ccfg(4, 2); if (trace) fprintf(trace, "== macOS registers the interrupt\n"); if (!(c & 4)) rule("by macOS, for the interrupt", true); ccfgw(4, c | 0x404, 2); busOn = true; }
 
 static IOPCIDevice *nub; static IOEthernetController *drv; static IONetworkInterface *nif;
 static std::deque<mbuf_t> waiting; static bool serviceAsked; static std::vector<std::vector<uint8_t>> wire, up;
