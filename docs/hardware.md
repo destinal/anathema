@@ -84,7 +84,9 @@ The Dell controller (`8086:8c31`) logged a 15-port limit. Try another physical p
 
 ### Ethernet
 
-On Linux, [portable step 70](../tools/m27/r273/pipeline/70-stick-portable.sh) needs `M27_KEXT_LINUX=1` and the SDK kernel headers to build the network drivers. Set `M27_NET=1` to include networking. The table lists portable builder options. Check the actual collection before comparing hardware reports.
+An installation carries the drivers that [kexts.json](../crates/anathema-core/data/kexts.json) marks `always`; the others have a `why`. Of the network drivers in it, EM (a user's Z390 board) and RE (a user's A520 board, RTL8168H) have run on a real card; IGC has only met emulated cards, so reports are welcome.
+
+The rest of this section is about building a stick by hand. On Linux, [portable step 70](../tools/m27/r273/pipeline/70-stick-portable.sh) needs `M27_KEXT_LINUX=1` and the SDK kernel headers to build the network drivers. Set `M27_NET=1` to include networking. The table lists portable builder options. Check the actual collection before comparing hardware reports.
 
 | Controller family | Included with networking or additional flag |
 | --- | --- |
@@ -104,7 +106,7 @@ The Dell used the firmware framebuffer with software compositing. Seeing the des
 
 ### Audio (HDA)
 
-Set `M27_HDA=1` in step 70 to include [AnathemaHDA](../tools/m27/kext/AnathemaHDA/README.md). Tests used a QEMU model of the Realtek ALC1220. The driver received input samples, but [applications recorded silence](../PROGRESS.md#2026-12-15). Report the codec, jack, audible output and application recording separately.
+Every installation carries the driver, and one user has reported sound on a Z390 board. Set `M27_HDA=1` in step 70 to include [AnathemaHDA](../tools/m27/kext/AnathemaHDA/README.md). Tests used a QEMU model of the Realtek ALC1220. The driver received input samples, but [applications recorded silence](../PROGRESS.md#2026-12-15). Report the codec, jack, audible output and application recording separately.
 
 ### Wi-Fi and Bluetooth
 

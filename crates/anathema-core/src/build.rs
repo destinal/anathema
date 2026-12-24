@@ -115,7 +115,7 @@ fn fingerprint(p: &Path) -> String {
 /// What the kernel step is made from.
 fn kernel_params(assets: &Path, test_vm: bool) -> String {
     format!("{}{} {} {} {}", kc::stamp(), if test_vm { " test-vm" } else { "" }, fingerprint(&assets.join("AnathemaAccel.kext")), fingerprint(&assets.join("AnathemaACPIPlatform.kext")), fingerprint(&assets.join("AnathemaAMFI.kext")))
-        + &kc::OPTIONAL_KEXTS.iter().map(|(k, _)| fingerprint(&assets.join(k))).collect::<String>()
+        + &crate::kexts::linkable().map(|k| fingerprint(&assets.join(k.folder()))).collect::<String>()
 }
 
 /// What the boot partition is made from. It holds a copy of the kernel collection, and the kernel step has its own

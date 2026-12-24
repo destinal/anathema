@@ -16,6 +16,7 @@ mod importcheck;
 mod inputs;
 mod direct;
 mod kc;
+mod kexts;
 mod media;
 mod media_manifest;
 mod payload;
@@ -39,6 +40,7 @@ const USAGE: &str = "usage: anathema-core <command>
                           installed system whose loader finds it in \\anathema starts with it once, then goes back to its own.
                           XKC is that system's anathema/xkc.bin: its list of system programs is taken over,
                           and a driver set that lacks one of its kexts is refused (--made FILE: only check FILE)
+  assets [--assets DIR]   before an installer image is made: does the bundle have every kext of data/kexts.json?
   report [--out DIR] [--esp MOUNTPOINT] [--zip FILE]
   licenses                the third party notices (ship them as LICENSES/THIRD_PARTY.txt with this program)
 write-stick makes an image file; anathema-flash puts one on a USB drive";
@@ -141,6 +143,7 @@ fn run(argv: &[String]) -> Result<i32> {
         "fetch" => return fetch::run(&a),
         "build" => build::run(&a)?,
         "write-stick" => stick::run(&a)?,
+        "assets" => kexts::check(&build::assets_dir(&a)?)?,
         "report" => report::run(&a)?,
         "collection" => kc::try_once(&a)?,
         // maintainers: writes crates/anathema-mediapack/data/macos.txt
