@@ -21,6 +21,7 @@ def main(started, parts, kc, *brought):
         if f in have and have[f] != s["boot"][f]: wrong.append(f"{f} is not the installation's")
         elif f not in have and s["boot"][f] != s["boot_before"][f]: wrong.append(f"{f} is missing: the installation's is another one than the version before has")
     if p.get("boot") != s["boot"]: wrong.append(f"{parts} does not name the installation's boot files")
+    if p.get("settings", []) != s.get("settings", []): wrong.append(f"{parts} does not have the installation's settings")
     bare, programs = S.collection(open(kc, "rb").read())
     if bare != s["collection"]: wrong.append("the kext collection is not the installation's")
     lost = set(s["programs"]) - set(programs)

@@ -27,7 +27,6 @@ files/usr/local/sbin/anathema-sustub	repo tools/m27/r273/pipeline/guest/anathema
 files/System/Library/LaunchDaemons/com.anathema.btstub.plist	repo tools/m27/r273/pipeline/guest/com.anathema.btstub.plist
 files/System/Library/LaunchDaemons/com.anathema.sustub.plist	repo tools/m27/r273/pipeline/guest/com.anathema.sustub.plist
 files/Library/LaunchDaemons/com.anathema.bootfix.plist	repo tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist
-files/Library/Preferences/FeatureFlags/Domain/FuseBoard.plist	repo crates/anathema-rootapply/data/FuseBoard.plist
 files/Library/LaunchDaemons/net.summyt.anathema.metalshaders.plist	built tools/m27/metal
 assets/AnathemaAccel.kext/Contents/Info.plist	built tools/m27/kext/AnathemaAccel
 assets/AnathemaAccel.kext/Contents/MacOS/AnathemaAccel	built tools/m27/kext/AnathemaAccel

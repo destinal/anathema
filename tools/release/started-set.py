@@ -14,7 +14,7 @@ DIR gets parts.json (the signed list), recipe-part.json (how each file is made; 
 own.txt (those), boot/ (the boot files; the collection still has the installation's own list of programs),
 trustcache.bin (that list and the programs that are replaced, which have to run until the restart and again after an
 undo) and started.json, which system-update.sh --started holds the finished release against."""
-import argparse, hashlib, json, os, re, struct, subprocess, sys
+import argparse, hashlib, json, os, plistlib, re, struct, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
@@ -86,12 +86,13 @@ def with_programs(t, more):
 
 class Disk:
     def __init__(self, media, disk, listing):
-        self.media, self.disk, self.files, self.folders, self.started = media, disk, {}, set(), False
+        self.media, self.disk, self.files, self.folders, self.started, self.prefs = media, disk, {}, set(), False, {}
         for l in open(listing, encoding="utf-8", errors="surrogateescape"):
             f = l.rstrip("\n").split("\t")
             if len(f) < 5 or not f[0].startswith("/"): continue
             self.started |= f[0].startswith(TRACES)
             if f[1] == "d": self.folders.add(f[0])
+            if f[0] in BRING: self.prefs[f[0]] = (f[1], int(f[2], 8), f[4]); continue
             if f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
 
     def get(self, path, tmp):
@@ -99,12 +100,49 @@ class Disk:
         h = hashlib.sha256()
         with open(tmp, "rb") as f:
             while b := f.read(1 << 22): h.update(b)
-        if h.hexdigest() != self.files[path][3]: no(f"{path} of {self.disk} is not the one in its list: two installations?")
+        if h.hexdigest() != (self.files[path][3] if path in self.files else self.prefs[path][2]): no(f"{path} of {self.disk} is not the one in its list: two installations?")
         return tmp
 
     def boot(self, name):
         r = subprocess.run(["mtype", "-i", self.disk + "@@1048576", "::/" + name], capture_output=True)
         return r.stdout if r.returncode == 0 else None
+
+
+def rules():
+    """settings.txt: file -> the keys an update brings."""
+    out = {}
+    for l in open(os.path.join(HERE, "settings.txt"), encoding="utf-8"):
+        if l.startswith("#"): continue
+        file, key, rule = l.rstrip("\n").split("\t")
+        if rule == "bring": out.setdefault(file, []).append(key)
+    return out
+
+
+BRING = rules()
+
+
+def settings(old, new, tmp):
+    """The listed settings that differ, as crates/anathema-update/src/settings.rs takes them."""
+    def same(a, b): return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)  # 1 is not True, 0 not 0.0
+    out = []
+    for file, keys in sorted(BRING.items()):
+        have = []
+        for d in (old, new):
+            if file in d.prefs and d.prefs[file][0] != "f": no(f"{file} of {d.disk} is not a plain file")
+            v = plistlib.load(open(d.get(file, tmp), "rb")) if file in d.prefs else {}
+            have.append(v)
+            if file.startswith("/Library/Preferences/FeatureFlags/") and set(v) - set(keys): no(f"{sorted(set(v) - set(keys))[0]} in {file} of {d.disk} is not in settings.txt")
+        for k in keys:
+            a, b = (v.get(k) for v in have)
+            try:
+                if same(a, b): continue
+            except TypeError: no(f"{k} in {file} is of a kind an update can't bring")
+            if os.path.dirname(file) not in old.folders: no(f"the version before has no folder for {file}")
+            mode = (new if file in new.prefs else old).prefs[file][1]
+            if mode not in (0o644, 0o600): no(f"{file} has mode {mode:o}")
+            out.append({"file": file, "key": k, "old": [a], "new": b, "mode": mode})
+    if os.path.exists(tmp): os.remove(tmp)
+    return out
 
 
 def runs(a, b):
@@ -199,10 +237,12 @@ def main():
             t = with_programs(listed(b)[2], replaced)
             open(os.path.join(a.out, "trustcache.bin"), "wb").write(t)
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
-    w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot})
+    prefs = settings(old, new, tmp[0])
+    w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot, "settings": prefs})
     w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, absent=a.absent))
-    w("started.json", {"files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs})
+    w("started.json", {"files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
+    for s in prefs: print(f"setting {s['key']} of {s['file']}: {s['old'][0]} -> {s['new']}")
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 
