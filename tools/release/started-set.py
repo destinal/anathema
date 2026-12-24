@@ -11,8 +11,9 @@ the boot partition at 1 MiB; the .tsv is `anathema-media fsmanifest` of that vol
 the first start removes or writes is not part of the update. LIB: a library Apple has for arm64 only (prepare.rs, absent).
 
 DIR gets parts.json (the signed list), recipe-part.json (how each file is made; kit files under files/ are ours),
-own.txt (those), boot/ (the boot files; the collection still has the installation's own list of programs) and
-started.json, which system-update.sh --started holds the finished release against."""
+own.txt (those), boot/ (the boot files; the collection still has the installation's own list of programs),
+trustcache.bin (that list and the programs that are replaced, which have to run until the restart and again after an
+undo) and started.json, which system-update.sh --started holds the finished release against."""
 import argparse, hashlib, json, os, re, struct, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,19 +34,54 @@ TRACES = ("/private/var/db/uuidtext/", "/private/var/db/diagnostics/Persist/")
 
 
 def no(why): sys.exit(f"started-set.py: {why}")
-def sha(b): return hashlib.sha256(b).hexdigest()
+def sha(b, raw=False): return hashlib.sha256(b).digest() if raw else hashlib.sha256(b).hexdigest()
 
 
-def collection(kc):
-    """The hash of a kext collection without its list of system programs, and the programs in that list (hex)."""
+def listed(kc):
+    """The list of system programs in a kext collection: where its slot is, how big, and the list."""
     at = [m.start() for m in re.finditer(b"AnathemaTCSlot1\0", kc)]
     if len(at) != 1: no("the kext collection has no single place for the list of system programs")
     room, length = struct.unpack_from("<II", kc, at[0] + 16)
     start = at[0] + 24
     t = kc[start:start + length]
     if length < 64 or t[:4] != b"ANTC" or t[-32:] != hashlib.sha256(t[:-32]).digest(): no("the kext collection has no whole list of system programs")
+    return at[0], room, t
+
+
+def collection(kc):
+    """The hash of a kext collection without its list of system programs, and the programs in that list (hex)."""
+    at, room, t = listed(kc)
     n = struct.unpack_from("<I", t, 24)[0]
-    return sha(kc[:at[0] + 20] + bytes(4 + room) + kc[start + room:]), sorted(t[32 + 22 * i:52 + 22 * i].hex() for i in range(n))
+    return sha(kc[:at + 20] + bytes(4 + room) + kc[at + 24 + room:]), sorted(t[32 + 22 * i:52 + 22 * i].hex() for i in range(n))
+
+
+def cdhashes(d):
+    """(cdhash, kind) of each code directory of a Mach-O file, fat or thin."""
+    if d[:4] == b"\xca\xfe\xba\xbe":
+        for i in range(struct.unpack_from(">I", d, 4)[0]):
+            a, n = struct.unpack_from(">II", d, 16 + i * 20)
+            yield from cdhashes(d[a:a + n])
+    if d[:4] != b"\xcf\xfa\xed\xfe": return
+    at = 32
+    for _ in range(struct.unpack_from("<I", d, 16)[0]):
+        c, n = struct.unpack_from("<II", d, at)
+        if c == 0x1d:
+            s = struct.unpack_from("<I", d, at + 8)[0]
+            for j in range(struct.unpack_from(">I", d, s + 8)[0]):
+                o = s + struct.unpack_from(">I", d, s + 16 + j * 8)[0]
+                if d[o:o + 4] != b"\xfa\xde\x0c\x02": continue
+                kind = d[o + 37]
+                if kind not in (1, 2): no(f"a code directory of kind {kind}")
+                yield (hashlib.sha1 if kind == 1 else hashlib.sha256)(d[o:o + struct.unpack_from(">I", d, o + 4)[0]]).digest()[:20], kind
+        at += n
+
+
+def with_programs(t, more):
+    """The list t and these programs as well, laid out as crates/anathema-media/src/trustcache.rs does."""
+    have = {t[32 + 22 * i:52 + 22 * i]: (t[52 + 22 * i], t[53 + 22 * i]) for i in range(struct.unpack_from("<I", t, 24)[0])}
+    for h, kind in more: have.setdefault(h, (kind, 1))
+    o = t[:8] + sha(b"".join(sorted(have)), True)[:16] + struct.pack("<II", len(have), 0) + b"".join(h + bytes(have[h]) for h in sorted(have))
+    return o + sha(o, True)
 
 
 class Disk:
@@ -115,7 +151,7 @@ def main():
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
     homeless = [q for q in new.files if q not in old.files and os.path.dirname(q) not in old.folders]
     if homeless: no("the version before has no folder for " + ", ".join(homeless[:20]))
-    files, translate, patch, insert, copy, strings, own, unknown = [], {}, {}, {}, {}, [], [], []
+    files, translate, patch, insert, copy, strings, own, unknown, replaced = [], {}, {}, {}, {}, [], [], [], set()
     tmp = [os.path.join(a.out, n) for n in ("old.tmp", "new.tmp")]
     for q in sorted(set(old.files) | set(new.files)):
         o, n = old.files.get(q), new.files.get(q)
@@ -123,6 +159,7 @@ def main():
         if "l" in (o and o[0], n and n[0]): unknown.append(q + " (a link)"); continue
         e = {"path": q, "old": [o[3]] if o else []}
         files.append(e)
+        if o and o[2] and not q.startswith(CACHE): replaced |= set(cdhashes(open(old.get(q, tmp[0]), "rb").read()))
         if not n: continue
         e["new"] = n[3]
         if not o: e["mode"] = n[1] & 0o755
@@ -149,13 +186,16 @@ def main():
         if b is None: no(f"{f} is not on the boot partition of {a.new[0]}")
         if f != KC: boot[f], before[f] = sha(b), c and sha(c)
         open(os.path.join(a.out, "boot", os.path.basename(f)), "wb").write(b)
-        if f == KC: bare, programs = collection(b)
+        if f == KC:
+            bare, programs = collection(b)
+            t = with_programs(listed(b)[2], replaced)
+            open(os.path.join(a.out, "trustcache.bin"), "wb").write(t)
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
     w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot})
     w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, absent=a.absent))
     w("started.json", {"files": {e["path"]: [e.get("new"), e.get("mode", 0)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
-    print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
+    print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 
 if __name__ == "__main__": main()

@@ -9,7 +9,7 @@
 
 use crate::hash::hex;
 use crate::kdk::pbzx;
-use crate::m27::{AssetLayout, Src};
+use crate::m27::{parse_links, AssetLayout, HardLinks, Src};
 use crate::{aa, zip};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -73,9 +73,20 @@ fn member(l: &AssetLayout, e: &zip::Entry) -> Result<Box<dyn Read + Send>> {
     })
 }
 
-/// Reads the whole system payload of `src` and says where the files are that `want` names.
-pub fn make(src: Src, build: &str, want: &dyn Fn(&aa::Entry) -> bool) -> Result<Index> {
+/// The wanted names of the file at `path`: Apple's archive has one entry for a file with several (hard links).
+fn names<'a>(path: &'a str, links: &'a HardLinks, want: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+    let more = links.get(path).into_iter().flatten().map(String::as_str);
+    std::iter::once(path).chain(more).map(|p| p.trim_start_matches('/')).filter(|p| want(p)).collect()
+}
+
+/// Reads the whole system payload of `src` and says where the files are that `want` names (without the first /).
+pub fn make(src: Src, build: &str, want: &dyn Fn(&str) -> bool) -> Result<Index> {
     let l = AssetLayout::open(src)?;
+    let mut links = String::new();
+    if let Some(e) = l.entry("AssetData/payloadv2/links.txt") {
+        member(&l, e)?.read_to_string(&mut links).context("links.txt")?;
+    }
+    let links = parse_links(&links)?;
     let (mut chunks, mut at) = (Vec::new(), 0u64);
     let mut pending = std::collections::VecDeque::new();
     for (m, e) in payloads(&l)?.into_iter().enumerate() {
@@ -102,7 +113,8 @@ pub fn make(src: Src, build: &str, want: &dyn Fn(&aa::Entry) -> bool) -> Result<
     let mut r = aa::Reader::new(Counted(io::BufReader::with_capacity(1 << 20, crate::tahoe::Chain::new(pending, threads)), pos.clone()));
     let mut files = BTreeMap::new();
     while let Some(e) = r.next_entry()? {
-        if e.kind != aa::Kind::File || !want(&e) {
+        let names = names(&e.path, &links, want);
+        if e.kind != aa::Kind::File || names.is_empty() {
             continue;
         }
         let start = pos.load(Ordering::Relaxed);
@@ -117,7 +129,8 @@ pub fn make(src: Src, build: &str, want: &dyn Fn(&aa::Entry) -> bool) -> Result<
             h.update(&buf[..n]);
             size += n as u64;
         }
-        files.insert(e.path.trim_start_matches('/').to_string(), Place { at: start, size, sha256: hex(&h.finalize()) });
+        let place = Place { at: start, size, sha256: hex(&h.finalize()) };
+        files.extend(names.into_iter().map(|n| (n.to_string(), place.clone())));
     }
     let used: BTreeSet<usize> = files.values().flat_map(|p| spans(&chunks, p)).collect();
     let kept = used.into_iter().map(|i| chunks[i].clone()).collect();
@@ -287,6 +300,16 @@ mod tests {
         for (from, to) in [("usr/bin/a\n", "/usr/bin/a\n"), ("usr/bin/a\n", "usr/../a\n"), ("chunks 3", "chunks 2"), ("files 4", "files 5"), ("abab", "abxb")] {
             assert!(Index::parse(&i.format().replacen(from, to, 1)).is_err(), "{to}");
         }
+    }
+
+    /// Phone's helper is FaceTime's under another name, and only the first name is in the archive.
+    #[test]
+    fn a_file_is_found_under_each_of_its_names() {
+        let l = parse_links("=a/FaceTime\n+a/Phone\n+a/MacInCall\n").unwrap();
+        assert_eq!(names("a/FaceTime", &l, &|_| true), ["a/FaceTime", "a/Phone", "a/MacInCall"]);
+        assert_eq!(names("a/FaceTime", &l, &|p| p == "a/Phone"), ["a/Phone"]);
+        assert_eq!(names("/a/other", &l, &|p| p == "a/other"), ["a/other"]);
+        assert!(names("a/FaceTime", &l, &|_| false).is_empty());
     }
 
     #[test]

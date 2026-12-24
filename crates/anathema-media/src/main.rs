@@ -747,8 +747,12 @@ fn run(args: Vec<String>) -> Result<()> {
             let src = anathema_media::m27::open_any(a.pos.first().context(usage)?)?;
             let list = std::fs::read_to_string(a.opt("paths").context(usage)?)?;
             let want: std::collections::BTreeSet<&str> = list.lines().map(|l| l.trim_start_matches('/')).filter(|l| !l.is_empty()).collect();
-            let ix = anathema_media::sysindex::make(src, a.opt("build").context(usage)?, &|e| want.contains(e.path.trim_start_matches('/')))?;
+            let ix = anathema_media::sysindex::make(src, a.opt("build").context(usage)?, &|p| want.contains(p))?;
             std::fs::write(a.opt("out").context(usage)?, ix.format())?;
+            // the App cryptex is an image of its own: anathema-core reads its programs from there
+            for p in want.iter().filter(|p| !ix.files.contains_key(**p)) {
+                println!("NOT in the system's archive: {p}");
+            }
             let chunks = ix.needed(ix.files.keys().map(String::as_str))?;
             let bytes = anathema_media::sysindex::Files::open(anathema_media::m27::open_any(&a.pos[0])?, &ix)?.cost(&chunks)?;
             println!("{} of {} files, {:.3} GB; {} chunks, {:.3} GB to fetch", ix.files.len(), want.len(), ix.files.values().map(|p| p.size).sum::<u64>() as f64 / 1e9, chunks.len(), bytes as f64 / 1e9);
