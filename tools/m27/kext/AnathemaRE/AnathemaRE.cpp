@@ -110,6 +110,7 @@ private:
     uint32_t framesIn, framesInLast, framesOut, rxStuckTicks, stateTicks;
     uint16_t missed, missedLast;
     bool irqRecheck;
+    uint32_t irqAsked, irqRefused, irqRefusedIsr;   /* the filter's own account: did a lost interrupt reach it? */
     void serve();
     bool lostInterrupt(bool confirm);
     void resetChip(const char *why);
@@ -243,9 +244,13 @@ void AnathemaRE::kickTx(IOInterruptEventSource *, int) {
 }
 
 bool AnathemaRE::interruptFilter(IOFilterInterruptEventSource *) {
-    if (!sc.sc_running) return false;
-    uint16_t status = CSR_READ_2(&sc, RL_ISR);
-    if (status == 0xffff || !(status & sc.rl_intrs)) return false;   /* gone, or a shared line that is not ours */
+    irqAsked++;
+    uint16_t status = sc.sc_running ? CSR_READ_2(&sc, RL_ISR) : 0xffff;
+    if (status == 0xffff || !(status & sc.rl_intrs)) {   /* gone, or a shared line that is not ours */
+        irqRefused++;
+        irqRefusedIsr = status;
+        return false;
+    }
     CSR_WRITE_2(&sc, RL_IMR, 0);                                      /* re_intr turns it back on */
     return true;
 }
@@ -317,8 +322,9 @@ void AnathemaRE::tick(IOTimerEventSource *src) {
     bool polling = irqLossy >= kLossyMax;
     if (lostInterrupt(!polling)) {
         if (!polling) {
-            LOG("lost interrupt %u, isr %04x imr %04x timer %08x/%08x: served by the clock", irqLost + 1,
-                CSR_READ_2(&sc, RL_ISR), CSR_READ_2(&sc, RL_IMR), CSR_READ_4(&sc, RL_TIMERCNT), CSR_READ_4(&sc, RL_TIMERINT_8169));
+            LOG("lost interrupt %u, isr %04x imr %04x timer %08x/%08x (%u came, %u refused, the last with isr %04x, %u handled): "
+                "served by the clock", irqLost + 1, CSR_READ_2(&sc, RL_ISR), CSR_READ_2(&sc, RL_IMR), CSR_READ_4(&sc, RL_TIMERCNT),
+                CSR_READ_4(&sc, RL_TIMERINT_8169), irqAsked, irqRefused, irqRefusedIsr, irqSeen);
             irqLossy += kLossyCost;
             if (irqLossy >= kLossyMax)
                 LOG("interrupts keep getting lost, looking at the chip every %d ms from now on (please report this board)", kPollMS);

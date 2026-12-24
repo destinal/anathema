@@ -46,6 +46,13 @@ int main() {
 	for (s = 0; s < 60; ) { queue(); re_txeof(&sc); s++; if (second()) break; }
 	CHECK(s == RE_TX_TIMEOUT);
 
+	/* a full ring that does not move wakes nobody: the queue would only come back with the same frame */
+	fresh();
+	queue(); queue(); done = 0;
+	CHECK(re_txeof(&sc) && done == 0);
+	sent(0);
+	CHECK(re_txeof(&sc) && done == 1);
+
 	/* a slow one that still sends is left alone, and an empty ring stops the count */
 	fresh();
 	for (int i = 0; i < 20; i++) queue();

@@ -961,8 +961,15 @@ re_txeof(struct rl_softc *sc)
 		sc->sc_timer = 0;
 	else if (progress)
 		sc->sc_timer = RE_TX_TIMEOUT;
-	/* OpenBSD: ifq_restart when the queue was marked active-full */
-	sc->sc_txdone(sc->sc_ctx);
+	/*
+	 * OpenBSD: ifq_restart when the queue was marked active-full.  Only when
+	 * a slot came free: outputPacket looks here too when the ring is full,
+	 * and a wake-up without room makes the queue try again at once, on the
+	 * work loop, which then never lets go of its gate.  With a chip that
+	 * stood still the watchdog's timer never ran again.
+	 */
+	if (progress)
+		sc->sc_txdone(sc->sc_ctx);
 
 	return (1);
 }
