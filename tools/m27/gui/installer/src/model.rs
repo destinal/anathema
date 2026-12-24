@@ -57,6 +57,20 @@ pub struct Iface {
     /// A cable is plugged in (wired) or the adapter is associated (Wi-Fi).
     pub carrier: bool,
     pub driver: String,
+    /// The interface is switched on. One that has just appeared is not, and shows no link until it is.
+    pub up: bool,
+    /// The kernel's number for it. A phone that is unplugged and plugged in again comes back under the same name, but
+    /// as another interface, without an address.
+    pub index: u32,
+}
+
+/// What this PC is connected through, or was when the connection went away.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Lost {
+    Iphone,
+    Phone,
+    Cable,
+    Wifi(Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -160,11 +174,18 @@ pub struct NetState {
     /// why the last attempt failed, in plain words
     pub problem: Option<String>,
     pub wifi: WifiState,
+    /// the number of the interface in use (`Iface::index`)
+    pub active_index: u32,
+    /// what the connection in use goes through, and the one that went away and is not back yet
+    pub via: Option<Lost>,
+    pub lost: Option<Lost>,
+    /// an Android phone is on a USB cable (it may not share its connection)
+    pub phone: bool,
 }
 
 impl Default for NetState {
     fn default() -> Self {
-        NetState { phase: NetPhase::Auto, ifaces: vec![], active: None, ip: Ipv4::default(), manual: false, apple: Reach::Unknown, problem: None, wifi: WifiState::default() }
+        NetState { phase: NetPhase::Auto, ifaces: vec![], active: None, ip: Ipv4::default(), manual: false, apple: Reach::Unknown, problem: None, wifi: WifiState::default(), active_index: 0, via: None, lost: None, phone: false }
     }
 }
 
@@ -184,6 +205,34 @@ impl NetState {
             Some((IfKind::Tether, _)) => "via tethered device",
             _ => "by Ethernet",
         }
+    }
+    /// Why there is no connection and what to do about it, as a headline and a text. `downloading`: macOS is being
+    /// downloaded, and waits. None when nothing more is known than that there is none.
+    pub fn missing_words(&self, downloading: bool) -> Option<(&'static str, String)> {
+        let goes = if downloading { "The download goes on by itself." } else { "It is used again by itself." };
+        let tether = |iphone: bool| self.ifaces.iter().any(|i| i.kind == IfKind::Tether && (i.driver == "ipheth") == iphone);
+        match &self.phase {
+            NetPhase::Connecting(_) => return Some(("Connecting again…", format!("This takes a few seconds. {goes}"))),
+            NetPhase::Online if self.active_kind() == Some(IfKind::Tether) => return Some(("Nothing comes through the phone’s connection.", format!("Check that the phone has a signal and mobile data. {goes}"))),
+            NetPhase::Offline => {}
+            _ => return None,
+        }
+        if self.ifaces.iter().any(|i| i.carrier) {
+            return Some(("Connected, but without an address yet.", format!("This PC keeps asking the network for one. {goes}")));
+        }
+        if tether(true) {
+            return Some(("The iPhone is plugged in, but isn’t sharing its connection.", format!("Unlock it, tap Trust if it asks, and switch on Personal Hotspot in its Settings. {goes}")));
+        }
+        // most Android phones switch it off whenever the cable is pulled out
+        if self.phone && !tether(false) {
+            return Some(("The phone is plugged in, but isn’t sharing its connection.", format!("Unlock it and switch on USB tethering in its settings, under Hotspot. Most phones switch it off when they are unplugged. {goes}")));
+        }
+        Some(match self.lost.as_ref()? {
+            Lost::Iphone => ("Phone disconnected.", format!("Plug it back in and unlock it. {goes}")),
+            Lost::Phone => ("Phone disconnected.", format!("Plug it back in and switch on USB tethering on the phone again. {goes}")),
+            Lost::Cable => ("The network cable has no connection.", format!("Check that it is plugged in at both ends, and that the router is on. {goes}")),
+            Lost::Wifi(name) => ("The Wi-Fi connection was lost.", format!("This PC looks for {} by itself. {goes}", name.as_ref().map_or("the network".to_string(), |n| format!("“{n}”")))),
+        })
     }
     pub fn active_kind(&self) -> Option<IfKind> {
         let a = self.active.as_ref()?;
@@ -453,6 +502,17 @@ pub fn unread_line(on: &str, old: bool) -> String {
         format!("{on} has an older kind of system that Anathema’s menu can’t start. You can still choose it in the boot menu.")
     } else {
         format!("{on} couldn’t be read. A system on it can still be chosen in the boot menu.")
+    }
+}
+
+/// The line a system is offered with where there are several. `files_on`: the drive its files are on, if that is another
+/// one. `unread`: what is there isn't recognised, so nobody but the person knows whether this system still works.
+pub fn system_line(name: &str, files_on: Option<&str>, unread: bool) -> String {
+    match (files_on, unread) {
+        (Some(files), false) => format!("{name}. Its files are on the {files}."),
+        (Some(files), true) => format!("{name}. Its files should be on the {files}, but we can’t read them. Choose it only if you still use it."),
+        (None, true) => format!("{name}. We can’t read its files. Choose it only if you still use it."),
+        (None, false) => name.to_string(),
     }
 }
 

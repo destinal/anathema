@@ -92,6 +92,9 @@ impl Platform for Linux {
         // itself off (heat) never asks first
         self.arm_wake(iface);
     }
+    fn phone(&self) -> bool {
+        net::android_phone(Path::new("/sys/bus/usb/devices"))
+    }
     fn dhcp(&self, iface: &str, wait: Duration) -> Result<Ipv4, String> {
         self.net.dhcp(iface, wait)
     }

@@ -445,8 +445,10 @@ pub fn run() -> Status {
     // where macOS is the default the first return says it: a person asked for the other system a moment ago
     let stop = entry.is_some() && if macos_first { counts.0 > 0 } else { looping(counts, previous.map_or(0, |a| a.blind)) || quick >= QUICK_LIMIT };
     // kept for good: a PC that did not restart into the other system once is one where the other way is needed
-    let came_back = stop || counts.0 > 0 || variable(cstr16!("AnathemaCameBack"), &OURS).is_some();
-    if came_back {
+    let known = variable(cstr16!("AnathemaCameBack"), &OURS).is_some();
+    let came_back = stop || counts.0 > 0 || known;
+    // written once: it is the PC's flash memory, and this runs at every start
+    if came_back && !known {
         let _ = runtime::set_variable(cstr16!("AnathemaCameBack"), &OURS, KEPT, &[1]);
     }
     // this way needs nothing from the firmware

@@ -842,7 +842,7 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     remove_panic_on_crash(t)?;
     t.say("== fix5/fix68, fix7");
     // the crash reporters (ReportCrash, ReportCrash.Root, osanalyticshelper) used to be in this list: they stay on
-    for j in ["AirPlayXPCHelper", "analyticsd", "audioanalyticsd", "ecosystemanalyticsd", "icloud.searchpartyd", "mobileassetd", "security.cryptexd", "watchdogd", "wifianalyticsd"] {
+    for j in ["AirPlayXPCHelper", "analyticsd", "audioanalyticsd", "ecosystemanalyticsd", "icloud.searchpartyd", "security.cryptexd", "watchdogd", "wifianalyticsd"] {
         t.off(&ld(&format!("com.apple.{j}.plist")))?;
     }
     t.say("== no EndpointSecurity kext: endpointsecurityd and xprotectd only fail to start");

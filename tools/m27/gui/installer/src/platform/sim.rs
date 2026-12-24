@@ -2,7 +2,7 @@
 //! as its scenario says and runs the fake core (src/bin/anathema-fake-core.rs), a replayed event stream.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +23,8 @@ pub enum SimNet {
     Wl,
     /// no network hardware that works at all
     Nothing,
+    /// an Android phone that shares its connection over USB
+    Phone,
     /// no cable; an iPhone on a USB cable that has not been told to trust this PC yet
     Iphone,
 }
@@ -35,6 +37,8 @@ pub struct Scenario {
     pub other: bool,
     /// two Windows that the boot order cannot tell apart
     pub several: bool,
+    /// one of the several is on a partition that isn't recognised
+    pub odd: bool,
     pub net: SimNet,
     pub no_disks: bool,
     /// how many times faster than real the fake core runs
@@ -85,7 +89,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { boot_entry: String::new(), other: false, several: false, net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, twins: false, rebar: false, laptop: false, firmware: false }
+        Scenario { boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, twins: false, rebar: false, laptop: false, firmware: false }
     }
 }
 
@@ -107,6 +111,7 @@ impl Scenario {
                         "wl" => SimNet::Wl,
                         "none" => SimNet::Nothing,
                         "iphone" => SimNet::Iphone,
+                        "phone" => SimNet::Phone,
                         _ => return Err(format!("unknown net scenario {v}")),
                     }
                 }
@@ -123,6 +128,7 @@ impl Scenario {
                 "leak" => sc.leak = true,
                 "bootentry" => sc.boot_entry = v.to_string(),
                 "other" => sc.other = true,
+                "oddwindows" => (sc.other, sc.several, sc.odd) = (true, true, true),
                 "twowindows" => (sc.other, sc.several) = (true, true),
                 "sidebyside" => sc.side_by_side = true,
                 "hot" => sc.hot = true,
@@ -157,6 +163,14 @@ pub struct Sim {
     /// the interfaces that are asked for an address and have none
     asking: Mutex<std::collections::HashSet<String>>,
     wifi_joined: AtomicBool,
+    /// the phone (`SimNet::Phone`): how often it was plugged in, 0 while it is away; which of these times it was
+    /// switched on, and asked for an address; whether it only charges; and a cable beside it
+    phone_plugged: AtomicU32,
+    phone_times: AtomicU32,
+    phone_up: AtomicU32,
+    phone_asked: AtomicU32,
+    pub phone_charging: AtomicBool,
+    pub cable_too: AtomicBool,
     b43_fetched: AtomicBool,
     static_ok: AtomicBool,
     dir: PathBuf,
@@ -182,7 +196,21 @@ impl Sim {
             let _ = std::fs::remove_file(&self.no_internet);
         } else {
             std::fs::write(&self.no_internet, b"").expect("the simulated PC's folder");
+            // the cut is there before the download goes on
+            let _ = std::fs::remove_file(self.dir.join("hold-download"));
         }
+    }
+
+    /// Tests that cut the connection during the download: call before it starts. The pretend download stands still after
+    /// its first progress until `set_internet(false)`, however slow or fast the machine is.
+    pub fn hold_download(&self) {
+        std::fs::write(self.dir.join("hold-download"), b"").expect("the simulated PC's folder");
+    }
+
+    /// Tests: the phone is plugged in, or unplugged (and the internet with it, unless there is a cable).
+    pub fn plug_phone(&self, there: bool) {
+        let n = if there { self.phone_times.fetch_add(1, Ordering::SeqCst) + 1 } else { 0 };
+        self.phone_plugged.store(n, Ordering::SeqCst);
     }
 
     pub fn new(sc: Scenario) -> Sim {
@@ -190,7 +218,7 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), chosen: Default::default(), picked: Default::default(), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
+        Sim { unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), phone_plugged: AtomicU32::new(1), phone_times: AtomicU32::new(1), phone_up: AtomicU32::new(0), phone_asked: AtomicU32::new(0), phone_charging: AtomicBool::new(false), cable_too: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), chosen: Default::default(), picked: Default::default(), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -328,24 +356,47 @@ impl Platform for Sim {
     }
 
     fn ifaces(&self) -> Vec<Iface> {
-        let wired = |carrier| Iface { name: "enp3s0".into(), kind: IfKind::Wired, carrier: carrier && !self.no_link.load(Ordering::SeqCst), driver: "r8169".into() };
-        let wifi = || Iface { name: "wlan0".into(), kind: IfKind::Wifi, carrier: self.wifi_joined.load(Ordering::SeqCst) && !self.no_link.load(Ordering::SeqCst), driver: "iwlwifi".into() };
+        let wired = |carrier| Iface { name: "enp3s0".into(), kind: IfKind::Wired, carrier: carrier && !self.no_link.load(Ordering::SeqCst), driver: "r8169".into(), up: true, index: 2 };
+        let wifi = || Iface { name: "wlan0".into(), kind: IfKind::Wifi, carrier: self.wifi_joined.load(Ordering::SeqCst) && !self.no_link.load(Ordering::SeqCst), driver: "iwlwifi".into(), up: true, index: 3 };
         match self.sc.net {
             SimNet::Wired | SimNet::NoDhcp | SimNet::Blocked | SimNet::NoDns => vec![wired(true), wifi()],
             SimNet::Wifi => vec![wired(false), wifi()],
             SimNet::B43 if self.b43_fetched.load(Ordering::SeqCst) => vec![wired(false), Iface { driver: "b43".into(), ..wifi() }],
             SimNet::B43 | SimNet::Wl => vec![wired(false)],
             SimNet::Nothing => vec![],
-            SimNet::Iphone => vec![Iface { name: "eth1".into(), kind: IfKind::Tether, carrier: false, driver: "ipheth".into() }],
+            SimNet::Iphone => vec![Iface { name: "eth1".into(), kind: IfKind::Tether, carrier: false, driver: "ipheth".into(), up: true, index: 4 }],
+            // each time it is plugged in it is another interface, switched off until somebody switches it on
+            SimNet::Phone => {
+                let (plugged, up) = (self.phone_plugged.load(Ordering::SeqCst), self.phone_up.load(Ordering::SeqCst));
+                let mut v = vec![wired(self.cable_too.load(Ordering::SeqCst))];
+                if plugged > 0 {
+                    v.push(Iface { name: "usb0".into(), kind: IfKind::Tether, carrier: up == plugged, driver: "rndis_host".into(), up: up == plugged, index: 10 + plugged });
+                }
+                v
+            }
         }
     }
-    fn link_up(&self, _iface: &str) {}
+    fn link_up(&self, iface: &str) {
+        if iface == "usb0" {
+            self.phone_up.store(self.phone_plugged.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+    fn phone(&self) -> bool {
+        self.sc.net == SimNet::Phone && (self.phone_plugged.load(Ordering::SeqCst) > 0 || self.phone_charging.load(Ordering::SeqCst))
+    }
     fn dhcp(&self, iface: &str, _wait: Duration) -> Result<Ipv4, String> {
         self.pause(1.5);
         self.asking.lock().unwrap().insert(iface.to_string());
+        if iface == "usb0" {
+            self.phone_asked.store(self.phone_plugged.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
         self.lease(iface).ok_or_else(|| "no answer from a DHCP server yet".to_string())
     }
     fn lease(&self, iface: &str) -> Option<Ipv4> {
+        // the address belongs to the interface that asked for it
+        if iface == "usb0" && self.phone_asked.load(Ordering::SeqCst) != self.phone_plugged.load(Ordering::SeqCst) {
+            return None;
+        }
         if self.no_link.load(Ordering::SeqCst) || self.no_answer.load(Ordering::SeqCst) || !self.asking.lock().unwrap().contains(iface) {
             return None;
         }
@@ -354,6 +405,8 @@ impl Platform for Sim {
             (SimNet::NoDhcp, _) => None,
             (_, "wlan0") if self.wifi_joined.load(Ordering::SeqCst) => Some(Ipv4 { address: "192.168.178.23".into(), gateway: "192.168.178.1".into(), dns: "192.168.178.1".into(), ..lease }),
             (SimNet::Wired | SimNet::Blocked | SimNet::NoDns, "enp3s0") => Some(lease),
+            (SimNet::Phone, "enp3s0") if self.cable_too.load(Ordering::SeqCst) => Some(lease),
+            (SimNet::Phone, "usb0") => Some(Ipv4 { address: "192.168.42.17".into(), gateway: "192.168.42.129".into(), dns: "192.168.42.129".into(), ..lease }),
             _ => None,
         }
     }
@@ -474,6 +527,7 @@ impl Platform for Sim {
     fn core(&self) -> CoreCmd {
         let me = std::env::current_exe().unwrap_or_default();
         let mut env = vec![("FAKE_CORE_SPEED".to_string(), self.sc.speed.to_string())];
+        env.push(("FAKE_CORE_HOLD".into(), self.dir.join("hold-download").display().to_string()));
         env.push(("FAKE_CORE_NO_INTERNET".into(), self.no_internet.display().to_string()));
         if let Some(f) = &self.sc.fail {
             env.push(("FAKE_CORE_FAIL".into(), f.clone()));
@@ -599,7 +653,7 @@ impl Platform for Sim {
     }
     fn other_system(&self, _disk: &Disk, _place: &Place) -> crate::model::OtherSystem {
         if self.sc.several && self.picked.lock().unwrap().is_none() {
-            crate::model::OtherSystem::Several(vec!["Windows on 250 GB Samsung drive".into(), "Windows on 1 TB Samsung drive".into()])
+            crate::model::OtherSystem::Several(vec!["Windows on 250 GB Samsung drive".into(), crate::model::system_line("Windows on 1 TB Samsung drive", self.sc.odd.then_some("2 TB WDC drive"), self.sc.odd)])
         } else if self.sc.other && self.sc.twins {
             let all = self.disks();
             let on = crate::model::drive_name(&all, &all[1]);
