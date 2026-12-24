@@ -53,6 +53,10 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
     bool asleep;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
