@@ -50,10 +50,11 @@ extension CompanionModel {
 
 /// `Anathema --check-updates`, started by launchd (`CheckJob`). It looks at most once a day, says something at most once per
 /// version, downloads nothing and installs nothing. With the switch off it ends before any request.
+@MainActor
 struct DailyCheck {
     enum Kind: String { case system, app }
 
-    static let argument = "--check-updates"
+    nonisolated static let argument = "--check-updates"
 
     var prefs: Preferences
     var checkers: [(kind: Kind, checker: UpdateChecker)]
@@ -61,7 +62,14 @@ struct DailyCheck {
     /// Puts the message on the screen. False: it could not be shown, so it is tried again another day.
     var show: (_ versions: [String]) async -> Bool
 
-    static func name(_ kind: Kind, _ u: AvailableUpdate) -> String { "\(kind.rawValue)-\(u.version)" }
+    /// With the checkers of the app itself, so both always agree on what is new.
+    static func real(show: @escaping ([String]) async -> Bool) -> DailyCheck {
+        let model = CompanionBuild.make(mock: nil)
+        let checkers: [(Kind, UpdateChecker?)] = [(.system, model.checker), (.app, model.appChecker)]
+        return DailyCheck(prefs: model.prefs, checkers: checkers.compactMap { k, c in c.map { (k, $0) } }, show: show)
+    }
+
+    nonisolated static func name(_ kind: Kind, _ u: AvailableUpdate) -> String { "\(kind.rawValue)-\(u.version)" }
 
     func run() async {
         guard prefs.autoCheck, prefs.checkIsDue(at: now()) else { return }

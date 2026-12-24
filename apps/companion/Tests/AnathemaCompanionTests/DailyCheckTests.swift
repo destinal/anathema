@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class DailyCheckTests: XCTestCase {
     /// One user on one Mac: a feed that can change, a clock that can be moved, the messages shown.
-    final class Desk {
+    @MainActor final class Desk {
         let prefs = Preferences(defaults: UserDefaults(suiteName: "t-\(UUID().uuidString)")!)
         let clock = TestClock(), feed = LockedCounter()
         var shown: [[String]] = []
