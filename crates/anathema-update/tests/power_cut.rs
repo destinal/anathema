@@ -392,3 +392,40 @@ fn a_name_is_one_write() {
         assert_eq!((&after["efi/boot/bootx64.efi"][..], &after["efi/boot/a longer name.ldr"][..]), (files[0].1, files[1].1));
     }
 }
+
+/// Whatever order the manifest names them in: a cut never leaves the new xcp3.bin (no sandbox policy then) or the new
+/// loader (refuses it) beside the old kext collection, neither while an update goes in nor on the way back.
+#[test]
+fn the_new_collection_is_there_before_what_needs_it() {
+    let mut files = standard_files();
+    files.push(("anathema/xcp3.bin", vec![33u8; 900]));
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+    let (env, before) = (Env::new(), make_fat(Fat16, 16, &refs));
+    env.install();
+    let op = Opener::new(before.deep_clone());
+    let mut up = standard_update();
+    up.insert(0, UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34u8; 900] });
+    let new = |m: &Mem, path: &str| {
+        let all = snapshot(m);
+        let is = all.iter().find(|(k, _)| k.eq_ignore_ascii_case(path)).map(|(_, v)| v.clone());
+        up.iter().any(|f| f.target.ends_with(path) && Some(&f.data) == is.as_ref())
+    };
+    let look = |way: &str, before: &Mem| {
+        let mut mixed = 0;
+        cuts(before, &op, &mut |at, m, _| {
+            let [kc, xcp3, loader] = ["anathema/xkc.bin", "anathema/xcp3.bin", "EFI/BOOT/BOOTX64.EFI"].map(|p| new(m, p));
+            assert!(kc || !xcp3 && !loader, "{way}, {at}: collection new {kc}, xcp3 new {xcp3}, loader new {loader}");
+            mixed += (kc && !xcp3) as u32;
+        });
+        assert!(mixed > 0, "{way}: no cut between the two was looked at");
+    };
+    let dir = env.staged("up");
+    write_update(&dir, &manifest_json("0.2.0", Some("0.1.0"), &up), &up);
+    assert_eq!(updater(&env, &op, "one").apply(dir.to_str().unwrap()), Outcome::Done);
+    look("update", &before);
+    assert_eq!(updater(&env, &op, "two").confirm(), Outcome::Done);
+    let before = op.mem.deep_clone();
+    op.log.lock().unwrap().clear();
+    assert_eq!(updater(&env, &op, "two").rollback(), Outcome::Done);
+    look("way back", &before);
+}

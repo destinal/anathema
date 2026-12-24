@@ -278,6 +278,19 @@ struct Target {
     path: String,
 }
 
+/// Whose turn it is when an update goes in; the way back is the other way round. A new xcp3.bin beside an old kext
+/// collection would start without a sandbox policy, and a new loader refuses a collection from before 0.2.0, so a power
+/// cut must find the new collection there before either of them.
+fn turn(path: &str) -> u8 {
+    match path {
+        p if p.eq_ignore_ascii_case("anathema/xkernel") => 0,
+        p if p.eq_ignore_ascii_case(KEXT_COLLECTION) => 1,
+        p if p.eq_ignore_ascii_case("anathema/xcp3.bin") => 3,
+        LOADER | OWN_LOADER => 4,
+        _ => 2,
+    }
+}
+
 impl Target {
     fn new(p: &str) -> Self {
         Target { path: p.to_string() }
@@ -406,7 +419,7 @@ impl<'a> Updater<'a> {
             return Err("Restart your Mac before installing another update.".into());
         }
         // one target per file, two for a loader that goes to both places. `from` is each one's file.
-        let (mut targets, mut from, mut loaders) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut targets, mut from, mut loaders) = (Vec::<Target>::new(), Vec::new(), Vec::new());
         for (i, f) in m.files.iter().enumerate() {
             if f.target == manifest::PROGRAMS_TARGET {
                 continue; // for the volume, once this update has started (programs.rs)
@@ -430,6 +443,9 @@ impl<'a> Updater<'a> {
                 from.push(i);
             }
         }
+        let mut both: Vec<(Target, usize)> = targets.into_iter().zip(from).collect();
+        both.sort_by_key(|(t, _)| turn(&t.path));
+        let (targets, from): (Vec<Target>, Vec<usize>) = both.into_iter().unzip();
         let programs = m.files.iter().find(|f| f.target == manifest::PROGRAMS_TARGET).map(|f| wd.join(&f.name));
         let mut plan = None;
         // this install's list of system programs is inside the installed xkc.bin: an update's has none
@@ -693,7 +709,9 @@ impl<'a> Updater<'a> {
     fn restore(&self, version: &str, targets: &[Target], say: &mut dyn FnMut()) -> Result<(), String> {
         let applied = json!({"version": version, "targets": targets.iter().map(|t| &t.path).collect::<Vec<_>>(), "undoing": CUT});
         write_atomic(&self.paths.applied(), &serde_json::to_vec_pretty(&applied).unwrap(), 0o644).map_err(fe)?;
-        let errs: Vec<String> = targets.iter().filter_map(|t| self.put_back(t).err()).collect();
+        let mut order: Vec<&Target> = targets.iter().collect();
+        order.sort_by_key(|t| std::cmp::Reverse(turn(&t.path)));
+        let errs: Vec<String> = order.into_iter().filter_map(|t| self.put_back(t).err()).collect();
         if !errs.is_empty() {
             // the undo files stay for the loader
             return Err(errs.join("; "));
@@ -782,6 +800,7 @@ impl<'a> Updater<'a> {
         self.forget_undone(applied["version"].as_str().unwrap_or(""))?;
         // cut short while the undo files were removed, what is left of them is good for nothing
         if applied["undoing"] != "tidy" {
+            ours.sort_by_key(|t| std::cmp::Reverse(turn(&t.path)));
             for t in &ours {
                 self.put_back(t)?;
             }
