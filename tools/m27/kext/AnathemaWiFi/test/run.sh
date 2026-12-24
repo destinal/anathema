@@ -33,6 +33,10 @@ clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
 clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
+clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
+"$t/test_beacon"
+# every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
+for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(' "$f" || { echo "$f: no wifiBeacon()"; exit 1; }; done
 "$t/test_scan_plan"
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"

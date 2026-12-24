@@ -1468,8 +1468,10 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 					bss[i].seenAt = lastBeaconMs;
 			cur.r.rssi = rssi;
 			stats.rssi = rssi;
-			if (sub == 0x80)
+			if (sub == 0x80) {
+				client->wifiBeacon(f, len);
 				ownBeacon(f, len, channel);
+			}
 		}
 		if (!scanning)
 			return;
