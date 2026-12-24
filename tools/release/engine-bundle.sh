@@ -49,6 +49,7 @@ for p in (loader, core):
 print("loader recognised, start menu not taken for it, no home path")
 PY
 
+"$here/../m27/gui/image/no-ready-files.sh" "$b"
 sums=$(cd "$b" && { echo anathema-core; find assets -type f | sort; } | xargs sha256sum)
 {
     echo "Anathema beta1 core bundle, $name, cut from release/0.1.1 $commit (from $(basename "$old"): anathema-core and the boot loader built again). Not yet published."
