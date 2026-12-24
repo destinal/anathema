@@ -87,7 +87,11 @@ in every suite: `nvkwork` 58 of 58 in eleven parts, `r2test` 56, `rttest` 45, `m
 
 **The whole desktop drawn by that card**, the same day, 26C62 in a VM, picture through QEMU's screen, two starts: login, Finder, Safari with a long page and System Settings drawn right, no panic and no Xid. Maps, the
 program that patch 0003 is for: four starts with this library and two with the build before it, by turns in one macOS, all with a complete map. (In the first of the two starts Maps ended with an error; that kext
-collection's trust list didn't have the disk's Maps, the second one's did. The same error came with the build before.) Not run: a card with its own monitor, a real PC.
+collection's trust list didn't have the disk's Maps, the second one's did. The same error came with the build before.) 
+**On an RTX 3070**, the same day, in a VM: the suites as with the build before it in both of two starts (`nvkwork` 58, `r2test` 56, `rttest` 45, `mtltest` 39, 1,755 values of `mtlref`). The desktop on the card's own monitor
+(1440x900, 60 Hz), three times: drawn right, no panic, no Xid; 29 to 31 pictures a second while a Finder window is dragged (one round of 30 s, the VM waited 5 % of the time for a processor).
+Known and not this library's: Safari's first page after a start can stay white ("a problem repeatedly occurred", "this webpage was reloaded because a problem occurred"), the same with the build before it; opened or
+loaded again it is complete. The cause isn't found. Not run: a real PC, an installation made with this package.
 
 **Running it**, from a FAT32 stick with the four files in its top folder (`run.sh` under the name `v`):
 
