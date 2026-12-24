@@ -8,6 +8,11 @@
 //!   any part of the exchanges. The journal only says which way to go.
 //! * The new system stores the login keychain in a way the old one can't open (seen on 0.1.2). A copy is made before
 //!   the exchange and put back on the way back; what was saved since then stays beside it in a file of its own.
+//! * Up to 0.1.2 macOS knew our translated programs by the hash of the program alone, and so their keychain items belong
+//!   to exactly that build ([`OLD_ITEMS`]). The new ones are strangers to them, and macOS would ask for the login
+//!   password in a window nobody can make sense of. The programs make these items themselves when they are missing, so
+//!   they go before the first login. From then on a program is known by its name and as a part of the system, and what
+//!   it saves outlives every later update. Nothing gets access to an item it had none to.
 
 use crate::home;
 use crate::layer::{Layer, JOB};
@@ -30,6 +35,15 @@ const KEYCHAIN: &CStr = c"login.keychain-db";
 const KEYCHAIN_PART: &CStr = c".anathema-keychain.part";
 const KEYCHAIN_SWAP: &CStr = c".anathema-keychain";
 const KEYCHAIN_MAX: u64 = 256 << 20;
+
+/// Service and account of what the programs of 0.1.0 to 0.1.2 kept for themselves in a login keychain: a random name for
+/// this Mac (Accessibility), Handoff's own key (sharingd), and the key of remembered file permissions
+/// (ScopedBookmarkAgent). The person has typed in none of it. talagentd replaces its own by itself.
+pub const OLD_ITEMS: [(&str, Option<&str>); 3] = [
+    ("com.apple.accessibility.guestpass", None),
+    ("com.apple.continuity.encryption", Some("handoff-own-encryption-key")),
+    ("com.apple.scopedbookmarksagent.xpc.encrypted", None),
+];
 
 /// The signed list: every file that differs between the versions the update is for and the new one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +134,9 @@ struct Journal {
     back_in: String,
     files: Vec<Entry>,
     homes: Vec<Home>,
+    /// [`OLD_ITEMS`] are still to go
+    #[serde(default)]
+    old_items: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +153,34 @@ pub enum Settled {
     Restart,
 }
 
+/// [`OLD_ITEMS`] out of one login keychain, with the system's own tool (`tool`) and the rights of the person it belongs
+/// to. It needs no password and shows no window: before the first login nobody could answer one. What can't be taken out
+/// stays, and macOS asks.
+pub fn forget_old_items(tool: &str, uid: u32, keychain: &Path) {
+    use std::os::unix::process::CommandExt;
+    let Some(home) = keychain.ancestors().nth(3) else { return };
+    for (service, account) in OLD_ITEMS {
+        let mut c = std::process::Command::new(tool);
+        c.args(["delete-generic-password", "-s", service]).args(account.iter().flat_map(|a| ["-a", *a])).arg(keychain);
+        c.env_clear().env("HOME", home).current_dir("/").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        // SAFETY: no arguments
+        if unsafe { libc::geteuid() } == 0 {
+            c.uid(uid).gid(20); // staff
+        }
+        let Ok(mut child) = c.spawn() else { return };
+        for i in 0..100 {
+            match child.try_wait() {
+                Ok(None) if i < 99 => std::thread::sleep(std::time::Duration::from_millis(200)),
+                Ok(Some(_)) => break,
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+}
+
 pub struct System<'a> {
     pub paths: Paths,
     /// this start's id
@@ -143,6 +188,8 @@ pub struct System<'a> {
     pub first_uid: u32,
     /// called before each change: the tests cut the power there
     pub before_write: &'a dyn Fn(),
+    /// takes [`OLD_ITEMS`] out of the login keychain at this path, as the person with this user id
+    pub forget_items: &'a dyn Fn(u32, &Path),
 }
 
 impl Parts {
@@ -357,14 +404,16 @@ impl System<'_> {
             }
             files.push(Entry { path: p.path.clone(), old: old.map_or(0, |m| m.ino()), new: laid.map_or(0, |m| m.ino()) });
         }
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), files, homes: Vec::new() })
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), files, homes: Vec::new(), old_items: false })
     }
 
     /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
-    /// brings the system files to the side the boot files are on, whatever happens until then.
-    pub fn begin(&self) -> Result<(), String> {
+    /// brings the system files to the side the boot files are on, whatever happens until then. `old_items`: the version
+    /// that goes knows its programs by their hash alone.
+    pub fn begin(&self, old_items: bool) -> Result<(), String> {
         let mut j = self.journal()?.filter(|j| j.stage == Stage::Ready).ok_or("no update is ready")?;
         j.homes = self.keep_keychains(&j.version)?;
+        j.old_items = old_items;
         j.begun_in = self.session.clone();
         j.stage = Stage::Exchanging;
         self.save(&j)
@@ -424,6 +473,15 @@ impl System<'_> {
         };
         if j.stage == Stage::Old && j.back_in != self.session && j.homes.iter().any(|h| !h.done) {
             self.keychains_back(&mut j)?;
+        }
+        if j.stage == Stage::New && done == Settled::Nothing && j.old_items && j.begun_in != self.session {
+            for h in &j.homes {
+                (self.before_write)();
+                (self.forget_items)(h.uid, &self.paths.users().join(&h.name).join("Library/Keychains/login.keychain-db"));
+            }
+            j.old_items = false;
+            self.save(&j)?;
+            log_line(&self.paths, &format!("system update {}: old programs' own keychain items taken out of {} keychains", j.version, j.homes.len()));
         }
         Ok(done)
     }

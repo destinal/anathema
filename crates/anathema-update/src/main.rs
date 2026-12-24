@@ -79,6 +79,16 @@ fn main() {
         !real || anathema_update::whole::steady(&look, &std::thread::sleep)
     };
     u.steady = &steady;
+    #[cfg(unix)]
+    let forget = move |uid: u32, keychain: &std::path::Path| {
+        if real {
+            anathema_update::system::forget_old_items("/usr/bin/security", uid, keychain);
+        }
+    };
+    #[cfg(unix)]
+    {
+        u.forget_items = &forget;
+    }
     let outcomes = u.process_queue();
     if outcomes.contains(&Outcome::Failed) {
         std::process::exit(1);

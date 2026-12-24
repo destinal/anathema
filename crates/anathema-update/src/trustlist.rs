@@ -47,6 +47,9 @@ fn valid(list: &[u8]) -> bool {
 /// On an entry: the last update that changed programs added this one, or replaced its program. AnathemaAMFI and the
 /// loader do not look at it. The next update takes the side out that is not on the disk any more (programs.rs).
 pub const LAST_UPDATE: u8 = 0x10;
+/// On an entry: the last update of the whole system (whole.rs) brought this program, or took it away. The next one takes
+/// out those that are not on the disk any more. A mark of its own: [`LAST_UPDATE`] goes with a record of programs.rs.
+pub const WHOLE_UPDATE: u8 = 0x20;
 /// what the entry is (tools/m27/kext/AnathemaAMFI/trustcache.h)
 pub const KINDS: u8 = 0x0f;
 

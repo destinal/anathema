@@ -63,7 +63,10 @@ impl Mac {
             n.set(n.get() + 1);
         };
         let uid = fs::metadata(self.root()).unwrap().uid();
-        let s = System { paths: Paths::new(self.root()), session: session.into(), first_uid: uid, before_write: &step };
+        let s = System { paths: Paths::new(self.root()), session: session.into(), first_uid: uid, before_write: &step, forget_items: &|u, k| {
+            assert_eq!(u, uid);
+            fs::write(k, fs::read_to_string(k).unwrap().replace("old", "old, less")).unwrap();
+        } };
         (catch_unwind(AssertUnwindSafe(|| f(&s))).ok(), n.get())
     }
     fn ready(&self) {
@@ -121,7 +124,7 @@ fn every_cut(prepare: &dyn Fn(&Mac), f: &dyn Fn(&System), check: &dyn Fn(&Mac, &
 fn exchange_confirm_and_undo() {
     let m = Mac::new();
     m.ready();
-    m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().unwrap();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
     assert_eq!(m.version("after"), "new");
     assert_eq!(fs::metadata(m.root().join("usr/bin/p0")).unwrap().mode() & 0o777, 0o755);
     starts(&m, BootFiles::New);
@@ -139,17 +142,17 @@ fn exchange_confirm_and_undo() {
 
 #[test]
 fn a_cut_at_every_change_of_the_exchange() {
-    every_cut(&|m| m.ready(), &|s| s.begin().and_then(|_| s.exchange()).unwrap(), &|m, at| {
+    every_cut(&|m| m.ready(), &|s| s.begin(true).and_then(|_| s.exchange()).unwrap(), &|m, at| {
         let began = m.stage() != Stage::Ready;
         starts(m, BootFiles::New);
         assert_eq!(m.version(at), if began { "new" } else { "old" });
-        assert_eq!(m.keychain(), "kc old", "{at}");
+        assert_eq!(m.keychain(), if began { "kc old, less" } else { "kc old" }, "{at}");
     });
 }
 
 #[test]
 fn a_cut_and_then_the_loader_goes_back() {
-    every_cut(&|m| m.ready(), &|s| s.begin().and_then(|_| s.exchange()).unwrap(), &|m, at| {
+    every_cut(&|m| m.ready(), &|s| s.begin(true).and_then(|_| s.exchange()).unwrap(), &|m, at| {
         starts(m, BootFiles::Old);
         assert_eq!((m.version(at), m.keychain().as_str()), ("old", "kc old"), "{at}");
     });
@@ -159,7 +162,7 @@ fn a_cut_and_then_the_loader_goes_back() {
 fn a_cut_at_every_change_of_the_way_back() {
     let prepare = |m: &Mac| {
         m.ready();
-        m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().unwrap();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
         fs::write(m.root().join(KC), "kc new").unwrap();
     };
     every_cut(&prepare, &|s| drop(s.settle(BootFiles::Old).unwrap()), &|m, at| {
@@ -177,7 +180,7 @@ fn any_part_of_the_exchanges_may_be_lost() {
             m.ready();
             let mut left = 0;
             // cut before the journal says that all are in place
-            m.run("a", Some(2 + N + 2), |s| s.begin().and_then(|_| s.exchange()));
+            m.run("a", Some(2 + N + 2), |s| s.begin(true).and_then(|_| s.exchange()));
             assert_eq!(m.stage(), Stage::Exchanging);
             assert_eq!(m.version("before"), "new");
             let laid = Paths::new(m.root()).whole_system().join("0.1.3/files/usr/bin");
@@ -201,7 +204,7 @@ fn a_wrong_file_stops_it_before_anything_changes() {
         change(&mut m);
         let e = m.run("a", None, |s| s.ready(&m.parts)).0.unwrap().unwrap_err();
         assert!(e.contains(word), "{e}");
-        assert!(m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().is_err());
+        assert!(m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().is_err());
         assert_eq!(fs::read_to_string(m.root().join("usr/bin/p0")).unwrap().get(..3), Some("old"));
     };
     let laid = |m: &Mac| Paths::new(m.root()).whole_system().join("0.1.3/files/usr/bin/p3");
@@ -249,7 +252,46 @@ fn a_keychain_that_is_a_link_or_has_a_second_name_is_not_copied() {
         fs::write(&secret, "somebody else's").unwrap();
         fs::remove_file(&kc).unwrap();
         if second { fs::hard_link(&secret, &kc).unwrap() } else { symlink(&secret, &kc).unwrap() }
-        assert!(m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().is_err());
+        assert!(m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().is_err());
         assert_eq!(m.version("refused"), "old");
     }
+}
+
+/// What 0.1.2's programs kept for themselves in the login keychain, which the new ones would have to ask for: it goes in
+/// the first start of the new system, once, and comes back with the old system.
+#[test]
+fn the_old_programs_own_items_go_before_the_first_login() {
+    let m = Mac::new();
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    m.run("a", None, |s| s.settle(BootFiles::New)).0.unwrap().unwrap();
+    assert_eq!(m.keychain(), "kc old", "the old system is still running");
+    starts(&m, BootFiles::New);
+    assert_eq!(m.keychain(), "kc old, less");
+    fs::write(m.root().join(KC), "kc old and new").unwrap();
+    starts(&m, BootFiles::New);
+    assert_eq!(m.keychain(), "kc old and new", "again");
+    m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+    starts(&m, BootFiles::Old);
+    assert_eq!(m.keychain(), "kc old");
+
+    // an update of a version whose programs have a lasting name
+    let m = Mac::new();
+    m.ready();
+    m.run("a", None, |s| s.begin(false).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    starts(&m, BootFiles::New);
+    assert_eq!(m.keychain(), "kc old");
+}
+
+#[test]
+fn the_tool_is_asked_for_exactly_these_items() {
+    use anathema_update::system::{forget_old_items, OLD_ITEMS};
+    let d = tempfile::tempdir().unwrap();
+    let (tool, said) = (d.path().join("tool"), d.path().join("said"));
+    fs::write(&tool, format!("#!/bin/sh\necho \"$HOME $*\" >> {}\n[ $3 != {} ]\n", said.display(), OLD_ITEMS[0].0)).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let uid = fs::metadata(d.path()).unwrap().uid();
+    forget_old_items(tool.to_str().unwrap(), uid, std::path::Path::new("/Users/ada/Library/Keychains/login.keychain-db"));
+    let k = "/Users/ada/Library/Keychains/login.keychain-db";
+    assert_eq!(fs::read_to_string(said).unwrap(), format!("/Users/ada delete-generic-password -s com.apple.accessibility.guestpass {k}\n/Users/ada delete-generic-password -s com.apple.continuity.encryption -a handoff-own-encryption-key {k}\n/Users/ada delete-generic-password -s com.apple.scopedbookmarksagent.xpc.encrypted {k}\n"));
 }

@@ -567,10 +567,34 @@ impl Updater<'_> {
     }
 }
 
-/// A program outside `replaced` with one of these hashes. Only signatures are read, and only of executable files.
+/// A program outside `replaced` with one of these hashes.
 fn also_at(root: &Path, watched: &BTreeSet<CdHash>, replaced: &BTreeSet<&str>) -> Option<String> {
-    if watched.is_empty() {
-        return None;
+    let mut at = None;
+    each_program(root, !watched.is_empty(), true, &mut |p, s| {
+        if !replaced.contains(p) && watched.iter().any(|h| s.has(h)) {
+            at = Some(p.to_string());
+        }
+        at.is_none()
+    });
+    at
+}
+
+/// Those of `hashes` that a program on the disk has.
+pub(crate) fn on_disk(root: &Path, hashes: &BTreeSet<CdHash>) -> BTreeSet<CdHash> {
+    let mut there = BTreeSet::new();
+    // a listed one without the right to run (a library, a bundle) would else lose its place
+    each_program(root, !hashes.is_empty(), false, &mut |_, s| {
+        there.extend(s.hashes.iter().map(|(h, _)| *h).filter(|h| hashes.contains(h)));
+        there.len() < hashes.len()
+    });
+    there
+}
+
+/// Every signed program where listed ones live, until `f` says false. Only signatures are read. `runs`: only of
+/// executable files.
+fn each_program(root: &Path, any: bool, runs: bool, f: &mut dyn FnMut(&str, &Signed) -> bool) {
+    if !any {
+        return;
     }
     let mut dirs: Vec<String> = PLACES.iter().map(|p| p.to_string()).collect();
     while let Some(d) = dirs.pop() {
@@ -581,14 +605,11 @@ fn also_at(root: &Path, watched: &BTreeSet<CdHash>, replaced: &BTreeSet<&str>) -
                 if p != "/System/Volumes" {
                     dirs.push(p);
                 }
-            } else if t.is_file() && !replaced.contains(p.as_str()) && e.metadata().is_ok_and(|m| executable(&m)) {
-                if signed(&e.path()).is_some_and(|s| watched.iter().any(|h| s.has(h))) {
-                    return Some(p);
-                }
+            } else if t.is_file() && (!runs || e.metadata().is_ok_and(|m| executable(&m))) && signed(&e.path()).is_some_and(|s| !f(&p, &s)) {
+                return;
             }
         }
     }
-    None
 }
 
 fn beside(at: &Path) -> PathBuf {

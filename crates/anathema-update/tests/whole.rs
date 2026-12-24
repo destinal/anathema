@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
 
 const N: usize = 4;
-const V: &str = "0.2.0";
+/// 0.2.0 replaces build 0 of the programs by build 1, 0.3.0 that by build 2, and so on ([`Pc::step`])
+const VERSIONS: [&str; 4] = ["0.1.0", "0.2.0", "0.3.0", "0.4.0"];
+const V: &str = VERSIONS[1];
 const KC: &str = "Users/ada/Library/Keychains/login.keychain-db";
 const ALL: isize = isize::MAX;
 
@@ -35,6 +37,7 @@ fn hashes(builds: &[u8]) -> Vec<[u8; 20]> {
 /// The Metal layer's marks: of the version before, and of the update.
 const OLD: &str = "0123456789abcdef";
 const NEW: &str = "fedcba9876543210";
+const MARKS: [&str; 4] = [OLD, NEW, "00112233445566aa", "00112233445566bb"];
 const JOB: &str = "Library/LaunchDaemons/net.summyt.anathema.metalshaders.plist";
 
 fn with_mark(mut kc: Vec<u8>, mark: &str) -> Vec<u8> {
@@ -45,7 +48,10 @@ fn old_kc() -> Vec<u8> {
     with_mark(standard_files()[1].1.clone(), OLD)
 }
 fn new_kc(list: &[[u8; 20]]) -> Vec<u8> {
-    with_mark(collection(12, list), NEW)
+    kc_of(0, list)
+}
+fn kc_of(step: usize, list: &[[u8; 20]]) -> Vec<u8> {
+    with_mark(collection(12 + step as u8, list), MARKS[step + 1])
 }
 /// path, what is in it, mode; the last two are links, one to the other
 fn layer(mark: &str) -> Vec<(String, Vec<u8>, u32)> {
@@ -61,10 +67,10 @@ fn boot_files() -> Vec<(&'static str, Vec<u8>)> {
     vec![("anathema/xcp3.bin", vec![33; 900]), ("anathema/xcp.bin", vec![35; 300]), ("anathema/xcp2.bin", vec![36; 300]), ("anathema/xmark.bin", vec![37; 300])]
 }
 /// the ones the new system was started with: loader and xcp3.bin come with the update
-fn boot_json() -> serde_json::Value {
+fn boot_json(step: usize) -> serde_json::Value {
     let h = |b: &[u8]| sha_hex(b);
     let old = |p: &str| h(&boot_files().into_iter().chain(standard_files()).find(|f| f.0 == p).unwrap().1);
-    json!({"EFI/BOOT/BOOTX64.EFI": h(&fake_loader(11, 4000)), "anathema/xcp3.bin": h(&[34; 900]), "anathema/xcp.bin": old("anathema/xcp.bin"),
+    json!({"EFI/BOOT/BOOTX64.EFI": h(&fake_loader(11 + step as u8, 4000)), "anathema/xcp3.bin": h(&[34 + step as u8; 900]), "anathema/xcp.bin": old("anathema/xcp.bin"),
         "anathema/xcp2.bin": old("anathema/xcp2.bin"), "anathema/xmark.bin": old("anathema/xmark.bin"), "anathema/xkernel": old("anathema/xkernel")})
 }
 fn layer_json(mark: &str) -> serde_json::Value {
@@ -88,6 +94,8 @@ struct Pc {
     env: Env,
     mem: Mem,
     started: Cell<usize>,
+    /// the update that is tried now is the one from VERSIONS[step] to the next
+    step: Cell<usize>,
 }
 
 impl Pc {
@@ -110,7 +118,7 @@ impl Pc {
         put_layer(&env.root(), OLD, true);
         fs::create_dir_all(env.root().join(format!("Library/Anathema/Shaders-{OLD}/card"))).unwrap();
         let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
-        let pc = Pc { env, mem: make_fat(fatfs::FatType::Fat16, 16, &refs), started: Cell::new(0) };
+        let pc = Pc { env, mem: make_fat(fatfs::FatType::Fat16, 16, &refs), started: Cell::new(0), step: Cell::new(0) };
         fs::create_dir_all(pc.laid("")).unwrap();
         for i in 0..N {
             fs::write(pc.at(i), p(i, 0)).unwrap();
@@ -119,23 +127,36 @@ impl Pc {
         pc
     }
     fn hand_over(&self, list: &[[u8; 20]]) {
-        let mut parts = Vec::new();
+        let (s, mut parts) = (self.step.get(), Vec::new());
+        let (v, build, marks) = (VERSIONS[s + 1], s as u8, &MARKS[s..]);
         for i in 0..N {
-            fs::write(self.laid(&format!("p{i}")), p(i, 1)).unwrap();
-            parts.push(json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, 0))], "new": sha_hex(&p(i, 1))}));
+            fs::write(self.laid(&format!("p{i}")), p(i, build + 1)).unwrap();
+            parts.push(json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, build))], "new": sha_hex(&p(i, build + 1))}));
         }
-        let job = Paths::new(self.env.root()).whole_system().join(V).join("files").join(JOB);
+        let whole = Paths::new(self.env.root()).whole_system().join(v);
+        let job = whole.join("files").join(JOB);
         fs::create_dir_all(job.parent().unwrap()).unwrap();
-        fs::write(job, NEW).unwrap();
-        parts.push(json!({"path": format!("/{JOB}"), "old": [sha_hex(OLD.as_bytes())], "new": sha_hex(NEW.as_bytes())}));
-        put_layer(&Paths::new(self.env.root()).whole_system().join(V).join("kit/layer"), NEW, false);
-        let parts = serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW), "boot": boot_json()})).unwrap();
-        self.stage(V, vec![
-            UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
-            UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
+        fs::write(job, marks[1]).unwrap();
+        parts.push(json!({"path": format!("/{JOB}"), "old": [sha_hex(marks[0].as_bytes())], "new": sha_hex(marks[1].as_bytes())}));
+        put_layer(&whole.join("kit/layer"), marks[1], false);
+        let parts = serde_json::to_vec(&json!({"format": 1, "version": v, "files": parts, "layer": layer_json(marks[1]), "boot": boot_json(s)})).unwrap();
+        self.stage(v, vec![
+            UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11 + build, 4000) },
+            UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34 + build; 900] },
             UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: parts },
-            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(list) },
+            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: kc_of(s, list) },
         ]);
+    }
+    /// The update before is in place; the next one is prepared and handed over, its list knows only its own programs.
+    fn next(&self) {
+        self.step.set(self.step.get() + 1);
+        fs::create_dir_all(self.laid("")).unwrap();
+        self.hand_over(&hashes(&[self.step.get() as u8 + 1]));
+    }
+    /// The builds of the programs a collection lists.
+    fn builds(kc: &[u8]) -> Vec<u8> {
+        let l = listed(kc);
+        (0..5).filter(|b| hashes(&[*b]).iter().all(|h| l.contains(h))).collect()
     }
     fn stage(&self, version: &str, up: Vec<UpFile>) {
         write_update(&self.env.staged("up"), &manifest_json(version, Some("0.1.0"), &up), &up);
@@ -144,7 +165,7 @@ impl Pc {
         self.env.root().join(format!("usr/bin/p{i}"))
     }
     fn laid(&self, f: &str) -> PathBuf {
-        Paths::new(self.env.root()).whole_system().join(V).join("files/usr/bin").join(f)
+        Paths::new(self.env.root()).whole_system().join(VERSIONS[self.step.get() + 1]).join("files/usr/bin").join(f)
     }
     /// One run of the helper with so many writes of power, to whichever disk. None: cut off. And how often it restarted.
     fn helper<T>(&self, session: &str, power: isize, f: impl FnOnce(&Updater) -> T) -> (Option<T>, usize) {
@@ -159,19 +180,20 @@ impl Pc {
         self.helper("one", power, |u| u.apply(dir.to_str().unwrap())).0
     }
     fn stage_now(&self) -> Option<Stage> {
-        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| () };
+        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| () };
         s.stage().unwrap().map(|x| x.1)
     }
     /// The loader, with what it is about to start looked at. False: it went back and resets.
     fn loader(&self) -> bool {
         let mut esp = Image(self.mem.clone());
-        let loader = esp.read("EFI/BOOT/BOOTX64.EFI").unwrap() == fake_loader(11, 4000);
+        let loader = esp.read("EFI/BOOT/BOOTX64.EFI").unwrap() == fake_loader(11 + self.step.get() as u8, 4000);
         if start(&mut esp) == Loader::RolledBack {
             return false;
         }
         let kc = esp.read("anathema/xkc.bin").unwrap();
-        let listing = kc != old_kc();
-        assert!(listing || !loader && esp.read("anathema/xcp3.bin").unwrap() == [33; 900], "a new loader or new policies with the old collection");
+        let (s, listing) = (self.step.get() as u8, kc != old_kc());
+        // a collection's first bytes say whose it is
+        assert!(listing && kc[0] == 12 + s || !loader && esp.read("anathema/xcp3.bin").unwrap() == [33 + s; 900], "a new loader or new policies with the old collection");
         if listing {
             assert!((0..N).all(|i| listed(&kc).contains(&cdhash(&fs::read(self.at(i)).unwrap()))), "a program is not on the list");
         }
@@ -231,12 +253,14 @@ impl Pc {
         panic!("restarts for ever");
     }
     fn is(&self, new: bool, at: &str) {
-        let all: Vec<bool> = (0..N).map(|i| fs::read(self.at(i)).unwrap() == p(i, 1)).collect();
+        let s = self.step.get();
+        let b = s as u8;
+        let all: Vec<bool> = (0..N).map(|i| fs::read(self.at(i)).unwrap() == p(i, b + 1)).collect();
         assert_eq!(all, [new; N], "{at}: system files");
         let on = snapshot(&self.mem);
-        let boot = [on["efi/boot/bootx64.efi"] == fake_loader(11, 4000), on["anathema/xkc.bin"] != old_kc(), on["anathema/xcp3.bin"] == [34; 900]];
+        let boot = [on["efi/boot/bootx64.efi"] == fake_loader(11 + b, 4000), on["anathema/xkc.bin"][0] == 12 + b, on["anathema/xcp3.bin"] == [34 + b; 900]];
         assert_eq!(boot, [new; 3], "{at}: boot files");
-        assert_eq!(self.env.install()["system"], if new { V } else { "0.1.0" }, "{at}: record");
+        assert_eq!(self.env.install()["system"], VERSIONS[s + new as usize], "{at}: record");
         assert!(!on.contains_key("anathema/update-pending"), "{at}: still pending");
         if self.stage_now().is_some_and(|s| s != Stage::Ready) {
             assert_eq!(self.stage_now(), Some(if new { Stage::Confirmed } else { Stage::Old }), "{at}");
@@ -501,7 +525,7 @@ fn a_later_update_of_the_boot_files_keeps_the_system() {
     let pc = Pc::new();
     assert_eq!(pc.apply(ALL), Some(Outcome::Done));
     assert_eq!(pc.starts(), 0);
-    pc.stage("0.3.0", vec![UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: collection(13, &[]) }]);
+    pc.stage("0.3.0", vec![UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: collection(12, &[]) }]);
     assert_eq!(pc.helper("later", ALL, |u| u.apply(pc.env.staged("up").to_str().unwrap())).0, Some(Outcome::Done), "{}", pc.env.status());
     let new = |at: &str| assert!((0..N).all(|i| fs::read(pc.at(i)).unwrap() == p(i, 1)), "{at}: the system files went back");
     assert_eq!(pc.starts(), 0);
@@ -526,6 +550,82 @@ fn after_an_undo_a_later_update_is_left_alone() {
     assert_eq!(pc.helper("later", ALL, |u| u.apply(pc.env.staged("up").to_str().unwrap())).0, Some(Outcome::Done), "{}", pc.env.status());
     assert_eq!(pc.starts(), 0);
     assert_eq!(pc.env.install()["system"], "0.3.0");
+}
+
+/// 0.2.0 on 0.1.0, and then the next ones: their lists know neither the programs that are there nor those before.
+fn updated() -> Pc {
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    assert_eq!(pc.starts(), 0);
+    pc.is(true, "the first update");
+    pc.next();
+    pc
+}
+
+#[test]
+fn the_next_update_goes_on_an_updated_mac_and_so_does_the_one_after() {
+    let pc = updated();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", pc.env.status());
+    let kcs = || { let on = snapshot(&pc.mem); (Pc::builds(&on["anathema/xkc.bin"]), Pc::builds(&on["anathema/xkc.bin.prev"])) };
+    assert_eq!(kcs(), (vec![1, 2], vec![1, 2]), "build 0 is gone from the disk");
+    assert_eq!(pc.starts(), 0);
+    pc.is(true, "the second update");
+    // back and forward again
+    assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    pc.starts();
+    pc.is(false, "the second update undone");
+    fs::create_dir_all(pc.laid("")).unwrap();
+    pc.hand_over(&hashes(&[2]));
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", pc.env.status());
+    assert_eq!(pc.starts(), 0);
+    pc.is(true, "the second update again");
+    // a program that was replaced here, but has another place too, stays on the list
+    fs::write(pc.env.root().join("usr/bin/copy"), p(2, 1)).unwrap();
+    fs::set_permissions(pc.env.root().join("usr/bin/copy"), fs::Permissions::from_mode(0o755)).unwrap();
+    pc.next();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", pc.env.status());
+    assert_eq!(kcs(), (vec![2, 3], vec![2, 3]));
+    let l = listed(&snapshot(&pc.mem)["anathema/xkc.bin"]);
+    assert!(l.contains(&cdhash(&p(2, 1))) && !l.contains(&cdhash(&p(1, 1))));
+    assert_eq!(pc.starts(), 0);
+    pc.is(true, "the third update");
+}
+
+#[test]
+fn a_cut_at_every_write_of_the_next_update_and_of_its_undo() {
+    let pc = updated();
+    let all = writes(&pc, |u| assert_eq!(u.apply(pc.env.staged("up").to_str().unwrap()), Outcome::Done));
+    each(all, |n| {
+        let pc = updated();
+        assert_eq!(pc.apply(n), None, "cut {n} of {all}");
+        assert!(pc.starts() <= 1, "cut {n}");
+        pc.is(pc.env.install()["system"] == VERSIONS[2], &format!("cut {n} of {all}"));
+    });
+    let undo = || {
+        let pc = updated();
+        assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+        assert_eq!(pc.starts(), 0);
+        pc
+    };
+    let all = writes(&undo(), |u| assert_eq!(u.rollback(), Outcome::Done));
+    each(all, |n| {
+        let pc = undo();
+        assert_eq!(pc.helper("undo", n, |u| u.rollback()).0, None);
+        pc.starts();
+        pc.is(pc.env.install()["system"] == VERSIONS[2], &format!("undo, cut {n} of {all}"));
+    });
+}
+
+/// The new kexts do not start: the earlier collection starts with the new programs in place.
+#[test]
+fn when_the_loader_goes_back_from_the_next_update_the_programs_are_listed() {
+    let pc = updated();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", pc.env.status());
+    for n in 1..=3 {
+        assert_eq!(start(&mut Image(pc.mem.clone())), Loader::Counted(n));
+    }
+    assert_eq!(pc.starts(), 1);
+    pc.is(false, "after the loader");
 }
 
 /// Each of these would end in a Mac that does not start. Nothing is written, on neither disk.
@@ -588,10 +688,12 @@ fn an_update_that_does_not_fit_changes_nothing() {
     refused("xcp3.bin left out, and this Mac's is older", &with(&|_| (), None), "anathema/xcp3.bin is not the one the update was tried with");
     refused("a list that names no boot files", &with(&|p| drop(p.as_object_mut().unwrap().remove("boot")), Some(vec![34; 900])), "does not say which EFI/BOOT/BOOTX64.EFI");
     refused("this Mac's xcp2.bin is another one", &with(&|p| p["boot"]["anathema/xcp2.bin"] = json!(sha_hex(b"x")), Some(vec![34; 900])), "anathema/xcp2.bin is not the one");
-    // the collection the loader would go back to has a list without the new programs
+    // this Mac's list can't be read
     let pc = Pc::new();
     let mut files = standard_files();
     files[1].1 = collection(2, &hashes(&[0]));
+    let at = files[1].1.windows(4).position(|w| w == b"ANTC").unwrap();
+    files[1].1[at + 40] ^= 1;
     files.extend(boot_files());
     let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
     let pc = Pc { mem: make_fat(fatfs::FatType::Fat16, 16, &refs), ..pc };
@@ -632,7 +734,7 @@ fn the_mac_makes_the_new_files_itself() {
         pc.stage(V, vec![
             UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
             UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![xcp3; 900] },
-            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW), "boot": boot_json()})).unwrap() },
+            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW), "boot": boot_json(0)})).unwrap() },
             UpFile { name: "kit.tar", target: "system:kit.tar", component: "system", data: kit(script) },
             UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(&hashes(&[0, 1])) },
         ]);

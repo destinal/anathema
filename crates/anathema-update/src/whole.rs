@@ -4,9 +4,12 @@
 use crate::manifest::at_least;
 use crate::state::read_install;
 use crate::system::{BootFiles, Parts, Settled, Stage, System};
+use crate::programs::on_disk;
+use crate::trustlist::{List, LAST_UPDATE, WHOLE_UPDATE};
 use crate::{macho, trustlist};
 use crate::updater::{exists, fe, open_fs, Outcome, Updater, PENDING, ROLLED_BACK};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::time::Duration;
@@ -39,7 +42,7 @@ pub fn login_window(ps: &str) -> Option<String> {
 
 impl Updater<'_> {
     pub(crate) fn system(&self) -> System<'_> {
-        System { paths: self.paths.clone(), session: self.session.clone(), first_uid: crate::home::FIRST_UID, before_write: self.before_write }
+        System { paths: self.paths.clone(), session: self.session.clone(), first_uid: crate::home::FIRST_UID, before_write: self.before_write, forget_items: self.forget_items }
     }
 
     /// `key=` of a file the updater or the loader left on the boot partition; None: no such file.
@@ -72,32 +75,56 @@ impl Updater<'_> {
         Ok(if at_least(&has, version)? { BootFiles::New } else { BootFiles::Old })
     }
 
-    /// The update's collection is the one macOS starts with after a cut anywhere in the exchange, so it has to list the
-    /// old and the new programs. And the installed one is what the loader goes back to, with the new programs in place.
-    pub(crate) fn system_listed(&self, parts: &Parts, installed: &[u8], new: &[u8]) -> Result<(), String> {
-        let new = trustlist::read(new).ok_or("its kext collection has no whole list of system programs")?;
-        let installed = match trustlist::slot_there(installed)? {
-            // up to 0.1.2: every program may run
+    /// The list of system programs for this Mac, and the installed collection with it. The update's collection is the one
+    /// macOS starts with after a cut anywhere in the exchange, and the installed one is what the loader goes back to, with
+    /// the new programs in place: so both list the old and the new programs. What is on it comes from the update's signed
+    /// list and from this Mac's, nothing else. Out go the programs the update before this one replaced: the list never
+    /// holds more than two versions.
+    pub(crate) fn system_list(&self, parts: &Parts, installed: &[u8], new: &[u8]) -> Result<(List, Option<Vec<u8>>), String> {
+        let theirs = trustlist::read(new).ok_or("its kext collection has no whole list of system programs")?;
+        let ours = match trustlist::slot_there(installed)? {
+            // up to 0.1.2: every program may run, and the update's list has the old ones
             false => None,
             true => Some(trustlist::read(installed).ok_or("this Mac's list of system programs is damaged")?),
         };
-        if installed.iter().flat_map(|l| l.entries.keys()).any(|h| !new.has(h)) {
-            return Err("its list of system programs lacks some of this Mac's".into());
-        }
-        let dir = self.system().prepared(&parts.version);
-        for p in parts.files.iter().filter(|p| !p.own) {
-            for (file, lists) in [(self.paths.system(&p.path), [Some(&new), None]), (dir.join(&p.path[1..]), [Some(&new), installed.as_ref()])] {
-                let Some(s) = fs::File::open(&file).ok().and_then(|mut f| macho::read(&mut f, false)) else { continue };
-                if lists.into_iter().flatten().any(|l| !s.hashes.iter().any(|(h, _)| l.has(h))) {
-                    return Err(format!("{} is not on the list of system programs", p.path));
-                }
+        let mut list = theirs.clone();
+        if let Some(ours) = &ours {
+            let marked: BTreeSet<_> = ours.entries.iter().filter(|(_, e)| e.1 & (LAST_UPDATE | WHOLE_UPDATE) != 0).map(|(h, _)| *h).collect();
+            let there = on_disk(&self.paths.system("/"), &marked);
+            for (h, e) in ours.entries.iter().filter(|(h, _)| !marked.contains(*h) || there.contains(*h)) {
+                list.entries.entry(*h).or_insert(*e);
             }
         }
-        Ok(())
+        let dir = self.system().prepared(&parts.version);
+        let mut sides = [BTreeSet::new(), BTreeSet::new()];
+        for p in parts.files.iter().filter(|p| !p.own) {
+            for (i, (file, on)) in [(self.paths.system(&p.path), &list), (dir.join(&p.path[1..]), &theirs)].into_iter().enumerate() {
+                let Some(s) = fs::File::open(&file).ok().and_then(|mut f| macho::read(&mut f, false)) else { continue };
+                if !s.hashes.iter().any(|(h, _)| on.has(h)) {
+                    return Err(format!("{} is not on the list of system programs", p.path));
+                }
+                sides[i].extend(s.hashes.iter().map(|(h, _)| *h));
+            }
+        }
+        for (h, e) in &mut list.entries {
+            e.1 &= !(LAST_UPDATE | WHOLE_UPDATE);
+            if sides[0].contains(h) != sides[1].contains(h) {
+                e.1 |= WHOLE_UPDATE;
+            }
+        }
+        let earlier = match ours {
+            None => None,
+            Some(_) => {
+                let mut kc = installed.to_vec();
+                trustlist::put(&mut kc, &list)?;
+                Some(kc)
+            }
+        };
+        Ok((list, earlier))
     }
 
     /// Looks at every file once more, then writes down that the exchange begins.
-    pub(crate) fn system_begins(&self, parts: &Parts) -> Result<(), String> {
+    pub(crate) fn system_begins(&self, parts: &Parts, old_items: bool) -> Result<(), String> {
         let (s, said) = (self.system(), std::cell::Cell::new(0));
         s.ready_saying(parts, &|done| {
             // the app takes silence for a helper that hangs
@@ -110,7 +137,7 @@ impl Updater<'_> {
             self.set("working", "apply", &parts.version, "copy", 0.3, "Copying the graphics drivers.");
             s.place_layer(l, &self.whole_folder(&parts.version).join("kit/layer"))?;
         }
-        s.begin()
+        s.begin(old_items)
     }
 
     pub(crate) fn system_moves(&self) -> Result<(), String> {

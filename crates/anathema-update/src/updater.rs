@@ -57,6 +57,8 @@ pub struct Updater<'a> {
     pub restart: &'a dyn Fn(),
     /// waits for the login window and then two minutes in which it stays; false: it didn't (whole.rs)
     pub steady: &'a dyn Fn() -> bool,
+    /// see system.rs
+    pub forget_items: &'a dyn Fn(u32, &Path),
 }
 
 #[cfg(target_os = "macos")]
@@ -178,13 +180,17 @@ pub(crate) fn whole(root: &Root, p: &str) -> Option<Vec<u8>> {
 
 /// `to` must be a file nothing depends on: it is gone until the copy is whole.
 pub(crate) fn copy_checked(root: &Root, from: &str, to: &str) -> Result<(), String> {
-    let data = whole(root, from).ok_or_else(|| format!("{from} cannot be read"))?;
+    write_checked(root, &whole(root, from).ok_or_else(|| format!("{from} cannot be read"))?, to)
+}
+
+/// The same with these bytes.
+fn write_checked(root: &Root, data: &[u8], to: &str) -> Result<(), String> {
     remove_if(root, to)?;
     let mut f = root.create_file(to).map_err(|e| format!("create {to}: {e}"))?;
-    f.write_all(&data).map_err(|e| format!("write {to}: {e}"))?;
+    f.write_all(data).map_err(|e| format!("write {to}: {e}"))?;
     f.flush().map_err(fe)?; // only now it has its size
     drop(f);
-    if whole(root, to).as_ref() != Some(&data) {
+    if whole(root, to).as_deref() != Some(data) {
         return Err(format!("{to} did not read back correctly"));
     }
     Ok(())
@@ -340,7 +346,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true, forget_items: &|_, _| {} }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -497,6 +503,8 @@ impl<'a> Updater<'a> {
             })?;
         }
         let mut listed = false;
+        // the installed collection with the list of this update, when it reads one: what the loader goes back to
+        let mut earlier = None;
         // this install's list of system programs is inside the installed xkc.bin: an update's has none
         let mut want: Vec<String> = m.files.iter().map(|f| f.sha256.clone()).collect();
         for (i, f) in m.files.iter().enumerate() {
@@ -516,12 +524,19 @@ impl<'a> Updater<'a> {
                 format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
             })?;
             if let Some(p) = &parts {
-                // made with a list of the old and the new system, which this Mac's list has no part in
                 self.set("working", "apply", &m.version, "copy", 0.1, "Checking the programs of this Mac.");
-                self.system_listed(p, &old, &new).map_err(|e| {
+                let list = self.system_list(p, &old, &new).and_then(|(list, before)| {
+                    trustlist::put(&mut new, &list)?;
+                    earlier = before;
+                    Ok(list.entries.len())
+                });
+                let n = list.map_err(|e| {
                     self.log(&format!("system update: {e}"));
                     format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
                 })?;
+                fs::write(&staged_kc, &new).map_err(fe)?;
+                want[i] = sha_hex(&new);
+                self.log(&format!("trust cache: {n} programs{}", if earlier.is_some() { ", in the earlier collection too" } else { "" }));
                 listed = true;
                 continue;
             }
@@ -561,7 +576,7 @@ impl<'a> Updater<'a> {
         }
         if let Some(p) = &parts {
             // from here on a cut anywhere is brought to an end by the next start: all new if the boot files are, else all old
-            self.system_begins(p).map_err(|e| {
+            self.system_begins(p, earlier.is_none()).map_err(|e| {
                 self.log(&format!("system update: {e}"));
                 format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
             })?;
@@ -573,7 +588,7 @@ impl<'a> Updater<'a> {
             record["previous"]["keychain"] = json!(true);
         }
         let mut swap_started = false;
-        let r = self.write_new(&fs, m, &want, wd, &targets, &from, &loaders, installed, &record, &mut swap_started);
+        let r = self.write_new(&fs, m, &want, wd, &targets, &from, &loaders, installed, &record, earlier.as_deref(), &mut swap_started);
         let r = match r {
             Ok(()) => fs.unmount().map_err(fe),
             Err(e) => {
@@ -654,6 +669,7 @@ impl<'a> Updater<'a> {
         loaders: &[&str],
         installed: &str,
         record: &Value,
+        earlier: Option<&[u8]>,
         swap_started: &mut bool,
     ) -> Result<(), String> {
         let root = fs.root_dir();
@@ -692,7 +708,10 @@ impl<'a> Updater<'a> {
         remove_if(&root, ROLLED_BACK)?;
         for t in targets {
             if exists(&root, &t.path)? {
-                copy_checked(&root, &t.path, &t.prev_new())?;
+                match earlier.filter(|_| t.path.eq_ignore_ascii_case(KEXT_COLLECTION)) {
+                    None => copy_checked(&root, &t.path, &t.prev_new())?,
+                    Some(kc) => write_checked(&root, kc, &t.prev_new())?,
+                }
             }
         }
         // what the loader counts boots against (anathema-xboot update.rs). Written before the first move, so a swap
