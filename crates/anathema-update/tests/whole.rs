@@ -613,11 +613,11 @@ fn the_mac_makes_the_new_files_itself() {
     fs::remove_dir_all(pc.laid("")).unwrap();
     let folder = Paths::new(pc.env.root()).whole_system().join(V);
     let before = snapshot(&pc.mem);
-    let hand = |script: &str| {
+    let hand = |script: &str, xcp3: u8| {
         let parts = (0..N).map(|i| json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, 0))], "new": sha_hex(&p(i, 1))})).chain([json!({"path": format!("/{JOB}"), "old": [sha_hex(OLD.as_bytes())], "new": sha_hex(NEW.as_bytes())})]).collect::<Vec<_>>();
         pc.stage(V, vec![
             UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
-            UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
+            UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![xcp3; 900] },
             UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW), "boot": boot_json()})).unwrap() },
             UpFile { name: "kit.tar", target: "system:kit.tar", component: "system", data: kit(script) },
             UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(&hashes(&[0, 1])) },
@@ -629,8 +629,15 @@ fn the_mac_makes_the_new_files_itself() {
     let prepare = || pc.helper("one", ALL, |u| u.prepare(dir.to_str().unwrap())).0.unwrap();
     let status = || -> serde_json::Value { serde_json::from_slice(&fs::read(Paths::new(pc.env.root()).status()).unwrap()).unwrap() };
 
+    // made for other boot files: said at once, not after the long work
+    hand(MAKES, 35);
+    assert_eq!(prepare(), Outcome::Failed);
+    let said = status()["message"].as_str().unwrap().to_string();
+    assert!(said.contains("anathema/xcp3.bin is not the one the update was tried with") && said.contains("Nothing was prepared"), "{said}");
+    assert!(!folder.join("kit/bin").exists() && !folder.join("keep/runs").exists(), "the work began");
+
     // stopped, with everything it started
-    hand("echo $$ > \"$9/pid\"; sleep 600 & wait");
+    hand("echo $$ > \"$9/pid\"; sleep 600 & wait", 34);
     let requests = Paths::new(pc.env.root()).requests();
     fs::create_dir_all(&requests).unwrap();
     std::thread::scope(|s| {
@@ -649,12 +656,12 @@ fn the_mac_makes_the_new_files_itself() {
     assert_eq!(unsafe { libc::kill(-pid, 0) }, -1, "something still runs");
 
     // it can't: said in its own words
-    hand(r#"echo '{"event":"error","text":"This update needs 9 GB of free space, and there are 3 GB"}'; exit 1"#);
+    hand(r#"echo '{"event":"error","text":"This update needs 9 GB of free space, and there are 3 GB"}'; exit 1"#, 34);
     assert_eq!(prepare(), Outcome::Failed);
     assert_eq!(status()["message"], "This update needs 9 GB of free space, and there are 3 GB. Your system is unchanged.");
     assert_eq!(pc.apply(ALL), Some(Outcome::Failed), "nothing was prepared");
 
-    hand(MAKES);
+    hand(MAKES, 34);
     assert_eq!(prepare(), Outcome::Done, "{}", status());
     assert_eq!(status()["action"], "prepare");
     pc.is(false, "prepared");
@@ -707,6 +714,7 @@ fn collection_and_metal_layer_belong_together() {
         list["layer"] = layer.map_or(json!(null), layer_json);
         pc.stage(V, vec![
             UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
+            UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
             UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&list).unwrap() },
             UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: kc },
         ]);

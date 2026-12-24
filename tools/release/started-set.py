@@ -50,11 +50,12 @@ def collection(kc):
 
 class Disk:
     def __init__(self, media, disk, listing):
-        self.media, self.disk, self.files, self.started = media, disk, {}, False
+        self.media, self.disk, self.files, self.folders, self.started = media, disk, {}, set(), False
         for l in open(listing, encoding="utf-8", errors="surrogateescape"):
             f = l.rstrip("\n").split("\t")
             if len(f) < 5 or not f[0].startswith("/"): continue
             self.started |= f[0].startswith(TRACES)
+            if f[1] == "d": self.folders.add(f[0])
             if f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
 
     def get(self, path, tmp):
@@ -109,6 +110,11 @@ def main():
     there = {}
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
+    # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
+    unlike = [q for q in old.files if q in new.files and old.files[q][:2] != new.files[q][:2]]
+    if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
+    homeless = [q for q in new.files if q not in old.files and os.path.dirname(q) not in old.folders]
+    if homeless: no("the version before has no folder for " + ", ".join(homeless[:20]))
     files, translate, patch, insert, copy, strings, own, unknown = [], {}, {}, {}, {}, [], [], []
     tmp = [os.path.join(a.out, n) for n in ("old.tmp", "new.tmp")]
     for q in sorted(set(old.files) | set(new.files)):
@@ -128,7 +134,9 @@ def main():
         elif q == STRINGS: strings.append(q)
         else:
             y = open(new.get(q, tmp[1]), "rb").read()
-            if y[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"): translate[of.get(q, q[1:])] = n[2]; continue
+            if y[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                if not o and e["mode"] != 0o755: no(f"{q} is a new program with mode {e['mode']:o}: launchd would refuse it")
+                translate[of.get(q, q[1:])] = n[2]; continue
             i = insertion(open(old.get(q, tmp[0]), "rb").read(), y) if o else None
             if i: insert[q] = i
             else: unknown.append(q)
@@ -145,7 +153,7 @@ def main():
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
     w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot})
     w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, absent=a.absent))
-    w("started.json", {"files": {e["path"]: e.get("new") for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs})
+    w("started.json", {"files": {e["path"]: [e.get("new"), e.get("mode", 0)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 

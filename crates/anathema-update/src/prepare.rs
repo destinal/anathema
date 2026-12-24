@@ -4,8 +4,8 @@
 //! Nothing it says is believed: `apply` compares each file with the signed list again (system.rs).
 
 use crate::manifest::{self, FileEntry};
-use crate::system::Stage;
-use crate::updater::{copy_in, fe, private_dir, read_request, Outcome, Updater};
+use crate::system::{Parts, Stage};
+use crate::updater::{boot_files_fit, copy_in, fe, open_fs, private_dir, read_request, Outcome, Updater};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
@@ -127,6 +127,12 @@ impl Updater<'_> {
                 return Err(format!("{} does not match the signed manifest.", f.name));
             }
         }
+        // an update made for other boot files is refused at the end anyway: say it before an hour of work
+        let named = Parts::parse(&fs::read(incoming.join(&parts.name)).map_err(fe)?, &m.version)?;
+        boot_files_fit(&open_fs(self.esp)?.root_dir(), &named, &m).map_err(|e| {
+            self.log(&format!("boot files: {e}"));
+            format!("This update does not fit this Mac's system ({e}). Nothing was prepared.")
+        })?;
         let list = dir.join(manifest::PARTS);
         fs::rename(incoming.join(&parts.name), &list).map_err(fe)?;
         // always anew: a power cut may have left half of it

@@ -440,7 +440,7 @@ fn started_with(dir: &std::path::Path, list: &std::path::Path, kc: &std::path::P
     let mut bare = std::fs::read(kc).unwrap();
     let at = bare.windows(16).position(|w| w == b"AnathemaTCSlot1\0").unwrap();
     bare[at + 20..].fill(0);
-    let files: serde_json::Map<String, serde_json::Value> = l["files"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap().into(), f["new"].clone())).collect();
+    let files: serde_json::Map<String, serde_json::Value> = l["files"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap().into(), serde_json::json!([f["new"], f["mode"].as_u64().unwrap_or(0)]))).collect();
     let s = serde_json::json!({"files": files, "boot": boot, "boot_before": before, "collection": sha_hex(&bare), "programs": []});
     std::fs::write(dir.join("started.json"), s.to_string()).unwrap();
 }
@@ -484,6 +484,8 @@ fn a_set_from_two_installations_never_goes_out() {
     refused("collection is not the installation's", check(&|_, _| (), &listed_kc(b"other kexts"), &[loader]));
     refused("lacks 1 programs", check(&|_, s| s["programs"] = serde_json::json!(["ab"]), &kc, &[loader]));
     refused("/bin/x is not the installation's", check(&|l, _| l["files"][0]["new"] = "02".into(), &kc, &[loader]));
+    // launchd refuses a program without x
+    refused("/bin/x has mode 644 in the list and 0 in", check(&|l, _| l["files"][0]["mode"] = 0o644.into(), &kc, &[loader]));
     refused("/bin/gone is another one in the installation and not in the list", check(&|l, _| drop(l["files"].as_array_mut().unwrap().pop()), &kc, &[loader]));
     refused("/bin/x is in the list and is no change", check(&|_, s| drop(s["files"].as_object_mut().unwrap().remove("/bin/x")), &kc, &[loader]));
 }

@@ -234,6 +234,10 @@ fn the_list_only_names_system_files() {
         assert!(parse(p, "0.1.3").is_err(), "{p}");
     }
     assert!(parse("/usr/bin/a", "0.1.4").is_err());
+    // a file that was not there says its mode: nobody could read one without it
+    let new = |mode| Parts::parse(format!(r#"{{"format":1,"version":"0.1.3","files":[{{"path":"/usr/bin/a","new":"{}"{mode}}}]}}"#, sha(b"a")).as_bytes(), "0.1.3");
+    assert_eq!(new(r#","mode":493"#).unwrap().files[0].mode, 0o755);
+    assert!(new("").is_err() && new(r#","mode":73"#).is_err() && new(r#","mode":511"#).is_err());
 }
 
 #[test]

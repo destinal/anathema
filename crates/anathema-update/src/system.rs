@@ -69,7 +69,8 @@ pub struct Part {
     /// sha256 of the new file; none: the file goes away
     #[serde(default)]
     pub new: Option<String>,
-    /// for a file that wasn't there; a replaced one keeps owner and mode
+    /// for a file that wasn't there, which has to say it: launchd starts no program without x; a replaced one keeps
+    /// owner and mode
     #[serde(default)]
     pub mode: u32,
 }
@@ -153,7 +154,7 @@ impl Parts {
             if !place_ok(&f.path) || !seen.insert(f.path.to_lowercase()) {
                 return Err(format!("{} is not the place of a system file, or there twice", f.path));
             }
-            if !f.old.iter().chain(&f.new).all(hash) || (f.old.is_empty() && f.new.is_none()) || f.mode & !0o755 != 0 {
+            if !f.old.iter().chain(&f.new).all(hash) || (f.old.is_empty() && f.new.is_none()) || f.mode & !0o755 != 0 || (f.old.is_empty() && f.mode & 0o644 != 0o644) {
                 return Err(format!("{}: bad entry", f.path));
             }
         }
