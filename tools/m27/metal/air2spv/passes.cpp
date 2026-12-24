@@ -127,8 +127,11 @@ void Translator::prepare()
 	for (Instruction &in : instructions(F))
 		if (auto *ci = dyn_cast<CallInst>(&in)) {
 			Function *callee = ci->getCalledFunction();
-			if (!callee)
-				throw Unsupported("indirect calls (function pointers, T4)");
+			if (!callee) {
+				auto *fn = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts());
+				throw Unsupported(!fn ? "indirect calls (function pointers, T4)" : "call to '" + fn->getName().str() + "' as " + typeName(ci->getFunctionType()) +
+				                  ", which is " + typeName(fn->getFunctionType()));
+			}
 			if (!callee->isDeclaration())
 				throw Unsupported("call to '" + callee->getName().str() + "' that cannot be inlined (recursion?)");
 		}

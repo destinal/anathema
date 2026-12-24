@@ -693,6 +693,23 @@ static void linkVisibleFunctions(LLVMContext &ctx, Module &m, const std::vector<
 		}
 	}
 	ctx.setDiagnosticHandlerCallBack(nullptr, nullptr);
+	// The two sides are compiled apart, and the caller may hand over more than the function takes (MPSGraph's softmax does):
+	// what is left over is dropped. Every other difference is refused later
+	std::vector<CallInst *> longer;
+	for (Function &f : m)
+		for (Instruction &in : instructions(f))
+			if (auto *c = dyn_cast<CallInst>(&in))
+				if (auto *g = dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts()); g && !g->isDeclaration() && c->getFunctionType() != g->getFunctionType())
+					longer.push_back(c);
+	for (CallInst *c : longer) {
+		auto *g = cast<Function>(c->getCalledOperand()->stripPointerCasts());
+		bool same = c->getType() == g->getReturnType() && c->arg_size() > g->arg_size();
+		for (unsigned i = 0; same && i < g->arg_size(); i++) same = c->getArgOperand(i)->getType() == g->getArg(i)->getType();
+		if (!same) continue;
+		CallInst *d = CallInst::Create(g, SmallVector<Value *, 8>(c->arg_begin(), c->arg_begin() + g->arg_size()), "", c->getIterator());
+		c->replaceAllUsesWith(d);
+		c->eraseFromParent();
+	}
 }
 
 bool translate(const void *bitcode, size_t size, const std::string &entry, const Options &opt,

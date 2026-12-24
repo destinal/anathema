@@ -1082,6 +1082,31 @@ int main(int argc, char **argv)
 			}
 			result(63, p && !bad, @"%d of 64 wrong%@", bad, p ? @"" : [@", no pipeline: " stringByAppendingString:e.localizedDescription]);
 		}
+		if (want(only, 64)) { // a linked function that takes less than its caller hands over
+			NSError *e = nil;
+			id<MTLLibrary> a = [dev newLibraryWithSource:@"[[visible]] float outer(float a) { return a * a + 7; }" options:nil error:&e],
+			               b = [dev newLibraryWithSource:@"[[visible]] float outer(float a, float b);\nkernel void user(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = outer(i, 3 - float(i)) + 1; }" options:nil error:&e];
+			MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+			MTLLinkedFunctions *lf = [MTLLinkedFunctions new];
+			if (a && b) lf.privateFunctions = @[ [a newFunctionWithName:@"outer"] ];
+			cd.computeFunction = [b newFunctionWithName:@"user"];
+			cd.linkedFunctions = lf;
+			id<MTLComputePipelineState> p = a && b ? [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&e] : nil;
+			id<MTLBuffer> o = buf(64 * 4);
+			int bad = 0;
+			if (p) {
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+				[en setComputePipelineState:p];
+				[en setBuffer:o offset:0 atIndex:0];
+				[en dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+				[en endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+				for (int i = 0; i < 64; i++) bad += ((float *)o.contents)[i] != i * i + 8;
+			}
+			result(64, p && !bad, @"%d of 64 wrong%@", bad, p ? @"" : [@", no pipeline: " stringByAppendingString:e.localizedDescription]);
+		}
 		if (want(only, 56)) { // T-AIR-56: reflection from the AIR metadata, air.arg_unused -> isUsed NO
 			MTLComputePipelineReflection *r = nil;
 			NSError *e = nil;
