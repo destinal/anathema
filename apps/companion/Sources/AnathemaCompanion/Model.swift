@@ -244,6 +244,9 @@ final class CompanionModel {
         // an undo the user asked for is "rolled-back" too
         case .rolledBack where s.message.contains("did not start"):
             tell(info.install.map { "The last update did not start, so Anathema went back to version \(InstallInfo.shown($0.system))." } ?? s.message, at: at)
+        // the loader went on without the new drivers, or a startup file was damaged: the helper says which
+        case .rolledBack where !s.message.isEmpty && !s.message.hasPrefix("Went back to"):
+            tell(s.message, at: at)
         case .done where s.action == .apply && !version.isEmpty && install == .idle:
             if let boot = services.bootTime(), at > boot { install = .installed(version: version) }
         default:

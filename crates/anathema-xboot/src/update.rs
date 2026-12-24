@@ -385,6 +385,19 @@ fn half_back(esp: &mut impl Esp, log: &mut String) -> Outcome {
     Outcome::Nothing
 }
 
+/// What the screen says after [`Outcome::RolledBack`], before [`take_back`]: why the files go back.
+pub fn on_screen(esp: &mut impl Esp) -> &'static str {
+    let raw = esp.read(ROLLED_BACK).unwrap_or_default();
+    let marker = core::str::from_utf8(&raw).unwrap_or_default();
+    if marker.contains(DAMAGED) {
+        "The files macOS starts from were damaged, so their spare copy is being put back."
+    } else if marker.lines().any(|l| l.starts_with(NEW_DRIVERS)) {
+        "macOS did not start with a new driver, so Anathema goes on without its new\ndrivers."
+    } else {
+        "The last system update did not start, so the version from before it is being\nput back."
+    }
+}
+
 /// After [`Outcome::RolledBack`], and last of all before the reset: the firmware does not see these writes, and one of
 /// its own after them can put an old sector over them. False: do not reset, or every start would.
 pub fn take_back(esp: &mut impl Esp, log: &mut String) -> bool {

@@ -2136,8 +2136,13 @@ mod uefi_app {
             let _ = fs.write(cstr16!("\\anathema\\update.log"), &log);
         }
         if update == anathema_xboot::update::Outcome::RolledBack {
-            println!("\nThe last system update did not start, so the version from before it is being\nput back.");
-            boot::stall(core::time::Duration::from_micros(2_000_000));
+            let mut said = "";
+            with_volume(|v| {
+                said = anathema_xboot::update::on_screen(v);
+                true
+            });
+            println!("\n{said}");
+            boot::stall(core::time::Duration::from_secs(5));
             let mut why = String::new();
             if take_back(&mut why) {
                 uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);

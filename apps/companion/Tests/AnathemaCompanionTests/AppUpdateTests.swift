@@ -323,6 +323,16 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertEqual(undo[0].section, .thisMac)
     }
 
+    func testAStartWithoutTheNewDriversIsToldInTheHelpersWords() async throws {
+        for message in ["This PC didn't start with a new driver, so Anathema went on without its new drivers. The network port may not work.",
+                        "A startup file was damaged, so Anathema put its spare copy back."] {
+            let m = try await launched(statusJSON("rolled-back", "rollback", "0.2.0", message), runs: 2)
+            XCTAssertEqual(m[0].notice, message)
+            XCTAssertEqual(m[0].section, .updates)
+            XCTAssertNil(m[1].notice)
+        }
+    }
+
     func testAFinishedUpdateStillAsksForTheRestart() async throws {
         let m = try await launched(statusJSON("done", "apply", "0.2.0", "Update 0.2.0 is installed. Restart to use it."), runs: 2)
         XCTAssertEqual(m.map(\.install), [.installed(version: "0.2.0"), .installed(version: "0.2.0")])

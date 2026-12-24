@@ -1,7 +1,7 @@
 //! The helper and the loader agree on the ESP: the real loader check runs on the image the real helper wrote.
 mod common;
 use anathema_update::updater::{Outcome, Updater};
-use anathema_xboot::update::{take_back, undo_damaged, Esp, Outcome as Loader};
+use anathema_xboot::update::{on_screen, take_back, undo_damaged, Esp, Outcome as Loader};
 use common::image::{start, Image};
 use common::*;
 
@@ -31,6 +31,7 @@ fn an_update_that_never_boots_is_undone_and_reported() {
         assert_eq!(start(&mut esp), Loader::Counted(n));
     }
     assert_eq!(start(&mut esp), Loader::RolledBack);
+    assert!(on_screen(&mut esp).starts_with("The last system update did not start"));
 
     let u = updater(&env, &op, "after-fallback");
     assert_eq!(u.confirm(), Outcome::Done);
@@ -134,6 +135,7 @@ fn new_drivers_that_do_not_start_go_and_the_user_is_told() {
     assert_eq!(start(&mut esp), Loader::RolledBack);
     let marker = String::from_utf8(esp.read("anathema/update-rolled-back").unwrap()).unwrap();
     assert!(marker.contains("\nnew-drivers=AnathemaALC,AnathemaMSK\n"), "{marker}");
+    assert_eq!(on_screen(&mut esp), "macOS did not start with a new driver, so Anathema goes on without its new\ndrivers.");
     assert_eq!(updater(&env, &op, "after").confirm(), Outcome::Done);
     assert_eq!(env.status()["message"], "This PC didn't start with a new driver, so Anathema went on without its new drivers. The network port may not work.");
     assert_eq!(env.install(), install);
@@ -155,6 +157,7 @@ fn new_drivers_that_start_are_kept_without_a_message() {
     // from now on the smaller collection is the spare
     assert_eq!(esp.read("anathema/xkc.bin").unwrap(), all);
     assert_eq!(undo_damaged(&mut esp, |kc| kc == b"without the new drivers", &mut String::new()), Loader::RolledBack);
+    assert!(on_screen(&mut esp).starts_with("The files macOS starts from were damaged"));
     assert!(take_back(&mut esp, &mut String::new()));
     assert_eq!(updater(&env, &op, "later").confirm(), Outcome::Done);
     assert_eq!(env.status()["message"], "A startup file was damaged, so Anathema put its spare copy back. It has no new drivers, so the network port may not work.");
