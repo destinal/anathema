@@ -117,15 +117,22 @@ mod uefi_app {
             }
         }
         if asked {
-            end_quiet();
-            let held = core::mem::take(unsafe { &mut *core::ptr::addr_of_mut!(HELD) });
-            if console_there() {
-                let _ = uefi::system::with_stdout(|o| o.clear());
-            }
-            print!("{}", held);
+            show_held();
+            println!("V pressed: showing text");
         }
         asked
     }
+
+    /// Ends a quiet start with the lines it kept back.
+    fn show_held() {
+        end_quiet();
+        let held = core::mem::take(unsafe { &mut *core::ptr::addr_of_mut!(HELD) });
+        if console_there() {
+            let _ = uefi::system::with_stdout(|o| o.clear());
+        }
+        print!("{}", held);
+    }
+
     fn firmware_there() -> bool {
         uefi::table::system_table_raw().is_some_and(|st| !unsafe { st.as_ref() }.boot_services.is_null())
     }
@@ -2139,6 +2146,11 @@ mod uefi_app {
         com1("anathema-xboot: start\n");
         com1(anathema_xboot::update::TWO_PLACES);
         let prev = previous_run();
+        let after_crash = QUIET.load(Relaxed) && prev.as_ref().is_some_and(|p| anathema_xboot::quiet::crashed(&p.panic));
+        if after_crash {
+            show_held();
+            println!("macOS crashed in the last start: showing text in this one");
+        }
         let prev_log = prev.as_ref().map(|p| p.raw_log()).unwrap_or_default();
         println!("previous kernel log: {} bytes", prev_log.len());
 
@@ -2211,7 +2223,7 @@ mod uefi_app {
         // Right after kernel-prev.log is saved and before anything else reads the ESP.
         let off = cstr16!("\\anathema\\xpoweroff");
         let halted = prev.as_ref().is_some_and(|p| {
-            p.hdr.get(anathema_xboot::report::HDR_HALT as usize) == Some(&1) && !p.panic.windows(6).any(|w| w == b"panic(")
+            p.hdr.get(anathema_xboot::report::HDR_HALT as usize) == Some(&1) && !anathema_xboot::quiet::crashed(&p.panic)
         });
         let why = if anathema_xboot::consume_once(&mut fs, |fs| fs.try_exists(off).ok(), |fs| {
             let _ = fs.remove_file(off);
@@ -2330,8 +2342,7 @@ mod uefi_app {
         let (args, fwcfg_note) = fwcfg::with_scanout_arg(&args, &fwcfg_probe);
         println!("{}", fwcfg_note);
         let args = anathema_xboot::update::with_started_arg(&args, started_from());
-        let args = if text_key() {
-            println!("V pressed: showing text");
+        let args = if text_key() || after_crash {
             anathema_xboot::quiet::with_text(&args)
         } else {
             args

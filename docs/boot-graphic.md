@@ -24,5 +24,6 @@ Without `-v` xboot writes nothing on the screen, with or without a boot
 graphic: what the firmware left there, usually the PC maker's logo, stands
 over the kernel's own thin progress bar. Lines go to `boot.log` and the
 serial port as before. Hold V while the PC starts to see the text of that one
-start. A page that needs a person (a damaged file, two copies of the drive,
+start. After a crash of macOS the next start shows its text by itself, if the
+PC was not switched off in between. A page that needs a person (a damaged file, two copies of the drive,
 Resize BAR) is always shown. New installations still start with `-v`.

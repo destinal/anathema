@@ -1,6 +1,7 @@
 //! A start without text. With `-v` in the boot arguments the loader and the kernel write what they do on the screen.
 //! Without it the kernel draws only its thin bar, so the loader keeps quiet as well: the PC maker's logo, which the
-//! firmware leaves on the screen, then stands over that bar. The lines are kept, and shown when somebody presses V.
+//! firmware leaves on the screen, then stands over that bar. The lines are kept, and shown when somebody presses V. The start after a crash shows its
+//! text by itself.
 
 use alloc::string::String;
 
@@ -18,6 +19,12 @@ pub fn with_text(args: &str) -> String {
     } else {
         alloc::format!("-v {}", args.trim())
     }
+}
+
+/// Whether the panic text the last run left in memory says that macOS crashed. A power cut leaves nothing to read, and
+/// a run that ended in order left none.
+pub fn crashed(panic_text: &[u8]) -> bool {
+    panic_text.windows(6).any(|w| w == b"panic(")
 }
 
 /// The key that turns the text on during a quiet start.
@@ -44,6 +51,15 @@ mod tests {
         assert_eq!(with_text("keepsyms=1 -v"), "keepsyms=1 -v");
         assert_eq!(with_text(" "), "-v");
         assert!(wants_text(&with_text("-verbose")));
+    }
+
+    #[test]
+    fn a_crash_is_told_from_an_ordinary_end() {
+        assert!(crashed(b"panic(cpu 1 caller 0xffffff8006001bde): watchdog"));
+        assert!(crashed(b"\0\0Debugger called\npanic(cpu 0"));
+        for fine in [&b""[..], b"\0\0\0\0\0\0\0\0", b"panic", b"lock_panic_timeout: 0"] {
+            assert!(!crashed(fine));
+        }
     }
 
     #[test]
