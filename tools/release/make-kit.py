@@ -188,9 +188,14 @@ def main():
             if c and c[1] != info["new"]["build"]: no(f"--rt is of {c[1]}, the installation of {info['new']['build']}")
         say(f"{info['old']['system']} ({info['old']['build']}) -> {a.version} ({info['new']['build']})")
 
-        def listing(disk): return lambda to: subprocess.run(["nice", "-n", "19", media, "fsmanifest", disk + "@p2", "--volume", "0"], stdout=open(to, "wb"), check=True)
-        step("new.tsv", listing(new)); step("old.tsv", listing(old))
-        for d, n in zip(also, names[2:]): step(n + ".tsv", listing(d))
+        # minutes each, and mostly waiting for the disk: side by side
+        def listing(n, disk):
+            f = open(o(n + ".tsv.part"), "wb")
+            return n, subprocess.Popen(["nice", "-n", "19", media, "fsmanifest", disk + "@p2", "--volume", "0"], stdout=f)
+        reading = [listing(n, d) for d, n in zip((new, old, *also), names) if not os.path.exists(o(n + ".tsv"))]
+        for n, p in reading:
+            if p.wait(): no(f"the disk behind {n}.view could not be read")
+            os.rename(o(n + ".tsv.part"), o(n + ".tsv"))
         say("the disks are read")
 
         def the_set(to):
