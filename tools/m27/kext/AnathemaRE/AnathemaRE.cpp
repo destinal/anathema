@@ -7,6 +7,7 @@
  * transmit checksums are left to the stack (re(4) computes full-size frames' checksums in software on these chips
  * anyway). No TSO, no jumbo frames, no hardware VLAN tagging, no wake-on-LAN. */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -46,6 +47,7 @@ public:
     IOOutputQueue *createOutputQueue() override;
     bool configureInterface(IONetworkInterface *netif) override;
 
+    void systemWillShutdown(IOOptionBits specifier) override;
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
     UInt32 outputPacket(mbuf_t m, void *param) override;
@@ -62,6 +64,7 @@ public:
 
     /* called from the re(4) port through struct rl_softc */
     void input(const uint8_t *data, int len, int csum);
+    void busMaster(bool on);
     void txDone();
     void inputError() { inErrors++; }
     void outputError(int collision) {
@@ -135,10 +138,16 @@ static const struct { uint16_t vendor, device; } kDevices[] = {
 
 static void reInput(void *ctx, const uint8_t *data, int len, int csum) { ((AnathemaRE *)ctx)->input(data, len, csum); }
 static void reTxDone(void *ctx) { ((AnathemaRE *)ctx)->txDone(); }
+static void reBusMaster(void *ctx, int on) { ((AnathemaRE *)ctx)->busMaster(on != 0); }
 static void reInputError(void *ctx) { ((AnathemaRE *)ctx)->inputError(); }
 static void reOutputError(void *ctx, int collision) { ((AnathemaRE *)ctx)->outputError(collision); }
 static uint16_t cfgRead16(void *ctx, int off) { return ((IOPCIDevice *)ctx)->configRead16((UInt8)off); }
 static void cfgWrite16(void *ctx, int off, uint16_t v) { ((IOPCIDevice *)ctx)->configWrite16((UInt8)off, v); }
+
+void AnathemaRE::busMaster(bool on) {
+    pci->setBusMasterEnable(on);
+    (void)pci->configRead16(kIOPCIConfigCommand);      /* the write has reached the card once this is answered */
+}
 
 void AnathemaRE::input(const uint8_t *data, int len, int csum) {
     if (len < 14 || len > RE_MAX_FRAME) {
@@ -380,7 +389,7 @@ bool AnathemaRE::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    pci->setBusMasterEnable(false);     /* on in re_init, once the chip has our ring addresses */
     pci->setMemoryEnable(true);
     /* re(4): the 64-bit memory BAR at 0x18 first, else the 32-bit one at 0x14 */
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -393,6 +402,7 @@ bool AnathemaRE::start(IOService *provider) {
     sc.sc_ctx = this;
     sc.sc_input = reInput;
     sc.sc_txdone = reTxDone;
+    sc.sc_busmaster = reBusMaster;
     sc.sc_ierror = reInputError;
     sc.sc_oerror = reOutputError;
 
@@ -517,6 +527,22 @@ bool AnathemaRE::configureInterface(IONetworkInterface *interface) {
     data = interface->getParameter(kIOEthernetStatsKey);
     if (data) etherStats = (IOEthernetStats *)data->getBuffer();
     return true;
+}
+
+static IOReturn reShutdown(OSObject *, void *arg0, void *, void *, void *) {
+    struct rl_softc *s = (struct rl_softc *)arg0;
+    s->sc_up = 0;
+    re_stop(s);
+    return kIOReturnSuccess;
+}
+
+/* stop() isn't called for these: a receive ring left on would write into the memory of whatever starts next */
+void AnathemaRE::systemWillShutdown(IOOptionBits specifier) {
+    if ((specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) && enabled && workLoop) {
+        workLoop->runAction(reShutdown, this, &sc);
+        LOG("chip stopped, bus mastering off");
+    }
+    super::systemWillShutdown(specifier);
 }
 
 IOReturn AnathemaRE::enable(IONetworkInterface *) {
