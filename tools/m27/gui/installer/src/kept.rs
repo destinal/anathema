@@ -162,6 +162,15 @@ mod tests {
         assert!(KEPT_SIZE >= package / 100 * 105);
     }
 
+    /// The build area's file system fills all of its part and gives room back: it must end before the download begins.
+    #[test]
+    fn the_build_area_the_download_and_the_note_do_not_touch() {
+        for scratch in [SCRATCH_SIZE, SCRATCH_SIZE + 512, SCRATCH_SIZE + GIB + 3 * MIB + 4096, 1900 * GIB] {
+            let n = encrypted(scratch).unwrap();
+            assert!(n % MIB == 0 && n + KEPT_SIZE <= scratch - NOTE_SIZE, "{scratch}");
+        }
+    }
+
     #[test]
     fn the_amount_never_claims_more_than_there_is() {
         let k = |bytes, total| Kept { bytes, total, place: Place::Whole, esp: 0, macos: 0, scratch: 0, numbers: [1, 2, 3], unique: [[0; 16]; 3], count: 1 }.amount();

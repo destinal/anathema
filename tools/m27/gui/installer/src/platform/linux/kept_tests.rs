@@ -135,6 +135,27 @@ fn a_stop_leaves_the_download_and_the_end_and_start_over_do_not() {
     let note = disk.parts[2].start + len - MIB;
     assert_eq!(at(&b, note, 2 * area::COPY), vec![0; 2 * area::COPY], "Start over");
 
+    // beside another system it is the same, and that system's partition stays
+    let (mut b, mut disk, target) = bench("over-beside");
+    let theirs = Part { number: 4, start: disk.parts[0].start, size: 0, ..disk.parts[0].clone() };
+    let mut parts = layout_parts(SIZE / SECTOR, &layout_with(SIZE, None).unwrap(), UNIQUE, false);
+    parts[2].last -= 4 * GIB / SECTOR;
+    disk.parts[2].size -= 4 * GIB;
+    let (first, last) = (parts[2].last + 1, parts[2].last + GIB / SECTOR);
+    parts.push(GptPart { kind: LINUX_GUID, unique: [7; 16], first, last, name: "somebody's" });
+    disk.parts.push(Part { start: first * SECTOR, size: GIB, name: "somebody's".into(), kind: "Linux filesystem".into(), ..theirs });
+    let (front, back) = gpt(SIZE / SECTOR, [9; 16], &parts);
+    put(&b, 0, &front);
+    put(&b, SIZE - 33 * SECTOR, &back);
+    put(&b, first * SECTOR, b"their files");
+    b.listed = vec![disk.clone()];
+    assert!(disk.stopped_beside());
+    write_note_on(&b, &target, 1, GB, 10 * GB).unwrap();
+    assert!(matches!(look(&b, &disk).unwrap().place, Place::Beside(_)));
+    erase_unfinished_on(&b, &disk, &|_| {}).unwrap();
+    assert_eq!(at(&b, first * SECTOR - MIB, 2 * area::COPY), vec![0; 2 * area::COPY], "Start over beside another system");
+    assert_eq!(at(&b, first * SECTOR, 11), b"their files");
+
     let (b, _, target) = bench("end");
     write_note_on(&b, &target, 1, GB, 10 * GB).unwrap();
     // (the loader cannot get its name here, there is no boot partition: the table and the note come before that)
