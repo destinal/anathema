@@ -1038,7 +1038,7 @@ mod tests {
         }
         for mode in ["all", "minimal", "list:x"] {
             let got: Vec<String> = companion_programs(&assets, mode).unwrap().into_iter().map(|x| x.0).collect();
-            assert_eq!(got, ["Applications/Anathema.app/Contents/MacOS/Anathema", "Applications/Anathema.app/Contents/MacOS/anathema-update-helper", "Applications/Anathema.app/Contents/MacOS/anathema-icons"]);
+            assert_eq!(got, ["Applications/Anathema.app/Contents/MacOS/Anathema", "Applications/Anathema.app/Contents/MacOS/anathema-update-helper"]);
         }
         assert!(companion_programs(&assets, "none").unwrap().is_empty());
         fs::remove_file(macos.join(COMPANION_PROGRAMS[1])).unwrap();

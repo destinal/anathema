@@ -1,5 +1,7 @@
 // mac.m: what the icon job asks of macOS itself. Everything returns 0 for "no" or "failed".
+// AppKit is loaded only when something is drawn: this code is part of the update helper, which needs none of it.
 #import <AppKit/AppKit.h>
+#include <dlfcn.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -9,13 +11,19 @@
 /// service stores it, and puts it into the index of the account this runs as.
 int icons_draw(const char *name, int is_type, int points, int scale) {
   @autoreleasepool {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY);
+      dlopen("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers", RTLD_LAZY);
+    });
+    Class workspace = NSClassFromString(@"NSWorkspace"), graphics = NSClassFromString(@"NSGraphicsContext");
     NSString *s = [NSString stringWithUTF8String:name];
     NSImage *im = nil;
     if (is_type) {
-      UTType *t = [UTType typeWithIdentifier:s];
-      im = t ? [NSWorkspace.sharedWorkspace iconForContentType:t] : nil;
+      UTType *t = [NSClassFromString(@"UTType") typeWithIdentifier:s];
+      im = t ? [[workspace sharedWorkspace] iconForContentType:t] : nil;
     } else {
-      im = [NSWorkspace.sharedWorkspace iconForFile:s];
+      im = [[workspace sharedWorkspace] iconForFile:s];
     }
     size_t px = (size_t)(points * scale);
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -23,10 +31,10 @@ int icons_draw(const char *name, int is_type, int points, int scale) {
     CGColorSpaceRelease(cs);
     if (!c) return 0;
     CGContextScaleCTM(c, scale, scale);
-    [NSGraphicsContext saveGraphicsState];
-    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:NO];
+    [graphics saveGraphicsState];
+    [graphics setCurrentContext:[graphics graphicsContextWithCGContext:c flipped:NO]];
     [im drawInRect:NSMakeRect(0, 0, points, points) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1];
-    [NSGraphicsContext restoreGraphicsState];
+    [graphics restoreGraphicsState];
     CGContextRelease(c);
     return 1;
   }

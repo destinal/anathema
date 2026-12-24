@@ -267,7 +267,7 @@ fn place_all() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         // as the account itself: root never writes into a folder that belongs to somebody else
-        let mut child = Command::new(std::env::current_exe()?).arg("receive").uid(uid).gid(gid).current_dir("/").env_clear().stdin(Stdio::piped()).spawn()?;
+        let mut child = Command::new(std::env::current_exe()?).args(["icons", "receive"]).uid(uid).gid(gid).current_dir("/").env_clear().stdin(Stdio::piped()).spawn()?;
         let mut to = child.stdin.take().ok_or("no pipe")?;
         to.write_all(&(info.len() as u32).to_le_bytes()).and_then(|_| to.write_all(&info)).and_then(|_| to.write_all(&file))?;
         drop(to);

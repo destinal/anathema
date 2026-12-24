@@ -737,9 +737,6 @@ mod tests {
             assert_eq!(back[&format!("/Applications/Anathema.app/Contents/MacOS/{name}")], format!("f x86 {name} n1 0:0 755"));
         }
         assert_eq!(back["/Library/Anathema/anathema-update-helper"], "f x86 anathema-update-helper n1 0:0 755");
-        assert_eq!(back["/Library/Anathema/anathema-icons"], "f x86 anathema-icons n1 0:0 755");
-        let icons = &back["/Library/LaunchDaemons/net.summyt.anathema.icons.plist"];
-        assert!(icons.contains("<string>/Library/Anathema/anathema-icons</string><string>run</string>") && icons.ends_with(" 0:0 644"), "{icons}");
         assert_eq!(back["/Applications/Anathema.app/Contents/Info.plist"], "f companion info n1 0:0 644");
         assert_eq!(back["/Applications/Anathema.app/Contents/Resources/bundle.json"], "f bundle n1 0:0 644");
         let info = "{\n  \"format\": 1,\n  \"system\": \"VERSION\",\n  \"build\": \"0123abcd\",\n  \"built\": \"2026-12-06\",\n  \"components\": {\n    \"loader\": \"0.1.0\",\n    \"kexts\": \"VERSION\",\n    \"kernel\": \"27.3\"\n  },\n  \"previous\": null,\n  \"updated\": null\n}\n".replace("VERSION", anathema_rootapply::SYSTEM_VERSION);

@@ -9,10 +9,6 @@ publish = false
 name = "anathema_icons"
 path = "src/lib.rs"
 
-[[bin]]
-name = "anathema-icons"
-path = "src/main.rs"
-
 [dependencies]
 sha2 = "0.10"
 

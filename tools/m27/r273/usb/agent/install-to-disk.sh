@@ -396,9 +396,9 @@ else
 fi
 # The app icons this system drew before the login and during the copy (crates/anathema-icons): what tar missed goes over
 # now, so that the first login on the new disk shows them at once. Without them they are drawn there: no reason to fail.
-ICONS=/Library/Anathema/anathema-icons
+ICONS=/Library/Anathema/anathema-update-helper
 if [ -x "$ICONS" ]; then
-  if [ "$DRY" = 1 ]; then echo "m27inst: + $ICONS hand-over $DST"; else "$ICONS" hand-over "$DST" || log "WARNING: no icons for the new disk"; fi
+  if [ "$DRY" = 1 ]; then echo "m27inst: + $ICONS icons hand-over $DST"; else "$ICONS" icons hand-over "$DST" || log "WARNING: no icons for the new disk"; fi
 fi
 # the installed system must not start the installer
 run /bin/rm -f "$DST/usr/local/m27/installer-mode"

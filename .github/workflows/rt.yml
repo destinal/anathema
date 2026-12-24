@@ -55,7 +55,7 @@ jobs:
       - name: Anathema.app and its update helper
         run: |
           cd companion
-          cargo build --locked --release --target aarch64-apple-darwin -p anathema-update -p anathema-icons
+          cargo build --locked --release --target aarch64-apple-darwin -p anathema-update
           OUT="$RUNNER_TEMP/companion-app" HELPER_BIN="$PWD/target/aarch64-apple-darwin/release/anathema-update-helper" \
             apps/companion/make-app.sh
       - uses: actions/upload-artifact@v7
