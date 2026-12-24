@@ -157,6 +157,10 @@ extern char __aot_img[] __attribute__((visibility("hidden")));
     else { N = 0; Z = 0; C = 1; V = 0; } } while (0)
 
 /* AArch64 FMAX/FMIN: NaN if either is NaN. */
+/* To the nearest integer, ties away from zero, in every rounding mode (FRINTA, FCVTA*). The compiler makes __builtin_round
+ * trunc(x + 0.49999999999999994), an addition that rounds the way the program has set: 2.5 went to 2 when rounding down. */
+static inline double ROUNDA(double x) { double t = __builtin_trunc(x); return __builtin_fabs(x - t) >= 0.5 ? t + __builtin_copysign(1, x) : t; }
+static inline float ROUNDAf(float x) { float t = __builtin_truncf(x); return __builtin_fabsf(x - t) >= 0.5f ? t + __builtin_copysignf(1, x) : t; }
 static inline double FMAX(double a, double b) { return (a != a || b != b) ? a + b : (a > b ? a : (a < b ? b : (__builtin_signbit(a) ? b : a))); }
 static inline double FMIN(double a, double b) { return (a != a || b != b) ? a + b : (a < b ? a : (a > b ? b : (__builtin_signbit(a) ? a : b))); }
 static inline float FMAXf(float a, float b) { return (a != a || b != b) ? a + b : (a > b ? a : (a < b ? b : (__builtin_signbit(a) ? b : a))); }
