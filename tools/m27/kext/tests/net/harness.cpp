@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
 
 	phase = "start"; T("start"); if (!up1()) return 1;
 	T("enable"); enable(); T("run"); traffic("first traffic");
-	if (trace) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
+	if (trace && want.empty()) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
 	if (on("down-up")) { drv->disable(nif); quiet("after disable()"); drv->disable(nif); quiet("after a second disable()"); enable(); traffic("after down, down, up"); }
 	if (on("idle")) { unsigned r = resets; for (unsigned n : {1, 7, 33, 45, 90}) { traffic("a few frames", n); go(8000); } check(resets == r, "a quiet link is no fault (%u resets)", resets - r); }
 	if (on("sleep")) { bool pm = drv->registerWithPolicyMaker(drv) == kIOReturnSuccess; check(pm, "the driver takes part in sleep");
@@ -252,8 +252,9 @@ int main(int argc, char **argv) {
 		check(resets > r && s >= 3 && s <= 8, "a transmitter that sends nothing is reset after %.1f s (%u resets)", s, resets - r); bellStuck = false; go(500); drv->fq->flush(); traffic("after the watchdog"); }
 	if (on("stuck-again")) { stuckForGood = bellStuck = true; unsigned r = resets; keepQueueing(21000); unsigned n = resets - r; stuckForGood = bellStuck = false; check(n >= 2, "it tries again while the fault stays (%u resets in 21 s)", n); go(6000); drv->fq->flush(); traffic("after the fault went away"); }
 	if (on("paused") && chip->pauseMask) { unsigned r = resets; pausedNow = true; keepQueueing(12000); check(resets == r, "a paused link is no fault (%u resets)", resets - r); pausedNow = false; keepQueueing(200); go(7000); drv->fq->flush(); traffic("after the pause"); }
-	if (on("cable")) { qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= 1, "no resets without a cable (%u)", resets - r);
-		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(3000); drv->fq->flush(); traffic("cable in again"); }
+	if (on("cable")) { bellStuck = true; for (int i = 0; i < 3; i++) queueFrame(serial++);   // frames are left in the ring when the link goes
+		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= (strcmp(chip->name, "re") ? 0 : 2), "no resets without a cable (%u)", resets - r);   // RE gives up its frames once, as before
+		bellStuck = false; qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(8000); drv->fq->flush(); traffic("cable in again"); }
 	if (on("busy")) { unsigned r = resets; for (int k = 0; k < 4; k++) { for (int i = 0; i < 20; i++) queueFrame(serial++); go(8000, false, false); sources(false, true); go(20); } check(resets == r, "a host too busy to collect sent frames resets nothing (%u)", resets - r); drv->fq->flush(); traffic("after the load"); }
 	if (on("restart")) { drv->systemWillShutdown(kIOMessageSystemWillRestart); quiet("told to restart", true); drv->systemWillShutdown(kIOMessageSystemWillRestart); live.clear(); memset(ram + heapBase, POISON, heap - heapBase);
 		for (int i = 0; i < 8; i++) inject(900000 + i); go(100, false, false); usleep(20000); foreign("after the restart");
@@ -262,6 +263,6 @@ int main(int argc, char **argv) {
 		drv->disable(nif); enable(); linkWait(12000); go(1500); live.clear(); memset(ram + heapBase, POISON, heap - heapBase); drv = NULL; waiting.clear();
 		uint32_t c = ccfg(4, 2); ccfgw(4, c & ~4u, 2); busOn = 0; for (int i = 0; i < 4; i++) { inject(910000 + i); usleep(3000); }
 		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
-	if (on("stop")) { down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); if (!up1()) return 1; enable(); traffic("started again"); drv->disable(nif); down(); }
+	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(); }
 	printf("%s: %d checks, %d failed, %u resets, %u interrupts\n", bad ? "FAILED" : "passed", checks, bad, resets, isrs); return bad ? 1 : 0;
 }
