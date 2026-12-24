@@ -12,20 +12,20 @@ final class HeaderServer: @unchecked Sendable {
     var requests: [String] { lock.lock(); defer { lock.unlock() }; return heads }
 
     init() throws {
-        fd = socket(AF_INET, SOCK_STREAM, 0)
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        fd = s
         var a = sockaddr_in()
         a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET)
         a.sin_addr.s_addr = inet_addr("127.0.0.1")
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         let bound = withUnsafeMutablePointer(to: &a) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, len) == 0 && listen(fd, 8) == 0 && getsockname(fd, $0, &len) == 0 }
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(s, $0, len) == 0 && listen(s, 8) == 0 && getsockname(s, $0, &len) == 0 }
         }
         guard bound else { throw URLError(.cannotConnectToHost) }
         port = UInt16(bigEndian: a.sin_port)
-        let fd = fd
         Thread.detachNewThread { [weak self] in
             while true {
-                let c = accept(fd, nil, nil)
+                let c = accept(s, nil, nil)
                 guard c >= 0 else { return }
                 var data = Data(), buf = [UInt8](repeating: 0, count: 4096)
                 while data.range(of: Data("\r\n\r\n".utf8)) == nil {
