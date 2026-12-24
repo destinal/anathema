@@ -118,6 +118,15 @@ int main(int argc, char **argv)
 		list("vertex_inputs", ki.vertexInputs);
 		list("varyings", ki.varyings);
 		list("render_targets", ki.renderTargets);
+		j << ",\"textures\":[";
+		for (size_t i = 0; i < ki.textures.size(); i++)
+			j << (i ? "," : "") << "{\"index\":" << ki.textures[i].index << ",\"count\":" << ki.textures[i].count << ",\"access\":"
+			  << ki.textures[i].access << ",\"type\":\"" << esc(ki.textures[i].typeName) << "\"}";
+		j << "],\"samplers\":[";
+		for (size_t i = 0; i < ki.samplers.size(); i++) j << (i ? "," : "") << ki.samplers[i].index;
+		j << "],\"const_samplers\":" << ki.constSamplers.size() << ",\"fetched_targets\":" << ki.fetchedTargets
+		  << ",\"required_tg\":[" << ki.requiredThreadsPerThreadgroup[0] << "," << ki.requiredThreadsPerThreadgroup[1] << ","
+		  << ki.requiredThreadsPerThreadgroup[2] << "],\"checked\":" << ki.checkedAccesses << ",\"unchecked\":" << ki.uncheckedAccesses;
 		j << ",\"stage\":" << (int)ki.stage << ",\"depth\":" << ki.writesDepth << ",\"discard\":" << ki.usesDiscard << "}\n";
 		std::ofstream o(info);
 		o << j.str();

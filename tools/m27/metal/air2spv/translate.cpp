@@ -451,13 +451,22 @@ Translator::BaseLen Translator::baseLen(Id base, uint32_t slot)
 	return {base, b.op(spv::OpUConvert, tU64, {len}), len};
 }
 
+void Translator::constData()
+{
+	constAddr = argsU64(ANA_ARGS_OFF_CONST);
+	if (!opt.boundsChecks || info.constantData.empty())
+		return;
+	slotBaseLen[kConstSlot] = {constAddr, b.cU64(info.constantData.size()), b.cU32((uint32_t)info.constantData.size())};
+	knownOff[constAddr] = 0;
+}
+
 void Translator::emitBuiltins()
 {
 	Id pcp = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassPushConstant, tU64), {pushVar, b.cU32(stage == Stage::Fragment ? 1 : 0)});
 	argsAddr = b.op(spv::OpLoad, tU64, {pcp});
 	zerosAddr = b.op(spv::OpIAdd, tU64, {argsAddr, b.cU64(ANA_ARGS_OFF_ZEROS)});
 	if (stage != Stage::Kernel) {
-		constAddr = argsU64(ANA_ARGS_OFF_CONST);
+		constData();
 		inactive = b.cBool(false);
 		emitStageInputs(); // graphics.cpp
 		return;
@@ -485,7 +494,7 @@ void Translator::emitBuiltins()
 	}
 	Id tgpos = b.op(spv::OpIAdd, tV3, {group, argsV3(ANA_ARGS_OFF_TGBASE)});
 	Id gpos = b.op(spv::OpIAdd, tV3, {b.op(spv::OpIMul, tV3, {tgpos, tgsize}), local});
-	constAddr = argsU64(ANA_ARGS_OFF_CONST);
+	constData();
 
 	// dispatchThreads: invocations past the grid do nothing observable (spec 02 §10.5, 03 §7.4)
 	Id nonuni = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {flags, b.cU32(ANA_ARGS_NONUNIFORM)}), b.cU32(0)});

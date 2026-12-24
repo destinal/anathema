@@ -183,6 +183,8 @@ public:
 	struct BaseLen {
 		Id base, len, len32; // u64 address, the length as u64 and as u32
 	};
+	// beyond the buffer arguments: the program's own constant data, and null pointers
+	static constexpr uint32_t kConstSlot = 1000, kNullSlot = 1001;
 	std::map<uint32_t, BaseLen> slotBaseLen;
 	BaseLen baseLen(Id base, uint32_t slot);
 	std::map<Id, uint64_t> knownOff; // addresses at a fixed offset from the start of their own buffer argument
@@ -190,6 +192,7 @@ public:
 	Id zerosAddr = 0; // the argument block's zeros
 	std::map<const llvm::Value *, int> slotCache;
 	int slotOf(const llvm::Value *ptr);
+	void constData(); // constAddr and its slot
 	int curSlot = -1; // provenance of the access being emitted (-1: unchecked)
 	Id checked(Id addr, uint64_t size, bool isStore);
 	Id inRange(Id addr, uint64_t size);

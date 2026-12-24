@@ -164,7 +164,9 @@ void Translator::storeWords(Type *t, unsigned as, Id off, Id v)
 }
 
 // the bound buffer argument a pointer comes from, through GEPs, casts, selects and phis that all agree (-1: none, not
-// checked). An undefined value is no address, only a path that never uses it (mergeCalls leaves such): it has no say.
+// checked); kConstSlot for the program's own constant data. An undefined value is no address, only a path that never uses
+// it (mergeCalls leaves such), and a null pointer (a table that a function constant left out) is outside every buffer:
+// they have no say, and where there is nothing else no access is in range (kNullSlot).
 // The whole web of phis is looked at for each pointer: one inside a cycle depends on all of the cycle's others
 int Translator::slotOf(const Value *ptr)
 {
@@ -182,7 +184,7 @@ int Translator::slotOf(const Value *ptr)
 		const Value *p = work.back();
 		work.pop_back();
 		int slot = -1;
-		if (isa<UndefValue>(p))
+		if (isa<UndefValue>(p) || isa<ConstantPointerNull>(p))
 			continue;
 		if (auto *g = dyn_cast<GEPOperator>(p)) {
 			from(g->getPointerOperand());
@@ -211,10 +213,12 @@ int Translator::slotOf(const Value *ptr)
 					slot = (int)n;
 			}
 		}
+		if (auto *g = dyn_cast<GlobalVariable>(p); g && constGlobalOff.count(g) && slotBaseLen.count(kConstSlot))
+			slot = kConstSlot;
 		r = r == -2 || r == slot ? slot : -1;
 	}
 	if (r == -2)
-		r = -1;
+		r = opt.boundsChecks ? (int)kNullSlot : -1;
 	return slotCache[ptr] = r;
 }
 
@@ -234,6 +238,10 @@ Id Translator::addOff(Id addr, uint64_t off)
 // len >= size && off <= len - size (03 §3.8)
 Id Translator::inRange(Id addr, uint64_t size)
 {
+	if (curSlot == (int)kNullSlot) {
+		info.checkedAccesses++;
+		return b.cBool(false);
+	}
 	if (curSlot < 0 || !slotBaseLen.count((uint32_t)curSlot)) {
 		info.uncheckedAccesses++;
 		return 0;
@@ -241,6 +249,8 @@ Id Translator::inRange(Id addr, uint64_t size)
 	info.checkedAccesses++;
 	auto &sl = slotBaseLen.at((uint32_t)curSlot);
 	auto k = knownOff.find(addr);
+	if (curSlot == (int)kConstSlot && k != knownOff.end() && k->second + size <= info.constantData.size())
+		return 0; // checked here and now
 	if (k != knownOff.end() && k->second < 1u << 31) // the same test with the offset known: one compare
 		return b.op(spv::OpUGreaterThanEqual, tBool, {sl.len32, b.cU32((uint32_t)(k->second + size))});
 	Id off = b.op(spv::OpISub, tU64, {addr, sl.base});
@@ -649,6 +659,9 @@ Id Translator::binaryInt(unsigned opc, Type *t, Id x, Id y)
 Id Translator::instruction(Instruction *in)
 {
 	Type *t = in->getType();
+	auto laneIndex = [&](Value *x) { // a one-bit index is a bool here, and SPIR-V takes only integers
+		return x->getType()->isIntegerTy(1) ? b.op(spv::OpSelect, tU32, {value(x), b.cU32(1), b.cU32(0)}) : value(x);
+	};
 	switch (in->getOpcode()) {
 	case Instruction::Add: case Instruction::Sub: case Instruction::Mul:
 	case Instruction::Shl: case Instruction::LShr: case Instruction::AShr:
@@ -792,13 +805,13 @@ Id Translator::instruction(Instruction *in)
 		Id v = value(in->getOperand(0));
 		if (auto *ci = dyn_cast<ConstantInt>(in->getOperand(1)))
 			return b.op(spv::OpCompositeExtract, mapType(t), {v, (uint32_t)ci->getZExtValue()});
-		return b.op(spv::OpVectorExtractDynamic, mapType(t), {v, value(in->getOperand(1))});
+		return b.op(spv::OpVectorExtractDynamic, mapType(t), {v, laneIndex(in->getOperand(1))});
 	}
 	case Instruction::InsertElement: {
 		Id v = value(in->getOperand(0)), e = value(in->getOperand(1));
 		if (auto *ci = dyn_cast<ConstantInt>(in->getOperand(2)))
 			return b.op(spv::OpCompositeInsert, mapType(t), {e, v, (uint32_t)ci->getZExtValue()});
-		return b.op(spv::OpVectorInsertDynamic, mapType(t), {v, e, value(in->getOperand(2))});
+		return b.op(spv::OpVectorInsertDynamic, mapType(t), {v, e, laneIndex(in->getOperand(2))});
 	}
 	case Instruction::ShuffleVector: {
 		auto *sv = llvm::cast<ShuffleVectorInst>(in);

@@ -112,7 +112,7 @@ Id Translator::call(CallInst *ci)
 					fill = byte;
 			}
 			auto off = [&](Id base, unsigned as, uint64_t o) {
-				return wide(as) ? b.op(spv::OpIAdd, tU64, {base, b.cU64(o)}) : b.op(spv::OpIAdd, tU32, {base, b.cU32((uint32_t)o)});
+				return wide(as) ? addOff(base, o) : b.op(spv::OpIAdd, tU32, {base, b.cU32((uint32_t)o)});
 			};
 			// memmove of overlapping ranges: load everything first
 			std::vector<Id> loaded;

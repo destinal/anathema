@@ -335,7 +335,7 @@ Id Translator::globalAddress(GlobalVariable *g)
 		return b.cU32(t->second);
 	auto c = constGlobalOff.find(g);
 	if (c != constGlobalOff.end())
-		return b.op(spv::OpIAdd, tU64, {constAddr, b.cU64(c->second)});
+		return addOff(constAddr, c->second);
 	throw Unsupported("global '" + g->getName().str() + "'");
 }
 

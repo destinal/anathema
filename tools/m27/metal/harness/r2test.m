@@ -1979,6 +1979,149 @@ static void cdlibCases(void)
 	if (s) CFRelease(s);
 }
 
+// bounds: every kind of access through a bound buffer, in each stage, once inside the buffer and once outside it: what is
+// read outside is 0, what is written there is dropped. The outside address is that of another buffer of ours full of
+// 0x77 (from the two gpuAddresses), so an access without its check shows for certain and hurts nobody
+static NSString *const kBoundsSource = @"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"constant uint KIND [[function_constant(0)]];\n"
+	"constant int FIX [[function_constant(1)]];\n" // where the accesses at a fixed offset go, in 16 bytes
+	"struct S { float4 a; uint b; half2 c; uchar4 d; uint e; };\n" // 32 bytes
+	"struct At { long i; uint edge; uint n; };\n" // the index in words; 3 = the vector across the end; steps of a loop
+	"static uint any(uint4 v) { return v.x | v.y | v.z | v.w; }\n"
+	// large and called four times with other pointers: air2spv keeps one copy of it
+	"#define R(k) s = rotate(s * 0x9e3779b1u + p[k & 3], (s >> 27) + k) ^ (s >> 7); acc |= p[(k + (s >> 31)) & 3];\n"
+	"#define R8(k) R(k) R(k + 1) R(k + 2) R(k + 3) R(k + 4) R(k + 5) R(k + 6) R(k + 7)\n"
+	"[[gnu::noinline]] static uint2 large(device const uint *p, uint s) { uint acc = 0; R8(0) R8(8) R8(16) R8(24) return uint2(acc, s); }\n"
+	"static uint probe(device uint *b, constant uint *c, constant At &at, device uint *noise) {\n"
+	"  long i = at.i; device atomic_uint *at1 = (device atomic_uint *)(b + i); uint4 w = uint4(0x99999999u);\n"
+	"  device uint *p = b; if (KIND == 9 || KIND == 27) for (uint k = 0; k < at.n; k++) p += i / 4;\n"
+	"  if (KIND == 0) return b[i];\n"
+	"  if (KIND == 1) return any(((device uint4 *)b)[i / 4]);\n"
+	"  if (KIND == 2) { S s = ((device S *)b)[i / 8]; return any(as_type<uint4>(s.a)) | s.b | as_type<uint>(s.c) | as_type<uint>(s.d) | s.e; }\n"
+	"  if (KIND == 3) return ((device uchar *)b)[i * 4] * 0x01010101u;\n"
+	"  if (KIND == 4) return ((device ushort *)b)[i * 2] * 0x00010001u;\n"
+	"  if (KIND == 5) return c[i];\n"
+	"  if (KIND == 6) return b[long(FIX) * 4];\n"
+	"  if (KIND == 7) return any(((constant uint4 *)c)[FIX]);\n"
+	"  if (KIND == 8) return any(((device uint4 *)b)[at.edge]);\n"
+	"  if (KIND == 9) return *p;\n"
+	"  if (KIND == 10) { uint2 r = large(b + i, 1) | large(b + i + 1, 2) | large(b + i + 2, at.n) | large(b + i + 3, 4); *noise = r.y; return r.x; }\n"
+	"  if (KIND == 11) return atomic_load_explicit(at1, memory_order_relaxed);\n"
+	"  if (KIND == 12) return atomic_fetch_or_explicit(at1, 0u, memory_order_relaxed);\n"
+	"  if (KIND == 20) b[i] = w.x;\n"
+	"  if (KIND == 21) ((device uint4 *)b)[i / 4] = w;\n"
+	"  if (KIND == 22) { S s; s.a = as_type<float4>(w); s.b = s.e = w.x; s.c = as_type<half2>(w.x); s.d = as_type<uchar4>(w.x); ((device S *)b)[i / 8] = s; }\n"
+	"  if (KIND == 23) ((device uchar *)b)[i * 4] = 0x99;\n"
+	"  if (KIND == 24) ((device ushort *)b)[i * 2] = 0x9999;\n"
+	"  if (KIND == 25) b[long(FIX) * 4] = w.x;\n"
+	"  if (KIND == 26) ((device uint4 *)b)[at.edge] = w;\n"
+	"  if (KIND == 27) *p = w.x;\n"
+	"  if (KIND == 28) atomic_store_explicit(at1, w.x, memory_order_relaxed);\n"
+	"  if (KIND == 29) atomic_fetch_add_explicit(at1, 0x44444444u, memory_order_relaxed);\n"
+	"  return 1; }\n"
+	"#define ARGS device uint *b [[buffer(0)]], device uint *o [[buffer(1)]], constant uint *c [[buffer(2)]], constant At &at [[buffer(3)]]\n"
+	"kernel void bn_k(ARGS) { o[0] = probe(b, c, at, o + 1); }\n"
+	"vertex void bn_v(ARGS) { o[0] = probe(b, c, at, o + 1); }\n"
+	"vertex float4 bn_at(uint v [[vertex_id]]) { return float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0, 1); }\n"
+	"fragment float4 bn_f(ARGS) { o[0] = probe(b, c, at, o + 1); return float4(1); }\n";
+
+static BOOL allWords(id<MTLBuffer> b, uint32_t v)
+{
+	const uint32_t *w = b.contents;
+	for (NSUInteger i = 0; i < b.length / 4; i++)
+		if (w[i] != v) return NO;
+	return YES;
+}
+
+static void boundsCases(void)
+{
+	static const struct { uint32_t kind; const char *name; } K[] = {
+		{0, "load-word"}, {1, "load-vector"}, {2, "load-struct"}, {3, "load-byte"}, {4, "load-short"}, {5, "load-constant"}, {6, "load-fixed"},
+		{7, "load-constant-fixed"}, {8, "load-across-end"}, {9, "load-loop-pointer"}, {10, "load-shared-function"}, {11, "load-atomic"}, {12, "atomic-or"},
+		{20, "store-word"}, {21, "store-vector"}, {22, "store-struct"}, {23, "store-byte"}, {24, "store-short"}, {25, "store-fixed"}, {26, "store-across-end"},
+		{27, "store-loop-pointer"}, {28, "store-atomic"}, {29, "atomic-add"},
+	};
+	NSError *e = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:kBoundsSource options:[MTLCompileOptions new] error:&e];
+	if (!l) { result("bounds", NO, @"library: %@", e.localizedDescription); return; }
+	// the bound buffer ends in the middle of its fourth vector; the other one lies behind it, whole vectors away
+	enum { LEN = 56, NV = 32 };
+	id<MTLBuffer> bound = [dev newBufferWithLength:LEN options:0], out = [dev newBufferWithLength:16 options:0], other = nil;
+	NSMutableArray *all = [NSMutableArray array];
+	int64_t away = 0;
+	for (int i = 0; i < NV; i++) {
+		id<MTLBuffer> b = [dev newBufferWithLength:256 options:0];
+		int64_t d = (int64_t)(b.gpuAddress - bound.gpuAddress);
+		[all addObject:b];
+		if (d >= 64 && d % 128 == 0 && d / 16 < INT32_MAX && (!other || d < away)) { other = b; away = d; }
+	}
+	if (!other) { result("bounds", NO, @"no buffer behind the bound one"); return; }
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+	for (size_t k = 0; k < sizeof K / sizeof *K; k++) {
+		NSMutableString *bad = [NSMutableString string];
+		for (int stage = 0; stage < 3; stage++) for (int outside = 0; outside < 2; outside++) @autoreleasepool {
+			static NSString *const F[3] = {@"bn_k", @"bn_v", @"bn_f"};
+			const char *what[3] = {"kernel", "vertex", "fragment"};
+			int32_t fix = outside ? (int32_t)(away / 16) : 0;
+			MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+			[cv setConstantValue:&K[k].kind type:MTLDataTypeUInt atIndex:0];
+			[cv setConstantValue:&fix type:MTLDataTypeInt atIndex:1];
+			id<MTLFunction> f = [l newFunctionWithName:F[stage] constantValues:cv error:&e];
+			id ps = nil;
+			if (stage == 0) ps = [dev newComputePipelineStateWithFunction:f error:&e];
+			else {
+				MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+				d.vertexFunction = stage == 1 ? f : [l newFunctionWithName:@"bn_at"];
+				d.fragmentFunction = stage == 1 ? nil : f;
+				d.rasterizationEnabled = stage == 2;
+				d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+				ps = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+			}
+			if (!ps) { [bad appendFormat:@" %s: no pipeline (%@);", what[stage], e.localizedDescription]; continue; }
+			memset(bound.contents, 0x55, LEN);
+			memset(out.contents, 0xee, 16);
+			for (id<MTLBuffer> b in all) memset(b.contents, 0x77, b.length);
+			struct { int64_t i; uint32_t edge, n; } at = {outside ? away / 4 : 0, outside ? 3 : 0, 4};
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			if (stage == 0) {
+				id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+				[en setComputePipelineState:ps];
+				[en setBuffer:bound offset:0 atIndex:0];
+				[en setBuffer:out offset:0 atIndex:1];
+				[en setBuffer:bound offset:0 atIndex:2];
+				[en setBytes:&at length:sizeof at atIndex:3];
+				[en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+				[en endEncoding];
+			} else {
+				MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+				rp.colorAttachments[0].texture = t;
+				rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+				id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+				[en setRenderPipelineState:ps];
+				id<MTLBuffer> bs[3] = {bound, out, bound};
+				for (int i = 0; i < 3; i++) if (stage == 1) [en setVertexBuffer:bs[i] offset:0 atIndex:i]; else [en setFragmentBuffer:bs[i] offset:0 atIndex:i];
+				if (stage == 1) [en setVertexBytes:&at length:sizeof at atIndex:3]; else [en setFragmentBytes:&at length:sizeof at atIndex:3];
+				[en drawPrimitives:stage == 1 ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:stage == 1 ? 1 : 3];
+				[en endEncoding];
+			}
+			[cb commit];
+			[cb waitUntilCompleted];
+			uint32_t got = *(uint32_t *)out.contents;
+			BOOL store = K[k].kind >= 20, kept = allWords(bound, 0x55555555), others = YES;
+			for (id<MTLBuffer> b in all) others = others && allWords(b, 0x77777777);
+			const char *w = what[stage], *at2 = outside ? "outside" : "inside";
+			if (cb.status != MTLCommandBufferStatusCompleted) [bad appendFormat:@" %s %s: status %ld;", w, at2, (long)cb.status];
+			if (got != (store ? 1 : outside ? 0 : 0x55555555)) [bad appendFormat:@" %s %s: read %08x;", w, at2, got];
+			if (kept == (store && !outside)) [bad appendFormat:@" %s %s: %s;", w, at2, kept ? "nothing written" : "the bound buffer changed"];
+			if (!others) [bad appendFormat:@" %s %s: wrote into another buffer;", w, at2];
+		}
+		result([NSString stringWithFormat:@"bounds-%s", K[k].name].UTF8String, !bad.length, @"%@", bad.length ? bad : @"kernel, vertex, fragment: right inside, 0 or dropped outside");
+	}
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -2096,6 +2239,8 @@ int main(int argc, char **argv)
 			windCases();
 		if (want(only, @"fconst"))
 			fconstCases();
+		if (want(only, @"bounds"))
+			boundsCases();
 		if (want(only, @"linked"))
 			linkedCases();
 		if (want(only, @"selfread"))
