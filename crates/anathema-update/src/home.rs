@@ -28,11 +28,11 @@ const OURS: &[&str] = &["Library", "Library/Caches", "Library/Preferences", "Des
 /// Folders a new home gets. The others come with the first login or don't matter to anyone.
 const RESTORED: &[&str] = &["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Public/Drop Box"];
 
-fn dir_flags() -> i32 {
+pub(crate) fn dir_flags() -> i32 {
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
 }
 
-fn open_at(dir: &File, name: &CStr, flags: i32, mode: u32) -> Result<File> {
+pub(crate) fn open_at(dir: &File, name: &CStr, flags: i32, mode: u32) -> Result<File> {
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode as libc::c_uint) };
     if fd < 0 {
         return Err(Error::last_os_error());
@@ -56,12 +56,12 @@ fn set_mode(f: &File, mode: u32) -> Result<()> {
     check(unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) })
 }
 
-fn cstr(s: &str) -> Result<CString> {
+pub(crate) fn cstr(s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| ErrorKind::InvalidInput.into())
 }
 
 /// Opens `path` below `home`, one name at a time.
-fn walk(home: &File, path: &str) -> Result<File> {
+pub(crate) fn walk(home: &File, path: &str) -> Result<File> {
     let mut at = home.try_clone()?;
     for name in path.split('/') {
         at = open_at(&at, &cstr(name)?, dir_flags(), 0)?;

@@ -1,0 +1,512 @@
+//! The update of the whole system (0.1.2 to 0.1.3): over a thousand files change places with prepared ones while macOS
+//! runs, then the Mac restarts once. This is the exchange, its journal and the way back; who makes the files is not
+//! this file's business: it takes only files with exactly the hash the signed list names.
+//!
+//! * Old and new file change places in one step (`RENAME_SWAP`), so none is ever missing, and the replaced ones lie in
+//!   the prepared ones' folder: going back needs no space and no copying.
+//! * Which files have changed places is read from their inode numbers, never from a counter, so a power cut may keep
+//!   any part of the exchanges. The journal only says which way to go.
+//! * The new system stores the login keychain in a way the old one can't open (seen on 0.1.2). A copy is made before
+//!   the exchange and put back on the way back; what was saved since then stays beside it in a file of its own.
+
+use crate::home;
+use crate::programs::{path_ok, sync_dir};
+use crate::state::{log_line, write_atomic, Paths};
+use crate::updater::{fe, private_dir};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::ffi::CStr;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const PARTS_MAX: usize = 8192;
+const KEYCHAIN: &CStr = c"login.keychain-db";
+/// being written / whole and about to change places with the login keychain, or the one that was there
+const KEYCHAIN_PART: &CStr = c".anathema-keychain.part";
+const KEYCHAIN_SWAP: &CStr = c".anathema-keychain";
+const KEYCHAIN_MAX: u64 = 256 << 20;
+
+/// The signed list: every file that differs between the versions the update is for and the new one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parts {
+    pub format: u32,
+    pub version: String,
+    pub files: Vec<Part>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    pub path: String,
+    /// sha256 the file on the Mac may have now; empty: there is none
+    #[serde(default)]
+    pub old: Vec<String>,
+    /// sha256 of the new file; none: the file goes away
+    #[serde(default)]
+    pub new: Option<String>,
+    /// for a file that wasn't there; a replaced one keeps owner and mode
+    #[serde(default)]
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    Ready,
+    Exchanging,
+    /// all new files are in place, not confirmed
+    New,
+    Confirmed,
+    GoingBack,
+    Old,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    path: String,
+    /// inode numbers; 0: there is no such file
+    old: u64,
+    new: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Home {
+    name: String,
+    uid: u32,
+    sha256: String,
+    mode: u32,
+    done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Journal {
+    version: String,
+    stage: Stage,
+    /// the start in which the files went back: the person may still be logged in to the new system
+    #[serde(default)]
+    back_in: String,
+    files: Vec<Entry>,
+    homes: Vec<Home>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootFiles {
+    New,
+    /// the loader went back to them, or the update never changed them
+    Old,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    Nothing,
+    /// files under running programs have changed: restart now
+    Restart,
+}
+
+pub struct System<'a> {
+    pub paths: Paths,
+    /// this start's id
+    pub session: String,
+    pub first_uid: u32,
+    /// called before each change: the tests cut the power there
+    pub before_write: &'a dyn Fn(),
+}
+
+impl Parts {
+    pub fn parse(b: &[u8], version: &str) -> Result<Parts, String> {
+        let p: Parts = serde_json::from_slice(b).map_err(|e| format!("the list of files: {e}"))?;
+        if p.format != 1 || p.version != version || p.files.is_empty() || p.files.len() > PARTS_MAX {
+            return Err("the list of files does not belong to this update".into());
+        }
+        let hash = |h: &String| h.len() == 64 && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &p.files {
+            // APFS ignores case
+            if !path_ok(&f.path) || !seen.insert(f.path.to_lowercase()) {
+                return Err(format!("{} is not the place of a system file, or there twice", f.path));
+            }
+            if !f.old.iter().chain(&f.new).all(hash) || (f.old.is_empty() && f.new.is_none()) || f.mode & !0o755 != 0 {
+                return Err(format!("{}: bad entry", f.path));
+            }
+        }
+        Ok(p)
+    }
+}
+
+fn sha256(mut f: impl Read) -> io::Result<String> {
+    let (mut h, mut b) = (Sha256::new(), vec![0u8; 1 << 20]);
+    loop {
+        match f.read(&mut b)? {
+            0 => return Ok(format!("{:x}", h.finalize())),
+            n => h.update(&b[..n]),
+        }
+    }
+}
+
+/// A plain file, never what a link points to.
+fn plain(p: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() => Ok(Some(m)),
+        Ok(_) => Err(format!("{} is not a plain file", p.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
+fn ino(p: &Path) -> Result<u64, String> {
+    Ok(plain(p)?.map_or(0, |m| m.ino()))
+}
+
+fn swap_at(dir: &File, a: &CStr, b: &CStr) -> io::Result<()> {
+    let fd = dir.as_raw_fd();
+    // SAFETY: an open folder and NUL terminated names
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_SWAP) } as i64;
+    #[cfg(target_os = "linux")]
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_EXCHANGE) } as i64;
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+fn swap(a: &Path, b: &Path) -> Result<(), String> {
+    let c = |p: &Path| home::cstr(p.to_str().unwrap_or_default());
+    let root = File::open("/").map_err(fe)?;
+    let (x, y) = (std::path::absolute(a).map_err(fe)?, std::path::absolute(b).map_err(fe)?);
+    swap_at(&root, &c(&x).map_err(fe)?, &c(&y).map_err(fe)?).map_err(|e| format!("{}: {e}", b.display()))
+}
+
+fn rename_at(dir: &File, a: &CStr, b: &CStr) -> io::Result<()> {
+    // SAFETY: an open folder and NUL terminated names
+    match unsafe { libc::renameat(dir.as_raw_fd(), a.as_ptr(), dir.as_raw_fd(), b.as_ptr()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// `to` gets the extended attributes and access list of `from`.
+#[cfg(target_os = "macos")]
+fn attributes(from: &Path, to: &Path) -> Result<(), String> {
+    extern "C" {
+        fn copyfile(a: *const libc::c_char, b: *const libc::c_char, s: *mut libc::c_void, f: u32) -> i32;
+    }
+    let c = |p: &Path| home::cstr(p.to_str().unwrap_or_default()).map_err(fe);
+    // SAFETY: NUL terminated paths; 1 | 4 = COPYFILE_ACL | COPYFILE_XATTR
+    match unsafe { copyfile(c(from)?.as_ptr(), c(to)?.as_ptr(), std::ptr::null_mut(), 1 | 4) } {
+        0 => Ok(()),
+        _ => Err(format!("{}: {}", to.display(), io::Error::last_os_error())),
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn attributes(_: &Path, _: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Flags like "restricted" would stand in the way of the exchange, so the new file gets them afterwards.
+#[cfg(target_os = "macos")]
+fn flags(from: &Path, to: &Path) -> Result<(), String> {
+    use std::os::macos::fs::MetadataExt as _;
+    let of = |p: &Path| fs::symlink_metadata(p).map(|m| m.st_flags()).map_err(fe);
+    let want = of(from)?;
+    if of(to)? == want {
+        return Ok(());
+    }
+    let c = home::cstr(to.to_str().unwrap_or_default()).map_err(fe)?;
+    // SAFETY: a NUL terminated path
+    match unsafe { libc::chflags(c.as_ptr(), want) } {
+        0 => Ok(()),
+        _ => Err(format!("{}: {}", to.display(), io::Error::last_os_error())),
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn flags(_: &Path, _: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+impl System<'_> {
+    /// Where the files of `version` are laid ready, as they lie on the volume.
+    pub fn prepared(&self, version: &str) -> PathBuf {
+        self.paths.whole_system().join(version).join("files")
+    }
+    fn homes(&self, version: &str) -> PathBuf {
+        self.paths.whole_system().join(version).join("keychains")
+    }
+    fn journal(&self) -> Result<Option<Journal>, String> {
+        match fs::read(self.paths.whole_system().join("journal.json")) {
+            Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| format!("the journal of the system update: {e}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fe(e)),
+        }
+    }
+    fn save(&self, j: &Journal) -> Result<(), String> {
+        (self.before_write)();
+        let dir = self.paths.whole_system();
+        write_atomic(&dir.join("journal.json"), &serde_json::to_vec(j).map_err(fe)?, 0o600).map_err(fe)?;
+        sync_dir(&dir)
+    }
+    pub fn stage(&self) -> Result<Option<(String, Stage)>, String> {
+        Ok(self.journal()?.map(|j| (j.version, j.stage)))
+    }
+
+    /// The last look before the exchange, while nothing has changed yet: every prepared file has the hash the signed
+    /// list names, every file on the Mac is one the list knows. The first that isn't stops the update by name.
+    pub fn ready(&self, parts: &Parts) -> Result<(), String> {
+        if let Some(j) = self.journal()?.filter(|j| !matches!(j.stage, Stage::Ready | Stage::Confirmed | Stage::Old)) {
+            return Err(format!("the update to {} is not finished", j.version));
+        }
+        let dir = self.prepared(&parts.version);
+        let root = fs::canonicalize(self.paths.system("/")).map_err(fe)?;
+        let mut files = Vec::new();
+        for p in &parts.files {
+            let (at, new) = (self.paths.system(&p.path), dir.join(&p.path[1..]));
+            let why = |w: &str| format!("{}: {w}", p.path);
+            // a folder on the way that is a link would lead somewhere the list does not name
+            let folder = at.parent().unwrap();
+            if fs::canonicalize(folder).ok() != Some(root.join(p.path[1..].rsplit_once('/').map_or("", |x| x.0))) {
+                return Err(why("its folder is not where it should be"));
+            }
+            let old = plain(&at)?;
+            match &old {
+                None if !p.old.is_empty() => return Err(why("not on this Mac")),
+                Some(_) if p.old.is_empty() => return Err(why("there already")),
+                Some(m) if m.nlink() != 1 => return Err(why("the same file has another name too")),
+                Some(_) if !p.old.contains(&sha256(File::open(&at).map_err(fe)?).map_err(fe)?) => {
+                    return Err(why("not the file of a released version"));
+                }
+                _ => {}
+            }
+            let laid = plain(&new)?;
+            if let Some(want) = &p.new {
+                let f = laid.as_ref().ok_or_else(|| why("not prepared")).and_then(|_| File::open(&new).map_err(fe))?;
+                if sha256(&f).map_err(fe)? != *want {
+                    return Err(why("could not be prepared correctly"));
+                }
+                (self.before_write)();
+                if let Some(o) = &old {
+                    attributes(&at, &new)?;
+                    chown(&new, Some(o.uid()), Some(o.gid())).map_err(fe)?;
+                    fs::set_permissions(&new, o.permissions()).map_err(fe)?;
+                } else {
+                    fs::set_permissions(&new, fs::Permissions::from_mode(p.mode)).map_err(fe)?;
+                }
+                f.sync_all().map_err(fe)?;
+            } else if laid.is_some() {
+                return Err(why("prepared, but it should go away"));
+            } else {
+                private_dir(new.parent().unwrap()).map_err(fe)?;
+            }
+            files.push(Entry { path: p.path.clone(), old: old.map_or(0, |m| m.ino()), new: laid.map_or(0, |m| m.ino()) });
+        }
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, back_in: String::new(), files, homes: Vec::new() })
+    }
+
+    /// The new files take their places. Goes on after a power cut; when it can't, everything goes back.
+    pub fn exchange(&self) -> Result<(), String> {
+        let mut j = self.journal()?.ok_or("no update is ready")?;
+        if j.stage == Stage::Ready {
+            j.homes = self.keep_keychains(&j.version)?;
+            j.stage = Stage::Exchanging;
+            self.save(&j)?;
+        }
+        if j.stage != Stage::Exchanging {
+            return Err("no update is ready".into());
+        }
+        if let Err(e) = self.move_all(&j, true) {
+            log_line(&self.paths, &format!("system update {}: {e}, going back", j.version));
+            self.go_back(&mut j)?;
+            return Err(e);
+        }
+        j.stage = Stage::New;
+        self.save(&j)
+    }
+
+    pub fn confirm(&self) -> Result<(), String> {
+        match self.journal()? {
+            Some(j) if j.stage == Stage::New => self.save(&Journal { stage: Stage::Confirmed, ..j }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The person wants the earlier version back. The keychains follow at the next start, before anybody logs in.
+    pub fn undo(&self) -> Result<(), String> {
+        let mut j = self.journal()?.filter(|j| matches!(j.stage, Stage::New | Stage::Confirmed)).ok_or("there is nothing to undo")?;
+        j.back_in = self.session.clone();
+        self.go_back(&mut j)
+    }
+
+    /// At every start: finishes what a power cut left, and follows the loader when it went back.
+    pub fn settle(&self, boot: BootFiles) -> Result<Settled, String> {
+        let Some(mut j) = self.journal()? else { return Ok(Settled::Nothing) };
+        let done = match (j.stage, boot) {
+            (Stage::Exchanging, BootFiles::New) => {
+                // also when it had to go back: files under running programs have changed either way
+                if let Err(e) = self.exchange() {
+                    log_line(&self.paths, &format!("system update {}: {e}", j.version));
+                }
+                Settled::Restart
+            }
+            (Stage::GoingBack, _) | (Stage::Exchanging | Stage::New | Stage::Confirmed, BootFiles::Old) => {
+                self.go_back(&mut j)?;
+                Settled::Restart
+            }
+            _ => Settled::Nothing,
+        };
+        if j.stage == Stage::Old && j.back_in != self.session && j.homes.iter().any(|h| !h.done) {
+            self.keychains_back(&mut j)?;
+        }
+        Ok(done)
+    }
+
+    fn go_back(&self, j: &mut Journal) -> Result<(), String> {
+        j.stage = Stage::GoingBack;
+        self.save(j)?;
+        self.move_all(j, false)?;
+        j.stage = Stage::Old;
+        self.save(j)
+    }
+
+    fn move_all(&self, j: &Journal, forward: bool) -> Result<(), String> {
+        let dir = self.prepared(&j.version);
+        for f in &j.files {
+            let (at, by) = (self.paths.system(&f.path), dir.join(&f.path[1..]));
+            let now = (ino(&at)?, ino(&by)?);
+            let (from, to) = if forward { ((f.old, f.new), (f.new, f.old)) } else { ((f.new, f.old), (f.old, f.new)) };
+            if now == from {
+                (self.before_write)();
+                match from {
+                    (0, _) => fs::rename(&by, &at).map_err(|e| format!("{}: {e}", f.path))?,
+                    (_, 0) => fs::rename(&at, &by).map_err(|e| format!("{}: {e}", f.path))?,
+                    _ => swap(&by, &at)?,
+                }
+            } else if now != to {
+                if forward {
+                    return Err(format!("{} was changed by something else", f.path));
+                }
+                // not ours any more: what is there stays
+                log_line(&self.paths, &format!("{} was changed by something else and stays as it is", f.path));
+                continue;
+            }
+            if f.old != 0 && f.new != 0 {
+                flags(&by, &at)?;
+            }
+        }
+        // one for the whole volume: a thousand single ones take minutes, and no order among the exchanges is needed
+        #[cfg(target_os = "linux")]
+        // SAFETY: an open folder
+        unsafe { libc::syncfs(File::open(self.paths.system("/")).map_err(fe)?.as_raw_fd()) };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: no arguments
+        unsafe { libc::sync() };
+        Ok(())
+    }
+
+    /// Each account's folder of keychains, opened name by name without following links: the person can write there.
+    fn keychain_dir(&self, name: &str, uid: Option<u32>) -> Option<(File, u32)> {
+        let users = File::open(self.paths.users()).ok()?;
+        let home = home::open_at(&users, &home::cstr(name).ok()?, home::dir_flags(), 0).ok()?;
+        let owner = home.metadata().ok()?.uid();
+        if owner < self.first_uid || uid.is_some_and(|u| u != owner) {
+            return None;
+        }
+        Some((home::walk(&home, "Library/Keychains").ok()?, owner))
+    }
+
+    fn read_own(dir: &File, name: &CStr, uid: u32) -> Result<Option<(Vec<u8>, u32)>, String> {
+        let f = match home::open_at(dir, name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC, 0) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("a login keychain can't be read: {e}")),
+        };
+        let m = f.metadata().map_err(fe)?;
+        // a second name of somebody else's file must not end up in this person's folder
+        if !m.is_file() || m.uid() != uid || m.nlink() != 1 || m.len() > KEYCHAIN_MAX {
+            return Err("a login keychain is not a plain file of its owner".into());
+        }
+        let mut b = Vec::new();
+        f.take(KEYCHAIN_MAX).read_to_end(&mut b).map_err(fe)?;
+        Ok(Some((b, m.mode() & 0o777)))
+    }
+
+    fn keep_keychains(&self, version: &str) -> Result<Vec<Home>, String> {
+        let dir = self.homes(version);
+        private_dir(&dir).map_err(fe)?;
+        let mut out = Vec::new();
+        for e in fs::read_dir(self.paths.users()).map_err(fe)? {
+            let Ok(name) = e.map_err(fe)?.file_name().into_string() else { continue };
+            let Some((d, uid)) = self.keychain_dir(&name, None) else { continue };
+            let Some((data, mode)) = Self::read_own(&d, KEYCHAIN, uid).map_err(|e| format!("{name}: {e}"))? else { continue };
+            (self.before_write)();
+            write_atomic(&dir.join(uid.to_string()), &data, 0o600).map_err(fe)?;
+            out.push(Home { name, uid, sha256: sha256(&data[..]).map_err(fe)?, mode, done: false });
+        }
+        sync_dir(&dir)?;
+        Ok(out)
+    }
+
+    fn keychains_back(&self, j: &mut Journal) -> Result<(), String> {
+        for i in 0..j.homes.len() {
+            let h = j.homes[i].clone();
+            if h.done {
+                continue;
+            }
+            match self.keychain_back(&j.version, &h) {
+                Ok(()) => {
+                    j.homes[i].done = true;
+                    self.save(j)?;
+                }
+                // one account must not keep the others from theirs; tried again at the next start
+                Err(e) => log_line(&self.paths, &format!("login keychain of {}: {e}", h.name)),
+            }
+        }
+        Ok(())
+    }
+
+    fn keychain_back(&self, version: &str, h: &Home) -> Result<(), String> {
+        let (dir, _) = self.keychain_dir(&h.name, Some(h.uid)).ok_or("its folder is gone")?;
+        let sha = |n: &CStr| Self::read_own(&dir, n, h.uid)?.map(|x| sha256(&x.0[..]).map_err(fe)).transpose();
+        if sha(KEYCHAIN_SWAP)?.is_none() {
+            if sha(KEYCHAIN)?.as_ref() == Some(&h.sha256) {
+                return Ok(());
+            }
+            let data = fs::read(self.homes(version).join(h.uid.to_string())).map_err(fe)?;
+            if sha256(&data[..]).map_err(fe)? != h.sha256 {
+                return Err("the copy is damaged".into());
+            }
+            (self.before_write)();
+            // SAFETY: an open folder and a NUL terminated name
+            unsafe { libc::unlinkat(dir.as_raw_fd(), KEYCHAIN_PART.as_ptr(), 0) };
+            let how = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let mut f = home::open_at(&dir, KEYCHAIN_PART, how, 0o600).map_err(fe)?;
+            f.write_all(&data).map_err(fe)?;
+            f.set_permissions(fs::Permissions::from_mode(h.mode)).map_err(fe)?;
+            std::os::unix::fs::fchown(&f, Some(h.uid), None).map_err(fe)?;
+            f.sync_all().map_err(fe)?;
+            (self.before_write)();
+            rename_at(&dir, KEYCHAIN_PART, KEYCHAIN_SWAP).map_err(fe)?;
+        }
+        // whole now: either still the copy, or, after a cut, already the newer one
+        if sha(KEYCHAIN_SWAP)?.as_ref() == Some(&h.sha256) {
+            (self.before_write)();
+            match swap_at(&dir, KEYCHAIN_SWAP, KEYCHAIN) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    rename_at(&dir, KEYCHAIN_SWAP, KEYCHAIN).map_err(fe)?;
+                    return dir.sync_all().map_err(fe);
+                }
+                r => r.map_err(fe)?,
+            }
+            dir.sync_all().map_err(fe)?;
+        }
+        let free = (1..100).map(|n| if n == 1 { format!("login-from-{version}.keychain-db") } else { format!("login-from-{version}-{n}.keychain-db") });
+        for name in free {
+            let c = home::cstr(&name).map_err(fe)?;
+            if Self::read_own(&dir, &c, h.uid).is_ok_and(|x| x.is_none()) {
+                (self.before_write)();
+                rename_at(&dir, KEYCHAIN_SWAP, &c).map_err(fe)?;
+                return dir.sync_all().map_err(fe);
+            }
+        }
+        Err("too many earlier copies".into())
+    }
+}

@@ -17,6 +17,8 @@ pub mod manifest;
 pub mod programs;
 pub mod revoked;
 pub mod state;
+#[cfg(unix)]
+pub mod system;
 pub mod trustlist;
 pub mod updater;
 

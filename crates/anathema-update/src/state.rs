@@ -37,6 +37,10 @@ impl Paths {
     pub fn programs(&self) -> PathBuf {
         self.abs("/Library/Anathema/Updates/programs")
     }
+    /// An update of the whole system: prepared files, the replaced ones, the journal, copies of keychains. Root only.
+    pub fn whole_system(&self) -> PathBuf {
+        self.abs("/Library/Anathema/Updates/system")
+    }
     /// A path of the running system.
     pub fn system(&self, p: &str) -> PathBuf {
         self.abs(p)

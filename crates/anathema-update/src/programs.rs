@@ -99,14 +99,14 @@ fn signed(p: &Path) -> Option<Signed> {
     macho::read(&mut fs::File::open(p).ok()?, false)
 }
 
-fn path_ok(p: &str) -> bool {
+pub(crate) fn path_ok(p: &str) -> bool {
     PLACES.iter().any(|d| p.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
         && (!p.starts_with("/System/Volumes/") || p.starts_with("/System/Volumes/Preboot/Cryptexes/"))
         && p.split('/').skip(1).all(|c| !c.is_empty() && c != "." && c != "..")
         && !p.chars().any(char::is_control)
 }
 
-fn sync_dir(p: &Path) -> Result<(), String> {
+pub(crate) fn sync_dir(p: &Path) -> Result<(), String> {
     fs::File::open(p).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {e}", p.display()))
 }
 
