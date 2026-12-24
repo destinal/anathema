@@ -64,9 +64,10 @@ END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the 
     airport | awk '/Current Network Information:/ { on = 1 } /^ *(Other )?Local Wi-Fi Networks:/ { on = 0; o = 1 }
 	on && /^ *PHY Mode: 802\.11[a-z\/]*$/ || on && /^ *Transmit Rate: [0-9]+$/ || on && /^ *Channel: [0-9]+ \([0-9]GHz, [0-9]+MHz\)$/ || on && /^ *Signal \/ Noise: -?[0-9]+ dBm \/ -?[0-9]+ dBm$/ || on && /^ *Security: [A-Za-z0-9 \/]+$/ { sub(/^ */, ""); print; k = 1 }
 	o && /^ *PHY Mode: / { others++ } END { if (!k) print "none"; print "other networks macOS lists: " others + 0 }'
-    if [ -z "$t" ]; then
-        g=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
-        echo "== 20 packets to the router"; if [ -n "$g" ]; then ping -c 20 -i 0.2 -t 15 "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "no router"; fi
+    if [ -z "$t" ]; then   # through the Wi-Fi card, also when a cable is plugged in as well
+        w=$(airport | awk '/^ *en[0-9]+:$/ { gsub(/[ :]/, ""); print; exit }'); g=; [ -z "$w" ] || g=$(ipconfig getoption "$w" router 2>/dev/null)
+        echo "== 20 packets to the router over Wi-Fi"
+        if [ -n "$g" ]; then ping -c 20 -i 0.2 -t 15 -b "$w" "$g" | grep -oE '[0-9]+ packets transmitted.*|([0-9.]+/){3}[0-9.]+ ms$'; else echo "Wi-Fi has no address now"; fi
     fi
 } > "$out" 2>/dev/null
 echo "wifi-report: wrote $out. Nothing was sent; read it before you pass it on"
