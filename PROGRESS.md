@@ -77,6 +77,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-24
 
+- Graphical installer: its logs have no names in them any more. The copy on the boot partition, which has no encryption and stays there after the installation, had the account's user name and full name (the engine's command line), the name of the Wi-Fi network, the USB devices' serial numbers and addresses. Now they are left out as each line is written, on the drive, on the screen, in the kernel's log and in the copy on the USB drive.
 - **SECURITY: this relaxes a check.** m27aot changes two instructions of `mds` before it translates it (`tools/m27/aot/src/progfix.rs`): one of the five path prefixes under which mds opens index files itself, one that does not exist here, becomes `/.Spotlight-V100/`. Everything else on the volume of `/` is still refused. Until now mds could not write the index configuration of our one writable root volume, so it started a new index at every boot. Lenovo 83JN (Ryzen AI 7 350), 26C62, mds started again in a running system: 16 stores (1.4 GB) before, 1 (202 MB) after, and 2 s of CPU time instead of about 14 minutes. In QEMU the store survived three boots. Existing installs need the new `mds` and a trust list that has it. `mdfind` still finds next to nothing, with the old and the new one.
 
 ### 2026-12-23
