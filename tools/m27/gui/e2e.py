@@ -368,6 +368,10 @@ def install(a, out):
     make_bystander(bystander, a.size_gib)
     before = digest(bystander)
     port = a.port
+    if not port:
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
     disks = ["-drive", f"if=none,id=stick,readonly=on,format=raw,file={stick}", "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
              "-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,detect-zeroes=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target",
              # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
@@ -611,7 +615,7 @@ def main():
     ap.add_argument("--boot-mem", type=int, default=8192)
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900, help="how long the first start may take")
-    ap.add_argument("--port", type=int, default=47411, help="local port forwarded to the installer's debug port")
+    ap.add_argument("--port", type=int, default=0, help="local port forwarded to the installer's debug port (default: a free one, so that two runs on one machine don't talk to each other's installer)")
     ap.add_argument("--user", default="ada", help="the installed account's short name, for asking the started system over ssh")
     ap.add_argument("--visible", action="store_true", help="show the guest in a window (it takes no keyboard or mouse unless clicked)")
     ap.add_argument("--skip-boot", action="store_true")
