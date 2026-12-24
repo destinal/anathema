@@ -434,6 +434,28 @@ translator uses; Apache-2.0 WITH LLVM-exception, the same LLVM `build-vulkan.sh`
 SPIRV-Headers vulkan-sdk-1.4.335.0 (https://github.com/KhronosGroup/SPIRV-Headers, MIT), which `build-macos.sh`
 fetches at that tag and checks against its SHA-256. The bundle carries both licence texts in
 `Contents/Resources/LICENSES`; a copy of it must keep them. The Metal layer's own code is MIT.
+
+## NVK, Mesa's Vulkan driver for NVIDIA GPUs (tools/m27/kext/NVClean/tools/nvk)
+
+`build.sh` there fetches Mesa at commit 41b693e0d018 (https://mesa3d.org) and builds `libvulkan_nouveau.dylib` with our three
+patches (`patches/`, MIT, to MIT files). No source of Mesa is in this repository except as context lines of the patches. An
+installer's bundle that ships NVClean carries the result as `anathema-nvk-macos-x86_64.tar.gz`. What the library was compiled
+from, by the compilers' own record of the files they read (`package.py licences` repeats it at every build and stops at a
+file under the GPL alone, or whose licence it doesn't know):
+
+- Mesa's files: MIT, nearly all; the Khronos Vulkan headers Apache-2.0 OR MIT; four Khronos and Android headers Apache-2.0;
+  `src/c11` (three files) BSL-1.0; `src/util/softfloat.[ch]` BSD-3-Clause; `src/util/xxhash.h` BSD-2-Clause;
+  `src/util/blake3` CC0-1.0 OR Apache-2.0; `include/GLES3/gl3ext.h` SGI-B-2.0. 43 files have no licence line; Mesa's
+  `docs/license.rst` puts them under MIT.
+- Rust crates that Mesa names: rustc-hash 2.1.1 (Apache-2.0 OR MIT) in the library; paste 1.0.14, proc-macro2 1.0.86, quote 1.0.35,
+  syn 2.0.87 (MIT OR Apache-2.0) and unicode-ident 1.0.12 ((MIT OR Apache-2.0) AND Unicode-DFS-2016) only run while it is built.
+- Rust 1.99.1's standard library (MIT OR Apache-2.0), linked in.
+- Used to build, not in the result: Debian's compilers, macOS's C headers from Apple's open source releases (APSL) and LLVM's
+  C++ headers (Apache-2.0 WITH LLVM-exception), both as Zig 0.17.1 carries them.
+
+The licence texts are in the tarball and are installed to `/Library/Anathema/Vulkan/LICENSES/nvk`; a copy of the library must
+keep them.
+
 ## NVIDIA open GPU kernel modules and GSP firmware (NVClean)
 
 `tools/m27/kext/NVClean` builds NVIDIA's open GPU kernel modules (https://github.com/NVIDIA/open-gpu-kernel-modules,
