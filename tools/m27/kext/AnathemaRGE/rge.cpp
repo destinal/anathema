@@ -1598,6 +1598,8 @@ rge_init(struct rge_softc *sc)
 	RGE_WRITE_4(sc, RGE_RXDESC_ADDR_HI, (uint32_t)(sc->rge_rx_list_pa >> 32));
 	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_LO, (uint32_t)sc->rge_tx_list_pa);
 	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_HI, (uint32_t)(sc->rge_tx_list_pa >> 32));
+	if (sc->sc_busmaster)
+		sc->sc_busmaster(sc->sc_ctx, 1);
 
 	/* Set the initial RX and TX configurations. */
 	if (sc->rge_type == MAC_R25)
@@ -1814,6 +1816,8 @@ rge_stop(struct rge_softc *sc)
 	rge_hw_reset(sc);
 
 	RGE_MAC_CLRBIT(sc, 0xc0ac, 0x1f80);
+	if (sc->sc_busmaster)
+		sc->sc_busmaster(sc->sc_ctx, 0);
 }
 
 /* Set media options (rge_ifmedia_upd, with the medium from sc_media instead of ifmedia). */

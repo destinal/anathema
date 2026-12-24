@@ -136,6 +136,7 @@ struct rge_softc {
 	void			*sc_ctx;
 	void			(*sc_input)(void *ctx, const uint8_t *data, int len, int csum, int vtag);
 	void			(*sc_txdone)(void *ctx);
+	void			(*sc_busmaster)(void *ctx, int on);	/* PCI bus mastering: on only while the chip has our addresses */
 	void			(*sc_ierror)(void *ctx);
 	void			(*sc_oerror)(void *ctx, int collisions);
 	void			(*sc_random)(void *buf, unsigned len);
