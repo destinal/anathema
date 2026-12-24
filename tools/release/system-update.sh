@@ -19,6 +19,10 @@
 # before and the one it has after (crates/anathema-update/src/system.rs). The files themselves are not in the update: each
 # Mac makes them. The kext collection has to come with a list of the old and the new system programs, so installs without
 # one can take it too, and --min-from may go down to 0.1.2. Needs --macos-build. Not together with --programs.
+# --kit KIT.tar goes with --system: what each Mac makes those files and the kext collection with (`anathema-core prepare`).
+# The collection holds Apple's kexts, so with a kit only its hash is in the update: it is named among the files as always,
+# but it is not copied to <out-dir> and must not be uploaded. The manifest then says how much comes from Apple and how
+# much room it takes, so that the app can tell before anything is downloaded.
 # target is esp:EFI/BOOT/BOOTX64.EFI or esp:anathema/<name>; component is
 # loader|kernel|kexts|boot-args|other (default other). The key is an Ed25519 private key in PEM.
 set -euo pipefail
@@ -32,6 +36,7 @@ macos_build=""
 programs_new=""
 programs_old=""
 system_list=""
+kit=""
 args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -41,6 +46,7 @@ while [ $# -gt 0 ]; do
         --macos-build) [ $# -ge 2 ] || die "--macos-build needs a build"; macos_build=$2; shift 2 ;;
         --programs) [ $# -ge 3 ] || die "--programs needs two folders"; programs_new=$2; programs_old=$3; shift 3 ;;
         --system) [ $# -ge 2 ] || die "--system needs a list"; system_list=$2; shift 2 ;;
+        --kit) [ $# -ge 2 ] || die "--kit needs a file"; kit=$2; shift 2 ;;
         --*) die "unknown option $1" ;;
         *) args+=("$1"); shift ;;
     esac
@@ -60,6 +66,8 @@ fi
 [ -f "$key" ] || die "no key file $key"
 [ -z "$notes_file" ] || [ -f "$notes_file" ] || die "no notes file $notes_file"
 [ ${#specs[@]} -le 32 ] || die "at most 32 files"
+[ -z "$kit" ] || [ -n "$system_list" ] || die "--kit goes with --system"
+[ -z "$kit" ] || [ -f "$kit" ] || die "no kit $kit"
 
 # raw Ed25519 signing needs OpenSSL 3 or newer (LibreSSL, the macOS default, cannot do it)
 ver=$(openssl version)
@@ -81,6 +89,7 @@ trap 'rm -rf "$tmp"' EXIT
 rows="$tmp/files.tsv"
 : > "$rows"
 names=()
+linked=
 # the first system version whose installs have the list (anathema-rootapply SYSTEM_VERSION, docs/companion-app.md)
 BOOT_FROM=0.2.0
 boot_files=
@@ -106,7 +115,12 @@ for spec in "${specs[@]}"; do
     for n in ${names[@]+"${names[@]}"}; do [ "$n" != "$name" ] || die "two files are named $name"; done
     names+=("$name")
     case $(printf %s "$rest" | tr A-Z a-z) in esp:efi/boot/bootx64.efi|esp:anathema/xkc.bin|esp:anathema/xkernel) boot_files=1 ;; esac
-    cp "$path" "$out/$name"
+    if [ -n "$kit" ] && [ "$(printf %s "$rest" | tr A-Z a-z)" = esp:anathema/xkc.bin ]; then
+        rm -f "$out/$name"   # of an earlier run: nobody may upload it
+        linked=$name
+    else
+        cp "$path" "$out/$name"
+    fi
     printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$rest" "$(sha "$path")" "$(wc -c < "$path" | tr -d ' ')" "$component" >> "$rows"
 done
 
@@ -139,15 +153,61 @@ PY
     BOOT_FROM=0.1.2
 fi
 
+if [ -n "$kit" ]; then
+    for n in "${names[@]}"; do [ "$n" != kit.tar ] || die "two files are named kit.tar"; done
+    [ "${#specs[@]}" -lt 31 ] || die "at most 32 files"
+    # every file of the list has to have a way to be made, or an installed system finds out after an hour of work
+    python3 -I - "$kit" "$system_list" "$tmp/prepare.json" <<'PY' || die "$kit cannot make the files of $system_list"
+import json, os, re, sys, tarfile
+def no(why): print("system-update.sh:", why, file=sys.stderr); sys.exit(1)
+kit, listed, dest = sys.argv[1:]
+have = {}
+with tarfile.open(kit, "r:") as t:
+    for e in t:
+        n = os.path.normpath(e.name)
+        if e.isdir(): continue
+        if not e.isfile() or n.startswith(("/", "..")): no(f"{e.name} in the kit is neither a file nor a folder below it")
+        data = t.extractfile(e).read()
+        if n.endswith("xkc.bin"): no(f"{n} in the kit: a kext collection holds Apple's kexts")
+        # who built it, where: nothing for other people
+        m = re.search(rb"/(?:home|Users)/(?!Shared/)[A-Za-z0-9._-]+/", data)
+        if m: no(f"{n} in the kit names a home folder: {m.group().decode()}")
+        have[n] = data if n in ("recipe.json", "files.txt") else b""
+for n in ("bin/anathema-core", "bin/m27aot", "recipe.json", "files.txt", "trustcache.bin"):
+    if n not in have: no(f"no {n} in the kit")
+r = json.loads(have["recipe.json"])
+if not re.match(r"https?://[a-z0-9.-]+\.apple\.com/", r["source"]): no(f"the kit fetches from {r['source']}, not from Apple")
+size = {}
+rows = have["files.txt"].decode().splitlines()
+start = next((i for i, l in enumerate(rows) if l.startswith("files ")), None)
+if start is None: no("files.txt of the kit is not a file index")
+for line in rows[start + 1:]:
+    f = line.split("\t", 3)
+    size[f[3]] = int(f[1])
+missing = []
+for f in json.load(open(listed, encoding="utf-8"))["files"]:
+    p = f["path"]
+    if f.get("new") and not (p[1:] in r["translate"] or p in r["patch"] or p in r["copy"] or "files" + p in have): missing.append(p)
+if missing: no(f"nothing in the kit makes {', '.join(missing[:5])}" + (f" and {len(missing) - 5} more" if len(missing) > 5 else ""))
+unknown = [p for p in r["translate"] if p not in size]
+if unknown: no(f"files.txt of the kit does not know {unknown[0]}")
+download = sum(size[p] for p in r["translate"])
+json.dump({"download": download, "room": download + sum(r["translate"].values()) + r["spare"]}, open(dest, "w"))
+PY
+    cp "$kit" "$out/kit.tar"
+    names+=(kit.tar)
+    printf '%s\t%s\t%s\t%s\t%s\n' kit.tar system:kit.tar "$(sha "$out/kit.tar")" "$(wc -c < "$out/kit.tar" | tr -d ' ')" system >> "$rows"
+fi
+
 if [ -n "$boot_files" ]; then
     min_from=${min_from:-$BOOT_FROM}
     at_least "$min_from" "$BOOT_FROM" || die "--min-from $min_from: a new loader, kernel or kext collection needs $BOOT_FROM or newer"
     at_least "$min_from" "$version" && die "no install could take version $version: these files need $min_from or newer, and an update must be newer than what is installed"
 fi
 
-python3 -I - "$version" "$min_from" "$notes_file" "$rows" "$out/manifest.json" "$macos_version" "$macos_build" <<'PY'
-import json, sys, datetime
-version, min_from, notes_file, rows, dest, macos_version, macos_build = sys.argv[1:]
+python3 -I - "$version" "$min_from" "$notes_file" "$rows" "$out/manifest.json" "$macos_version" "$macos_build" "$tmp/prepare.json" <<'PY'
+import json, os, sys, datetime
+version, min_from, notes_file, rows, dest, macos_version, macos_build, prepare = sys.argv[1:]
 notes = open(notes_file, encoding="utf-8").read().strip() if notes_file else ""
 files = []
 for line in open(rows, encoding="utf-8"):
@@ -160,6 +220,8 @@ if min_from:
     m["min_from"] = min_from
 if macos_build:
     m["macos"] = {"version": macos_version, "build": macos_build}
+if os.path.exists(prepare):
+    m["prepare"] = json.load(open(prepare))
 m["files"] = files
 with open(dest, "w", encoding="utf-8") as f:
     json.dump(m, f, ensure_ascii=False, separators=(",", ":"))
@@ -176,6 +238,7 @@ openssl pkeyutl -verify -pubin -inkey "$tmp/pub.pem" -rawin -in "$out/manifest.j
     || die "the signature does not verify"
 
 echo "system-v$version assets in $out (signature verified):"
-{ echo manifest.json; echo manifest.json.sig; for n in "${names[@]}"; do echo "$n"; done; } | while read -r f; do
+{ echo manifest.json; echo manifest.json.sig; for n in "${names[@]}"; do [ "$n" = "$linked" ] || echo "$n"; done; } | while read -r f; do
     printf '  %s (%s bytes)\n' "$f" "$(wc -c < "$out/$f" | tr -d ' ')"
 done
+[ -z "$linked" ] || echo "  $linked is not there: every Mac links it, only its hash is in the manifest"

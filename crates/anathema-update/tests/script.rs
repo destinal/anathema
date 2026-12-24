@@ -258,6 +258,77 @@ fn boot_files_are_only_for_installs_that_can_start_them() {
     assert!(min_from(&system, "0.2.1", "esp:anathema/xkernel:kernel").unwrap_err().contains("needs a kext collection"));
 }
 
+/// The kit of a whole system: checked against the list, and the kext collection is named but never handed out.
+#[cfg(unix)]
+#[test]
+fn a_kit_goes_out_without_the_kext_collection() {
+    if openssl_major().is_none_or(|m| m < 3) {
+        eprintln!("skipped: needs OpenSSL 3 or newer");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let p = |n: &str| t.path().join(n);
+    let (key, _) = throwaway_key(t.path());
+    std::fs::write(p("xkc.bin"), b"apple's kexts").unwrap();
+    let list = r#"{"format":1,"version":"0.1.3","files":[{"path":"/bin/x","old":[],"new":"00"},{"path":"/c/cache","old":[],"new":"00"},{"path":"/l/b.plist","old":[],"new":"00"},{"path":"/l/own.plist","old":[],"new":"00"},{"path":"/l/gone","old":["11"]}]}"#;
+    std::fs::write(p("parts.json"), list).unwrap();
+    let recipe = serde_json::json!({"format":1,"source":"https://swcdn.apple.com/a/InstallAssistant.pkg","spare":1000,
+        "translate":{"bin/x":70},"patch":{"/c/cache":[{"at":1,"new":"ff"}]},"copy":{"/l/b.plist":"/l/a.plist"}});
+    let index = format!("anathema file index 1\nbuild 26C62\nchunks 0\nfiles 2\n0\t30\t{0}\tbin/x\n30\t5\t{0}\tbin/other\n", "0".repeat(64));
+    let kit = |change: &dyn Fn(&mut std::collections::BTreeMap<&str, Vec<u8>>)| {
+        let mut files = std::collections::BTreeMap::from([("bin/anathema-core", b"core".to_vec()), ("bin/m27aot", b"aot".to_vec()), ("trustcache.bin", b"t".to_vec()),
+            ("files/l/own.plist", b"own".to_vec()), ("files.txt", index.clone().into_bytes()), ("recipe.json", recipe.to_string().into_bytes())]);
+        change(&mut files);
+        let mut b = tar::Builder::new(std::fs::File::create(p("made.tar")).unwrap());
+        for (n, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o755);
+            b.append_data(&mut h, n, &data[..]).unwrap();
+        }
+        b.finish().unwrap();
+    };
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/system-update.sh");
+    let run = |with_list: bool| -> Result<serde_json::Value, String> {
+        let mut c = Command::new("bash");
+        c.arg(&script).args(["--macos-version", "27.3", "--macos-build", "26C62", "--kit"]).arg(p("made.tar"));
+        if with_list {
+            c.arg("--system").arg(p("parts.json"));
+        }
+        let o = c.arg("0.1.3").arg(p("out")).arg(&key).arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display())).output().unwrap();
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).into_owned());
+        }
+        let b = std::fs::read(p("out/manifest.json")).unwrap();
+        manifest::parse(&b).unwrap();
+        Ok(serde_json::from_slice(&b).unwrap())
+    };
+    // left there by a run without a kit
+    std::fs::create_dir_all(p("out")).unwrap();
+    std::fs::write(p("out/xkc.bin"), b"apple's kexts").unwrap();
+    kit(&|_| ());
+    let m = run(true).unwrap();
+    assert!(!p("out/xkc.bin").exists(), "Apple's kexts would be uploaded");
+    let kc = m["files"].as_array().unwrap().iter().find(|f| f["target"] == "esp:anathema/xkc.bin").unwrap();
+    assert_eq!((kc["size"].as_u64(), kc["sha256"].as_str().map(str::len)), (Some(13), Some(64)));
+    assert!(m["files"].as_array().unwrap().iter().any(|f| f["target"] == manifest::KIT_TARGET));
+    assert_eq!(std::fs::read(p("out/kit.tar")).unwrap(), std::fs::read(p("made.tar")).unwrap());
+    assert_eq!(m["prepare"], serde_json::json!({"download":30,"room":1100}));
+
+    assert!(run(false).unwrap_err().contains("--kit goes with --system"));
+    let refused = |why: &str, change: &dyn Fn(&mut std::collections::BTreeMap<&str, Vec<u8>>)| {
+        kit(change);
+        let e = run(true).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+    };
+    refused("holds Apple's kexts", &|f| drop(f.insert("keep/xkc.bin", b"x".to_vec())));
+    refused("nothing in the kit makes /l/own.plist", &|f| drop(f.remove("files/l/own.plist")));
+    refused("no bin/m27aot in the kit", &|f| drop(f.remove("bin/m27aot")));
+    refused("names a home folder: /Users/someone/", &|f| drop(f.insert("bin/m27aot", b"\0/Users/someone/src/a.rs\0".to_vec())));
+    refused("not from Apple", &|f| drop(f.insert("recipe.json", recipe.to_string().replace("swcdn.apple.com", "10.0.2.2").into_bytes())));
+    refused("does not know bin/x", &|f| drop(f.insert("files.txt", index.replace("bin/x", "bin/y").into_bytes())));
+}
+
 #[cfg(unix)]
 #[test]
 fn drivers_release_script_output_verifies() {
