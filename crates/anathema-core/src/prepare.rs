@@ -32,6 +32,8 @@ struct Recipe {
     /// bytes free beside Apple's files and the finished ones: work on the collection, and what macOS and the person write
     /// meanwhile. The release script counts the same number into what the app says before it starts.
     spare: u64,
+    /// what really comes over the line: Apple's package can be read only in pieces, and those hold more than our files
+    download: u64,
     /// a file of this Mac with other bytes in some places
     patch: BTreeMap<String, Vec<(u64, Vec<u8>)>>,
     /// a file of this Mac under another name
@@ -57,6 +59,7 @@ impl Recipe {
         Ok(Recipe {
             place,
             spare: v["spare"].as_u64().context("recipe.json has no spare")?,
+            download: v["download"].as_u64().context("recipe.json has no download")?,
             source: v["source"].as_str().context("recipe.json has no source")?.to_string(),
             translate: map("translate")?.iter().map(|(k, n)| Some((k.clone(), n.as_u64()?))).collect::<Option<_>>().context("translate in recipe.json")?,
             patch,
@@ -120,12 +123,16 @@ fn enough_room(dir: &Path, need: u64) -> Result<()> {
     Ok(())
 }
 
+fn part_name(to: &Path) -> PathBuf {
+    let mut n = to.as_os_str().to_owned();
+    n.push(".part");
+    n.into()
+}
+
 /// Not finished until it has its last name, and on the disk by then.
 fn part_of(to: &Path) -> Result<PathBuf> {
     fs::create_dir_all(to.parent().context("no folder")?)?;
-    let mut n = to.as_os_str().to_owned();
-    n.push(".part");
-    let p = PathBuf::from(n);
+    let p = part_name(to);
     let _ = fs::remove_file(&p);
     Ok(p)
 }
@@ -155,8 +162,24 @@ fn clone(from: &Path, to: &Path) -> Result<()> {
     fs::copy(from, to).map(|_| ()).with_context(|| from.display().to_string())
 }
 
+/// Safari's part of the system is a disk image of its own in Apple's package, not in the archive the index is about.
+const APP: &str = "System/Cryptexes/App/";
+
+/// Files of that image: it is small (some 40 MB) and comes whole. `work` is gone afterwards.
+fn from_app_image(source: &str, paths: &[&str], work: &Path, put: &mut dyn FnMut(&str, &Path) -> Result<()>) -> Result<()> {
+    let _ = fs::remove_dir_all(work);
+    let inside = |p: &str| p[APP.len()..].to_string();
+    let opts = anathema_media::m27::ExtractOpts { parts: vec!["cryptex-app".into()], filter: paths.iter().map(|p| inside(p)).collect(), work: Some(work.join("image")), ..Default::default() };
+    anathema_media::m27::extract(source, work, &opts)?;
+    for p in paths {
+        put(p, &work.join("cryptex-app").join(inside(p)))?;
+    }
+    let _ = fs::remove_dir_all(work);
+    Ok(())
+}
+
 /// Apple's files that are missing or damaged in `dir`. The server or the line may fail for a while: what came is kept.
-fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path) -> Result<()> {
+fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: u64) -> Result<()> {
     let total: u64 = paths.iter().map(|p| index.files.get(*p).map_or(0, |f| f.size)).sum();
     let mut left: Vec<&str> = Vec::new();
     for &p in paths {
@@ -166,20 +189,36 @@ fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path) -> Result<
         }
     }
     let size = |l: &[&str]| l.iter().map(|p| index.files[*p].size).sum::<u64>();
+    // of the bytes the person was told about before it started
+    let say = |have: u64| say("fetch", (have as f64 / total.max(1) as f64 * download as f64) as u64, download);
     let mut failed = 0;
     while !left.is_empty() {
         let mut got = HashSet::new();
         let mut have = total - size(&left);
-        say("fetch", have, total);
-        let r = anathema_media::m27::open_any(source).and_then(|src| {
-            Files::open(src, index)?.read(left.iter().copied(), &mut |p, data| {
+        say(have);
+        let (app, volume): (Vec<&str>, Vec<&str>) = left.iter().partition(|p| p.starts_with(APP));
+        let r = if app.is_empty() { Ok(()) } else {
+            from_app_image(source, &app, &dir.with_extension("app"), &mut |p, from| {
+                let want = &index.files[p];
+                ensure!(hash_of(from)?.as_deref() == Some(&want.sha256), "{p} is not the one in the index");
+                let to = dir.join(p);
+                fs::rename(from, part_of(&to)?)?;
+                fs::rename(part_name(&to), &to)?;
+                have += want.size;
+                got.insert(p.to_string());
+                say(have);
+                Ok(())
+            })
+        };
+        let r = r.and_then(|_| anathema_media::m27::open_any(source)).and_then(|src| {
+            Files::open(src, index)?.read(volume.iter().copied(), &mut |p, data| {
                 let to = dir.join(p);
                 let part = part_of(&to)?;
                 fs::write(&part, &data).with_context(|| to.display().to_string())?;
                 fs::rename(&part, &to)?;
                 have += data.len() as u64;
                 got.insert(p.to_string());
-                say("fetch", have, total);
+                say(have);
                 Ok(())
             })
         });
@@ -225,7 +264,7 @@ pub fn run(a: &crate::Args) -> Result<()> {
     let link = hash_of(&boot)?.as_deref() != Some(collection);
     enough_room(&out, fetch + made + recipe.spare)?;
 
-    originals(&source, &index, &programs, &keep.join("originals"))?;
+    originals(&source, &index, &programs, &keep.join("originals"), recipe.download)?;
 
     let tools = crate::root::Tools { m27aot: kit.join("bin/m27aot"), rt: kit.join("rt"), system: system.clone(), libraries: a.path("libraries").unwrap_or_else(|| system.clone()) };
     // which imports count as there depends on all programs of the update, also those an earlier run made
@@ -310,7 +349,7 @@ pub fn run(a: &crate::Args) -> Result<()> {
 mod tests {
     use super::*;
 
-    const RECIPE: &str = r#"{"format":1,"source":"https://x.apple.com/a.pkg","spare":7,"translate":{"usr/libexec/ff":5,"usr/bin/x":6},
+    const RECIPE: &str = r#"{"format":1,"source":"https://x.apple.com/a.pkg","spare":7,"download":9,"translate":{"usr/libexec/ff":5,"usr/bin/x":6},
         "place":{"usr/libexec/ff":"usr/libexec/ff.real"},"patch":{},"copy":{}}"#;
 
     /// The installer keeps two of Apple's programs under names of its own: they are made here too, not handed out by us.

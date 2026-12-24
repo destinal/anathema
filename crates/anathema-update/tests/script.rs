@@ -289,7 +289,7 @@ fn a_kit_goes_out_without_the_kext_collection() {
     let made = sha_hex(b"Apple's program, translated");
     let list = &r#"{"format":1,"version":"0.1.3","files":[{"path":"/bin/x.real","old":[],"new":"MADE"},{"path":"/c/cache","old":[],"new":"00"},{"path":"/l/b.plist","old":[],"new":"00"},{"path":"/usr/local/sbin/anathema-bootfix","old":[],"new":"00"},{"path":"/l/gone","old":["11"]}]}"#.replace("MADE", &made);
     std::fs::write(p("parts.json"), &list).unwrap();
-    let recipe = serde_json::json!({"format":1,"source":"https://swcdn.apple.com/a/InstallAssistant.pkg","spare":1000,
+    let recipe = serde_json::json!({"format":1,"source":"https://swcdn.apple.com/a/InstallAssistant.pkg","spare":1000,"download":50,
         "translate":{"bin/x":70},"place":{"bin/x":"bin/x.real"},"minutes":45,"patch":{"/c/cache":[{"at":1,"new":"ff"}]},"copy":{"/l/b.plist":"/l/a.plist"}});
     let index = format!("anathema file index 1\nbuild 26C62\nchunks 0\nfiles 2\n0\t30\t{0}\tbin/x\n30\t5\t{1}\tbin/other\n", "0".repeat(64), sha_hex(b"Apple's own"));
     let sums = |kit: &std::collections::BTreeMap<&str, Vec<u8>>| {
@@ -359,7 +359,7 @@ fn a_kit_goes_out_without_the_kext_collection() {
     assert_eq!((kc["size"].as_u64(), kc["sha256"].as_str().map(str::len)), (Some(13), Some(64)));
     assert!(m["files"].as_array().unwrap().iter().any(|f| f["target"] == manifest::KIT_TARGET));
     assert_eq!(std::fs::read(p("out/kit.tar")).unwrap(), std::fs::read(p("made.tar")).unwrap());
-    assert_eq!(m["prepare"], serde_json::json!({"download":30,"room":1100,"minutes":45}));
+    assert_eq!(m["prepare"], serde_json::json!({"download":50,"room":1100,"minutes":45}));
 
     assert!(run(false).unwrap_err().contains("--kit goes with --system"));
     let refused = |why: &str, change: &dyn Fn(&mut std::collections::BTreeMap<&str, Vec<u8>>)| {

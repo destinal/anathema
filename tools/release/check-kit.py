@@ -110,7 +110,7 @@ def main(kit, listed, collection, sums, dest, *others):
 
     size = index(have["files.txt"])
     r = json.loads(have["recipe.json"])
-    if set(r) - {"format", "source", "spare", "minutes", "translate", "place", "patch", "copy"}: no("recipe.json of the kit holds more than a recipe")
+    if set(r) - {"format", "source", "spare", "download", "minutes", "translate", "place", "patch", "copy"}: no("recipe.json of the kit holds more than a recipe")
     if not re.fullmatch(r"https?://[a-z0-9.-]+\.apple\.com/[!-~]*", r["source"]): no(f"the kit fetches from {r['source']}, not from Apple")
     if sum(len(x["new"]) // 2 for l in r["patch"].values() for x in l) > PATCHES: no("the patches in recipe.json are too long to be ours")
     t = have["trustcache.bin"]
@@ -134,8 +134,9 @@ def main(kit, listed, collection, sums, dest, *others):
 
     unknown = [p for p in r["translate"] if p not in size]
     if unknown: no(f"files.txt of the kit does not know {unknown[0]}")
-    download = sum(size[p][0] for p in r["translate"])
-    out = {"download": download, "room": download + sum(r["translate"].values()) + r["spare"]}
+    originals = sum(size[p][0] for p in r["translate"])
+    if r["download"] < originals / 4: no("the download in recipe.json is too small to be measured")
+    out = {"download": r["download"], "room": originals + sum(r["translate"].values()) + r["spare"]}
     if r.get("minutes"): out["minutes"] = r["minutes"]
     json.dump(out, open(dest, "w"))
 
