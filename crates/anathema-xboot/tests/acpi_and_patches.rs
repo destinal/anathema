@@ -8,7 +8,7 @@ use anathema_xboot::patches::{
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
     EARLY_VM_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
-    vm_patches, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
+    vm_patches, pv_locks_wanted, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, PV_LOCK_PATCHES, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
 };
 
 #[test]
@@ -228,6 +228,25 @@ fn lock_panic_timeout_patch_only_under_a_hypervisor() {
         assert_eq!(apply_patch_in_buf(&mut word, KBASE + LOCK_PANIC_TIMEOUT_PA, p), PatchOutcome::Applied);
     }
     assert_eq!(u64::from_le_bytes(word), LOCK_PANIC_TIMEOUT << 6);
+}
+
+#[test]
+fn pv_locks_only_for_a_kvm_that_wakes_lock_waiters_on_intel() {
+    let kvm = b"KVMKVMKVM\0\0\0";
+    assert!(pv_locks_wanted(true, kvm, 1 << 7, false));
+    assert!(!pv_locks_wanted(false, kvm, 1 << 7, false), "a real pc");
+    assert!(!pv_locks_wanted(true, kvm, !(1 << 7), false), "qemu's default: no kvm-pv-unhalt");
+    assert!(!pv_locks_wanted(true, kvm, 1 << 7, true), "amd: vmcall would fault");
+    assert!(!pv_locks_wanted(true, b"TCGTCGTCGTCG", 1 << 7, false), "nobody there to wake a waiter");
+    // the flag is one byte; the pointer behind it must be the 27.3 kernel's, and it stays
+    let p = &PV_LOCK_PATCHES[0];
+    assert_eq!(p.va, 0xffff_ff80_010f_7d60, "_has_lock_pv in the KDK 26C60 kernel");
+    let mut site = p.expect.to_vec();
+    assert_eq!(apply_patch_in_buf(&mut site, p.va, p), PatchOutcome::Applied);
+    assert_eq!((site[0], &site[1..]), (1, &p.expect[1..]));
+    let mut zeros = [0u8; 16];
+    assert_eq!(apply_patch_in_buf(&mut zeros, p.va, p), PatchOutcome::SkippedBytesDiffer);
+    assert_eq!(zeros, [0u8; 16]);
 }
 
 #[test]

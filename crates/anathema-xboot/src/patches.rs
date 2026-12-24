@@ -555,6 +555,29 @@ pub const VM_LOCK_PANIC_PATCHES: &[Patch] = &[Patch {
     why: "lock_panic_timeout: 0xf000000 << 6 tsc ticks under a hypervisor, the kernel's own vm value (xmark hides the hypervisor bit)",
 }];
 
+// macOS has spin locks for guests of KVM (CONFIG_PV_TICKET, osfmk/i386/lock_ticket_pv.c): a vcpu that waits too long
+// for a ticket lock halts, and whoever lets go of the lock wakes it through KVM. Without them the waiters spin, first
+// come first served, so one waiter the host has scheduled away stops all behind it: on a host with more busy vcpus
+// than processors nearly all kernel time goes there. lck_init_pv turns them on when CPUID shows a hypervisor (hidden
+// by xmark's cpuid cave) with KVM_FEATURE_PV_UNHALT. So the loader reads CPUID itself and writes the answer the kernel
+// would find; `pvticket=0` (boot_data::with_pv_locks) makes lck_init_pv return before it overwrites that.
+// The expected bytes take in the pointer behind the flag: eight zeros alone would match anywhere.
+pub const HAS_LOCK_PV_PA: u64 = 0x10f_7d60;
+pub const PV_LOCK_PATCHES: &[Patch] = &[Patch {
+    va: KBASE + HAS_LOCK_PV_PA,
+    expect: &[0, 0, 0, 0, 0, 0, 0, 0, 0xca, 0x7a, 0xbc, 0x00, 0x80, 0xff, 0xff, 0xff],
+    replace: &[1, 0, 0, 0, 0, 0, 0, 0, 0xca, 0x7a, 0xbc, 0x00, 0x80, 0xff, 0xff, 0xff],
+    why: "has_lock_pv: this kvm wakes halted lock waiters, so they halt instead of spinning",
+}];
+
+/// Whether the kernel's KVM locks may be used: `vendor` is CPUID 0x40000000's, `features` CPUID 0x40000001's eax.
+/// Intel only: the kernel wakes a waiter with `vmcall`, and on AMD KVM rewrites that into `vmmcall` in place, which
+/// faults in the kernel's read-only text.
+pub fn pv_locks_wanted(hypervisor: bool, vendor: &[u8; 12], features: u32, amd: bool) -> bool {
+    const KVM_FEATURE_PV_UNHALT: u32 = 1 << 7;
+    hypervisor && !amd && vendor == b"KVMKVMKVM\0\0\0" && features & KVM_FEATURE_PV_UNHALT != 0
+}
+
 /// The patches only a VM gets: `hypervisor` is CPUID.1:ECX bit 31, as the loader reads it before xmark hides it.
 /// Real hardware gets none of them.
 pub fn vm_patches(hypervisor: bool) -> &'static [Patch] {

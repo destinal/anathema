@@ -28,7 +28,7 @@ mod uefi_app {
         align_up, build_fake_system_table, finalize_boot_args_mmap, gop_framebuffer_base, init_boot_args, pages,
         efi_memory_map_len, prepare_efi_memory_map, ring_text, set_boot_args_video, tsc_ratio_from_delta, tsc_100ms_by_pm_timer, bus_for_lapic, write_amfi_standin,
         amfi_pairing, write_amfi_trace, AMFI_TRACE_SIZE, AMFI_TRACE_ENTS_OFF,
-        with_vm_lock_timeout, without_serial_arg, write_identity_tables_and_gdt, write_runtime_stub, AMFI_GLOBAL_PA,
+        with_pv_locks, with_vm_lock_timeout, without_serial_arg, write_identity_tables_and_gdt, write_runtime_stub, AMFI_GLOBAL_PA,
         DEFAULT_ARGS,
     };
     use anathema_xboot::dt::{boot_uuid_arg, build_device_tree_with_display_props, display_pci_path, usb_map_node};
@@ -59,7 +59,7 @@ mod uefi_app {
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
         AMD_SITE_PA, CP2_PA, DEBUG_BUF_BASE_PA, DEBUG_BUF_INIT_VA, LOG_AREA_LEN, LOG_AREA_MAGIC, LOG_HDR_LEN, LOG_AREA_PA, LOG_PANIC_LEN, LOG_RING_LEN, LOG_SERIAL_LEN, KPUTC_CAVE_PA, KPUTC_SITE_BYTES, KPUTC_SITE_PA, PE_KPUTC_PA, build_kputc_cave, kputc_site_patch, MSGBUF_PA, MSG_MAGIC, CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA, CP_INIT_PA,
         CP_PA, CP_TEXT_INIT_PA, EARLY_VM_PATCHES, FIXED_LOCATOR_PA, AMFI_STANDIN_PATCHES, CSR_INTERNAL_PATCHES, KEXTD_BUSY_PATCHES, LOAD_INIT_PA, LOG_PA,
-        MARKER_MAGIC, NOKEXT_PATCHES, PLATFORM_UUID_DONE_PA, TSC_RATIO_SITE_PA, vm_patches, VM_MAP_EXEC_PA, WORK_INTERVAL_PATCHES,
+        MARKER_MAGIC, NOKEXT_PATCHES, PLATFORM_UUID_DONE_PA, pv_locks_wanted, PV_LOCK_PATCHES, TSC_RATIO_SITE_PA, vm_patches, VM_MAP_EXEC_PA, WORK_INTERVAL_PATCHES,
     };
     use core::arch::asm;
     use uefi::boot::{self, AllocateType, MemoryType};
@@ -1517,6 +1517,11 @@ mod uefi_app {
         }
     }
 
+    fn vendor_is_amd() -> bool {
+        let l0 = core::arch::x86_64::__cpuid(0);
+        l0.ebx == 0x6874_7541 && l0.edx == 0x6974_6e65 && l0.ecx == 0x444d_4163
+    }
+
     /// CPUID vendor signatures at 0x40000000 and 0x40000100 (KVM moves its own there when it also offers Hyper-V's)
     fn hv_vendors() -> [[u8; 12]; 2] {
         [0x4000_0000u32, 0x4000_0100].map(|leaf| {
@@ -2257,6 +2262,13 @@ mod uefi_app {
         let args = with_vm_lock_timeout(&args, hypervisor);
         if hypervisor {
             println!("hypervisor: kernel lock and tlb shootdown timeouts at the kernel's own vm value (slto_us)");
+        }
+        let kvm_features = if hypervisor { core::arch::x86_64::__cpuid(0x4000_0001).eax } else { 0 };
+        let pv_args = with_pv_locks(&args, hypervisor && pv_locks_wanted(true, &hv_vendors()[0], kvm_features, vendor_is_amd()));
+        let pv_locks = pv_args.is_some();
+        let args = pv_args.unwrap_or(args);
+        if pv_locks {
+            println!("kvm: waiting for a kernel lock halts the processor instead of spinning (pvticket)");
         }
         // Anthem's -fw_cfg opt/anthem/scanout=1: its display can show direct-scanout blobs, tell the framebuffer kext.
         // The cpuid vendor leaves are only meaningful with the hypervisor bit, so they are read only then.
@@ -3451,13 +3463,14 @@ mod uefi_app {
             // NECP_PATCHES is left out: its address is from the 27.2 kernel, and a 4-byte expect could match by
             // chance on 27.3. Re-add it with a 27.3 address once someone finds the 27.3 site.
             // the amd list stays last: the loop below finds it with lists.last()
-            let lists: [&[Patch]; 8] = [
+            let lists: [&[Patch]; 9] = [
                 EARLY_VM_PATCHES,
                 AMFI_STANDIN_PATCHES,
                 if want_csr_internal { CSR_INTERNAL_PATCHES } else { empty },
                 KEXTD_BUSY_PATCHES,
                 WORK_INTERVAL_PATCHES,
                 vm_patches(hypervisor),
+                if pv_locks { PV_LOCK_PATCHES } else { empty },
                 if have_kext { empty } else { NOKEXT_PATCHES },
                 if want_amd_patch { AMD_PATCHES } else { empty },
             ];

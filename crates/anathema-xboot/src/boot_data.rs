@@ -31,6 +31,16 @@ pub fn with_vm_lock_timeout(args: &str, hypervisor: bool) -> String {
     alloc::format!("{}{}slto_us={}", args, sep, VM_LOCK_TIMEOUT_US)
 }
 
+/// `pvticket=0` for a kernel whose has_lock_pv the loader sets itself (patches::PV_LOCK_PATCHES). Some(args) only when
+/// it may: a `pvticket=` the user gave stays as it is, and then the kernel decides alone, as without the loader.
+pub fn with_pv_locks(args: &str, wanted: bool) -> Option<String> {
+    if !wanted || args.split_whitespace().any(|t| t.starts_with("pvticket=")) {
+        return None;
+    }
+    let sep = if args.is_empty() { "" } else { " " };
+    Some(alloc::format!("{}{}pvticket=0", args, sep))
+}
+
 pub fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
 }

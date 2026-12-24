@@ -433,3 +433,14 @@ fn stick_scripts_need_the_trust_list() {
     assert!(!ask(false, "M27_TRUST_CACHE=1 INSTALL=guest DEB=local", "").0);
     std::fs::remove_dir_all(&work).unwrap();
 }
+
+#[test]
+fn pv_locks_leave_a_given_pvticket_alone() {
+    use anathema_xboot::boot_data::with_pv_locks;
+    assert_eq!(with_pv_locks("-v serial=3", true).as_deref(), Some("-v serial=3 pvticket=0"));
+    assert_eq!(with_pv_locks("", true).as_deref(), Some("pvticket=0"));
+    assert_eq!(with_pv_locks("-v", false), None);
+    // the way to turn it off: then neither the argument nor the patch comes from the loader
+    assert_eq!(with_pv_locks("-v pvticket=0", true), None);
+    assert_eq!(with_pv_locks("pvticket=1 -v", true), None);
+}
