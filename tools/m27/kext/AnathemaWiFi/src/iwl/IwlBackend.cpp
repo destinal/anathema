@@ -338,6 +338,7 @@ public:
 	bool assocDone = false;     /* the AP answered the association: EAPOL from it may come from now on */
 	uint8_t answerWanted = 0;   /* the management frame a join waits for (its subtype): no other is taken, anybody can write one. evLock */
 	bool openNet = false;       /* the network joined has no encryption */
+	uint32_t amsduSay = 1;      /* the next number of dropped A-MSDUs to log */
 	uint32_t baSaid = 0;        /* log lines about block ack sessions of this association: strangers can cause them */
 	uint8_t earlyEapol[14 + 512];   /* external supplicant: message 1 that came before kLinkKeying */
 	uint32_t earlyEapolLen = 0;
@@ -1577,7 +1578,11 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 				/* before it takes a place in the order: an attacker's bit must not cost the genuine frame its number */
 				if (part < 0 || !(part & ANX_PART_INDEX)) {
 					stats.rxDropped++;
-					stats.dropAmsdu++;
+					/* pages that hang on a network that looks fine: the report has to say so while it is so. At 1, 10, 100 ... */
+					if (++stats.dropAmsdu == amsduSay) {
+						amsduSay *= 10;
+						LOG("the access point packs several packets into one frame (A-MSDU), which we said no to: %u dropped", stats.dropAmsdu);
+					}
 				}
 				break;
 			}
@@ -3117,7 +3122,7 @@ void IwlBackend::setLink(uint32_t state, int reason)
 		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
 		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 		if (stats.dropAmsdu)
-			LOG("%u frames with several packets in them (A-MSDU) not taken", stats.dropAmsdu);
+			LOG("the access point packed several packets into one frame (A-MSDU): %u dropped so far", stats.dropAmsdu);
 	}
 	linkState = state;
 	if (state == kLinkUp)

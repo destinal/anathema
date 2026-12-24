@@ -19,3 +19,4 @@
 [    1.000000]: AnathemaWiFi: so far 74276 frames received, 1298 not taken: 1290 sent twice, 8 replayed, 0 unencrypted, 0 in pieces
 [    1.000000]: AnathemaWiFi: firmware iwlwifi-"Geheim Nachbar": release/core74::3cda2a2c, 4 sections
 [    1.000000]: AnathemaWiFi: the AP's network: "Nachbar" 02:aa:bb:cc:dd:ee protection off
+[    1.000000]: AnathemaWiFi: the access point packs several packets into one frame (A-MSDU), which we said no to: 1000 dropped

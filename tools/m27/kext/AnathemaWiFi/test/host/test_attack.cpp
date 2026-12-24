@@ -52,6 +52,21 @@ static void replayHeld(const FakeCard &c)
 	T(j.cl.packets == 4 + 2 + 24, "a replay of a waiting frame moved the window: genuine frames lost");
 }
 
+/* the same with a frame that macOS has already */
+static void replayOld(const FakeCard &c)
+{
+	Joined j(c);
+	session(j, 10);
+	j.got(10, 1, 1);
+	j.got(11, 2, 2);
+	j.got(13, 2, 2);
+	j.got(1500, 1, 1);
+	unsigned n = 0;
+	for (uint16_t i = 12; i < 40; i++)
+		n += j.got(i, i, (uint8_t)i);
+	T(n == 28 && j.cl.packets == 30, "a replay of an old frame moved the window or took a place");
+}
+
 /* before the keys anybody can write a frame in clear: it may not move the window of the session that the real frames use */
 static void clearBeforeKeys(const FakeCard &c)
 {
@@ -139,6 +154,7 @@ static void amsdu(const FakeCard &c)
 	j.rx(n, true, 0x81);
 	T(j.cl.packets == 1, "parts of an A-MSDU taken");
 	T(j.b->stats.dropAmsdu == 1, "an A-MSDU is counted once");
+	T(strstr(kitLastLog, "said no to: 1 dropped"), "nothing in the log while pages hang");
 	j.got(12, 3, 4);
 	j.wait(200);
 	T(j.cl.packets == 2 && j.cl.last[14] == 4, "the frame after it");
@@ -198,7 +214,7 @@ int main()
 	for (auto &c : kCards) {
 		if (c.device == 0x2526) continue;       /* no 802.11n there */
 		card = c.name;
-		ordinary(c); replayHeld(c); clearBeforeKeys(c); unsealed(c); afterLeaving(c); flood(c); logs(c); amsdu(c); rekey(c); ends(c);
+		ordinary(c); replayHeld(c); replayOld(c); clearBeforeKeys(c); unsealed(c); afterLeaving(c); flood(c); logs(c); amsdu(c); rekey(c); ends(c);
 	}
 	if (kitMallocLive || kitDmaLive) { bad++; printf("FAIL %ld pieces of memory, %ld DMA blocks left\n", kitMallocLive, kitDmaLive); }
 	printf("test_attack: %s\n", bad ? "FAILED" : "ok");

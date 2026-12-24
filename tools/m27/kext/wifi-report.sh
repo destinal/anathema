@@ -37,6 +37,7 @@ facts() { awk '
 /^NVM version 0x[0-9a-f]+, SKU 0x[0-9a-f]+, tx\/rx antennas 0x[0-9a-f]+\/0x[0-9a-f]+, [0-9]+ channels, LAR (on|off), MAC / { sub(/, MAC .*/, ""); say($0); next }
 /^(LAR: country|LAR: regulatory domain) "[A-Z0-9][A-Z0-9]"[ a-z0-9(),]*$/ { say($0); next }
 /^so far [0-9]+ frames received, [0-9]+ not taken: [0-9a-z ,]+$/ { sofar = $0; next }
+/^the access point pack(s|ed) several packets into one frame \(A-MSDU\)[-a-zA-Z ,:]* [0-9]+ dropped( so far)?$/ { amsdu = $0; sub(/^.*: /, "", amsdu); next }
 /^link up \(WPA2-PSK, CCMP keys in the firmware\)$/ { ups++; say("joined, channel " ch ": " $0); next }
 /^(4-way handshake|EAPOL-Key from|association |associated, AID|authentication |authenticated$|external supplicant|data queue|command [0-9a-f]+[.][0-9a-f]+|SCD_QUEUE|TLC: |rates: |PNVM|MAC clock|MSI-X|NIC not|INIT image|no (MSI|MAC address in|usable|INIT|beacon|news|access)|the (AP goes|AP.s network|card|radio|INIT|image loader|OTP|NVM|persistence|bus master|receive DMA)|firmware (REPLY|chunk|paging|reports)|critical|cooled|smart FIFO|time event|temperature|multicast|runtime|leaving:|draining|cannot (use|allocate)|backend stopped|restart of|followed the AP|message 3|scan: |(Intel|Killer) [-A-Za-z0-9 ]+ needs iwl)[^"]*$/ {
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); say(substr($0, 1, 170)); next }
@@ -47,6 +48,7 @@ facts() { awk '
 function say(s) { if (seen[s]++) return; if (++k <= 60) print s }
 END { print "scans finished: " scans + 0 ", networks found: " last + 0 " in the last" strong ", " most + 0 " at most"
       if (sofar) print sofar
+      if (amsdu) print "ATTENTION: frames with several packets in them (A-MSDU), which this driver does not take: " amsdu ". Pages that hang can come from this"
       print "joins tried: " joins + 0 ", worked: " ups + 0; print "driver lines: " n + 0 ", of them not shown: " other + 0
       for (s in seen) if (seen[s] > 1 && s !~ /^(regulatory|transmit)/) print seen[s] " times: " s }'; }
 {
