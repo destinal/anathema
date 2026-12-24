@@ -674,8 +674,8 @@ pub fn headless(t: &mut Tree, adbd: Option<(&Path, &[String])>) -> Result<()> {
     Ok(())
 }
 
-/// The part of [`system_fixes`] that has to be done on the running system. launchd runs it at boot and again
-/// whenever loginwindow's preferences change. Every part checks first and does nothing when it is already done.
+/// The part of [`system_fixes`] that has to be done on the running system. launchd runs it at boot, again
+/// whenever loginwindow's preferences change, and every five minutes. Every part checks first and does nothing when it is already done.
 pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
 
 /// Mounts the Data stand-in volume, from [`FEATUREFLAGS`] before any daemon starts and from [`BOOTFIX_SH`] if that failed.
@@ -920,6 +920,13 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     }
     t.defaults_write(su, "CatalogURL", Value::Str("http://127.0.0.1:9/m27-updates-disabled".into()), 0o644)?;
     t.defaults_write("Library/Preferences/com.apple.commerce.plist", "AutoUpdate", Value::Bool(false), 0o644)?;
+    // as root-apply: the Software Update page says where updates come from (breaks that file's resource seal)
+    let su_text = anathema_rootapply::SOFTWARE_UPDATE_STRINGS;
+    if t.exists(su_text) {
+        if let Some(out) = anathema_rootapply::software_update_strings(&fs::read(t.p(su_text))?)? {
+            t.put(su_text, &out, 0o644)?;
+        }
+    }
     // modelmanagerd as in guest/apply.sh: its m27aot build segfaults in ModelManagerServices on every start (C4),
     // launchd respawns it on demand, 20+ crash reports per boot
     for j in ["com.apple.softwareupdated", "com.apple.mobile.softwareupdated", "com.apple.softwareupdate_firstrun_tasks", "com.apple.modelmanagerd"] {
@@ -1522,6 +1529,7 @@ mod tests {
         assert!(matches!(pl("Library/Preferences/com.apple.loginwindow.plist").get("autoLoginUserScreenLocked"), Some(Value::Bool(false))));
         let w = pl("Library/LaunchDaemons/com.anathema.bootfix.plist");
         assert!(matches!(w.get("RunAtLoad"), Some(Value::Bool(true))));
+        assert!(w.get("StartInterval").is_some(), "WebKit's switch follows a driver that gives up after the login");
         let Some(Value::Array(wp)) = w.get("WatchPaths") else { panic!("no WatchPaths") };
         assert!(matches!(&wp[0], Value::Str(s) if s == "/Library/Preferences/com.apple.loginwindow.plist"));
         let sh = fs::read_to_string(r.join("usr/local/sbin/anathema-bootfix")).unwrap();
