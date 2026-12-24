@@ -758,6 +758,7 @@ impl App {
         let mut picked: Option<Disk> = None;
         let mut start_over: Option<Disk> = None;
         let mut put_first: Option<Disk> = None;
+        let mut go_on: Option<Disk> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             for d in &disks {
@@ -808,7 +809,23 @@ impl App {
                 if let Some(note) = copy_note(&disks, d).filter(|_| selected) {
                     w::notice(ui, Tone::Note, "There are two of this drive.", &note, |_| {});
                 }
-                if selected && !regions.is_empty() {
+                let kept = self.snap.kept_on(d).map(|k| k.amount());
+                if let Some(amount) = &kept {
+                    let mut go = (false, false);
+                    w::notice(ui, Tone::Note, &format!("The download from before is still here ({amount}). Continue?"), "", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = S12;
+                            go = (w::button(ui, Btn::Primary, "Continue", self.agreed_sha256.is_some()).clicked(), w::button(ui, Btn::Plain, "Start over", true).clicked());
+                        });
+                    });
+                    if go.0 {
+                        go_on = Some(d.clone());
+                    }
+                    if go.1 {
+                        start_over = Some(d.clone());
+                    }
+                }
+                if selected && !regions.is_empty() && kept.is_none() {
                     ui.horizontal(|ui| {
                         ui.add_space(S12);
                         ui.vertical(|ui| {
@@ -834,7 +851,7 @@ impl App {
                         });
                     });
                 }
-                if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
+                if kept.is_none() && (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
                     start_over = Some(d.clone());
                 }
                 // an installation that is there already: which system the PC starts can be changed without installing
@@ -849,6 +866,10 @@ impl App {
         }
         if let Some(d) = picked {
             self.choose_disk(&d);
+        }
+        if let Some(d) = go_on {
+            self.choose_disk(&d);
+            self.act(Act::AskErase, self.backend.now());
         }
         if let Some(d) = start_over {
             self.start_over_asked = false;
@@ -873,7 +894,8 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = S8;
                     w::text(ui, Type::Small, INK2, if all { format!("macOS gets {}, as much as fits in {where_}.", human_size(l.macos)) } else { format!("macOS gets {} of {where_}, and {} {rest}.", human_size(l.macos), human_size(free)) });
-                    if w::link(ui, "Change").clicked() {
+                    // what goes on keeps the size it began with
+                    if self.chosen_disk().is_some_and(|d| self.snap.kept_on(&d).is_none()) && w::link(ui, "Change").clicked() {
                         self.size_text = format!("{:.0}", l.macos as f64 / 1e9);
                         self.dialog = Dialog::Size;
                     }

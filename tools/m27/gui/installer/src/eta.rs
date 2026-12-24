@@ -52,7 +52,7 @@ pub const STAGES: &[Spec] = &[
 pub fn stage_of_step(step: &str) -> Option<&'static str> {
     // a part of a step ("extract/system", "aot/early", "apfs/volume") belongs to its step
     Some(match step.split('/').next().unwrap_or(step) {
-        "catalog" | "license" | "download" | "checksum" => "download",
+        "catalog" | "license" | "kept" | "download" | "checksum" => "download",
         "extract" => "unpack",
         "aot" | "aot-early" => "translate",
         "root" => "assemble",
