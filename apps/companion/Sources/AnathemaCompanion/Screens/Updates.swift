@@ -144,7 +144,7 @@ struct UpdatesView: View {
         let time = p?.minutes.map { "Getting it ready takes \(UpdateText.duration($0))." } ?? "Getting it ready takes a while."
         let room = p.map { " It needs \(Safety.formatSize($0.room)) of free space." } ?? ""
         let apple = (p?.download ?? 0) > 0 ? " Most of the download comes from Apple, which can see your IP address." : ""
-        return "\(time) You can keep using your Mac and stop at any time.\(room) Your Mac restarts once at the end, and only when you say so. The version you have now is kept, so you can undo the update.\(apple)"
+        return "\(time) You can keep using your Mac and stop at any time. A laptop should be plugged in, and it pauses while it is closed.\(room) Your Mac restarts once at the end, and only when you say so. The version you have now is kept, so you can undo the update.\(apple)"
     }
 
     private var adminOnly: some View {
@@ -282,7 +282,7 @@ struct UpdatesView: View {
             SysButton(title: "Continue", isDefault: true) { Task { await model.installUpdate() } }
         case .ready(let version):
             Text("Anathema \(version) is ready to install.").voice(23).accessibilityAddTraits(.isHeader)
-            Text("Save your work and close your apps first. Your Mac restarts by itself after a few minutes.")
+            Text("Save your work, close your apps and plug in a laptop first. Your Mac restarts by itself after a few minutes.")
                 .voice(19, color: Theme.ink2).fixedSize(horizontal: false, vertical: true)
             SysButton(title: "Restart and install", isDefault: true) { Task { await model.finishWhole() } }
         case .installing(let step, let fraction):
