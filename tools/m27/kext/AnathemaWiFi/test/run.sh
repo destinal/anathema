@@ -39,6 +39,8 @@ bash test/mutants_mlme.sh
 clang $CF test/test_rx_ba.c -o "$t/test_rx_ba"
 "$t/test_rx_ba"
 bash test/mutants_rx_ba.sh
+clang $CF test/fuzz_air.c -o "$t/fuzz_air"
+"$t/fuzz_air"
 clang $CF test/test_tx_done.c -o "$t/test_tx_done"
 "$t/test_tx_done"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
