@@ -1548,7 +1548,8 @@ fn ticker(run: &Run, done: &AtomicBool) {
             // a line every thirty seconds, so the log shows what the PC was doing right up to its end
             if n % 120 == 0 {
                 let (stage, frac) = sh.set(|s| (s.install.active().map(|st| format!("{} {}/{} {}", st.id, st.done, st.total, st.unit)).unwrap_or_else(|| "between stages".into()), s.install.fraction));
-                sh.log("info", format!("status: {:.0} % ({stage}); {}; memory in use {} MiB", frac * 100.0, sensors.line(), sh.platform.mem_used_mib()));
+                let area = sh.target.lock().unwrap().as_ref().map_or(0, |t| sh.platform.scratch_used(t) / MIB);
+                sh.log("info", format!("status: {:.0} % ({stage}); {}; memory in use {} MiB, build area {area} MiB", frac * 100.0, sensors.line(), sh.platform.mem_used_mib()));
             }
         }
         let now = sh.work_time();
