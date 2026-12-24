@@ -299,6 +299,31 @@ final class DriverPageTests: XCTestCase {
         XCTAssertNil(DriverWire.state(["v": 2]))
     }
 
+    /// apps/shared/drivers-page/samples: what other apps test with has to be what this one understands.
+    func testTheSampleAnswersAreUnderstood() throws {
+        var dir = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { dir.deleteLastPathComponent() }
+        dir.appendPathComponent("shared/drivers-page/samples")
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).filter { $0.pathExtension == "json" }
+        XCTAssertGreaterThan(files.count, 40)
+        let unknown = DriverTexts.reason(DriverReason(code: "something-new"))
+        for f in files {
+            let name = f.lastPathComponent, o = try XCTUnwrap(DriverWire.object(Data(contentsOf: f)), name)
+            if name.hasPrefix("state-") {
+                let s = try XCTUnwrap(DriverWire.state(o), name)
+                XCTAssertFalse(s.drivers.contains { $0.state == .unknown }, name)
+                if let n = s.notice { XCTAssertNotNil(DriverTexts.notice(n.code, n.name), name) }
+            } else if name.hasPrefix("check-") {
+                let c = try XCTUnwrap(DriverWire.check(o, file: "a.zip"), name)
+                XCTAssertEqual(c.refused != nil, name.contains("refused"), name)
+                if let r = c.refused { XCTAssertNotEqual(DriverTexts.reason(r), unknown, name) }
+            } else if name.hasPrefix("error-") {
+                let code = DriverWire.reason(o).code
+                XCTAssertTrue(["internal", "cancelled", "refused"].contains(code) || DriverTexts.reason(DriverReason(code: code)) != unknown, name)
+            }
+        }
+    }
+
     // MARK: the socket
 
     /// Reads one request, then sends the answers.

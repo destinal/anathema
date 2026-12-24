@@ -1,0 +1,4 @@
+{"progress": "password"}
+{"progress": "building"}
+{"progress": "writing"}
+{"v": 1, "ok": true, "state": {"v": 1, "written": "2026-12-24T14:00:00Z", "ready": true, "why_not": null, "restart_needed": true, "this_start": "normal", "drivers": [{"id": "org.example.ExampleNetwork", "name": "ExampleNetwork", "version": "2.3.0", "file": "ExampleNetwork.kext", "sha256": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c", "maker": {"anathema": false, "signer": "Example Drivers", "verified": false}, "replaces_builtin": false, "state": "waiting-for-restart", "reason": null, "running": false, "since": "2026-12-24T13:59:00Z"}], "notice": null}}

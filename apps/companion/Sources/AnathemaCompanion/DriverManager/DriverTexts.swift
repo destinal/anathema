@@ -89,6 +89,7 @@ enum DriverTexts {
         case "no-boot-partition": return "The partition this PC starts from wasn't found. Tell us in Report."
         case "not-in-trial": return "It can only be kept while it is on trial. Add the file again to try it once more."
         case "unknown-driver": return "It is no longer in the list."
+        case "trial-running": return "Another driver is on trial. Keep or remove that one first."
         case "busy": return "Something else is being added or removed. Try again in a moment."
         default: return "Try again. If it keeps happening, tell us in Report."
         }

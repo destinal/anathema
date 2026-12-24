@@ -1,0 +1,1 @@
+{"v": 1, "ok": true, "sha256": "", "drivers": [], "maker": {"anathema": false, "signer": "Example Drivers", "verified": false}, "refused": {"code": "several", "names": ["One.kext", "Two.kext"]}, "replaces": [], "fits_this_pc": "unknown", "device": null, "warnings": ["not-from-anathema"], "trial_uses_mb": 34}

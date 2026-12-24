@@ -13,12 +13,11 @@ struct CompanionApp: App {
     @State private var model = AppContext.model!
 
     var body: some Scene {
-        WindowGroup("Anathema") {
+        // one window: with a WindowGroup every opened file made another one
+        Window("Anathema", id: "main") {
             RootView()
                 .environment(model)
         }
-        // an opened file goes to the window that is there, not to a new one
-        .handlesExternalEvents(matching: [])
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 900, height: 680)
         .windowResizability(.contentMinSize)

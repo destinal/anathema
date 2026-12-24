@@ -1,0 +1,1 @@
+{"v": 1, "ok": true, "text": "Anathema 0.1.3, macOS 27.3 (26C62)\nDriver: ExampleNetwork 2.3.0 (org.example.ExampleNetwork)\nCheck: can be added\nTrial start: did not reach macOS\nDevice: 10ec:8125\n\nLast lines of that start:\n[    0.291442]: ExampleNetwork: start\n"}
