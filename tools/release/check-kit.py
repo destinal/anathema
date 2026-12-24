@@ -110,7 +110,7 @@ def main(kit, listed, collection, sums, dest, *others):
 
     size = index(have["files.txt"])
     r = json.loads(have["recipe.json"])
-    if set(r) - {"format", "source", "spare", "download", "minutes", "translate", "place", "patch", "insert", "copy"}: no("recipe.json of the kit holds more than a recipe")
+    if set(r) - {"format", "source", "spare", "download", "minutes", "translate", "place", "patch", "insert", "copy", "absent", "strings"}: no("recipe.json of the kit holds more than a recipe")
     if not re.fullmatch(r"https?://[a-z0-9.-]+\.apple\.com/[!-~]*", r["source"]): no(f"the kit fetches from {r['source']}, not from Apple")
     if sum(len(x["new"]) // 2 for k in ("patch", "insert") for l in r.get(k, {}).values() for x in l) > PATCHES: no("the patches in recipe.json are too long to be ours")
     t = have["trustcache.bin"]
@@ -118,7 +118,7 @@ def main(kit, listed, collection, sums, dest, *others):
     if len(t) < 64 or t[:8] != b"ANTC\1\0\0\0" or len(t) != 64 + 22 * struct.unpack_from("<I", t, 24)[0] or t[-32:] != hashlib.sha256(t[:-32]).digest(): no("trustcache.bin of the kit is not a list of programs")
 
     place = r.get("place", {})
-    makes = {"/" + place.get(p, p) for p in r["translate"]} | set(r["patch"]) | set(r.get("insert", {})) | set(r["copy"])
+    makes = {"/" + place.get(p, p) for p in r["translate"]} | set(r["patch"]) | set(r.get("insert", {})) | set(r["copy"]) | set(r.get("strings", []))
     # the second look: whatever its name in the kit, it is not a file of Apple's nor one the Mac is to make
     theirs = {h for _, h in size.values()} | {h for f in listed["files"] if f["path"] in makes for h in [f.get("new"), *f.get("old", [])] if h}
     for n, data in have.items():

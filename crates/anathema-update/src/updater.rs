@@ -7,7 +7,7 @@ use crate::esp::EspOpener;
 use crate::manifest::{self, Manifest};
 use crate::revoked::Channel;
 use crate::state::*;
-use crate::system::Parts;
+use crate::system::{Parts, BOOT_FILES};
 use crate::trustlist;
 use anathema_xboot::update::{is_ours, knows_two_places, spare_stays, started_from, LOADER, OWN_LOADER};
 use ed25519_dalek::VerifyingKey;
@@ -225,6 +225,29 @@ fn loader_places(root: &Root, started: Option<&str>) -> Result<Vec<&'static str>
         ));
     }
     Ok(places)
+}
+
+/// Whether the boot files are, once the update is in, the ones the new system was started with: each one comes with the
+/// update or is there already. A set nobody has started is refused before anything is written.
+pub(crate) fn boot_files_fit(root: &Root, parts: &Parts, m: &Manifest) -> Result<(), String> {
+    for p in BOOT_FILES {
+        let want = parts.boot.get(p).ok_or_else(|| format!("the update does not say which {p} it was tried with"))?;
+        let mut brought = None;
+        for f in m.files.iter().filter(|f| manifest::for_esp(&f.target)) {
+            if manifest::esp_path(&f.target)?.eq_ignore_ascii_case(p) {
+                brought = Some(f.sha256.clone());
+            }
+        }
+        let is = match brought {
+            Some(h) => h,
+            None if exists(root, p)? => sha_of_esp_file(root, p)?,
+            None => return Err(format!("{p} is missing")),
+        };
+        if is != *want {
+            return Err(format!("{p} is not the one the update was tried with"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn open_fs(esp: &dyn EspOpener) -> Result<Fs, String> {
@@ -467,6 +490,12 @@ impl<'a> Updater<'a> {
             Some(f) => Some(Parts::parse(&fs::read(wd.join(&f.name)).map_err(fe)?, &m.version)?),
             None => None,
         };
+        if let Some(p) = &parts {
+            boot_files_fit(&fs.root_dir(), p, m).map_err(|e| {
+                self.log(&format!("boot files: {e}"));
+                format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
+            })?;
+        }
         let mut listed = false;
         // this install's list of system programs is inside the installed xkc.bin: an update's has none
         let mut want: Vec<String> = m.files.iter().map(|f| f.sha256.clone()).collect();

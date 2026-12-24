@@ -250,8 +250,8 @@ fn importcheck_parity(inputs: &Path, aot: &Path, r: &mut Report) -> Result<()> {
     asked.sort();
     asked.dedup();
     let aot_paths = std::collections::HashSet::new();
-    let host = shipped_answers(&Inputs { caches: ch, layers: lh, aot_paths: aot_paths.clone(), m27aot: PathBuf::new() }, &asked)?;
-    let list = shipped_answers(&Inputs { caches: cp, layers: lp, aot_paths, m27aot: PathBuf::new() }, &asked)?;
+    let host = shipped_answers(&Inputs { caches: ch, layers: lh, aot_paths: aot_paths.clone(), absent: Default::default(), m27aot: PathBuf::new() }, &asked)?;
+    let list = shipped_answers(&Inputs { caches: cp, layers: lp, aot_paths, absent: Default::default(), m27aot: PathBuf::new() }, &asked)?;
     let mut differ = 0;
     for ((n, a), b) in asked.iter().zip(&host).zip(&list) {
         if a != b {

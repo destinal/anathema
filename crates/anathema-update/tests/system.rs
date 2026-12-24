@@ -48,7 +48,7 @@ impl Mac {
         files.push(Part { path: "/usr/libexec/added".into(), old: vec![], new: Some(sha(b"new")), mode: 0o755 });
         files.push(Part { path: "/usr/libexec/gone".into(), old: vec![sha(b"old")], new: None, mode: 0 });
         fs::write(r.join(KC), "kc old").unwrap();
-        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None } }
+        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default() } }
     }
     fn root(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
@@ -223,11 +223,14 @@ fn a_wrong_file_stops_it_before_anything_changes() {
 #[test]
 fn the_list_only_names_system_files() {
     let parse = |path: &str, version: &str| {
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { path: path.into(), old: vec![sha(b"a")], new: None, mode: 0 }], layer: None };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { path: path.into(), old: vec![sha(b"a")], new: None, mode: 0 }], layer: None, boot: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), version)
     };
     parse("/usr/bin/a", "0.1.3").unwrap();
-    for p in ["/Users/ada/x", "/usr/../Users/ada/x", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/System/Volumes/Data/Users/x", "usr/bin/a"] {
+    for p in ["/Library/LaunchDaemons/com.anathema.bootfix.plist", "/Library/Preferences/FeatureFlags/Domain/FuseBoard.plist"] {
+        parse(p, "0.1.3").unwrap();
+    }
+    for p in ["/Library/LaunchDaemons/../../Users/ada/x", "/Library/LaunchDaemons", "/Library/Preferences/com.apple.loginwindow.plist", "/Users/ada/x", "/usr/../Users/ada/x", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/System/Volumes/Data/Users/x", "usr/bin/a"] {
         assert!(parse(p, "0.1.3").is_err(), "{p}");
     }
     assert!(parse("/usr/bin/a", "0.1.4").is_err());

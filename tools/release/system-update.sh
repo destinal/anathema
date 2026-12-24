@@ -26,6 +26,9 @@
 # Nothing of Apple's may be in a release. The kit is held against tools/release/kit-files.txt, the list of all it may hold,
 # and --sums FILE has the hash of each file we built, written where it was built (check-kit.py); a file that is not on the
 # list, or has another hash, stops the release. The other files need a line in FILE too, under their own name.
+# --started STARTED.json is needed with --system: what the one installation that started has (started-set.py makes it
+# together with LIST). Every file of the list, the kext collection and each boot file has to be that installation's, and
+# none of its changes may be left out: a set from two builds passed every other check and did not start.
 # --private takes the files that hold Apple's code as they are (a kext collection without a kit, a kernel, --programs).
 # That is for tests on our own machines: the result must not be uploaded, and says so.
 # target is esp:EFI/BOOT/BOOTX64.EFI or esp:anathema/<name>; component is
@@ -42,6 +45,7 @@ programs_new=""
 programs_old=""
 system_list=""
 kit=""
+started=""
 sums=""
 private=""
 others=()
@@ -55,6 +59,7 @@ while [ $# -gt 0 ]; do
         --programs) [ $# -ge 3 ] || die "--programs needs two folders"; programs_new=$2; programs_old=$3; shift 3 ;;
         --system) [ $# -ge 2 ] || die "--system needs a list"; system_list=$2; shift 2 ;;
         --sums) [ $# -ge 2 ] || die "--sums needs a file"; sums=$2; shift 2 ;;
+        --started) [ $# -ge 2 ] || die "--started needs a file"; started=$2; shift 2 ;;
         --private) private=1; shift ;;
         --kit) [ $# -ge 2 ] || die "--kit needs a file"; kit=$2; shift 2 ;;
         --*) die "unknown option $1" ;;
@@ -86,6 +91,8 @@ if [ -z "$private" ]; then
     [ -z "$system_list" ] || [ -n "$kit" ] || die "--system without --kit hands out Apple's kexts: only with --private, for a machine of ours"
 fi
 
+[ -z "$system_list" ] || [ -f "$started" ] || die "--system needs --started, the installation the list was made from: an update is only what has started together"
+
 # raw Ed25519 signing needs OpenSSL 3 or newer (LibreSSL, the macOS default, cannot do it)
 ver=$(openssl version)
 case $ver in
@@ -106,7 +113,9 @@ trap 'rm -rf "$tmp"' EXIT
 rows="$tmp/files.tsv"
 : > "$rows"
 names=()
+boot_specs=()
 linked=
+kc_file=
 kc=/dev/null
 # the first system version whose installs have the list (anathema-rootapply SYSTEM_VERSION, docs/companion-app.md)
 BOOT_FROM=0.2.0
@@ -132,6 +141,8 @@ for spec in "${specs[@]}"; do
     [[ $name =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "bad asset name $name"
     for n in ${names[@]+"${names[@]}"}; do [ "$n" != "$name" ] || die "two files are named $name"; done
     names+=("$name")
+    boot_specs+=("${rest#esp:}=$path")
+    [ "$(printf %s "$rest" | tr A-Z a-z)" != esp:anathema/xkc.bin ] || kc_file=$path
     case $(printf %s "$rest" | tr A-Z a-z) in esp:efi/boot/bootx64.efi|esp:anathema/xkc.bin|esp:anathema/xkernel) boot_files=1 ;; esac
     case $(printf %s "$rest" | tr A-Z a-z) in
         esp:anathema/xkc.bin) [ -n "$private$kit" ] || die "$path holds Apple's kexts: with --kit each Mac links it, with --private it is for a machine of ours" ;;
@@ -181,6 +192,7 @@ import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
 sys.exit(not (m["format"] == 1 and m["version"] == sys.argv[2] and m["files"]))
 PY
+    python3 -I "$here/check-started.py" "$started" "$system_list" "$kc_file" "${boot_specs[@]}" || die "$system_list and these files are not one system"
     cp "$system_list" "$out/parts.json"
     names+=(parts.json)
     printf '%s\t%s\t%s\t%s\t%s\n' parts.json system:parts.json "$(sha "$out/parts.json")" "$(wc -c < "$out/parts.json" | tr -d ' ')" system >> "$rows"

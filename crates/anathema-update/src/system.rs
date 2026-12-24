@@ -17,6 +17,7 @@ use crate::updater::{fe, private_dir};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::CStr;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -40,6 +41,22 @@ pub struct Parts {
     /// the Metal layer of the update's kext collection, when this Mac may not have it yet
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<Layer>,
+    /// sha256 of the boot files the new system was started with, by their place on the boot partition ([`BOOT_FILES`])
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boot: BTreeMap<String, String>,
+}
+
+/// What a start stands on beside the kext collection, which every update of the whole system brings. One of another
+/// build is no small thing: with xcp3.bin of a test build configd crashed and every start ended in a restart.
+/// xargs.txt and xpatch-amd belong to the PC.
+pub const BOOT_FILES: [&str; 6] =
+    ["EFI/BOOT/BOOTX64.EFI", "anathema/xcp.bin", "anathema/xcp2.bin", "anathema/xcp3.bin", "anathema/xmark.bin", "anathema/xkernel"];
+
+/// Places of ours and of the installer outside the system's own folders: jobs and switches.
+const MORE_PLACES: [&str; 3] = ["/Library/LaunchDaemons/", "/Library/LaunchAgents/", "/Library/Preferences/FeatureFlags/"];
+
+fn place_ok(p: &str) -> bool {
+    path_ok(p) || MORE_PLACES.iter().any(|d| p.strip_prefix(d).is_some_and(|r| path_ok(&format!("/usr/{r}"))))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,12 +150,15 @@ impl Parts {
         let mut seen = std::collections::BTreeSet::new();
         for f in &p.files {
             // APFS ignores case
-            if !path_ok(&f.path) && f.path != JOB || !seen.insert(f.path.to_lowercase()) {
+            if !place_ok(&f.path) || !seen.insert(f.path.to_lowercase()) {
                 return Err(format!("{} is not the place of a system file, or there twice", f.path));
             }
             if !f.old.iter().chain(&f.new).all(hash) || (f.old.is_empty() && f.new.is_none()) || f.mode & !0o755 != 0 {
                 return Err(format!("{}: bad entry", f.path));
             }
+        }
+        if p.boot.iter().any(|(f, h)| !BOOT_FILES.contains(&f.as_str()) || !hash(h)) {
+            return Err("the list of boot files: bad entry".into());
         }
         if let Some(l) = &p.layer {
             l.check()?;

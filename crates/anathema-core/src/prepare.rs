@@ -38,6 +38,11 @@ struct Recipe {
     patch: BTreeMap<String, Vec<(u64, Vec<u8>)>>,
     /// a text of this Mac with more in some places, by where they are in the old one (a switch in one of Apple's plists)
     insert: BTreeMap<String, Vec<(u64, Vec<u8>)>>,
+    /// libraries Apple has for arm64 only. The installer's import check looks at Apple's volume and leaves programs a
+    /// weak import of them; here their translations are in place, and the programs would come out another way.
+    absent: HashSet<String>,
+    /// Apple's table of strings for the Software Update page, which gets the texts the installer gives it
+    strings: HashSet<String>,
     /// a file of this Mac under another name
     copy: BTreeMap<String, String>,
 }
@@ -57,7 +62,13 @@ impl Recipe {
         };
         let names = |v: &Value| v.as_object().and_then(|m| m.iter().map(|(k, n)| Some((k.clone(), n.as_str()?.to_string()))).collect::<Option<BTreeMap<_, _>>>());
         let place = if v["place"].is_null() { BTreeMap::new() } else { names(&v["place"]).context("place in recipe.json")? };
+        let set = |k: &str| match &v[k] {
+            Value::Null => Ok(HashSet::new()),
+            l => l.as_array().and_then(|l| l.iter().map(|x| x.as_str().map(String::from)).collect()).with_context(|| format!("{k} in recipe.json")),
+        };
         Ok(Recipe {
+            absent: set("absent")?,
+            strings: set("strings")?,
             place,
             spare: v["spare"].as_u64().context("recipe.json has no spare")?,
             download: v["download"].as_u64().context("recipe.json has no download")?,
@@ -280,7 +291,7 @@ pub fn run(a: &crate::Args) -> Result<()> {
 
     originals(&source, &index, &programs, &keep.join("originals"), recipe.download)?;
 
-    let tools = crate::root::Tools { m27aot: kit.join("bin/m27aot"), rt: kit.join("rt"), system: system.clone(), libraries: a.path("libraries").unwrap_or_else(|| system.clone()) };
+    let tools = crate::root::Tools { m27aot: kit.join("bin/m27aot"), rt: kit.join("rt"), system: system.clone(), libraries: a.path("libraries").unwrap_or_else(|| system.clone()), absent: recipe.absent.clone() };
     // which imports count as there depends on all programs of the update, also those an earlier run made
     let all: HashSet<String> = recipe.translate.keys().cloned().collect();
     let jobs = match a.opt("jobs") {
@@ -332,6 +343,10 @@ pub fn run(a: &crate::Args) -> Result<()> {
         } else if let Some(l) = recipe.insert.get(*p) {
             let old = under(&system, p);
             fs::write(&part, inserted(&fs::read(&old).with_context(|| old.display().to_string())?, l)?)?;
+        } else if recipe.strings.contains(*p) {
+            let old = under(&system, p);
+            let new = anathema_rootapply::software_update_strings(&fs::read(&old).with_context(|| old.display().to_string())?)?;
+            fs::write(&part, new.with_context(|| format!("{p} has nothing to change"))?)?;
         } else {
             let from = match recipe.copy.get(*p) {
                 Some(q) => under(&system, q),
@@ -384,7 +399,8 @@ mod tests {
         let r = Recipe::parse(RECIPE.replace(r#""copy":{}"#, r#""copy":{},"insert":{"/a.plist":[{"at":1,"new":"58"},{"at":3,"new":"595a"}]}"#).as_bytes()).unwrap();
         assert_eq!(inserted(b"abc", &r.insert["/a.plist"]).unwrap(), b"aXbcYZ");
         assert!(inserted(b"ab", &r.insert["/a.plist"]).is_err() && inserted(b"abc", &[(2, vec![]), (1, vec![])]).is_err());
-        assert!(Recipe::parse(RECIPE.as_bytes()).unwrap().insert.is_empty());
+        let plain = Recipe::parse(RECIPE.as_bytes()).unwrap();
+        assert!(plain.insert.is_empty() && plain.absent.is_empty() && plain.strings.is_empty());
     }
 
     #[test]

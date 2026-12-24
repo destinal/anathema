@@ -435,6 +435,7 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         caches,
         layers,
         aot_paths: queue.iter().filter(|(r, _)| !failed.contains(r)).map(|(r, _)| r.clone()).collect(),
+        absent: HashSet::new(),
         m27aot: tool.clone(),
     };
     crate::importcheck::run(out, &inp)?;
@@ -466,7 +467,7 @@ pub fn translate(a: &crate::Args) -> Result<()> {
     // a few at a time when nothing is kept: all of them are 4 GB
     let batch = if a.flag("discard") { 64 } else { queue.len().max(1) };
     let mut bad = 0;
-    let tools = Tools { m27aot: tool, rt, libraries: a.path("libraries").unwrap_or_else(|| system.clone()), system };
+    let tools = Tools { m27aot: tool, rt, libraries: a.path("libraries").unwrap_or_else(|| system.clone()), system, absent: a.opt("absent").unwrap_or("").split(',').filter(|l| !l.is_empty()).map(String::from).collect() };
     for part in queue.chunks(batch) {
         let failed = translate_part(&tools, part, &all, jobs, &out)?;
         let done: Vec<&String> = part.iter().map(|q| &q.0).filter(|r| !failed.contains(*r)).collect();
@@ -494,6 +495,8 @@ pub(crate) struct Tools {
     pub rt: PathBuf,
     pub system: PathBuf,
     pub libraries: PathBuf,
+    /// libraries that count as missing though they are there (prepare.rs)
+    pub absent: HashSet<String>,
 }
 
 /// The name [`translate_part`] gives a finished program.
@@ -513,7 +516,7 @@ pub(crate) fn translate_part(t: &Tools, part: &[(String, Loc)], all: &HashSet<St
     let cache = crate::importcheck::cache_files(&t.system.join("System/Library/dyld"));
     ensure!(cache.iter().any(|c| c.0 == "dyld_shared_cache_x86_64"), "{} has no shared cache", t.system.display());
     let layer = crate::importcheck::Layer::Dir(t.libraries.clone());
-    let inp = crate::importcheck::Inputs { caches: vec![cache], layers: vec![layer], aot_paths: all.clone(), m27aot: t.m27aot.clone() };
+    let inp = crate::importcheck::Inputs { caches: vec![cache], layers: vec![layer], aot_paths: all.clone(), absent: t.absent.clone(), m27aot: t.m27aot.clone() };
     crate::importcheck::run(out, &inp)?;
     Ok(failed)
 }

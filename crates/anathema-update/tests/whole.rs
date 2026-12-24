@@ -56,6 +56,17 @@ fn layer(mark: &str) -> Vec<(String, Vec<u8>, u32)> {
         .chain([(format!("{v}/libvulkan.1.dylib"), b"libvulkan_lvp.dylib".to_vec(), 0), (format!("{v}/libvulkan.dylib"), b"libvulkan.1.dylib".to_vec(), 0)])
         .collect()
 }
+/// the installed boot files that are not among the standard ones
+fn boot_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![("anathema/xcp3.bin", vec![33; 900]), ("anathema/xcp.bin", vec![35; 300]), ("anathema/xcp2.bin", vec![36; 300]), ("anathema/xmark.bin", vec![37; 300])]
+}
+/// the ones the new system was started with: loader and xcp3.bin come with the update
+fn boot_json() -> serde_json::Value {
+    let h = |b: &[u8]| sha_hex(b);
+    let old = |p: &str| h(&boot_files().into_iter().chain(standard_files()).find(|f| f.0 == p).unwrap().1);
+    json!({"EFI/BOOT/BOOTX64.EFI": h(&fake_loader(11, 4000)), "anathema/xcp3.bin": h(&[34; 900]), "anathema/xcp.bin": old("anathema/xcp.bin"),
+        "anathema/xcp2.bin": old("anathema/xcp2.bin"), "anathema/xmark.bin": old("anathema/xmark.bin"), "anathema/xkernel": old("anathema/xkernel")})
+}
 fn layer_json(mark: &str) -> serde_json::Value {
     let files: Vec<_> = layer(mark).into_iter().map(|(p, d, mode)| if mode == 0 { json!({"path": p, "link": String::from_utf8(d).unwrap()}) } else { json!({"path": p, "sha256": sha_hex(&d), "mode": mode}) }).collect();
     json!({"mark": mark, "files": files})
@@ -92,7 +103,7 @@ impl Pc {
             fs::create_dir_all(env.root().join(d)).unwrap();
         }
         let mut files = standard_files();
-        files.push(("anathema/xcp3.bin", vec![33; 900]));
+        files.extend(boot_files());
         files[1].1 = old_kc();
         fs::create_dir_all(env.root().join("Library/LaunchDaemons")).unwrap();
         fs::write(env.root().join(JOB), OLD).unwrap();
@@ -118,7 +129,7 @@ impl Pc {
         fs::write(job, NEW).unwrap();
         parts.push(json!({"path": format!("/{JOB}"), "old": [sha_hex(OLD.as_bytes())], "new": sha_hex(NEW.as_bytes())}));
         put_layer(&Paths::new(self.env.root()).whole_system().join(V).join("kit/layer"), NEW, false);
-        let parts = serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW)})).unwrap();
+        let parts = serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW), "boot": boot_json()})).unwrap();
         self.stage(V, vec![
             UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
             UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
@@ -545,11 +556,29 @@ fn an_update_that_does_not_fit_changes_nothing() {
     let pc = Pc::new();
     fs::write(pc.at(1), p(1, 7)).unwrap();
     refused("a program of another version", &pc, "/usr/bin/p1 is not on the list");
+    // a set that never started together: this one ended in a restart at every start
+    let with = |change: &dyn Fn(&mut serde_json::Value), xcp3: Option<Vec<u8>>| {
+        let pc = Pc::new();
+        let mut parts: serde_json::Value = serde_json::from_slice(&fs::read(pc.env.staged("up").join("parts.json")).unwrap()).unwrap();
+        change(&mut parts);
+        let mut up = vec![
+            UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
+            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&parts).unwrap() },
+            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(&hashes(&[0, 1])) },
+        ];
+        up.extend(xcp3.map(|data| UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data }));
+        pc.stage(V, up);
+        pc
+    };
+    refused("xcp3.bin of another build", &with(&|_| (), Some(vec![99; 381])), "anathema/xcp3.bin is not the one the update was tried with");
+    refused("xcp3.bin left out, and this Mac's is older", &with(&|_| (), None), "anathema/xcp3.bin is not the one the update was tried with");
+    refused("a list that names no boot files", &with(&|p| drop(p.as_object_mut().unwrap().remove("boot")), Some(vec![34; 900])), "does not say which EFI/BOOT/BOOTX64.EFI");
+    refused("this Mac's xcp2.bin is another one", &with(&|p| p["boot"]["anathema/xcp2.bin"] = json!(sha_hex(b"x")), Some(vec![34; 900])), "anathema/xcp2.bin is not the one");
     // the collection the loader would go back to has a list without the new programs
     let pc = Pc::new();
     let mut files = standard_files();
     files[1].1 = collection(2, &hashes(&[0]));
-    files.push(("anathema/xcp3.bin", vec![33; 900]));
+    files.extend(boot_files());
     let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
     let pc = Pc { mem: make_fat(fatfs::FatType::Fat16, 16, &refs), ..pc };
     assert_eq!(pc.apply(ALL), Some(Outcome::Failed));
@@ -589,7 +618,7 @@ fn the_mac_makes_the_new_files_itself() {
         pc.stage(V, vec![
             UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
             UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
-            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW)})).unwrap() },
+            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW), "boot": boot_json()})).unwrap() },
             UpFile { name: "kit.tar", target: "system:kit.tar", component: "system", data: kit(script) },
             UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(&hashes(&[0, 1])) },
         ]);

@@ -48,6 +48,8 @@ pub struct Inputs {
     pub layers: Vec<Layer>,
     /// root-relative paths m27aot builds (the rel column of list.tsv)
     pub aot_paths: HashSet<String>,
+    /// libraries (with the first /) that count as missing wherever they are
+    pub absent: HashSet<String>,
     /// the binary that signs
     pub m27aot: PathBuf,
 }
@@ -710,6 +712,7 @@ impl Images for CacheSet {
 pub(crate) struct Shipped<'a> {
     layers: &'a [Layer],
     aot: &'a HashSet<String>,
+    absent: &'a HashSet<String>,
     cache: &'a dyn Images,
     memo: RefCell<HashMap<String, bool>>,
 }
@@ -766,6 +769,9 @@ impl Shipped<'_> {
     }
 
     fn is_present(&self, path: &str) -> bool {
+        if self.absent.contains(path) {
+            return false;
+        }
         let rel = path.trim_start_matches('/');
         if self.cache.has_image(&format!("/{rel}")) || self.aot.contains(rel) {
             return true;
@@ -875,7 +881,7 @@ impl Checker<'_> {
 
 fn with_checker<T>(inp: &Inputs, f: impl FnOnce(&Checker) -> Result<T>) -> Result<T> {
     let cache = CacheSet::open(&inp.caches)?;
-    let shipped = Shipped { layers: &inp.layers, aot: &inp.aot_paths, cache: &cache, memo: RefCell::new(HashMap::new()) };
+    let shipped = Shipped { layers: &inp.layers, aot: &inp.aot_paths, absent: &inp.absent, cache: &cache, memo: RefCell::new(HashMap::new()) };
     f(&Checker { cache: &cache, shipped })
 }
 
@@ -1117,9 +1123,14 @@ mod tests {
     }
 
     fn with<T>(f: impl FnOnce(&Checker) -> T) -> T {
+        without(&[], f)
+    }
+
+    fn without<T>(absent: &[&str], f: impl FnOnce(&Checker) -> T) -> T {
         let cache = mock();
         let aot = HashSet::new();
-        let shipped = Shipped { layers: &[], aot: &aot, cache: &cache, memo: RefCell::new(HashMap::new()) };
+        let absent = absent.iter().map(|l| l.to_string()).collect();
+        let shipped = Shipped { layers: &[], aot: &aot, absent: &absent, cache: &cache, memo: RefCell::new(HashMap::new()) };
         f(&Checker { cache: &cache, shipped })
     }
 
@@ -1129,6 +1140,14 @@ mod tests {
 
     const GONE: &str = "/usr/lib/libgone.dylib";
     const HERE: &str = "/usr/lib/libhere.dylib";
+
+    /// On an updated system the library is there (translated), on Apple's volume it isn't: both have to give the same program.
+    #[test]
+    fn a_library_named_as_absent_counts_as_missing() {
+        let m = macho(MH_EXECUTE, &[(LC_LOAD_DYLIB, HERE)], Some(&[("_have", 1, false)]), None);
+        assert!(with(|c| c.plan(&m)).unwrap().dylibs.is_empty());
+        assert_eq!(without(&[HERE], |c| c.plan(&m)).unwrap().dylibs, [HERE]);
+    }
 
     #[test]
     fn missing_dylib_is_weakened() {
@@ -1255,6 +1274,7 @@ mod tests {
                 caches: vec![cache_files(Path::new("/System/Volumes/Preboot/Cryptexes/Rosetta/System/Library/dyld"))],
                 layers: vec![],
                 aot_paths: HashSet::new(),
+                absent: HashSet::new(),
                 m27aot: PathBuf::new(),
             };
             for f in files.split(',') {
