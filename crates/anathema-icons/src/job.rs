@@ -45,6 +45,7 @@ fn string(f: impl FnOnce(*mut libc::c_char, usize) -> libc::c_int) -> Option<Str
 
 #[derive(Clone, Copy, PartialEq)]
 enum What {
+    Dock,
     Apps,
     Pages,
     Extensions,
@@ -56,6 +57,7 @@ enum What {
 /// picture of 128 points serves 33 to 128. The extensions are asked for once, by secinitd, when an account's app containers
 /// are set up: 14 sizes of each, the big ones the dearest of a first login. Apps at scale 2, for few screens, come last.
 const PASSES: &[(What, &[(i32, i32)])] = &[
+    (What::Dock, &[(128, 1)]),
     (What::Apps, &[(128, 1)]),
     (What::Folders, &[(16, 1), (32, 1), (128, 1)]),
     (What::Symbols, &[(24, 2)]),
@@ -68,12 +70,14 @@ const PASSES: &[(What, &[(i32, i32)])] = &[
 /// So many of them are what the first look at a desktop needs: some 70 pictures, 20 to 40 s of a processor. They are drawn
 /// at once and to the end, even when somebody logs in meanwhile: otherwise the account's own icon service draws the same,
 /// behind some 300 others.
-const FIRST: usize = 3;
-/// The apps in the Dock of a new account, drawn before all others.
+const FIRST: usize = 4;
+/// The Dock of a new account, in its order. It asks for one icon after the other, waits for each, and is on the screen only
+/// when it has them all.
 const DOCK: &[&str] = &[
-    "Finder", "Apps", "Safari", "Messages", "Mail", "Maps", "Photos", "FaceTime", "Phone", "Calendar", "Contacts", "Reminders", "Notes", "TV", "Music", "News", "Games", "App Store",
-    "iPhone Mirroring", "System Settings",
+    "Finder", "Apps", "Safari", "Messages", "Mail", "Maps", "Photos", "FaceTime", "Phone", "Calendar", "Contacts", "Reminders", "Notes", "TV", "Music", "Games", "App Store",
+    "iPhone Mirroring", "System Settings", "News",
 ];
+const DOCK_FOLDER: &str = "com.apple.downloads-folder";
 const FOLDERS: &[&str] = &["public.folder", "com.apple.applications-folder", "com.apple.utilities-folder", "com.apple.downloads-folder", "com.apple.unknown-object"];
 /// The sidebar of System Settings.
 const SYMBOLS: &[&str] = &[
@@ -118,13 +122,18 @@ fn bundles(what: What) -> Vec<Bundle> {
             v.extend(["/System/Library/CoreServices/Finder.app", "/System/Cryptexes/App/System/Applications/Safari.app", "/Applications/Anathema.app"].map(Into::into));
             // named by their path only, as Finder and the Dock do
             // the Dock's first, the rest stays in the order Finder and the launcher show it
-            v.sort_by_key(|p| Path::new(p).file_stem().and_then(|n| DOCK.iter().position(|d| OsStr::new(d) == n)).unwrap_or(DOCK.len()));
+            v.sort_by_key(|p| in_dock(p).unwrap_or(DOCK.len()));
             v.iter().filter_map(|p| bundle(p)).map(|(b, _)| Bundle { id: String::new(), ..b }).collect()
         }
         What::Pages => inside("/System/Library/ExtensionKit/Extensions", "appex").iter().filter_map(|p| bundle(p)).filter(|(_, point)| point == "com.apple.Settings.extension.ui").map(|(b, _)| b).collect(),
         What::Extensions => EXTENSIONS.iter().filter_map(|p| bundle(p)).map(|(b, _)| Bundle { id: String::new(), ..b }).collect(),
+        What::Dock => bundles(What::Apps).into_iter().take_while(|b| in_dock(&b.path).is_some()).collect(),
         What::Folders | What::Symbols => Vec::new(),
     }
+}
+
+fn in_dock(path: &str) -> Option<usize> {
+    Path::new(path).file_stem().and_then(|n| DOCK.iter().position(|d| OsStr::new(d) == n))
 }
 
 struct OnDrop<F: Fn()>(F);
@@ -173,25 +182,33 @@ fn picture(id: &ident::Id) -> PathBuf {
 
 /// What the pictures depend on: other than this, everything is drawn anew.
 fn stamp() -> String {
-    let build = Command::new("/usr/bin/sw_vers").arg("-buildVersion").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    // SAFETY: as for the others
+    // SAFETY: as for the others; sysctl gets the length and writes the zero itself
+    let build = string(|b, mut n| (unsafe { libc::sysctlbyname(c"kern.osversion".as_ptr(), b.cast(), &mut n, std::ptr::null_mut(), 0) } == 0).into()).unwrap_or_default();
     let language = string(|b, n| unsafe { icons_language(b, n) }).unwrap_or_default();
     format!("{REV} {build} {language}\n")
 }
 
-/// Draws one pass; false when it stopped because somebody logged in. Calls `meanwhile` every few seconds: a login can come
-/// at any time, and then every icon the account already has counts.
-fn draw(what: What, sizes: &[(i32, i32)], threads: usize, stop: &(dyn Fn() -> bool + Sync), meanwhile: impl Fn()) -> bool {
+/// Draws one pass; false when it stopped because somebody logged in. Calls `meanwhile` every few seconds, when it is `urgent`
+/// every second: a login can come at any time, and then every icon the account already has counts.
+fn draw(what: What, sizes: &[(i32, i32)], threads: usize, urgent: bool, stop: &(dyn Fn() -> bool + Sync), meanwhile: impl Fn()) -> bool {
+    let named = |v: Vec<Bundle>| v.into_iter().filter_map(|b| Some((CString::new(b.path).ok()?, 0)));
     let names: Vec<(CString, i32)> = match what {
+        What::Dock => named(bundles(what)).chain([(CString::new(DOCK_FOLDER).unwrap(), 1)]).collect(),
         What::Folders => FOLDERS.iter().map(|t| (CString::new(*t).unwrap(), 1)).collect(),
         What::Symbols => SYMBOLS.iter().map(|t| (CString::new(format!("com.apple.graphic-icon.{t}")).unwrap(), 1)).chain([(c"com.apple.application-icon.siri".into(), 1)]).collect(),
-        _ => bundles(what).into_iter().filter_map(|b| Some((CString::new(b.path).ok()?, 0))).collect(),
+        _ => named(bundles(what)).collect(),
     };
     let work: Vec<_> = sizes.iter().flat_map(|s| names.iter().map(move |n| (n, s))).collect();
     let (next, stopped) = (AtomicUsize::new(0), AtomicBool::new(false));
     let left = AtomicUsize::new(threads);
     thread::scope(|s| {
         let run = || {
+            if urgent {
+                // the icon service works at the priority of whoever asks. The Dock of somebody who logs in now asks for these
+                // very pictures, one after the other, and isn't there before it has them.
+                // SAFETY: changes this thread only
+                unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+            }
             let _end = OnDrop(|| drop(left.fetch_sub(1, Relaxed)));
             loop {
                 let Some(((name, is_type), (points, scale))) = work.get(next.fetch_add(1, Relaxed)) else { break };
@@ -209,7 +226,7 @@ fn draw(what: What, sizes: &[(i32, i32)], threads: usize, stop: &(dyn Fn() -> bo
         let mut t = Instant::now();
         while left.load(Relaxed) > 0 {
             thread::sleep(Duration::from_millis(100));
-            if t.elapsed() >= Duration::from_secs(3) && !stopped.load(Relaxed) {
+            if t.elapsed() >= Duration::from_secs(if urgent { 1 } else { 3 }) && !stopped.load(Relaxed) {
                 meanwhile();
                 t = Instant::now();
             }
@@ -218,13 +235,14 @@ fn draw(what: What, sizes: &[(i32, i32)], threads: usize, stop: &(dyn Fn() -> bo
     !stopped.load(Relaxed)
 }
 
-/// Adds what root's index has by now to ours, for the accounts and for an installation.
-fn publish() -> Result<usize, Box<dyn std::error::Error>> {
+/// Adds what root's index has by now to ours, for the accounts and for an installation. Of the passes up to `pass`: looking
+/// through the hundreds of extensions takes seconds right after a start, and the Dock doesn't need them.
+fn publish(pass: usize) -> Result<usize, Box<dyn std::error::Error>> {
     let from = cache_folder()?;
     let mut all = index::read(&fs::read(from.join(INDEX))?)?;
     // the service writes its index through a mapping: a power cut takes what was drawn last out of it, not out of ours
     all.extend(fs::read(home("shared.index")).ok().and_then(|b| index::read(&b).ok()).unwrap_or_default());
-    let drawn: Vec<Bundle> = [What::Apps, What::Pages, What::Extensions].into_iter().flat_map(bundles).collect();
+    let drawn: Vec<Bundle> = [What::Apps, What::Pages, What::Extensions].into_iter().filter(|w| PASSES[..=pass].iter().any(|p| p.0 == *w || *w == What::Apps)).flat_map(bundles).collect();
     let shared = plan::shared(&all, &drawn, |p| fs::metadata(picture(p)).is_ok_and(|m| m.len() > 0));
     put(&home("shared.index"), &index::write(&shared), 0o600)?;
     put(&home("list.tsv"), plan::list(&drawn).as_bytes(), 0o600)?;
@@ -375,7 +393,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let battery = || !installer && unsafe { icons_on_battery() != 0 };
     let cpus = thread::available_parallelism().map_or(1, |n| n.get());
     // installed or updated while somebody works: nothing is urgent then
-    if somebody() && uptime() > Duration::from_secs(900) {
+    let late = somebody() && uptime() > Duration::from_secs(900);
+    if late {
         background();
     }
     for (n, (what, sizes)) in PASSES.iter().enumerate() {
@@ -396,13 +415,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let t = Instant::now();
-        let whole = draw(*what, sizes, if n >= FIRST && working { 1 } else { cpus.min(4) }, &|| n >= FIRST && (battery() || somebody() != working), || {
+        let whole = draw(*what, sizes, if n >= FIRST && working { 1 } else { cpus.min(4) }, n < FIRST && !late, &|| n >= FIRST && (battery() || somebody() != working), || {
             // the service writes its index while we read it: a try that fails is simply followed by the next
-            if publish().is_ok() {
+            if publish(n).is_ok() {
                 let _ = place_all();
             }
         });
-        let have = publish()?;
+        let have = publish(n)?;
         say(format!("pass {} of {}: {:.0} s, {have} pictures, {}, {:.0} s after the start", n + 1, PASSES.len(), t.elapsed().as_secs_f32(), if whole { "done" } else { "stopped" }, uptime().as_secs_f32()));
         if whole {
             done |= 1 << n;
