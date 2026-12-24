@@ -61,7 +61,7 @@ impl App {
                 let ready = matches!(s.licence, Licence::Ready { .. });
                 Foot::default().back(true).button(Btn::Plain, "Disagree", ready, Act::Disagree).button(Btn::Plain, "Agree", ready, Act::Agree)
             }
-            Screen::Disk => Foot::default().link("Look again", Act::Rescan).back(true).button(Btn::Primary, "Install…", self.chosen_disk().is_some() && self.agreed_sha256.is_some(), Act::AskErase),
+            Screen::Disk => Foot::default().link("Look again", Act::Rescan).back(true).button(if self.snap.kept.is_empty() { Btn::Primary } else { Btn::Plain }, "Install…", self.chosen_disk().is_some() && self.agreed_sha256.is_some(), Act::AskErase),
             Screen::Region => Foot::default().button(Btn::Primary, "Next", true, Act::Next),
             Screen::Account => Foot::default().back(true).button(Btn::Primary, "Install", true, Act::SubmitAccount),
             Screen::Install => match s.install.phase {
@@ -741,6 +741,22 @@ impl App {
             w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
             return;
         }
+        let mut start_over: Option<Disk> = None;
+        let mut go_on: Option<Disk> = None;
+        // first of all, whatever else is in the list: what an interrupted installation left
+        for (d, k) in disks.iter().filter_map(|d| Some((d, self.snap.kept_on(d)?))) {
+            w::notice(ui, Tone::Note, &format!("The download from before is still here ({}). Continue?", k.amount()), &format!("It is on your {}.", drive_name(&disks, d)), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = S12;
+                    if w::button(ui, Btn::Primary, "Continue", self.agreed_sha256.is_some()).clicked() {
+                        go_on = Some(d.clone());
+                    }
+                    if w::button(ui, Btn::Plain, "Start over", true).clicked() {
+                        start_over = Some(d.clone());
+                    }
+                });
+            });
+        }
         w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(DISK_MIN), human_size(REGION_MIN)));
         if usable == 1 && self.disk_choice.is_none() {
             // with one candidate there is nothing to choose; installing still takes the confirmation
@@ -756,9 +772,7 @@ impl App {
         let place_now = self.chosen_place();
         let mut new_beside = self.beside;
         let mut picked: Option<Disk> = None;
-        let mut start_over: Option<Disk> = None;
         let mut put_first: Option<Disk> = None;
-        let mut go_on: Option<Disk> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             for d in &disks {
@@ -809,22 +823,7 @@ impl App {
                 if let Some(note) = copy_note(&disks, d).filter(|_| selected) {
                     w::notice(ui, Tone::Note, "There are two of this drive.", &note, |_| {});
                 }
-                let kept = self.snap.kept_on(d).map(|k| k.amount());
-                if let Some(amount) = &kept {
-                    let mut go = (false, false);
-                    w::notice(ui, Tone::Note, &format!("The download from before is still here ({amount}). Continue?"), "", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = S12;
-                            go = (w::button(ui, Btn::Primary, "Continue", self.agreed_sha256.is_some()).clicked(), w::button(ui, Btn::Plain, "Start over", true).clicked());
-                        });
-                    });
-                    if go.0 {
-                        go_on = Some(d.clone());
-                    }
-                    if go.1 {
-                        start_over = Some(d.clone());
-                    }
-                }
+                let kept = self.snap.kept_on(d);
                 if selected && !regions.is_empty() && kept.is_none() {
                     ui.horizontal(|ui| {
                         ui.add_space(S12);
