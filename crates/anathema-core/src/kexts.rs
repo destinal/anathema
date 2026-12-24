@@ -36,6 +36,8 @@ pub struct Kext {
     pub new: bool,
     /// why it is not in every installation
     pub why: String,
+    /// pc, card or model: the best thing it has run on
+    pub tested: String,
 }
 
 impl Kext {
@@ -57,7 +59,7 @@ fn parse(text: &str) -> Result<Vec<Kext>> {
             Some("no") => Ship::No,
             o => bail!("{name}: ship is {o:?}"),
         };
-        Ok(Kext { id: s(e, "id"), ship, net: e["net"] == true, new: e["new"] == true, why: s(e, "why"), name })
+        Ok(Kext { id: s(e, "id"), ship, net: e["net"] == true, new: e["new"] == true, why: s(e, "why"), tested: s(e, "tested"), name })
     }).collect()
 }
 
@@ -218,6 +220,31 @@ mod tests {
                 } else {
                     assert!(!named, "{vendor:04x}:{device:04x}: compat.json names {}, which no installation has", k.name);
                 }
+            }
+        }
+    }
+
+    /// docs/hardware.md tells users what each driver has done. A driver missing there, or shown with a better state than
+    /// kexts.json gives it, fails here. (Platform kexts and developer tools have no row on purpose.)
+    #[test]
+    fn the_hardware_page_has_every_driver_with_its_true_state() {
+        const NO_ROW: [&str; 7] = [
+            "AnathemaAMFI", "AnathemaACPIPlatform", "AnathemaAccel", // the platform, not hardware users choose
+            "AnathemaGbE", "AnathemaWiFi", // carried older variants of EM and AnxWiFi80211
+            "AnathemaMetalNub", "AnathemaUSBConsole", // test routes and developer tools
+        ];
+        let page = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/hardware.md")).unwrap();
+        let rows: Vec<Vec<&str>> = page.lines().filter(|l| l.starts_with('|')).map(|l| l.split('|').map(str::trim).collect()).collect();
+        for k in all().iter().filter(|k| !NO_ROW.contains(&k.name.as_str())) {
+            let mine: Vec<_> = rows.iter().filter(|r| r.contains(&k.name.as_str())).collect();
+            assert!(!mine.is_empty(), "{} is not in a table of docs/hardware.md", k.name);
+            let state = match (k.ship, k.tested.as_str()) {
+                (Ship::No, _) => "Not supported",
+                (_, "pc") => "Works on a real PC",
+                _ => "Tried on a model only",
+            };
+            for r in mine {
+                assert!(r.contains(&state), "docs/hardware.md shows {} as {:?}, kexts.json says {state}", k.name, r);
             }
         }
     }
