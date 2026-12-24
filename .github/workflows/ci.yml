@@ -173,6 +173,9 @@ jobs:
         env:
           ANX_SANITIZE: "1"
         run: bash tools/m27/kext/AnathemaAMFI/tests/run.sh
+      - name: Drivers close a device that is pulled out
+        if: runner.os == 'Linux'
+        run: bash tools/m27/kext/tests/lets-go.sh
       - name: Test the framebuffer driver's probe policy
         if: runner.os == 'Linux'
         working-directory: tools/m27/kext/AnathemaFB
