@@ -180,7 +180,7 @@ public:
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
     void systemWillShutdown(IOOptionBits specifier) override {
         anaNetShutdown(this, workLoop, specifier);
-        if (pci && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
+        if (pci && keepsMaster() && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
         IOEthernetController::systemWillShutdown(specifier);
     }
     bool asleep;
