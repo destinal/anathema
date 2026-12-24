@@ -5,7 +5,7 @@
 // functions of its own libraries and the state of the descriptor. A thread in the background makes them all while the login screen
 // is up; what counts is that the driver's compiler ran, its result is then in the pipeline cache and on disk (vk.mm).
 // Two first logins each, rtx 3050 ti: 2.9 and 3.7 s on the main thread without, 0.7 and 0.5 with, the longest 1.1 and 1.8 s
-// without, 0.09 and 0.06 with. Only 26 of the 180 lines find their functions by name so far, the slow ones among them.
+// without, 0.09 and 0.06 with.
 // Making the list: plist PipelineRecipes = true, a login, then /private/var/tmp/anametal-recipes.txt, sorted, each line once.
 #import "encoders.h"
 #import "texture.h"
@@ -37,7 +37,7 @@ static bool recording() // plist PipelineRecipes = true: WindowServer; a string:
 }
 
 // CoreAnimation makes most of its shaders from a few functions with up to 70 constants and gives each a name of its own
-// (TimgXc_Isrc), under which the library has nothing. In the list such a function is NAME[index:type:bytes,...]. The values can
+// (TimgXc_Isrc), under which the library has nothing. In the list such a function is NAME[constants], see noteFunction. The values can
 // be set but not read, so while a list is made they are noted as they are set, and kept with the function made from them.
 static char kConstants, kMadeFrom;
 
@@ -60,15 +60,27 @@ static void noteConstant(id values, NSString *key, const void *p, NSUInteger typ
 	@synchronized (d) { d[key] = v; }
 }
 
-static void noteFunction(id<MTLFunction> f, NSString *base, MTLFunctionConstantValues *values)
+// "NAME[*,constant:type:bytes,...]", by name; * = all others the function has are zero. Without * the others are not set at all.
+static void noteFunction(id<MTLLibrary> l, id<MTLFunction> f, NSString *base, MTLFunctionConstantValues *values)
 {
 	NSDictionary *d = f && values ? objc_getAssociatedObject(values, &kConstants) : nil;
 	if (!d) return;
-	NSMutableArray *a = [NSMutableArray array];
+	NSDictionary<NSString *, MTLFunctionConstant *> *all = [l newFunctionWithName:base].functionConstantsDictionary;
+	NSMutableArray *set = [NSMutableArray array], *notZero = [NSMutableArray arrayWithObject:@"*"];
+	bool whole = true;
 	@synchronized (d) {
-		for (NSString *k in [d.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) [a addObject:[NSString stringWithFormat:@"%@:%@", k, d[k]]];
+		for (NSString *k in [all.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+			NSString *v = d[k] ?: d[@(all[k].index).stringValue];
+			if (!v) {
+				whole = false;
+				continue;
+			}
+			NSString *one = [NSString stringWithFormat:@"%@:%@", k, v];
+			[set addObject:one];
+			if ([[v componentsSeparatedByString:@":"][1] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"0"]].length) [notZero addObject:one];
+		}
 	}
-	objc_setAssociatedObject(f, &kMadeFrom, [NSString stringWithFormat:@"%@[%@]", base, [a componentsJoinedByString:@","]], OBJC_ASSOCIATION_RETAIN);
+	objc_setAssociatedObject(f, &kMadeFrom, [NSString stringWithFormat:@"%@[%@]", base, [whole ? notZero : set componentsJoinedByString:@","]], OBJC_ASSOCIATION_RETAIN);
 }
 
 template <typename F> static void hook(Class c, SEL s, F block(IMP)) // block(old) gives the new method
@@ -125,49 +137,49 @@ static void noteConstants(AnaDevice *dev)
 	typedef id (^ByName)(id, NSString *, MTLFunctionConstantValues *, NSError **) NS_RETURNS_RETAINED;
 	hook<ByName>(c, @selector(newFunctionWithName:constantValues:error:), [](IMP old) -> ByName { return ^id(id o, NSString *n, MTLFunctionConstantValues *k, NSError **e) NS_RETURNS_RETAINED {
 		id f = ((Kept2)old)(o, @selector(newFunctionWithName:constantValues:error:), n, k, e);
-		noteFunction(f, n, k);
+		noteFunction(o, f, n, k);
 		return f;
 	}; });
 	typedef id (^ByNameCached)(id, NSString *, MTLFunctionConstantValues *, id, NSString *, NSError **) NS_RETURNS_RETAINED;
 	typedef id (*ByNameCachedF)(id, SEL, NSString *, MTLFunctionConstantValues *, id, NSString *, NSError **) NS_RETURNS_RETAINED;
 	hook<ByNameCached>(c, @selector(newFunctionWithName:constantValues:functionCache:specializedName:error:), [](IMP old) -> ByNameCached { return ^id(id o, NSString *n, MTLFunctionConstantValues *k, id cache, NSString *as, NSError **e) NS_RETURNS_RETAINED {
 		id f = ((ByNameCachedF)old)(o, @selector(newFunctionWithName:constantValues:functionCache:specializedName:error:), n, k, cache, as, e);
-		noteFunction(f, n, k);
+		noteFunction(o, f, n, k);
 		return f;
 	}; });
 	typedef id (^ByDescriptor)(id, MTLFunctionDescriptor *, NSError **) NS_RETURNS_RETAINED;
 	hook<ByDescriptor>(c, @selector(newFunctionWithDescriptor:error:), [](IMP old) -> ByDescriptor { return ^id(id o, MTLFunctionDescriptor *d, NSError **e) NS_RETURNS_RETAINED {
 		id f = ((Kept3)old)(o, @selector(newFunctionWithDescriptor:error:), d, e);
-		noteFunction(f, d.name, d.constantValues);
+		noteFunction(o, f, d.name, d.constantValues);
 		return f;
 	}; });
 	typedef id (^ByDescriptorCached)(id, MTLFunctionDescriptor *, id, id, NSError **) NS_RETURNS_RETAINED;
 	typedef id (*ByDescriptorCachedF)(id, SEL, MTLFunctionDescriptor *, id, id, NSError **) NS_RETURNS_RETAINED;
 	hook<ByDescriptorCached>(c, @selector(newSpecializedFunctionWithDescriptorInternal:destinationArchive:functionCache:error:), [](IMP old) -> ByDescriptorCached { return ^id(id o, MTLFunctionDescriptor *d, id archive, id cache, NSError **e) NS_RETURNS_RETAINED {
 		id f = ((ByDescriptorCachedF)old)(o, @selector(newSpecializedFunctionWithDescriptorInternal:destinationArchive:functionCache:error:), d, archive, cache, e);
-		noteFunction(f, d.name, d.constantValues);
+		noteFunction(o, f, d.name, d.constantValues);
 		return f;
 	}; });
 	typedef void (^Done)(id<MTLFunction>, NSError *);
 	typedef void (^ByNameLater)(id, NSString *, MTLFunctionConstantValues *, Done);
 	hook<ByNameLater>(c, @selector(newFunctionWithName:constantValues:completionHandler:), [](IMP old) -> ByNameLater { return ^(id o, NSString *n, MTLFunctionConstantValues *k, Done done) {
 		MTLFunctionConstantValues *mine = [k copy];
-		((void (*)(id, SEL, NSString *, MTLFunctionConstantValues *, Done))old)(o, @selector(newFunctionWithName:constantValues:completionHandler:), n, k, ^(id<MTLFunction> f, NSError *e) { noteFunction(f, n, mine); done(f, e); });
+		((void (*)(id, SEL, NSString *, MTLFunctionConstantValues *, Done))old)(o, @selector(newFunctionWithName:constantValues:completionHandler:), n, k, ^(id<MTLFunction> f, NSError *e) { noteFunction(o, f, n, mine); done(f, e); });
 	}; });
 	typedef void (^ByNameCachedLater)(id, NSString *, MTLFunctionConstantValues *, id, NSString *, Done);
 	hook<ByNameCachedLater>(c, @selector(newFunctionWithName:constantValues:functionCache:specializedName:completionHandler:), [](IMP old) -> ByNameCachedLater { return ^(id o, NSString *n, MTLFunctionConstantValues *k, id cache, NSString *as, Done done) {
 		MTLFunctionConstantValues *mine = [k copy];
-		((void (*)(id, SEL, NSString *, MTLFunctionConstantValues *, id, NSString *, Done))old)(o, @selector(newFunctionWithName:constantValues:functionCache:specializedName:completionHandler:), n, k, cache, as, ^(id<MTLFunction> f, NSError *e) { noteFunction(f, n, mine); done(f, e); });
+		((void (*)(id, SEL, NSString *, MTLFunctionConstantValues *, id, NSString *, Done))old)(o, @selector(newFunctionWithName:constantValues:functionCache:specializedName:completionHandler:), n, k, cache, as, ^(id<MTLFunction> f, NSError *e) { noteFunction(o, f, n, mine); done(f, e); });
 	}; });
 	typedef void (^ByDescriptorLater)(id, MTLFunctionDescriptor *, id, id, Done);
 	hook<ByDescriptorLater>(c, @selector(newFunctionWithDescriptor:destinationArchive:functionCache:completionHandler:), [](IMP old) -> ByDescriptorLater { return ^(id o, MTLFunctionDescriptor *d, id archive, id cache, Done done) {
 		MTLFunctionDescriptor *mine = [d copy];
-		((void (*)(id, SEL, MTLFunctionDescriptor *, id, id, Done))old)(o, @selector(newFunctionWithDescriptor:destinationArchive:functionCache:completionHandler:), d, archive, cache, ^(id<MTLFunction> f, NSError *e) { noteFunction(f, mine.name, mine.constantValues); done(f, e); });
+		((void (*)(id, SEL, MTLFunctionDescriptor *, id, id, Done))old)(o, @selector(newFunctionWithDescriptor:destinationArchive:functionCache:completionHandler:), d, archive, cache, ^(id<MTLFunction> f, NSError *e) { noteFunction(o, f, mine.name, mine.constantValues); done(f, e); });
 	}; });
 	typedef void (^ByDescriptorPublic)(id, MTLFunctionDescriptor *, Done);
 	hook<ByDescriptorPublic>(c, @selector(newFunctionWithDescriptor:completionHandler:), [](IMP old) -> ByDescriptorPublic { return ^(id o, MTLFunctionDescriptor *d, Done done) {
 		MTLFunctionDescriptor *mine = [d copy];
-		((void (*)(id, SEL, MTLFunctionDescriptor *, Done))old)(o, @selector(newFunctionWithDescriptor:completionHandler:), d, ^(id<MTLFunction> f, NSError *e) { noteFunction(f, mine.name, mine.constantValues); done(f, e); });
+		((void (*)(id, SEL, MTLFunctionDescriptor *, Done))old)(o, @selector(newFunctionWithDescriptor:completionHandler:), d, ^(id<MTLFunction> f, NSError *e) { noteFunction(o, f, mine.name, mine.constantValues); done(f, e); });
 	}; });
 }
 
@@ -177,26 +189,32 @@ static const char *nameOf(id<MTLFunction> f)
 	return (made ?: f.name).UTF8String;
 }
 
-// NAME or NAME[index:type:bytes,...]
+// NAME or NAME[constants] as noteFunction writes them
 static id<MTLFunction> functionOf(id<MTLLibrary> l, const std::string &s)
 {
 	const size_t b = s.find('[');
 	if (b == std::string::npos) return [l newFunctionWithName:@(s.c_str())];
 	if (s.back() != ']') return nil;
+	NSString *base = @(s.substr(0, b).c_str());
+	id<MTLFunction> plain = [l newFunctionWithName:base];
+	if (!plain) return nil;
 	MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
 	std::istringstream in(s.substr(b + 1, s.size() - b - 2));
 	for (std::string one; std::getline(in, one, ',');) {
+		uint8_t bytes[16] = {};
+		if (one == "*") { // comes first
+			for (MTLFunctionConstant *c in plain.functionConstantsDictionary.allValues) [v setConstantValue:bytes type:c.type withName:c.name];
+			continue;
+		}
 		const size_t c1 = one.find(':'), c2 = c1 == std::string::npos ? c1 : one.find(':', c1 + 1);
 		if (c2 == std::string::npos) return nil;
-		const std::string key = one.substr(0, c1), hex = one.substr(c2 + 1);
+		const std::string hex = one.substr(c2 + 1);
 		const NSUInteger type = strtoul(one.c_str() + c1 + 1, nullptr, 10);
-		uint8_t bytes[16] = {};
-		if (!constantSize(type) || hex.size() != 2 * constantSize(type) || hex.size() > 2 * sizeof bytes) return nil;
+		if (!constantSize(type) || hex.size() != 2 * constantSize(type)) return nil;
 		for (size_t i = 0; i < hex.size() / 2; i++) bytes[i] = (uint8_t)strtoul(hex.substr(2 * i, 2).c_str(), nullptr, 16);
-		if (isdigit((unsigned char)key[0])) [v setConstantValue:bytes type:(MTLDataType)type atIndex:strtoul(key.c_str(), nullptr, 10)];
-		else [v setConstantValue:bytes type:(MTLDataType)type withName:@(key.c_str())];
+		[v setConstantValue:bytes type:(MTLDataType)type withName:@(one.substr(0, c1).c_str())];
 	}
-	return [l newFunctionWithName:@(s.substr(0, b).c_str()) constantValues:v error:nil];
+	return [l newFunctionWithName:base constantValues:v error:nil];
 }
 
 // V F samples topology rasterized alphaToCoverage alphaToOne depth stencil [c i format blend op opA src dst srcA dstA mask].. [a i format offset buffer].. [l i stride step rate]..
