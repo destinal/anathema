@@ -22,6 +22,10 @@ BOOT_ONLY = {"net.summyt.anathema.amfi": "macOS asks it at every program start",
              "net.summyt.anathema.em": "the VM's own network, and with it ssh, runs over it", "net.summyt.anathema.gbe": "it takes the card the VM's own network runs over",
              "net.summyt.anathema.acpi": "it is the platform: interrupts, PCI, sleep", "net.summyt.anathema.usbmap": "USB starts with it"}
 
+# matches every RTL8125, takes the card while only our place holder is there, gives it six interrupt vectors, refuses it and leaves its MSI-X table empty: a driver
+# of ours that starts then gets no interrupt until it is loaded a second time. At a real boot AnathemaRGE is there first. HOT_LEAVE_OUT="" keeps it in.
+LEAVE_OUT = os.environ.get("HOT_LEAVE_OUT", "com.apple.driver.AppleEthernetRL")
+
 
 class Stop(Exception): pass
 
@@ -122,13 +126,13 @@ def linker():
     return max(t, key=os.path.getmtime)
 
 
-def collection(out, trust, fill):
-    """OUT/xkc.bin with the kexts that fill(folder) puts there."""
+def collection(out, trust, fill, leave=""):
+    """OUT/xkc.bin with the kexts that fill(folder) puts there, without the Apple drivers in LEAVE."""
     x = out / "xkc.bin"         # beside it xkc.names, which anathema-kcslot needs to link one kext anew
     if x.is_file(): os.utime(x); return x
     w = out.with_name(out.name + f".{os.getpid()}"); (w / "kexts").mkdir(parents=True); fill(w / "kexts"); (w / "trustcache.bin").write_bytes(trust)
     kept = D / "kept"; first = lock("kept") if not (kept / "ready").is_file() else contextlib.nullcontext()       # the KDK's kexts, copied and patched once
-    with first: run(["nice", "-n", "5", linker(), "--exact", "kc::tests::hot_collection", "--ignored", "--nocapture"], w / "log", HOT_CACHE=CACHE, HOT_OUT=w, HOT_ASSETS=ASSETS, HOT_KEXTS=w / "kexts", HOT_KEPT=kept)
+    with first: run(["nice", "-n", "5", linker(), "--exact", "kc::tests::hot_collection", "--ignored", "--nocapture"], w / "log", HOT_CACHE=CACHE, HOT_OUT=w, HOT_ASSETS=ASSETS, HOT_KEXTS=w / "kexts", HOT_KEPT=kept, HOT_LEAVE_OUT=leave)
     log = (w / "log").read_text(errors="replace")
     if "test result: ok. 1 passed" not in log: raise Stop(f"nothing was linked: {w}/log")
     lost = [l.strip() for l in log.partition("UNRESOLVED")[2].splitlines()[1:] if "net.summyt" in l]
@@ -139,8 +143,11 @@ def collection(out, trust, fill):
 
 
 def prune(folder, keep):
-    for d in sorted((x for x in folder.glob("*") if (x / "xkc.bin").is_file()), key=lambda x: (x / "xkc.bin").stat().st_mtime, reverse=True)[keep:]:
-        if time.time() - (d / "xkc.bin").stat().st_mtime > 7200: shutil.rmtree(d)
+    """Collections nobody used for two hours, beyond the newest KEEP. One run at a time."""
+    with lock("prune"):
+        have = sorted(((x / "xkc.bin").stat().st_mtime, x) for x in folder.glob("*") if (x / "xkc.bin").is_file())
+        for t, d in have[:-keep]:
+            if time.time() - t > 7200: shutil.rmtree(d, ignore_errors=True)
 
 
 def standing_lines(): return [l.split(None, 1) for l in (HERE / "standing.txt").read_text().splitlines() if l and not l.startswith("#")]
@@ -171,7 +178,7 @@ def refuse(a, why): return next((f"{k.bid}: {w}" for k in a if (w := why(k))), N
 def plan(disk, paths, boot=False):
     a = [Kext(p) for p in paths]; trust = trust_list(disk); D.joinpath("new").mkdir(exist_ok=True); D.joinpath("base").mkdir(exist_ok=True)
     why = "asked for" if boot else refuse(a, lambda k: BOOT_ONLY.get(k.bid)) or refuse(a, lambda k: "a built .kext cannot be linked for a slot any more: give its source folder" if not k.link else None)
-    tool = sha(Path(linker()).read_bytes(), *(x.read_bytes() for x in sorted(ASSETS.glob("*.kext/Contents/MacOS/*"))))
+    tool = sha(b"" if why else LEAVE_OUT.encode(), Path(linker()).read_bytes(), *(x.read_bytes() for x in sorted(ASSETS.glob("*.kext/Contents/MacOS/*"))))
     if why:
         n = D / "new" / ("boot-" + sha(trust, tool.encode(), *(k.raw + k.key().encode() for k in a))[:16])
         x = collection(n, trust, lambda f: [k.put(f, k.exe) for k in a]); say("collection linked"); prune(D / "new", 40); return f"boot kc:{x} {why}"
@@ -183,7 +190,7 @@ def plan(disk, paths, boot=False):
     if own: say(f"a base of its own for {', '.join(own)}: not in standing.txt, or another Info.plist or slot than there"); full = {}
     a += [k for b, k in full.items() if b not in slots]; slots.update({k.bid: k.slot() for k in a})
     base = D / "base" / (("standing" if full else "+".join(sorted(k.bid.rsplit(".", 1)[-1] for k in a))) + "-" + sha(trust, tool.encode(), *(k.key().encode() + slot_arg(slots[k.bid]).encode() for k in sorted(a, key=lambda k: k.bid)))[:12])
-    with lock(base.name): b = collection(base, trust, lambda f: [k.put(f, stub(k, slots[k.bid])) for k in a])
+    with lock(base.name): b = collection(base, trust, lambda f: [k.put(f, stub(k, slots[k.bid])) for k in a], LEAVE_OUT)
     r, old = [], b
     for k in [k for k in a if k.bid in exe]:       # one after the other: each step differs from the one before in one kext only
         n = D / "new" / sha(str(old).encode(), k.bid.encode(), exe[k.bid].read_bytes())[:16]; x = n / "xkc.bin"

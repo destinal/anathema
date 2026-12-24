@@ -50,8 +50,8 @@ class SwapVm:
         finally: m.close(); self.v.q.cmd("cont")
 
     def deaf(self):
-        """PCI functions whose MSI-X is on while vector 0 is empty: no interrupt ever arrives there. macOS fills the table when it gives out the vectors, for a
-        driver without configureInterrupts() at boot; until a driver starts minutes later it is empty again. Unload and load once writes it anew."""
+        """PCI functions whose MSI-X is on while vector 0 is empty: no interrupt ever arrives there. Seen when another driver had taken the card before and
+        refused it (AppleEthernetRL with an RTL8125). Unload and load once: the card is switched off and on, and macOS writes the table anew."""
         h = lambda c: self.v.q.cmd("human-monitor-command", **{"command-line": c}); r = []; at = [tuple(map(int, m)) for m in re.findall(r"Bus +(\d+), device +(\d+), function (\d+)", h("info pci"))]
         self.v.q.cmd("stop")
         try:
@@ -109,7 +109,7 @@ class SwapVm:
         print(f"swapped {self.bid} -> {u[:8]}: {done}; unload {t1 - t0:.1f} s, write {t2 - t1:.1f} s, load {t3 - t2:.1f} s, first object {time.monotonic() - t3:.1f} s", flush=True)
         if any(o.values()) and (d := self.deaf()):
             self.unload(sw.new); self.load(sw.new); o = self.objects(sw); left = self.deaf()
-            print(f"MSI-X vector of {', '.join(d)} was empty (macOS loses it when a driver starts long after boot): loaded once more, " + (f"STILL EMPTY: {', '.join(left)}" if left else "now it is there"), flush=True)
+            print(f"MSI-X vector of {', '.join(d)} was empty (another driver had the card before?): loaded once more, " + (f"STILL EMPTY: {', '.join(left)}" if left else "now it is there"), flush=True)
         if o: print("driver objects: " + ", ".join(f"{k} {v}" for k, v in o.items()) + ("" if any(o.values()) else ": IT RUNS ON NO DEVICE (no such hardware in this VM, or its start failed: see dmesg)"), flush=True)
         if sw.info: print(f"NOT taken over (the kernel read Info.plist at boot): {', '.join(sw.info)}", flush=True)
 

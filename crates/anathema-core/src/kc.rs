@@ -541,6 +541,10 @@ mod tests {
                     cfg.roots.push(bid);
                 }
             }
+            // Apple drivers that would take the card while ours is not there yet
+            for bid in std::env::var("HOT_LEAVE_OUT").unwrap_or_default().split_whitespace() {
+                cfg.roots.retain(|r| r != bid);
+            }
             cfg.test_slots = true;
             Ok(())
         })

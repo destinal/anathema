@@ -37,12 +37,13 @@ One saved VM with a card for each driver listed there: no boot at all as long as
 - speed. A release and a pull request need a full boot of the image as users get it.
 
 ## Known
-- A driver that takes its interrupt without `configureInterrupts()` (RGE, RE, BGE, GbE, MSK, HDA) uses the vector macOS gave the card at boot. When no driver starts
-  for some time the MSI-X table is empty again and is not written anew at the first start: no interrupt, "watchdog timeout". The tool looks (`deaf`) and loads the driver
-  once more, which fills it. Drivers that call `configureInterrupts()` (IGC, ALC, AQ, EM, IX) are not hit.
+- "MSI-X vector ... was empty": seen with the RTL8125 only. AppleEthernetRL matches every RTL8125, and while only our place holder is there it takes the card, has six
+  vectors given out, refuses the chip and leaves the table empty; the next driver gets no interrupt ("watchdog timeout"). configureInterrupts() does not cure it. Hot bases leave
+  that kext out (`HOT_LEAVE_OUT`), then the first start is fine; if it shows elsewhere the tool loads the driver once more, which cures it. At a real boot AnathemaRGE wins the match.
 - A card directly on QEMU's `pcie.0` starts only at every other load once a driver has let go of it: IOPCIFamily wants to reset it and there is no port to do it
   through. Put it behind a `pcie-root-port`, as on a PC.
 - "in use" right after a stop can be a late release; the unload is asked again for 30 s. A `start()` that never returns cannot be unloaded: take a new copy.
-- macOS does not see a card that is plugged in while it runs: every device has to be in the VM from the start. `bcm57766` and `yukon` cannot be saved.
+- macOS does not see a card that is plugged in while it runs: every device has to be in the VM from the start. The way out is `hot.sh --plug` (a changed AnathemaACPIPlatform,
+  boot argument anhotplug): the card comes after the swap. A model without a saved state comes back from a saved VM reset and dead: `--plug`, or QEMU branch khot-save.
 - `leftovers` lists pointers into an unloaded kext, about 90 for a clean AnathemaRGE too: a count alone proves nothing.
 - `SwapTest/` is a kext that only logs which build it is.
