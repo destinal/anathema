@@ -61,4 +61,27 @@ extension AppUpdateTests {
         XCTAssertEqual(StageError.write(NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [NSUnderlyingErrorKey: POSIXError(.ENOSPC)])), .full(needs: nil))
         if case .disk = StageError.write(CocoaError(.fileWriteNoPermission)) {} else { XCTFail("a full drive is claimed for something else") }
     }
+
+    func testTheNewHelperIsStartedOnceTheOldOneIsDone() async throws {
+        let seen = Hits(), polls = Box(0), dir = Box<URL?>(nil)
+        let list: @Sendable () -> [String] = {
+            (try? FileManager.default.contentsOfDirectory(atPath: dir.value!.appendingPathComponent("requests").path)) ?? []
+        }
+        let r = rig(wait: { seconds in
+            if seconds < 1 {
+                polls.mutate { $0 += 1 }
+                seen.add("waiting \(list().count)")
+                // the old helper has put the new one in place
+                if polls.value == 3 { try? FileManager.default.removeItem(at: dir.value!.appendingPathComponent("app-pending.json")) }
+            } else { seen.add("rung \(list().filter { $0.hasPrefix(".") && $0.hasSuffix(".tmp") }.count) of \(list().count)") }
+        })
+        dir.mutate { $0 = r.dir }
+        try FileManager.default.createDirectory(at: r.requests, withIntermediateDirectories: true)
+        let pending = try XCTUnwrap(r.model.services?.channel.paths.appPending)
+        XCTAssertEqual(pending.lastPathComponent, "app-pending.json")
+        try Data("{}".utf8).write(to: pending)
+        await r.model.startNewHelper()
+        XCTAssertEqual(seen.all, ["waiting 0", "waiting 0", "waiting 0", "rung 1 of 1"])
+        XCTAssertEqual(list(), [], "launchd would start the helper again and again")
+    }
 }

@@ -140,6 +140,25 @@ extension CompanionModel {
         // written under another dot name and renamed, so the helper reads all of it or nothing
         let tmp = paths.requests.appendingPathComponent(".\(UUID().uuidString.lowercased()).tmp")
         guard (try? Data(appVersion.utf8).write(to: tmp)) != nil else { return }
-        if rename(tmp.path, paths.launchedMarker.path) != 0 { try? FileManager.default.removeItem(at: tmp) }
+        guard rename(tmp.path, paths.launchedMarker.path) == 0 else { try? FileManager.default.removeItem(at: tmp); return }
+        Task { await startNewHelper() }
+    }
+
+    /// The old helper puts the new one in place as its last step and ends. What the new one has to repair on this Mac
+    /// (the rights of the home folders, for one) would then wait for the next restart. launchd starts it for any file in
+    /// its folder, and it takes a dot file for a request still being written: it does what it does at every start, no more.
+    func startNewHelper() async {
+        guard let services else { return }
+        let paths = services.channel.paths, fm = FileManager.default
+        var waited = 0.0
+        while fm.fileExists(atPath: paths.appPending.path) {
+            guard waited < 60 else { return }
+            await services.wait(0.5); waited += 0.5
+        }
+        let bell = paths.requests.appendingPathComponent(".\(UUID().uuidString.lowercased()).tmp")
+        guard (try? Data().write(to: bell)) != nil else { return }
+        // launchd leaves ten seconds between two starts. If the app quits before, the helper clears the file itself.
+        await services.wait(15)
+        try? fm.removeItem(at: bell)
     }
 }
