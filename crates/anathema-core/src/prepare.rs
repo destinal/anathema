@@ -115,7 +115,9 @@ fn part_of(to: &Path) -> Result<PathBuf> {
 }
 
 fn finish(part: &Path, to: &Path, want: &str, what: &str) -> Result<()> {
-    if hash_of(part)?.as_deref() != Some(want) {
+    let is = hash_of(part)?.unwrap_or_default();
+    if is != want {
+        ev::log(format!("{}: {is} instead of {want}", to.display()));
         let _ = fs::remove_file(part);
         return crate::fail("wrong-file", format!("{what} could not be prepared correctly"), "nothing on this Mac was changed");
     }
