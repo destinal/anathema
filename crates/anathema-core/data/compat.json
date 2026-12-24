@@ -18,7 +18,7 @@
     {"match": {"vendor": 6900, "device": [4096, 4161]}, "status": "supported", "detail": "virtio-net"},
     {"match": {"vendor": 32902, "device": [752, 1776, 9510, 10011, 10012, 10019, 10021, 10025, 12508, 12764, 13552, 15856, 17392, 19952, 20976, 20977, 21744, 31344, 31472, 32320, 32624, 40432, 41200, 41840]}, "status": "partial", "detail": "Intel Wi-Fi 5, 6 and 6E (AnxWiFi80211): new, no real PC has run it yet, please report"},
     {"match": {"vendor": 5315, "device": [1544, 1558, 31010, 31073]}, "status": "partial", "detail": "MediaTek MT7921 and MT7922 Wi-Fi (AnxWiFi80211): new, only tried on an emulated card, please report"},
-    {"match": {"vendor": 6091, "device": [4353, 4355]}, "status": "unsupported", "detail": "Qualcomm Wi-Fi: not yet, macOS does not join a network with our driver"},
+    {"match": {"vendor": 6091, "device": [4353, 4355]}, "status": "partial", "detail": "Qualcomm WCN6855 and QCA6390 Wi-Fi (AnxWiFi80211): new, only tried on an emulated card, please report"},
     {"match": {"class": 640}, "status": "unsupported", "detail": "no driver for this Wi-Fi card"},
     {"match": {"vendor": 4697, "device": [49415]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): works on a user's A520 board (RTL8168H), not tried on every board"},
     {"match": {"vendor": 4486, "device": [17152, 17154]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): works on a user's A520 board (RTL8168H), not tried on every board"},
