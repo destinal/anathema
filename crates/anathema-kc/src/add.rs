@@ -313,6 +313,10 @@ pub fn check(parts: &Path, kept: &[PathBuf], kext: &Path) -> Result<Result<Fits,
     for (id, b) in &mine {
         put(&mut cfg, &mut have, id.clone(), b.clone());
     }
+    // Nothing the system starts with may go: a new version that names fewer libraries would take them along. Without
+    // Quarantine or the sandbox, for two, launchd restarts the PC for ever.
+    let stays: Vec<String> = have.iter().map(|(k, _)| k.clone()).filter(|k| !cfg.roots.contains(k)).collect();
+    cfg.roots.extend(stays);
     let linked = match link(&cfg) {
         Ok(l) => l,
         Err(e) => {
@@ -324,7 +328,7 @@ pub fn check(parts: &Path, kept: &[PathBuf], kext: &Path) -> Result<Result<Fits,
     if !gone.is_empty() {
         return Ok(Err(Refused::new("missing-functions", gone)));
     }
-    if let Some((id, _)) = mine.iter().find(|(id, _)| !linked.chosen.iter().any(|c| c.id == *id)) {
+    if let Some((id, _)) = have.iter().find(|(id, _)| !linked.chosen.iter().any(|c| c.id == *id)) {
         return Ok(Err(Refused::new("cannot-join", [format!("{id} was left out")])));
     }
     let private = linked.private.iter().filter(|v| mine.iter().any(|(k, _)| *k == v.kext)).map(|v| v.symbol.clone()).collect();

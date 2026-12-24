@@ -50,6 +50,7 @@ impl K<'_> {
 }
 
 /// Unpacked parts of: a KPI, a family that says which versions it fits, a driver of ours and one that needs it.
+/// Guard is there only because Ours names it, as Apple's Quarantine is there only for the kexts that need it.
 fn system(tag: &str) -> PathBuf {
     let d = temp_dir(tag);
     let s = d.join("in");
@@ -59,7 +60,8 @@ fn system(tag: &str) -> PathBuf {
     let compat = |v: &str| format!("<key>OSBundleCompatibleVersion</key><string>{v}</string>");
     K { name: "Kpi", id: KPI, version: "27.3.0", libs: &[], imports: vec![], exports: vec![], extra: compat("8.0") + "<key>OSKernelResource</key><true/>" }.write(&s);
     K { name: "Family", id: "com.apple.family", version: "3.4", exports: vec![("_family", 0x1010), ("__ZN6Family10gMetaClassE", 0x4100)], extra: compat("2.0"), ..Default::default() }.write(&s);
-    K { name: "Ours", id: "net.summyt.anathema.re", version: "1.2", exports: vec![("_ours", 0x1010), ("__ZN4Ours10gMetaClassE", 0x4100)], extra: compat("1.0"), ..Default::default() }.write(&s);
+    K { name: "Guard", id: "com.apple.guard", exports: vec![], extra: compat("1.0"), ..Default::default() }.write(&s);
+    K { name: "Ours", id: "net.summyt.anathema.re", version: "1.2", libs: &[(KPI, "9.0"), ("com.apple.guard", "1.0")], exports: vec![("_ours", 0x1010), ("__ZN4Ours10gMetaClassE", 0x4100)], extra: compat("1.0"), ..Default::default() }.write(&s);
     K { name: "Uses", id: "net.summyt.anathema.uses", libs: &[("net.summyt.anathema.re", "1.1")], exports: vec![], imports: vec!["_ours", "_nobody"], ..Default::default() }.write(&s);
     let cfg = Config { kernel, ext: vec![s], base: BASE, roots: ["com.apple.family", "net.summyt.anathema.uses"].map(String::from).to_vec(), ..Default::default() };
     parts::pack(&cfg, &d.join("parts")).unwrap();
@@ -132,6 +134,8 @@ fn a_test_version_takes_the_place_of_the_built_in_one() {
     let f = ask(&d, &new("1.3", all.clone()).write(&d)).unwrap();
     assert_eq!((f.replaces.len(), f.replaces[0].kext.name.as_str(), f.replaces[0].kext.version.as_str(), f.replaces[0].older), (1, "Ours", "1.2", false));
     assert_eq!(f.linked.chosen.iter().filter(|c| c.id == "net.summyt.anathema.re").count(), 1);
+    // the new version doesn't name Guard any more
+    assert!(f.linked.chosen.iter().any(|c| c.id == "com.apple.guard" && c.exe.is_some()), "a kext of the system was lost");
     assert!(f.linked.chosen.iter().find(|c| c.id == "net.summyt.anathema.re").unwrap().bundle.path.ends_with("OursTest.kext"));
     assert!(ask(&d, &new("1.1", all).write(&d)).unwrap().replaces[0].older);
     // another driver needs _ours. (_nobody is missing with and without the new one, so it is no reason)

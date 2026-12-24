@@ -394,8 +394,8 @@ pub fn try_once(a: &crate::Args) -> Result<()> {
     ensure!(!held.exists(), "{} exists already: use an empty folder for --out", held.display());
     fs::write(&held, list)?;
     let work = out.join("collection-work");
-    let made = parts(&ctx, &out.join("collection-parts")).and_then(|()| build(&ctx, &out.join("collection-parts"), &work));
-    let _ = fs::remove_dir_all(out.join("collection-parts"));
+    let parts_dir = out.join("parts");
+    let made = parts(&ctx, &parts_dir).and_then(|()| build(&ctx, &parts_dir, &work));
     fs::remove_file(&held)?;
     let new = made.and_then(|()| read(&work.join("xkc.bin")));
     let ok = new.and_then(|new| fits(&old, &new));
@@ -404,6 +404,10 @@ pub fn try_once(a: &crate::Args) -> Result<()> {
         fs::copy(work.join("xkc.bin"), &file)?;
     }
     let _ = fs::remove_dir_all(&work);
+    // `--with-parts`: OUT/parts stays, as an installation keeps it for its driver manager
+    if ok.is_err() || !a.flag("with-parts") {
+        let _ = fs::remove_dir_all(&parts_dir);
+    }
     ok?;
     ev::emit(serde_json::json!({"event": "collection", "path": file.display().to_string(), "sha256": hash::sha256(&fs::read(&file)?)}));
     Ok(())
