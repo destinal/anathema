@@ -246,6 +246,33 @@ static void test_caps(void)
 }
 
 /* ---- efuse: Realtek's packed physical map to the logical one ---- */
+/* the maker of a board writes its type into the card: each has to get power tables, its own or the general ones */
+static void test_boards(void)
+{
+	const u32 off[] = { offsetof(struct rtw89_rfe_data, byrate), offsetof(struct rtw89_rfe_data, lmt_2ghz), offsetof(struct rtw89_rfe_data, lmt_5ghz),
+		offsetof(struct rtw89_rfe_data, lmt_ru_2ghz), offsetof(struct rtw89_rfe_data, lmt_ru_5ghz) };
+	struct rtw89_rfe_data *was = dev->rfe_data;
+	u8 type = dev->efuse.rfe_type; u32 none = 0;
+	host_quiet = 1;
+	printf("  board types with tables of their own:");
+	for (int r = 0; r < 256; r++) {
+		u32 own = 0, any = 0;
+		dev->rfe_data = NULL; dev->efuse.rfe_type = (u8)r;
+		rtw89_fw_recognize_elements(dev);
+		for (unsigned i = 0; i < ARRAY_SIZE(off); i++) {
+			struct rtw89_txpwr_conf *c = (void *)((u8 *)dev->rfe_data + off[i]);
+			any += rtw89_txpwr_conf_valid(c); own += rtw89_txpwr_conf_valid(c) && c->rfe_type == r;
+		}
+		if (own) printf(" %d (%u of 5)", r, own);
+		none += any != ARRAY_SIZE(off);
+		kfree(dev->rfe_data);
+	}
+	printf("; types without all of the tables: %u\n", none);
+	OK(none == 0);
+	host_quiet = 0;
+	dev->rfe_data = was; dev->efuse.rfe_type = type;
+}
+
 static void test_efuse(void)
 {
 	static const u8 mac[6] = { 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56 };
@@ -334,7 +361,7 @@ static void run_scan(const struct rtw_sta_scan *q, int passes)
 	OK(rtw_sta_scan(q) == -EBUSY);
 	for (int p = 0; p < passes; p++) {
 		finish_pass();
-		for (int i = 0; i < 20000 && p + 1 < passes && S.nlisten; i++)
+		for (int i = 0; i < 20000 && p + 1 < passes && S.scanning && !S.scan; i++)
 			usleep(100);
 	}
 	for (int i = 0; i < 20000 && scans_done == before; i++)
@@ -538,6 +565,7 @@ int main(void)
 	set_bit(RTW89_FLAG_POWERON, dev->flags); set_bit(RTW89_FLAG_FW_RDY, dev->flags); set_bit(RTW89_FLAG_RUNNING, dev->flags);
 	dev->hal.cv = CHIP_CBV; dev->hal.rx_nss = dev->hal.tx_nss = 2;	/* as the card's own answer would say */
 	dev->rfe_parms = rtw89_load_rfe_data_from_fw(dev, dev->chip->dflt_parms); OK(dev->rfe_parms != NULL);
+	test_boards();
 	OK(rtw89_core_register(dev) == 0);
 	rtw_os_unlock();
 	regs[R_AX_DMAC_FUNC_EN / 4] = regs[R_AX_CMAC_FUNC_EN / 4] = regs[R_AX_CK_EN / 4] = ~0u;	/* everything switched on */

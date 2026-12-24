@@ -38,6 +38,7 @@ static struct { u32 fw_bytes, fw_gaps, downloads, h2c, frames, kicks, rx_full, i
 static const u8 *fwpos; static bool fw_header;
 static int fw_fault;					/* 1: no path for commands, 2: bad checksum, 3: silent mailbox */
 static bool hold;					/* releases wait */
+static volatile bool away; static u32 scans;		/* the firmware has the card on another channel; scans begun */
 static bool hung;					/* the firmware answers nothing any more */
 static struct { u16 seq; u8 qsel, macid; } rel[8192]; static u32 nrel, relout;
 static struct { u8 ch, qsel; u32 len, w[14]; u8 d[1700]; } sent[2048]; static u32 nsent;
@@ -117,6 +118,10 @@ static void card_command(const u8 *b, u32 len)
 		FAULT("a command without firmware");
 	if (type == 13 && (R(0x1e0) >> 5 & 7) == 7) {
 		n.h2c++;
+		if ((get_unaligned_le32(b) & 0xffff) == (1 | 9 << 2 | 0x17 << 8) && (b[8 + 2] & 0x30) == 0x10) {	/* scan, operation 1: begin (another one ends it) */
+			if (nrel != relout) FAULT("a scan begins while %u frames are in the card", nrel - relout);
+			away = true; scans++;
+		}
 		if (!hung && get_unaligned_le32(b + 4) >> 14 & 1) {	/* "received", with the command's first word */
 			u32 c[3] = { 1, 12, get_unaligned_le32(b) };
 			card_rx(0, 10, 0, 0, c, 12);
@@ -196,6 +201,7 @@ static void card_tx(int ch)
 			memcpy(sent[at].d + got, p, l);
 			got += l;
 		}
+		if (away) FAULT("channel %d: a frame while the card is on another channel: %02x%02x, body %02x %02x; hold %d, in flight %u", ch, sent[at].d[0], sent[at].d[1], sent[at].d[24], sent[at].d[25], S.hold, S.in_flight);
 		if (got != size)
 			FAULT("channel %d: frame of %u bytes, pieces of %u", ch, size, got);
 		memcpy(sent[at].w, b, w0 >> 22 & 1 ? 56 : 32);
@@ -349,7 +355,8 @@ static void *irq_thread_main(void *x)
 }
 
 /* ---- the tests ---- */
-static void ev_scan(void *c, int e) { }
+static volatile u32 scan_ends; static int scan_error;
+static void ev_scan(void *c, int e) { scan_error = e; scan_ends++; }
 static u32 rx_got, rx_wrong; static u32 rx_next;
 static void ev_data(void *c, const u8 eth[14], const u8 *p, size_t len)
 {
@@ -547,6 +554,73 @@ static void test_transmit(void)
 	printf("  %u data frames out, %u release reports, %u interrupts\n", next, n.releases, n.irqs);
 }
 
+/* scans while joined, and frames all the time */
+static volatile bool keep_sending; static volatile u32 taken, busy;
+static void *sender(void *x)
+{
+	u8 eth[600] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	while (keep_sending) {
+		int r = rtw_sta_tx(eth, 600);
+		if (r == 0) taken++; else busy++;
+		usleep(50);
+	}
+	return x;
+}
+/* as in life, a frame is out some time after it was handed over */
+static void *slow_air(void *x)
+{
+	while (keep_sending) {
+		usleep(1500);
+		rtw_os_lock(); hold = false; card_release(); hold = keep_sending; rtw_os_unlock();
+	}
+	return x;
+}
+static void test_scan_joined(void)
+{
+	static const u8 body[4] = { 3, 0, 1, 2 };
+	struct rtw_sta_scan all = { 0 };
+	unsigned long t;
+	u32 first = scans, from, pieces = 0, moved = 0;
+	keep_sending = true;
+	pthread_create(&t, NULL, slow_air, NULL); pthread_create(&t, NULL, sender, NULL);
+	usleep(20000);
+	scan_ends = 0;
+	OK(rtw_sta_scan(&all) == 0);
+	for (int i = 0; i < 400000 && !scan_ends; i++) {
+		if (away) {
+			from = nsent;
+			if (pieces == 2) OK(rtw_sta_tx_mgmt(0xd0, body, 4) == 0);	/* waits like the others */
+			usleep(3000);
+			OK(nsent == from);
+			rtw_os_lock(); wiphy_lock(rtw_wiphy);
+			away = false;
+			if (dev->scanning) rtw89_hw_scan_complete(dev, dev->scan_info.scanning_vif, false);
+			wiphy_unlock(rtw_wiphy); rtw_os_unlock();
+			pieces++;
+			for (int k = 0; k < 20000 && nsent == from && !scan_ends; k++) usleep(50);
+			moved += nsent != from;
+		}
+		usleep(50);
+	}
+	keep_sending = false; usleep(20000); hold = false; rtw_os_lock(); card_release(); rtw_os_unlock();
+	OK(scan_ends == 1 && scan_error == 0);
+	OK(pieces == scans - first && pieces == 2 + 9);		/* 11 channels with probes in two, 27 without in nine */
+	OK(moved >= pieces - 1);				/* frames went out after each */
+	printf("  a scan while sending: %u pieces, %u frames taken meanwhile\n", pieces, taken);
+	/* and called off in the middle, between two pieces too */
+	for (int k = 0; k < 2; k++) {
+		scan_ends = 0;
+		OK(rtw_sta_scan(&all) == 0);
+		for (int i = 0; i < 20000 && !away; i++) usleep(50);
+		if (k) { rtw_os_lock(); wiphy_lock(rtw_wiphy); away = false; rtw89_hw_scan_complete(dev, dev->scan_info.scanning_vif, false); wiphy_unlock(rtw_wiphy); rtw_os_unlock(); }
+		away = false;
+		rtw_sta_scan_abort();
+		for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
+		OK(scan_ends == 1 && scan_error == -ECANCELED); OK(!S.hold && !S.scanning);
+		away = false;
+	}
+}
+
 static void test_receive(void)
 {
 	u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
@@ -579,9 +653,10 @@ static void finish_scan(void)
 		for (int i = 0; i < 20000 && !(S.scan && dev->scanning); i++) usleep(100);
 		usleep(3000);
 		rtw_os_lock(); wiphy_lock(rtw_wiphy);
+		away = false;
 		if (dev->scanning) rtw89_hw_scan_complete(dev, dev->scan_info.scanning_vif, false);
 		wiphy_unlock(rtw_wiphy); rtw_os_unlock();
-		for (int i = 0; i < 20000 && p == 0 && S.nlisten; i++) usleep(100);
+		for (int i = 0; i < 20000 && p == 0 && S.scanning && !S.scan; i++) usleep(100);
 	}
 	for (int i = 0; i < 20000 && S.scanning; i++) usleep(100);
 }
@@ -652,7 +727,7 @@ int main(void)
 			ieee80211_rx_napi(S.hw, NULL, s, NULL);
 			rtw_os_unlock();
 			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
-			test_transmit(); test_receive();
+			test_transmit(); test_scan_joined(); test_receive();
 			/* and out of the middle of it all */
 			hold = true;
 			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };

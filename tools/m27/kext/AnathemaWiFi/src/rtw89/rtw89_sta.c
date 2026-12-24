@@ -7,7 +7,9 @@
  *  - ieee80211_register_hw() writes the table into the driver's channel list before anything can transmit;
  *  - a scan asks for channels of the table only, and listening-only channels are scanned by a request without any probe;
  *  - a join is refused unless every 20 MHz piece of its channel is in the table, and it needs a beacon heard there;
- *  - a frame is handed to the driver only while the card is on such a joined channel (tx_allowed()).
+ *  - a frame is handed to the driver only while the card is on such a joined channel (tx_allowed());
+ *  - while joined, a scan begins only when every frame has left the card, and nothing is handed to it until the scan is back
+ *    (scan_pass()): the card tells that it leaves its channel after the fact, too late to hold back what it has already.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -46,7 +48,9 @@ static struct sta_ctx {
 	struct mlme mlme;
 	/* scan */
 	struct ieee80211_scan_request *scan; struct cfg80211_ssid scan_ssid; u8 scan_ies[2][160];
-	struct ieee80211_channel *listen[64]; u32 nlisten; bool scanning, scan_abort; int scan_error; struct wiphy_work scan_work;
+	struct { struct ieee80211_channel *ch; bool probe; } todo[64]; u32 ntodo, todo_at, scan_tries;	/* channels of this scan, and the next */
+	bool scanning, scan_abort, hold; struct wiphy_delayed_work scan_work;
+	u32 in_flight; struct sk_buff_head held;		/* frames the driver has; those that wait for the end of a hold */
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
@@ -265,7 +269,8 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 		INIT_LIST_HEAD(&S.sched[i]);
 	skb_queue_head_init(&S.mlme.q);
 	wiphy_work_init(&S.mlme.work, mlme_worker);
-	wiphy_work_init(&S.scan_work, scan_worker);
+	skb_queue_head_init(&S.held);
+	wiphy_delayed_work_init(&S.scan_work, scan_worker);
 	wiphy_delayed_work_init(&S.ba_work, ba_worker);
 	wiphy_delayed_work_init(&S.reorder_work, reorder_timeout);
 	/* the driver's own policies only ever take channels away; power follows its worldwide table */
@@ -280,10 +285,11 @@ void ieee80211_unregister_hw(struct ieee80211_hw *hw)
 	(void)hw;
 	S.registered = false;
 	rtw_work_cancel(&S.mlme.work.w, true);
-	rtw_work_cancel(&S.scan_work.w, true);
+	rtw_work_cancel(&S.scan_work.work.w, true);
 	rtw_work_cancel(&S.ba_work.work.w, true);
 	rtw_work_cancel(&S.reorder_work.work.w, true);
 	skb_queue_purge(&S.mlme.q);
+	skb_queue_purge(&S.held);
 }
 
 void ieee80211_restart_hw(struct ieee80211_hw *hw)
@@ -450,7 +456,7 @@ struct ieee80211_txq *ieee80211_next_txq(struct ieee80211_hw *hw, u8 ac)
 {
 	struct ieee80211_txq *q;
 	(void)hw;
-	if (S.stopped || list_empty(&S.sched[ac]))
+	if (S.stopped || S.hold || list_empty(&S.sched[ac]))
 		return NULL;
 	q = list_first_entry(&S.sched[ac], struct ieee80211_txq, sched);
 	if (*rounds(q) == S.round[ac])
@@ -506,9 +512,10 @@ struct sk_buff *ieee80211_tx_dequeue_ni(struct ieee80211_hw *hw, struct ieee8021
 {
 	struct sk_buff *s;
 	(void)hw;
-	if (S.stopped || !tx_allowed() || !(s = skb_dequeue(&q->q)))
+	if (S.stopped || S.hold || !tx_allowed() || !(s = skb_dequeue(&q->q)))
 		return NULL;
 	S.queued--;
+	S.in_flight++;
 	set_cb(s, S.ptk);
 	set_seq(s);
 	if (S.was_full && S.queued < QUEUE_MAX / 2) {
@@ -524,15 +531,23 @@ void ieee80211_stop_queues(struct ieee80211_hw *hw) { (void)hw; S.stopped = true
 void ieee80211_wake_queues(struct ieee80211_hw *hw)
 {
 	S.stopped = false;
-	if (S.sta && S.started)
+	if (S.sta && S.started && !S.hold)
 		for (int t = 0; t < NTIDS; t++)
 			if (!skb_queue_empty(&S.sta->txq[t]->q))
 				hw->ops->wake_tx_queue(hw, S.sta->txq[t]);
 }
 
+void ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *s)
+{
+	(void)hw;
+	S.in_flight--;
+	kfree_skb(s);
+}
+
 void ieee80211_tx_status_ni(struct ieee80211_hw *hw, struct sk_buff *s)
 {
 	(void)hw;
+	S.in_flight--;
 	if (IEEE80211_SKB_CB(s)->flags & (IEEE80211_TX_STAT_ACK | IEEE80211_TX_STAT_NOACK_TRANSMITTED))
 		S.st.tx_ok++;
 	else
@@ -548,10 +563,42 @@ static int tx_now(struct sk_buff *s, struct ieee80211_key_conf *key)
 		kfree_skb(s);
 		return -ENOTCONN;
 	}
+	if (S.hold) {						/* hold_end() sends it */
+		if (S.held.qlen >= 32) {
+			kfree_skb(s);
+			return -EBUSY;
+		}
+		skb_queue_tail(&S.held, s);
+		return 0;
+	}
 	set_cb(s, key);
 	set_seq(s);
+	S.in_flight++;
 	S.hw->ops->tx(S.hw, &c, s);
 	return 0;
+}
+
+/* From here on nothing goes to the card, and true once it has sent all it had. Sleeps, a second at most */
+static bool hold_begin(void)
+{
+	S.hold = true;
+	for (int i = 0; S.in_flight && i < 200 && !S.dead; i++)
+		rtw_os_sleep_us(5000);
+	if (!S.in_flight)
+		S.hw->ops->flush(S.hw, S.vif, BIT(IEEE80211_NUM_ACS) - 1, false);
+	return !S.in_flight;
+}
+
+static void hold_end(void)
+{
+	struct sk_buff *s;
+	if (!S.hold)
+		return;
+	S.hold = false;
+	while ((s = skb_dequeue(&S.held)))
+		tx_now(s, IEEE80211_SKB_CB(s)->control.flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO ? S.ptk : NULL);
+	if (!S.stopped)
+		ieee80211_wake_queues(S.hw);
 }
 
 static int tx_mgmt(u16 fc, const u8 *body, size_t len)
@@ -1130,16 +1177,25 @@ static void scan_finish(int error)
 	S.scan = NULL;
 	S.scanning = false;
 	kfree(r);
+	hold_end();
 	if (S.ev.scan_done)
 		S.ev.scan_done(S.evctx, error);
 }
 
-static int scan_pass(struct ieee80211_channel **ch, u32 n, bool probe)
+/* the next channels of one kind (with or without probes). Not joined: all of them. Joined: a third of a second's worth, so that the
+ * frames that wait meanwhile don't wait long; nothing goes out from the moment the card may leave its channel (hold_begin()) */
+static int scan_pass(void)
 {
-	struct ieee80211_scan_request *r = rtw_kzalloc(sizeof *r + n * sizeof(void *));
+	bool probe = S.todo[S.todo_at].probe;
+	u32 n = 0, most = !S.joined ? ARRAY_SIZE(S.todo) : probe ? 6 : 3;
+	struct ieee80211_scan_request *r;
 	struct wiphy *w = S.hw->wiphy;
 	int ret;
-	if (!r)
+	while (n < most && S.todo_at + n < S.ntodo && S.todo[S.todo_at + n].probe == probe)
+		n++;
+	if (S.joined && !hold_begin())
+		return -EBUSY;
+	if (!(r = rtw_kzalloc(sizeof *r + n * sizeof(void *))))
 		return -ENOMEM;
 	for (int b = 0; b < 2; b++) {
 		struct out o = { S.scan_ies[b], 0, sizeof S.scan_ies[b], false };
@@ -1153,7 +1209,8 @@ static int scan_pass(struct ieee80211_channel **ch, u32 n, bool probe)
 	r->req.ie_len = sizeof S.scan_ies[0];
 	r->req.wiphy = w;
 	r->req.n_channels = n;
-	memcpy(r->req.channels, ch, n * sizeof(void *));
+	for (u32 i = 0; i < n; i++)
+		r->req.channels[i] = S.todo[S.todo_at + i].ch;
 	eth_broadcast_addr(r->req.bssid);
 	if (probe) {
 		r->req.ssids = &S.scan_ssid;
@@ -1164,6 +1221,8 @@ static int scan_pass(struct ieee80211_channel **ch, u32 n, bool probe)
 	if (ret) {
 		S.scan = NULL;
 		kfree(r);
+	} else {
+		S.todo_at += n;
 	}
 	return ret > 0 ? -EOPNOTSUPP : ret;
 }
@@ -1173,32 +1232,43 @@ void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info
 {
 	if (info->aborted)
 		S.scan_abort = true;
-	wiphy_work_queue(hw->wiphy, &S.scan_work);
+	wiphy_delayed_work_queue(hw->wiphy, &S.scan_work, 0);
 }
 
 static void scan_worker(struct wiphy *w, struct wiphy_work *x)
 {
-	u32 n = S.nlisten;
-	int ret;
+	int ret = 0;
 	(void)w; (void)x;
 	if (!S.scanning)
 		return;
-	kfree(S.scan);
-	S.scan = NULL;
-	S.nlisten = 0;
 	if (S.scan_abort || S.dead || !S.started) {
 		scan_finish(-ECANCELED);
-	} else if (!n) {
-		scan_finish(0);
-	} else if ((ret = scan_pass(S.listen, n, false))) {
-		scan_finish(ret);
+	} else if (S.scan && S.todo_at < S.ntodo && S.joined) {
+		/* a piece is done and the card back on its channel: the frames that waited have a turn before the next */
+		kfree(S.scan);
+		S.scan = NULL;
+		hold_end();
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, 150);
+	} else {
+		kfree(S.scan);
+		S.scan = NULL;
+		if (S.todo_at < S.ntodo)
+			ret = scan_pass();
+		else
+			S.todo_at = S.ntodo + 1;			/* all done */
+		if (ret == -EBUSY && S.scan_tries++ < 10) {		/* the card didn't get rid of its frames in time: later */
+			hold_end();
+			wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, 300);
+		} else if (ret || S.todo_at > S.ntodo) {
+			scan_finish(ret);
+		}
 	}
 }
 
 static int scan_start(const struct rtw_sta_scan *q)
 {
-	struct ieee80211_channel *probe[64];
-	u32 np = 0;
+	struct ieee80211_channel *listen[64];
+	u32 nl = 0;
 	int ret;
 	if (!S.started || S.dead)
 		return -ENETDOWN;
@@ -1206,7 +1276,7 @@ static int scan_start(const struct rtw_sta_scan *q)
 		return -EBUSY;
 	if (q->ssid_len > IEEE80211_MAX_SSID_LEN)
 		return -EINVAL;
-	S.nlisten = 0;
+	S.ntodo = S.todo_at = S.scan_tries = 0;
 	for (unsigned i = 0; i < ARRAY_SIZE(world); i++) {
 		int ch = world[i].ch;
 		struct ieee80211_channel *c = channel_at((u32)ieee80211_channel_to_frequency(ch, ch > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ));
@@ -1216,26 +1286,28 @@ static int scan_start(const struct rtw_sta_scan *q)
 		if (!wanted || !c)
 			continue;
 		if (q->passive || (c->flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR)))
-			S.listen[S.nlisten++] = c;
+			listen[nl++] = c;
 		else
-			probe[np++] = c;
+			S.todo[S.ntodo].ch = c, S.todo[S.ntodo++].probe = true;
 	}
-	if (!np && !S.nlisten)
+	for (u32 i = 0; i < nl; i++)
+		S.todo[S.ntodo].ch = listen[i], S.todo[S.ntodo++].probe = false;
+	if (!S.ntodo)
 		return -EINVAL;
 	S.scan_ssid.ssid_len = (u8)q->ssid_len;
 	if (q->ssid_len)
 		memcpy(S.scan_ssid.ssid, q->ssid, q->ssid_len);
 	S.scan_abort = false;
 	S.scanning = true;
-	if (np) {
-		ret = scan_pass(probe, np, true);
-	} else {
-		np = S.nlisten;
-		S.nlisten = 0;
-		ret = scan_pass(S.listen, np, false);
-	}
-	if (ret)
+	ret = scan_pass();
+	if (ret == -EBUSY) {						/* as in scan_worker() */
+		hold_end();
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, 300);
+		ret = 0;
+	} else if (ret) {
 		S.scanning = false;
+		hold_end();
+	}
 	return ret;
 }
 
@@ -1244,9 +1316,10 @@ static void scan_stop(void)
 	if (!S.scanning)
 		return;
 	S.scan_abort = true;
-	S.nlisten = 0;
 	if (S.scan && S.started && !S.dead)
 		S.hw->ops->cancel_hw_scan(S.hw, S.vif);
+	else
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.scan_work, 0);	/* between two pieces */
 }
 
 /* ---- the network ---- */
@@ -1448,6 +1521,7 @@ static void purge_queues(void)
 			list_del(&q->sched);
 		q->scheduled = false;
 	}
+	skb_queue_purge(&S.held);
 	S.queued = 0;
 }
 
@@ -1758,6 +1832,9 @@ int rtw_sta_start(const uint8_t mac[6])
 		goto out;
 	}
 	S.started = true;
+	S.hold = false;
+	S.in_flight = 0;
+	S.nseen = 0;						/* a new start has heard nothing yet */
 	rtw_watch_start(S.hw);
 	S.hw->ops->configure_filter(S.hw, 0, &flags, 0);
 	edca(NULL, 0);
@@ -1773,8 +1850,7 @@ void rtw_sta_stop(void)
 		wiphy_lock(rtw_wiphy);
 		scan_stop();
 		if (S.scanning) {
-			rtw_work_cancel(&S.scan_work.w, false);
-			S.nlisten = 0;
+			rtw_work_cancel(&S.scan_work.work.w, false);
 			scan_finish(-ECANCELED);
 		}
 		leave();
@@ -1904,6 +1980,10 @@ int rtw_sta_tx(const uint8_t *eth, size_t len)
 
 void rtw_sta_flush(void)
 {
+	rtw_os_lock();
+	for (int i = 0; S.hold && i < 200; i++)			/* a scan holds frames back: they have to be out too */
+		rtw_os_sleep_us(10000);
+	rtw_os_unlock();
 	ENTER();
 	if (S.started && !S.dead)
 		S.hw->ops->flush(S.hw, S.vif, BIT(IEEE80211_NUM_ACS) - 1, false);

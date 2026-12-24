@@ -838,19 +838,30 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		doDisconnect(3 /* leaving */, true);
 	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK)
 		return kWiFiErrUnsupported;
-	int r = restartIfNeeded();
-	if (r)
-		return r;
 	const Bss *b = findBss(p);
-	if (!b) {
+	uint8_t ch = b ? b->r.channel : p.channel;
+	if (macDirty) {
+		/* a card that starts anew has heard nothing yet, and on most channels nothing may be sent before that */
+		int r = restartIfNeeded();
+		if (r)
+			return r;
+		for (int i = 0; i < kMaxScan; i++)
+			bss[i].valid = false;
+		b = nullptr;
+	}
+	/* (one channel takes a tenth of a second, and a beacon can be missed) */
+	int scanned = -1;
+	for (int i = 0; !b && i < (ch ? 3 : 1); i++) {
 		WiFiScanRequest q;
 		bzero(&q, sizeof q);
 		memcpy(q.ssid, p.ssid, p.ssidLen);
 		q.ssidLen = p.ssidLen;
-		if (p.channel) { q.nChannels = 1; q.channels[0] = p.channel; }
-		client->wifiScanDone(doScan(q));
+		if (ch) { q.nChannels = 1; q.channels[0] = ch; }
+		scanned = doScan(q);
 		b = findBss(p);
 	}
+	if (scanned != -1)
+		client->wifiScanDone(scanned);
 	if (!b) {
 		LOG("join: network not found");
 		return kWiFiErrNotFound;
@@ -882,6 +893,7 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 	IOLockUnlock(evLock);
 	setLink(kLinkAssociating, 0);
 
+	int r;
 	struct rtw_sta_bss sb;
 	bzero(&sb, sizeof sb);
 	memcpy(sb.bssid, cur->r.bssid, 6);

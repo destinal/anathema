@@ -422,7 +422,7 @@ _Static_assert(sizeof(struct ieee80211_tx_info) <= sizeof_field(struct sk_buff, 
 struct ieee80211_tx_control { struct ieee80211_sta *sta; };
 void ieee80211_tx_status_ni(struct ieee80211_hw *hw, struct sk_buff *s);
 #define ieee80211_tx_status_irqsafe(h, s) ieee80211_tx_status_ni(h, s)
-#define ieee80211_free_txskb(h, s) ((void)(h), kfree_skb(s))
+void ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *s);
 struct sk_buff *ieee80211_tx_dequeue_ni(struct ieee80211_hw *hw, struct ieee80211_txq *q);
 void ieee80211_schedule_txq(struct ieee80211_hw *hw, struct ieee80211_txq *q);
 struct ieee80211_txq *ieee80211_next_txq(struct ieee80211_hw *hw, u8 ac);
