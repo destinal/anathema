@@ -556,6 +556,20 @@ fn an_update_that_does_not_fit_changes_nothing() {
     let pc = Pc::new();
     fs::write(pc.at(1), p(1, 7)).unwrap();
     refused("a program of another version", &pc, "/usr/bin/p1 is not on the list");
+    // our own programs are on no list, in the installation the update comes from neither
+    let ours = hashes(&[0, 1]).split_off(1).into_iter().filter(|h| *h != hashes(&[1])[0]).collect::<Vec<_>>();
+    refused("one of ours, and nobody says so", &Pc::with_list(&ours), "/usr/bin/p0 is not on the list");
+    let pc = Pc::with_list(&ours);
+    let at = pc.env.staged("up").join("parts.json");
+    let mut parts: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    parts["files"][0]["own"] = json!(true);
+    pc.stage(V, vec![
+        UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
+        UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
+        UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&parts).unwrap() },
+        UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(&ours) },
+    ]);
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", pc.env.status());
     // a set that never started together: this one ended in a restart at every start
     let with = |change: &dyn Fn(&mut serde_json::Value), xcp3: Option<Vec<u8>>| {
         let pc = Pc::new();

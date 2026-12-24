@@ -25,12 +25,13 @@ def main(started, parts, kc, *brought):
     if bare != s["collection"]: wrong.append("the kext collection is not the installation's")
     lost = set(s["programs"]) - set(programs)
     if lost: wrong.append(f"the list in the kext collection lacks {len(lost)} programs of the installation")
-    listed = {f["path"]: [f.get("new"), f.get("mode", 0)] for f in p["files"]}
+    listed = {f["path"]: [f.get("new"), f.get("mode", 0), f.get("own", False)] for f in p["files"]}
     for q in sorted(set(listed) | set(s["files"])):
         if q not in s["files"]: wrong.append(f"{q} is in the list and is no change of the installation")
         elif q not in listed: wrong.append(f"{q} is another one in the installation and not in the list")
         elif listed[q][0] == s["files"][q][0]:
-            if listed[q] != s["files"][q]: wrong.append(f"{q} has mode {listed[q][1]:o} in the list and {s['files'][q][1]:o} in the installation")
+            if listed[q][2] != s["files"][q][2]: wrong.append(f"{q}: is it on the list of system programs? The installation says something else")
+            if listed[q][1] != s["files"][q][1]: wrong.append(f"{q} has mode {listed[q][1]:o} in the list and {s['files'][q][1]:o} in the installation")
         else: wrong.append(f"{q} is not the installation's")
     if wrong: sys.exit("system-update.sh: this set never started together:\n  " + "\n  ".join(wrong[:20]) + (f"\n  and {len(wrong) - 20} more" if len(wrong) > 20 else ""))
 

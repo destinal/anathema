@@ -139,10 +139,15 @@ def main():
     a = p.parse_args(); os.makedirs(os.path.join(a.out, "boot"), exist_ok=True)
     old, new = Disk(a.media, *a.old), Disk(a.media, *a.new)
     if not new.started: no(f"{a.new[0]} has never been started: an update is made only from an installation that has")
+    kc = new.boot(KC)
+    if kc is None: no(f"{KC} is not on the boot partition of {a.new[0]}")
+    bare, programs = collection(kc)
+    on_it = lambda b: any(h.hex() in known for h, _ in cdhashes(b))
+    known = set(programs)
     ours = {}
     for l in open(os.path.join(HERE, "kit-files.txt"), encoding="utf-8"):
         m = re.fullmatch(r"files(/.+)\trepo (.+)\n", l)
-        if m: ours[m[1]] = sha(open(os.path.join(REPO, m[2]), "rb").read())
+        if m: ours[m[1]] = open(os.path.join(REPO, m[2]), "rb").read()
     there = {}
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
@@ -159,20 +164,24 @@ def main():
         if "l" in (o and o[0], n and n[0]): unknown.append(q + " (a link)"); continue
         e = {"path": q, "old": [o[3]] if o else []}
         files.append(e)
-        if o and o[2] and not q.startswith(CACHE): replaced |= set(cdhashes(open(old.get(q, tmp[0]), "rb").read()))
+        mine = n and q in ours and sha(ours[q]) == n[3]
+        # our own programs run in the installation without the rights that being on its list gives: here too, old and new
+        if mine and any(cdhashes(ours[q])) and not on_it(ours[q]): e["own"] = True
+        if o and o[2] and not q.startswith(CACHE) and "own" not in e: replaced |= set(cdhashes(open(old.get(q, tmp[0]), "rb").read()))
         if not n: continue
         e["new"] = n[3]
         if not o: e["mode"] = n[1] & 0o755
         if q.startswith(CACHE):
             if not o or o[2] != n[2]: unknown.append(q); continue
             patch[q] = runs(old.get(q, tmp[0]), new.get(q, tmp[1]))
-        elif ours.get(q) == n[3]: own.append(q)
+        elif mine: own.append(q)
         elif n[3] in there and old.files[there[n[3]]][2]: copy[q] = there[n[3]]
         elif q == STRINGS: strings.append(q)
         else:
             y = open(new.get(q, tmp[1]), "rb").read()
             if y[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
                 if not o and e["mode"] != 0o755: no(f"{q} is a new program with mode {e['mode']:o}: launchd would refuse it")
+                if not on_it(y): no(f"{q} is not on the installation's list of system programs")
                 translate[of.get(q, q[1:])] = n[2]; continue
             i = insertion(open(old.get(q, tmp[0]), "rb").read(), y) if o else None
             if i: insert[q] = i
@@ -187,13 +196,12 @@ def main():
         if f != KC: boot[f], before[f] = sha(b), c and sha(c)
         open(os.path.join(a.out, "boot", os.path.basename(f)), "wb").write(b)
         if f == KC:
-            bare, programs = collection(b)
             t = with_programs(listed(b)[2], replaced)
             open(os.path.join(a.out, "trustcache.bin"), "wb").write(t)
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
     w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot})
     w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, absent=a.absent))
-    w("started.json", {"files": {e["path"]: [e.get("new"), e.get("mode", 0)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs})
+    w("started.json", {"files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 

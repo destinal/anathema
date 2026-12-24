@@ -85,7 +85,7 @@ impl Updater<'_> {
             return Err("its list of system programs lacks some of this Mac's".into());
         }
         let dir = self.system().prepared(&parts.version);
-        for p in &parts.files {
+        for p in parts.files.iter().filter(|p| !p.own) {
             for (file, lists) in [(self.paths.system(&p.path), [Some(&new), None]), (dir.join(&p.path[1..]), [Some(&new), installed.as_ref()])] {
                 let Some(s) = fs::File::open(&file).ok().and_then(|mut f| macho::read(&mut f, false)) else { continue };
                 if lists.into_iter().flatten().any(|l| !s.hashes.iter().any(|(h, _)| l.has(h))) {

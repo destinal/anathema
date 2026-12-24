@@ -41,12 +41,12 @@ impl Mac {
             fs::write(r.join(format!("usr/bin/p{i}")), &o).unwrap();
             fs::set_permissions(r.join(format!("usr/bin/p{i}")), fs::Permissions::from_mode(0o755)).unwrap();
             fs::write(laid.join(format!("usr/bin/p{i}")), &n).unwrap();
-            files.push(Part { path: format!("/usr/bin/p{i}"), old: vec![sha(b"older"), sha(o.as_bytes())], new: Some(sha(n.as_bytes())), mode: 0 });
+            files.push(Part { path: format!("/usr/bin/p{i}"), old: vec![sha(b"older"), sha(o.as_bytes())], new: Some(sha(n.as_bytes())), mode: 0, own: false });
         }
         fs::write(laid.join("usr/libexec/added"), "new").unwrap();
         fs::write(r.join("usr/libexec/gone"), "old").unwrap();
-        files.push(Part { path: "/usr/libexec/added".into(), old: vec![], new: Some(sha(b"new")), mode: 0o755 });
-        files.push(Part { path: "/usr/libexec/gone".into(), old: vec![sha(b"old")], new: None, mode: 0 });
+        files.push(Part { path: "/usr/libexec/added".into(), old: vec![], new: Some(sha(b"new")), mode: 0o755, own: false });
+        files.push(Part { path: "/usr/libexec/gone".into(), old: vec![sha(b"old")], new: None, mode: 0, own: false });
         fs::write(r.join(KC), "kc old").unwrap();
         Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default() } }
     }
@@ -223,7 +223,7 @@ fn a_wrong_file_stops_it_before_anything_changes() {
 #[test]
 fn the_list_only_names_system_files() {
     let parse = |path: &str, version: &str| {
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { path: path.into(), old: vec![sha(b"a")], new: None, mode: 0 }], layer: None, boot: Default::default() };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { path: path.into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), version)
     };
     parse("/usr/bin/a", "0.1.3").unwrap();

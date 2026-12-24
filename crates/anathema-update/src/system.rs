@@ -73,6 +73,10 @@ pub struct Part {
     /// owner and mode
     #[serde(default)]
     pub mode: u32,
+    /// one of our own programs, which runs without being on the list of system programs: so it was in the installation
+    /// the update is made from, and it gets no more rights here (check-kit.py: only a file we hand out can be one)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

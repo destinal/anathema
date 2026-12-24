@@ -126,6 +126,10 @@ def main(kit, listed, collection, sums, dest, *others):
     missing = [f["path"] for f in listed["files"] if f.get("new") and f["path"] not in makes and "files" + f["path"] not in have]
     if missing: no(f"nothing in the kit makes {', '.join(missing[:5])}" + (f" and {len(missing) - 5} more" if len(missing) > 5 else ""))
 
+    # only what we hand out ourselves may go without the list of system programs
+    strays = [f["path"] for f in listed["files"] if f.get("own") and "files" + f["path"] not in have]
+    if strays: no(f"{strays[0]} is called our own program and is not in the kit")
+
     # AnathemaAccel draws in software when the folders with its own mark are missing (crates/anathema-update/src/layer.rs)
     marks = {m.decode() for m in re.findall(rb"/Library/Anathema/Vulkan-([0-9a-f]{16})", open(collection, "rb").read())}
     if marks != {layer["mark"]} - {None}: no(f"the kext collection wants the Metal layer {' '.join(sorted(marks)) or 'none'}, the update brings {layer['mark'] or 'none'}")
