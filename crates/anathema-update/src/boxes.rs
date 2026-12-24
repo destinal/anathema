@@ -30,8 +30,10 @@ const WITH: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Data of Apple's own programs that a real Mac has in the box only, by the box's id, seen by comparing a used 0.1.2 with
 /// macOS 27.3 on a Mac. The names are the same on both sides.
-const APPLE: [(&str, &str); 14] = [
+const APPLE: [(&str, &str); 15] = [
     ("com.apple.Stickies", "Library/Stickies"),
+    // macOS links the cookies out of a box it makes; Safari's was there on 0.1.2 already, without the link
+    ("com.apple.Safari", "Library/Cookies"),
     ("com.apple.Safari", "Library/Safari/SafariTabs.db"),
     ("com.apple.Safari", "Library/Safari/WebExtensions"),
     ("com.apple.Safari", "Library/Safari/MagicExtensions"),
@@ -156,10 +158,15 @@ pub fn running(program: &Path) -> bool {
     }
 }
 
+fn settings_of(id: &str) -> String {
+    format!("Library/Preferences/{id}.plist")
+}
+
 /// What `app` can have written outside.
 fn rules_of(a: &App) -> Vec<Rule> {
     let mut r: Vec<Rule> = a.list.iter().filter(|(f, _)| !f.starts_with("Library/Caches") && !f.starts_with("Library/WebKit")).map(|(f, t)| Rule::new(&a.id, f, t)).collect();
-    // settings are not among them: macOS brings those into the box by itself, at any start of the app
+    // macOS brings settings along only while it makes the box, and not every app's (TextEdit's not, on a real Mac either)
+    r.push(Rule::new(&a.id, &settings_of(&a.id), &settings_of(&a.id)));
     if !a.id.starts_with("com.apple.") {
         let own = a.names.iter().map(|n| format!("Library/Application Support/{n}"));
         r.extend(own.chain([format!("Library/HTTPStorages/{}", a.id)]).map(|p| Rule::new(&a.id, &p, &p)));
@@ -531,8 +538,17 @@ impl Mover<'_> {
             if runs {
                 return Err(Error::other("the app is open"));
             }
-            if let (Some((d, _)), None) = (&inside, &begun) {
+            if let (Some((d, bn)), None) = (&inside, &begun) {
                 if let Some((o, on)) = parent(&self.home, &r.from)? {
+                    // some of Apple's apps (Calendar, Contacts) keep their settings outside also in a box: the newer ones count
+                    if r.from == settings_of(&r.id) {
+                        if let (Some(i), Some(x)) = (stat(d, &cstr(bn)?)?, stat(&o, &cstr(&on)?)?) {
+                            if (x.st_mtime, x.st_mtime_nsec) > (i.st_mtime, i.st_mtime_nsec) {
+                                self.aside(d, bn, &r.inside())?;
+                                return Ok(None);
+                            }
+                        }
+                    }
                     let outside = Self::parts(&o, &on)?;
                     let mut equal = outside.len() == parts.len();
                     for (a, b) in parts.iter().zip(&outside) {

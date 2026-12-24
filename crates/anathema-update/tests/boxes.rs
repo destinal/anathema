@@ -282,3 +282,29 @@ fn an_app_is_read_with_its_own_list() {
     // an id is used as the name of a folder
     assert_eq!(read_app(&make("V.app", "../../x", &boxed, &list)), None);
 }
+
+/// A person's settings: copied in where the box has none, and on the way back the newer ones count, because some of Apple's
+/// apps go on writing them outside.
+#[test]
+fn settings_come_along_and_the_newer_ones_come_back() {
+    let (out, inside) = ("Library/Preferences/com.apple.Stickies.plist", "Library/Containers/com.apple.Stickies/Data/Library/Preferences/com.apple.Stickies.plist");
+    let at = |h: &Home, p: &str, s: u64| File::options().write(true).open(h.at(p)).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)).unwrap();
+    for (writes, back) in [(inside, "changed"), (out, "changed"), ("", "mine")] {
+        let h = Home::new();
+        h.write(out, "mine");
+        at(&h, out, 1_700_000_000);
+        h.into_boxes(None, true, "");
+        assert_eq!((h.read(out), h.read(inside)), ("mine".into(), "mine".into()));
+        if !writes.is_empty() {
+            h.write(writes, "changed");
+        }
+        assert_eq!(h.back(None).0, Some(true));
+        assert_eq!((h.read(out).as_str(), h.read(inside).as_str()), (back, "-"), "{writes}");
+        h.tidy(writes);
+    }
+    let h = Home::new();
+    h.write(out, "older");
+    h.write(inside, "its own");
+    h.into_boxes(None, false, "");
+    assert_eq!(h.read(inside), "its own");
+}
