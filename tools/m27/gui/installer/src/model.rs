@@ -57,6 +57,20 @@ pub struct Iface {
     /// A cable is plugged in (wired) or the adapter is associated (Wi-Fi).
     pub carrier: bool,
     pub driver: String,
+    /// The interface is switched on. One that has just appeared is not, and shows no link until it is.
+    pub up: bool,
+    /// The kernel's number for it. A phone that is unplugged and plugged in again comes back under the same name, but
+    /// as another interface, without an address.
+    pub index: u32,
+}
+
+/// What this PC is connected through, or was when the connection went away.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Lost {
+    Iphone,
+    Phone,
+    Cable,
+    Wifi(Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -160,11 +174,18 @@ pub struct NetState {
     /// why the last attempt failed, in plain words
     pub problem: Option<String>,
     pub wifi: WifiState,
+    /// the number of the interface in use (`Iface::index`)
+    pub active_index: u32,
+    /// what the connection in use goes through, and the one that went away and is not back yet
+    pub via: Option<Lost>,
+    pub lost: Option<Lost>,
+    /// an Android phone is on a USB cable (it may not share its connection)
+    pub phone: bool,
 }
 
 impl Default for NetState {
     fn default() -> Self {
-        NetState { phase: NetPhase::Auto, ifaces: vec![], active: None, ip: Ipv4::default(), manual: false, apple: Reach::Unknown, problem: None, wifi: WifiState::default() }
+        NetState { phase: NetPhase::Auto, ifaces: vec![], active: None, ip: Ipv4::default(), manual: false, apple: Reach::Unknown, problem: None, wifi: WifiState::default(), active_index: 0, via: None, lost: None, phone: false }
     }
 }
 
@@ -184,6 +205,34 @@ impl NetState {
             Some((IfKind::Tether, _)) => "via tethered device",
             _ => "by Ethernet",
         }
+    }
+    /// Why there is no connection and what to do about it, as a headline and a text. `downloading`: macOS is being
+    /// downloaded, and waits. None when nothing more is known than that there is none.
+    pub fn missing_words(&self, downloading: bool) -> Option<(&'static str, String)> {
+        let goes = if downloading { "The download goes on by itself." } else { "It is used again by itself." };
+        let tether = |iphone: bool| self.ifaces.iter().any(|i| i.kind == IfKind::Tether && (i.driver == "ipheth") == iphone);
+        match &self.phase {
+            NetPhase::Connecting(_) => return Some(("Connecting again…", format!("This takes a few seconds. {goes}"))),
+            NetPhase::Online if self.active_kind() == Some(IfKind::Tether) => return Some(("Nothing comes through the phone’s connection.", format!("Check that the phone has a signal and mobile data. {goes}"))),
+            NetPhase::Offline => {}
+            _ => return None,
+        }
+        if self.ifaces.iter().any(|i| i.carrier) {
+            return Some(("Connected, but without an address yet.", format!("This PC keeps asking the network for one. {goes}")));
+        }
+        if tether(true) {
+            return Some(("The iPhone is plugged in, but isn’t sharing its connection.", format!("Unlock it, tap Trust if it asks, and switch on Personal Hotspot in its Settings. {goes}")));
+        }
+        // most Android phones switch it off whenever the cable is pulled out
+        if self.phone && !tether(false) {
+            return Some(("The phone is plugged in, but isn’t sharing its connection.", format!("Unlock it and switch on USB tethering in its settings, under Hotspot. Most phones switch it off when they are unplugged. {goes}")));
+        }
+        Some(match self.lost.as_ref()? {
+            Lost::Iphone => ("Phone disconnected.", format!("Plug it back in and unlock it. {goes}")),
+            Lost::Phone => ("Phone disconnected.", format!("Plug it back in and switch on USB tethering on the phone again. {goes}")),
+            Lost::Cable => ("The network cable has no connection.", format!("Check that it is plugged in at both ends, and that the router is on. {goes}")),
+            Lost::Wifi(name) => ("The Wi-Fi connection was lost.", format!("This PC looks for {} by itself. {goes}", name.as_ref().map_or("the network".to_string(), |n| format!("“{n}”")))),
+        })
     }
     pub fn active_kind(&self) -> Option<IfKind> {
         let a = self.active.as_ref()?;
@@ -900,6 +949,8 @@ pub struct Install {
     pub full_name: String,
     pub peak_ram_mib: u64,
     pub peak_scratch_mib: u64,
+    /// what is downloaded stays on the drive over a restart
+    pub kept: bool,
     /// what the installer is doing about heat (full speed when nothing)
     pub cooling: crate::cooling::Cooling,
     /// the reading nearest its limit, for the debug port
@@ -917,7 +968,7 @@ pub struct Install {
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, step_time: None, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None, start: Start::Other, outcome: None }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, step_time: None, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, kept: false, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None, start: Start::Other, outcome: None }
     }
 }
 
@@ -986,6 +1037,8 @@ pub struct State {
     /// could write, and goes out again only when it is known that nothing was written. Every sentence about whether a
     /// drive was erased asks this list.
     pub written: Vec<DriveKey>,
+    /// the downloads that interrupted installations left, by drive
+    pub kept: Vec<(DriveKey, crate::kept::Kept)>,
     /// "Change which system starts first" was used: Some(true) when it was done, Some(false) when it stopped with a
     /// problem and may have changed a part
     pub boot_changed: Option<bool>,
@@ -1009,7 +1062,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], kept: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 

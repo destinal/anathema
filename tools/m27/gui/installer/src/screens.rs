@@ -61,7 +61,7 @@ impl App {
                 let ready = matches!(s.licence, Licence::Ready { .. });
                 Foot::default().back(true).button(Btn::Plain, "Disagree", ready, Act::Disagree).button(Btn::Plain, "Agree", ready, Act::Agree)
             }
-            Screen::Disk => Foot::default().link("Look again", Act::Rescan).back(true).button(Btn::Primary, "Install…", self.chosen_disk().is_some() && self.agreed_sha256.is_some(), Act::AskErase),
+            Screen::Disk => Foot::default().link("Look again", Act::Rescan).back(true).button(if self.snap.kept.is_empty() { Btn::Primary } else { Btn::Plain }, "Install…", self.chosen_disk().is_some() && self.agreed_sha256.is_some(), Act::AskErase),
             Screen::Region => Foot::default().button(Btn::Primary, "Next", true, Act::Next),
             Screen::Account => Foot::default().back(true).button(Btn::Primary, "Install", true, Act::SubmitAccount),
             Screen::Install => match s.install.phase {
@@ -245,6 +245,10 @@ impl App {
             }
             (NetPhase::Offline, _) => {
                 match &n.problem {
+                    _ if n.missing_words(false).is_some() => {
+                        let (title, text) = n.missing_words(false).unwrap_or_default();
+                        w::notice(ui, Tone::Warn, title, &text, |_| {});
+                    }
                     Some(p) => {
                         w::notice(ui, Tone::Warn, "Not connected yet.", p, |_| {});
                     }
@@ -270,7 +274,7 @@ impl App {
         };
         w::para(ui, Type::Body, INK2, line);
         // an iPhone on the USB cable that is not sharing yet: it waits for an answer on its own screen
-        if wired.iter().any(|i| i.driver == "ipheth" && !i.carrier) {
+        if n.phase != NetPhase::Offline && wired.iter().any(|i| i.driver == "ipheth" && !i.carrier) {
             w::notice(ui, Tone::Note, "An iPhone is connected by USB.", "Unlock it and tap Trust on its screen, then switch on Personal Hotspot in its Settings. Its connection is used as soon as it shares it.", |_| {});
         }
         if !wired.is_empty() {
@@ -737,6 +741,22 @@ impl App {
             w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
             return;
         }
+        let mut start_over: Option<Disk> = None;
+        let mut go_on: Option<Disk> = None;
+        // first of all, whatever else is in the list: what an interrupted installation left
+        for (d, k) in disks.iter().filter_map(|d| Some((d, self.snap.kept_on(d)?))) {
+            w::notice(ui, Tone::Note, &format!("The download from before is still here ({}). Continue?", k.amount()), &format!("It is on your {}.", drive_name(&disks, d)), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = S12;
+                    if w::button(ui, Btn::Primary, "Continue", self.agreed_sha256.is_some()).clicked() {
+                        go_on = Some(d.clone());
+                    }
+                    if w::button(ui, Btn::Plain, "Start over", true).clicked() {
+                        start_over = Some(d.clone());
+                    }
+                });
+            });
+        }
         w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(DISK_MIN), human_size(REGION_MIN)));
         if usable == 1 && self.disk_choice.is_none() {
             // with one candidate there is nothing to choose; installing still takes the confirmation
@@ -752,7 +772,6 @@ impl App {
         let place_now = self.chosen_place();
         let mut new_beside = self.beside;
         let mut picked: Option<Disk> = None;
-        let mut start_over: Option<Disk> = None;
         let mut put_first: Option<Disk> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
@@ -804,7 +823,8 @@ impl App {
                 if let Some(note) = copy_note(&disks, d).filter(|_| selected) {
                     w::notice(ui, Tone::Note, "There are two of this drive.", &note, |_| {});
                 }
-                if selected && !regions.is_empty() {
+                let kept = self.snap.kept_on(d);
+                if selected && !regions.is_empty() && kept.is_none() {
                     ui.horizontal(|ui| {
                         ui.add_space(S12);
                         ui.vertical(|ui| {
@@ -830,7 +850,7 @@ impl App {
                         });
                     });
                 }
-                if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
+                if kept.is_none() && (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
                     start_over = Some(d.clone());
                 }
                 // an installation that is there already: which system the PC starts can be changed without installing
@@ -845,6 +865,10 @@ impl App {
         }
         if let Some(d) = picked {
             self.choose_disk(&d);
+        }
+        if let Some(d) = go_on {
+            self.choose_disk(&d);
+            self.act(Act::AskErase, self.backend.now());
         }
         if let Some(d) = start_over {
             self.start_over_asked = false;
@@ -869,7 +893,8 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = S8;
                     w::text(ui, Type::Small, INK2, if all { format!("macOS gets {}, as much as fits in {where_}.", human_size(l.macos)) } else { format!("macOS gets {} of {where_}, and {} {rest}.", human_size(l.macos), human_size(free)) });
-                    if w::link(ui, "Change").clicked() {
+                    // what goes on keeps the size it began with
+                    if self.chosen_disk().is_some_and(|d| self.snap.kept_on(&d).is_none()) && w::link(ui, "Change").clicked() {
                         self.size_text = format!("{:.0}", l.macos as f64 / 1e9);
                         self.dialog = Dialog::Size;
                     }
@@ -963,7 +988,7 @@ impl App {
             (Some(StageState::Active), _) if st.is_some_and(|s| s.total > 0) => running(&stage_detail(st.unwrap())),
             _ => before.clone(),
         };
-        w::notice_reserved(ui, &line, &[&failed, &done, &before, &running("000.0 GB of 000.0 GB")]);
+        w::notice_reserved(ui, &line, &[&failed, &done, &before, &running(&format!("000.0 GB of 000.0 GB{SEP}000.0 MB/s"))]);
     }
 
     // ---- region ----------------------------------------------------------------------------------------------
@@ -1215,7 +1240,10 @@ impl App {
                 w::text(ui, Type::State, INK, line);
             }
         }
-        let no_net = i.phase == Phase::Running && i.active().is_some_and(|s| s.note == crate::backend::NO_NET);
+        // the connection is seen to be gone long before the download gives up on it
+        let away = self.snap.net.phase != NetPhase::Online && self.snap.media.is_none();
+        let waits = |s: &crate::model::Stage| s.note == crate::backend::NO_NET || (away && s.id == "download");
+        let no_net = i.phase == Phase::Running && (i.active().is_some_and(waits) || i.step_time.as_deref() == Some(crate::backend::STANDS_STILL));
         if i.phase != Phase::Stopped {
             w::progress(ui, Some(i.fraction), failed);
             // Step {n} of {m}  /  {done} of {total}  /  {percent}%: the parts that are not known are left out
@@ -1250,7 +1278,8 @@ impl App {
             w::notice(ui, Tone::Warn, "This PC is running on its battery.", "Plug in the power adapter. If the battery runs out, the installation has to start again.", |_| {});
         }
         if no_net {
-            w::notice(ui, Tone::Note, "Waiting for the internet connection.", "It goes on by itself as soon as the connection is back. Everything done so far is kept.", |_| {});
+            let (title, text) = self.snap.net.missing_words(true).unwrap_or(("Waiting for the internet connection.", "It goes on by itself as soon as the connection is back.".into()));
+            w::notice(ui, Tone::Note, title, &format!("{text} Everything downloaded so far is kept. A cable or Wi-Fi works too."), |_| {});
         }
         if (no_net || (failed && i.failure.as_ref().is_some_and(|f| matches!(f.code.as_str(), "fetch" | "network")))) && w::link(ui, "Network settings").clicked() {
             self.go(Screen::Network);
@@ -1447,10 +1476,20 @@ pub fn stage_detail(st: &Stage) -> String {
         "bytes" if st.id == "translate" => format!("{:.0} % of the programs", st.done as f64 * 100.0 / st.total as f64),
         "bytes" => {
             let f = |b: u64| if st.total >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{:.0} MB", b as f64 / 1e6) };
-            format!("{} of {}", f(st.done), f(st.total))
+            let speed = st.rate.filter(|_| st.id == "download" && st.state == StageState::Active && st.note.is_empty()).map(|r| format!("{SEP}{}", speed(r))).unwrap_or_default();
+            format!("{} of {}{speed}", f(st.done), f(st.total))
         }
         "binaries" => format!("{} of {} programs", thousands(st.done), thousands(st.total)),
         unit => format!("{} of {} {unit}", thousands(st.done), thousands(st.total)),
+    }
+}
+
+/// How fast it comes, as people read it off a download.
+fn speed(bytes_a_second: f64) -> String {
+    match bytes_a_second / 1e6 {
+        m if m >= 10.0 => format!("{m:.0} MB/s"),
+        m if m >= 0.1 => format!("{m:.1} MB/s"),
+        m => format!("{:.0} KB/s", m * 1e3),
     }
 }
 

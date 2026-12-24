@@ -1,6 +1,7 @@
 //! The real PC: the boot image this installer is the only program of.
 
 pub mod disks;
+pub mod kept;
 mod sensors;
 pub mod net;
 pub mod target;
@@ -91,6 +92,9 @@ impl Platform for Linux {
         // armed as soon as the card is up, not only when the installer switches the PC off: a PC that switches
         // itself off (heat) never asks first
         self.arm_wake(iface);
+    }
+    fn phone(&self) -> bool {
+        net::android_phone(Path::new("/sys/bus/usb/devices"))
     }
     fn dhcp(&self, iface: &str, wait: Duration) -> Result<Ipv4, String> {
         self.net.dhcp(iface, wait)
@@ -264,6 +268,15 @@ impl Platform for Linux {
 
     fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
         target::prepare(disk, layout, place, note)
+    }
+    fn kept(&self, disks: &[Disk]) -> Vec<(DriveKey, crate::kept::Kept)> {
+        kept::list(disks)
+    }
+    fn prepare_again(&self, disk: &Disk, kept: &crate::kept::Kept, note: Note) -> Result<Target, DriveError> {
+        kept::prepare(disk, kept, note)
+    }
+    fn note_kept(&self, target: &Target, count: u64, bytes: u64, total: u64) -> Result<(), String> {
+        kept::write_note(target, count, bytes, total)
     }
     fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError> {
         target::erase_unfinished(disk, note)

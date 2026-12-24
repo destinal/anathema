@@ -308,6 +308,31 @@ fn stray_input_during_an_installation_does_not_change_its_outcome() {
     assert!(dialogs_seen > 0, "the stray input never even opened a question: the test proves nothing");
 }
 
+/// The page turns to "macOS is installed" by itself, and "Restart" is then what Return presses and where "Stop
+/// installing" was. A key or a click that was meant for the page before must not restart the PC.
+#[test]
+fn what_was_pressed_as_the_installation_ended_does_not_restart_the_pc() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    let t = std::time::Instant::now();
+    // no frame while it runs: the next one is the first that knows of the end
+    while st.app.backend.state(|s| s.install.phase) == Phase::Running {
+        assert!(t.elapsed().as_secs() < 120, "the installation never ended");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(st.app.screen, Screen::Install);
+    st.key(egui::Key::Enter, 0.05);
+    assert_eq!(st.app.screen, Screen::Done);
+    assert_eq!(st.sim.power_request(), None, "return, pressed as the page turned, restarted the PC");
+    assert!(st.click("Restart"));
+    assert_eq!(st.sim.power_request(), None, "a click right after the page turned restarted the PC");
+    // whoever has seen the page is obeyed at once
+    st.step_dt(vec![], 1.0);
+    assert!(st.click("Restart"));
+    assert_eq!(st.sim.power_request(), Some(false));
+}
+
 /// Opens "Stop installing?" and waits until its answer is taken. The question is longer once the drive has been written
 /// to, and its buttons move down with it: it is opened after that, or on a busy PC "Stop" moves between the frame a
 /// click is aimed by and the click, and the installation runs on.
@@ -581,6 +606,57 @@ fn a_download_outlasts_a_lost_connection_without_a_click() {
         assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done, "{:?}", st.app.backend.state(|s| s.install.failure.clone()));
         assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
     }
+}
+
+/// A phone that is unplugged and plugged in again comes back as another interface, switched off. (The installer never
+/// switched it on, so it never saw it again: people had to restart and lost the download.)
+#[test]
+fn a_phone_that_is_plugged_in_again_is_used_again_and_the_download_goes_on() {
+    for quick in [false, true] {
+        let mut st = stage("net=phone,speed=100");
+        st.wait("the phone's connection", |s| s.net.ready()).unwrap();
+        to_disk_screen(&mut st);
+        confirm_and_fill_account(&mut st);
+        st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
+        st.sim.set_internet(false);
+        st.sim.plug_phone(false);
+        if quick {
+            // back before anybody looked: the same name, the link is there as soon as it is switched on, but no address
+            st.sim.plug_phone(true);
+        } else {
+            st.wait("the loss", |s| s.net.phase == NetPhase::Offline).unwrap();
+            st.settle();
+            assert_eq!(st.app.backend.state(|s| s.net.lost.clone()), Some(Lost::Phone));
+            let says = |st: &Stage| st.app.backend.state(|s| s.net.missing_words(true)).unwrap().0;
+            assert_eq!(says(&st), "Phone disconnected.");
+            // the way to another network is offered right away, not when the download gives up
+            assert!(st.widget("Network settings").is_some());
+            // it charges, and shares nothing: Android switches that off
+            st.sim.phone_charging.store(true, Ordering::SeqCst);
+            st.wait("the phone to be seen", |s| s.net.phone).unwrap();
+            st.settle();
+            assert_eq!(says(&st), "The phone is plugged in, but isn’t sharing its connection.");
+            st.sim.plug_phone(true);
+        }
+        st.wait("the new interface", |s| s.net.phase == NetPhase::Online && s.net.active_index == 12).unwrap();
+        st.sim.set_internet(true);
+        st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+        assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done, "{:?}", st.app.backend.state(|s| s.install.failure.clone()));
+        assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+        assert_eq!(st.app.backend.state(|s| s.net.lost.clone()), None);
+    }
+}
+
+/// The phone stays away and a cable takes its place.
+#[test]
+fn a_cable_takes_over_from_a_phone_that_is_gone() {
+    let mut st = stage("net=phone,speed=100");
+    st.wait("the phone's connection", |s| s.net.ready()).unwrap();
+    st.sim.plug_phone(false);
+    st.wait("the loss", |s| s.net.phase == NetPhase::Offline).unwrap();
+    st.sim.cable_too.store(true, Ordering::SeqCst);
+    st.wait("the cable", |s| s.net.ready()).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.net.active.clone()).as_deref(), Some("enp3s0"));
 }
 
 /// The link is there, but nothing beyond the router answers: it asks for ten minutes and then says so, and the way to the
@@ -1620,5 +1696,77 @@ fn a_page_with_more_below_scrolls_with_the_keyboard() {
             st.settle();
             assert!(st.app.scroll_offset() <= 2.0, "{screen:?} {back:?}: at {}", st.app.scroll_offset());
         }
+    }
+}
+
+// ---- a download that outlived a restart
+
+fn words(st: &Stage) -> String {
+    st.app.last_widgets.iter().map(|w| w.label.clone()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn an_interrupted_installation_goes_on_with_its_download_after_a_new_confirmation() {
+    let mut st = stage("kept,speed=300");
+    to_disk_screen(&mut st);
+    st.settle();
+    let sim = st.sim.clone();
+    let count = |a: &std::sync::atomic::AtomicUsize| a.load(Ordering::SeqCst);
+    st.wait("the look for other systems", |s| !matches!(s.other, OtherSystem::Looking) || !s.disks.is_empty()).unwrap();
+    assert!(st.click("Continue"), "{}", words(&st));
+    st.settle();
+    // nothing goes on by itself: the erasing is asked about again
+    assert!(matches!(&st.app.dialog, Dialog::Erase(_) | Dialog::Which(_)), "the question before erasing");
+    if matches!(st.app.dialog, Dialog::Which(_)) {
+        st.app.dialog = Dialog::None;
+        st.wait("the look for other systems", |s| !matches!(s.other, OtherSystem::Looking)).unwrap();
+        assert!(st.click("Continue"));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!((count(&sim.erased), count(&sim.again)), (0, 0));
+    st.step_dt(vec![], 2.5);
+    st.settle();
+    assert!(!st.click("Erase and install"));
+    assert!(st.click("Erase and continue"));
+    st.wait("the checking", |s| s.install.stages.iter().any(|x| x.title == anathema_installer::backend::CHECKING)).unwrap();
+    st.wait("the end of the checking", |s| s.install.stages.iter().any(|x| x.id == "download" && x.title.starts_with("Downloading"))).unwrap();
+    let (done, total) = st.app.backend.state(|s| s.install.stages.iter().find(|x| x.id == "download").map(|x| (x.done, x.total)).unwrap());
+    assert!(total == 0 || done < total, "{done} of {total}: what was checked is not shown as downloaded");
+    st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.title.starts_with("Downloading") && x.done > 0)).unwrap();
+    st.wait("the end of the download", |s| s.install.waiting_for_account).unwrap();
+    assert_eq!((count(&sim.erased), count(&sim.again), count(&sim.beside)), (0, 1, 0), "the drive is not laid out anew");
+    assert!(log_text(&st).contains("--kept-bytes 6240000000"));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while sim.noted.lock().unwrap().is_none_or(|n| n.1 != n.2) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let (n, bytes, total) = sim.noted.lock().unwrap().expect("a note");
+    assert!(n > 7 && bytes == total && total > 1_000_000_000, "{n} {bytes} {total}: newer than the one that was there");
+}
+
+#[test]
+fn start_over_throws_the_download_away() {
+    let mut st = stage("kept,speed=300");
+    to_disk_screen(&mut st);
+    st.settle();
+    assert!(st.click("Start over"));
+    st.step_dt(vec![], 2.5);
+    st.settle();
+    assert!(st.click("Erase it"));
+    st.wait("the erasing", |s| matches!(s.start_over, StartOver::Done(_))).unwrap();
+    assert!(st.app.backend.state(|s| s.kept.is_empty()));
+    assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_new_installation_keeps_its_download_and_a_copy_on_the_stick_needs_none() {
+    for (scenario, kept) in [("speed=300", true), ("media,speed=300", false)] {
+        let mut st = stage(scenario);
+        to_disk_screen(&mut st);
+        confirm_and_fill_account(&mut st);
+        st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
+        assert_eq!(log_text(&st).contains("--kept-bytes 0"), kept, "{scenario}");
+        assert_eq!(st.app.stop_question().contains("What is downloaded stays there"), kept, "{scenario}");
+        assert!(!st.app.backend.state(|s| s.install.stages.iter().any(|x| x.title == anathema_installer::backend::CHECKING)));
     }
 }
