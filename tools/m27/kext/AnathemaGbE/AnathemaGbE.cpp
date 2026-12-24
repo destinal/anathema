@@ -14,6 +14,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -64,6 +65,10 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -104,6 +109,7 @@ private:
     volatile uint32_t pendingCause;
     bool enabled, promisc, allMulti, msi, asleep;
     bool linkUp;
+    AnaTxWatch txWatch;
     uint32_t linkSpeed;
     bool linkFull;
 
@@ -346,6 +352,8 @@ void AnathemaGbE::startHardware() {
 
     initRings();
     hw.programRings(txRing.pa, rxRing.pa);
+    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
+
     enabled = true;
     writeFilters();
     wr(R_RDT, kNumRx - 1);
@@ -358,6 +366,7 @@ void AnathemaGbE::stopHardware() {
     enabled = false;
     hw.disableInterrupts();
     hw.resetMac();
+    anaPCIQuiet(pci);
     if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_DRV_LOAD);
     linkUp = false;
 }
@@ -499,6 +508,15 @@ void AnathemaGbE::tick(IOTimerEventSource *src) {
     checkLink();
     receive();
     reclaimTx();
+    /* a transmitter that pause frames hold back is no reason for a reset */
+    if (txWatch.stalled(txHead != txTail, txHead, !linkUp || (rr(R_STATUS) & STATUS_TXOFF))) {
+        LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txTail, txHead,
+            rr(R_TDH), rr(R_TDT));
+        if (stats) stats->outputErrors++;
+        stopHardware();
+        startHardware();
+        checkLink();
+    }
     if (queue && txFree() > 0) queue->service(IOBasicOutputQueue::kServiceAsync);
     wr(R_IMS, INT_ENABLE_MASK);
     src->setTimeoutMS(1000);
@@ -528,7 +546,7 @@ bool AnathemaGbE::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -675,7 +693,6 @@ IOReturn AnathemaGbE::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaGbE::setPowerState(unsigned long state, IOService *) {
     if (state && pci && asleep) {
         pci->setMemoryEnable(true);
-        pci->setBusMasterEnable(true);
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
