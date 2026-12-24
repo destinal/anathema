@@ -2402,10 +2402,71 @@ static void xi_class_witnesses(u64 md);
 static inline u64 xi_data_to_x86(u64 v) { return v == 0xf000000000000000ull || v == 0xb000000000000000ull ? v | 0x0f00000000000000ull : v; }
 static inline u64 xi_data_to_arm(u64 v) { return v == 0xff00000000000000ull || v == 0xbf00000000000000ull ? v & ~0x0f00000000000000ull : v; }
 
+/* An async function goes back by jumping to the continuation in its context, which the caller has put there. While such a call
+ * is on its way, async_back stands in that place and the real continuation waits here, found by the context's address. */
+typedef struct waiting { struct waiting *next; u64 ctx, back; void (*fn)(void *, u64 *); void *arg; } waiting;
+static waiting *all_waiting[256];
+static pthread_mutex_t waiting_lock = PTHREAD_MUTEX_INITIALIZER;
+static waiting *take_waiting(u64 ctx) { /* with the lock held */
+    for (waiting **p = &all_waiting[(ctx >> 4 ^ ctx >> 12) & 255], *w; (w = *p); p = &w->next)
+        if (w->ctx == ctx) {
+            *p = w->next;
+            return w;
+        }
+    return NULL;
+}
+__attribute__((visibility("hidden"), used)) u64 aot_async_back_c(u64 *regs, u64 ctx) {
+    pthread_mutex_lock(&waiting_lock);
+    waiting *w = take_waiting(ctx);
+    pthread_mutex_unlock(&waiting_lock);
+    if (!w) abort();
+    u64 back = w->back;
+    w->fn(w->arg, regs);
+    free(w);
+    return back;
+}
+#ifdef __APPLE__
+#define AOT_CSYM(n) "_" #n
+#else
+#define AOT_CSYM(n) #n
+#endif
+/* swifttailcc: the context is in r14 */
+__attribute__((naked)) static void async_back(void) {
+    __asm__("pushq %rbp\n movq %rsp, %rbp\n subq $208, %rsp\n"
+            "movq %rdi, (%rsp)\n movq %rsi, 8(%rsp)\n movq %rdx, 16(%rsp)\n movq %rcx, 24(%rsp)\n movq %r8, 32(%rsp)\n movq %r9, 40(%rsp)\n"
+            "movq %rax, 48(%rsp)\n movq %r13, 56(%rsp)\n movq %r14, 192(%rsp)\n"
+            "movups %xmm0, 64(%rsp)\n movups %xmm1, 80(%rsp)\n movups %xmm2, 96(%rsp)\n movups %xmm3, 112(%rsp)\n"
+            "movups %xmm4, 128(%rsp)\n movups %xmm5, 144(%rsp)\n movups %xmm6, 160(%rsp)\n movups %xmm7, 176(%rsp)\n"
+            "movq %rsp, %rdi\n movq %r14, %rsi\n callq " AOT_CSYM(aot_async_back_c) "\n movq %rax, %r11\n"
+            "movups 64(%rsp), %xmm0\n movups 80(%rsp), %xmm1\n movups 96(%rsp), %xmm2\n movups 112(%rsp), %xmm3\n"
+            "movups 128(%rsp), %xmm4\n movups 144(%rsp), %xmm5\n movups 160(%rsp), %xmm6\n movups 176(%rsp), %xmm7\n"
+            "movq (%rsp), %rdi\n movq 8(%rsp), %rsi\n movq 16(%rsp), %rdx\n movq 24(%rsp), %rcx\n movq 32(%rsp), %r8\n movq 40(%rsp), %r9\n"
+            "movq 48(%rsp), %rax\n movq 56(%rsp), %r13\n movq 192(%rsp), %r14\n leave\n jmpq *%r11");
+}
+void aot_when_back(cpu_t *c, void (*fn)(void *, u64 *), void *arg) {
+    u64 *ctx = (u64 *)c->x[22];
+    waiting *w = malloc(sizeof *w), *old;
+    if (!w) abort();
+    *w = (waiting){NULL, (u64)ctx, ctx[1], fn, arg};
+    ctx[1] = (u64)async_back;
+    pthread_mutex_lock(&waiting_lock);
+    old = take_waiting((u64)ctx); /* of a call that never came back */
+    waiting **p = &all_waiting[((u64)ctx >> 4 ^ (u64)ctx >> 12) & 255];
+    w->next = *p, *p = w;
+    pthread_mutex_unlock(&waiting_lock);
+    free(old);
+}
+static void xi_back(void *how, u64 *r) {
+    for (int i = 0; i < 4; i++) {
+        if ((u64)how >> (8 + i) & 1) r[i] = xi_to_arm(r[i]);
+        if ((u64)how >> 14 & 1) r[i] = xi_data_to_arm(r[i]);
+    }
+}
+
 /* A call to a native Swift function with such a reference in argument registers (how bits 0-7) or result registers
  * (bits 8-11), known from its mangled name (swiftxi.rs). Another translated image uses the arm rule itself.
  * Bit 12: the result is the new metadata of a generic class of the program. Bit 13: a Data? is among the arguments, bit 14:
- * among the results. */
+ * among the results. Bit 15: an async function, whose results come to its continuation. */
 void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
     if (aot_is_entry(target)) {
         aot_call_generic(c, target);
@@ -2415,6 +2476,11 @@ void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
         if (how >> i & 1) c->x[i] = xi_to_x86(c->x[i]);
     if (how >> 13 & 1)
         for (int i = 0; i < 8; i++) c->x[i] = xi_data_to_x86(c->x[i]);
+    if (how >> 15 & 1) {
+        if (how >> 8 & 0x4f) aot_when_back(c, xi_back, (void *)(u64)how);
+        aot_call_generic(c, target);
+        return;
+    }
     aot_call_generic(c, target);
     for (int i = 0; i < 4; i++)
         if (how >> (8 + i) & 1) c->x[i] = xi_to_arm(c->x[i]);

@@ -414,11 +414,6 @@ __attribute__((visibility("hidden"))) void (*aot_sw_door)(cpu_t *c, eframe *f) =
 
 // ---- the next element of a sequence, from native code ----
 void aot_call_generic(cpu_t *c, u64 target);
-#ifdef __APPLE__
-#define AOT_CSYM(n) "_" #n
-#else
-#define AOT_CSYM(n) #n
-#endif
 enum { NX_ASYNC = 1, NX_THROWS = 2 }; // `how`, see swiftxi.rs NEXT
 enum { NX_ASYNC_ITERATOR, NX_ITERATOR, NX_ARGUMENT, NX_PUBLISHER, NX_BOX };
 
@@ -440,30 +435,12 @@ static const void *element_of(int kind, const void *const *md, const void *wt) {
     return kind == NX_PUBLISHER ? assoc_of(md[3], md[2], "$s7Combine9PublisherTL", "$s6Output7Combine9PublisherPTl") : md[2];
 }
 
-// An async function's result is there when it jumps to the continuation in its context, which is the caller's. While such a
-// call is on its way, next_back stands there and the real one waits here, found by the context's address.
-typedef struct waiting { struct waiting *next; u64 ctx, back, out; const void *md; int throws; } waiting;
-static waiting *all_waiting[256];
-static pthread_mutex_t waiting_lock = PTHREAD_MUTEX_INITIALIZER;
-static waiting **waiting_at(u64 ctx) { return &all_waiting[(ctx >> 4 ^ ctx >> 12) & 255]; }
-static waiting *take_waiting(u64 ctx) { // with the lock held
-    for (waiting **p = waiting_at(ctx), *w; (w = *p); p = &w->next) if (w->ctx == ctx) { *p = w->next; return w; }
-    return NULL;
-}
-__attribute__((visibility("hidden"), used)) u64 aot_next_back_c(u64 ctx, u64 error) {
-    pthread_mutex_lock(&waiting_lock);
-    waiting *w = take_waiting(ctx);
-    pthread_mutex_unlock(&waiting_lock);
-    if (!w) abort();
-    u64 back = w->back;
-    if (!w->throws || !error) convert(w->md, (void *)w->out, SWL_X86);
-    free(w);
-    return back;
-}
-// swifttailcc: the context is in r14, the error of a throwing function in r13
-__attribute__((naked)) static void next_back(void) {
-    __asm__("pushq %rbp\n movq %rsp, %rbp\n pushq %r13\n pushq %r14\n movq %r14, %rdi\n movq %r13, %rsi\n"
-            "callq " AOT_CSYM(aot_next_back_c) "\n popq %r14\n popq %r13\n popq %rbp\n jmpq *%rax");
+// What next_call keeps until an async call is back: where the value is, and its type.
+typedef struct { u64 out; const void *md; int throws; } element;
+static void element_back(void *arg, u64 *r) {
+    element *e = arg;
+    if (!e->throws || !r[AOT_BACK_ERROR]) convert(e->md, (void *)e->out, SWL_X86);
+    free(e);
 }
 
 // The metadata of the Optional that the call with these registers returns, or NULL if there is nothing to convert.
@@ -500,16 +477,10 @@ static void next_call(cpu_t *c, u64 target, u32 how) {
         if (!CEXC(c)) convert(opt, out, SWL_X86);
         return;
     }
-    u64 *ctx = (u64 *)c->x[22];
-    waiting *w = malloc(sizeof *w), *old;
-    if (!w) abort();
-    *w = (waiting){NULL, (u64)ctx, ctx[1], c->x[0], opt, how & NX_THROWS};
-    ctx[1] = (u64)next_back;
-    pthread_mutex_lock(&waiting_lock);
-    old = take_waiting((u64)ctx); // of a call that never came back
-    w->next = *waiting_at((u64)ctx), *waiting_at((u64)ctx) = w;
-    pthread_mutex_unlock(&waiting_lock);
-    free(old);
+    element *e = malloc(sizeof *e);
+    if (!e) abort();
+    *e = (element){c->x[0], opt, how & NX_THROWS};
+    aot_when_back(c, element_back, e);
     aot_call_generic(c, target);
 }
 __attribute__((visibility("hidden"))) void (*aot_sw_next)(cpu_t *c, u64 target, u32 how) = next_call;
