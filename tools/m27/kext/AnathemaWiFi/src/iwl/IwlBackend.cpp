@@ -1736,6 +1736,7 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 			IOLockUnlock(evLock);
 			return;
 		}
+		answerWanted = 0;                       /* the first one counts: another could take its place before the join has read it */
 		mgmtLen = len < sizeof mgmtFrame ? len : sizeof mgmtFrame;
 		memcpy(mgmtFrame, f, mgmtLen);
 		events |= sub == 0xb0 ? EV_AUTH : EV_ASSOC;
@@ -1744,6 +1745,11 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		IOLockWakeup(evLock, &events, false);
 		IOLockUnlock(evLock);
 	} else if ((sub == 0xc0 || sub == 0xa0) && linkState != kLinkDown) {    /* deauthentication, disassociation */
+		IOLockLock(evLock);
+		const bool again = events & EV_DEAUTH;  /* the control thread has yet to act on the one before: anybody can send them without end */
+		IOLockUnlock(evLock);
+		if (again)
+			return;
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
 		LOG("%s by the access point, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
@@ -3391,7 +3397,10 @@ int IwlBackend::setKey(const WiFiKey &k)
 
 void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 {
+	IOLockLock(evLock);
 	assocDone = false;
+	answerWanted = 0;
+	IOLockUnlock(evLock);
 	if (sendDeauth && dataQueue >= 0 && linkState != kLinkDown) {
 		uint8_t hdr[24], body[2];
 		wle16(hdr, 0x00c0);

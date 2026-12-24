@@ -54,7 +54,7 @@ clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -
 	-fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/test_alloc.cpp $O -o "$t/test_alloc"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_alloc"
 # what strangers can send, against the driver itself
-for x in test_attack fuzz_driver; do
+for x in test_mgmt test_attack fuzz_driver; do
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/$x.cpp $O -o "$t/$x"
 	ASAN_OPTIONS=detect_leaks=0 "$t/$x"; done
 OBJS=$O INC=$t/inc bash test/mutants_driver.sh
