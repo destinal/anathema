@@ -333,6 +333,21 @@ def seconds_line(result, log):
     return f"SECONDS {result.get('seconds')}: {steps}; {result.get('smp')} processors, {how}"
 
 
+def patient(click, error, seconds=60):
+    """`click`, tried again while the widget is not there or not enabled yet: a busy host draws late, and answers that
+    erase something are only taken after a pause. Nothing was clicked when it raises."""
+    def press(*args, **kw):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                return click(*args, **kw)
+            except error:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.5)
+    return press
+
+
 def install(a, out):
     dbg = client()
     token = secrets.token_urlsafe(18)
@@ -377,6 +392,7 @@ def install(a, out):
         if d is None:
             raise SystemExit("the installer's debug port did not answer within 3 minutes")
         result["seconds to the installer"] = round(time.monotonic() - t_power, 1)
+        d.click = patient(d.click, dbg.DebugError)
         n = [0]
 
         def shot(name):

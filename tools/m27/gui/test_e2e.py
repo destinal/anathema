@@ -92,6 +92,19 @@ class LooksLike(unittest.TestCase):
 
 
 class ReadyFiles(unittest.TestCase):
+    def test_a_click_waits_for_its_button(self):
+        left = [2]
+
+        def click(label):
+            left[0] -= 1
+            if left[0] >= 0:
+                raise KeyError(label)
+            return label
+        self.assertEqual(e2e.patient(click, KeyError)("Erase and install"), "Erase and install")
+        with self.assertRaises(KeyError):
+            left[0] = 100
+            e2e.patient(click, KeyError, seconds=1)("x")
+
     def test_no_drive_unless_asked(self):
         self.assertEqual(e2e.ready_drive(None, False), [])
 
