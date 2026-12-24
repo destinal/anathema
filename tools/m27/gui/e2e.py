@@ -302,6 +302,20 @@ def digest(path):
     return h.hexdigest()
 
 
+def without_firmware(d, shot):
+    """The makers' firmware licences that come after Apple's when the PC has such a card. A test accepts none of them:
+    "Go on without". -> the words of each page"""
+    pages, end = [], time.monotonic() + 60
+    while d.state()["ui"]["screen"] == "Licence" and time.monotonic() < end:
+        words = [w["label"] for w in d.widgets()]
+        if "Go on without" in words:
+            shot("firmware")
+            pages.append(words)
+            d.click("Go on without")
+        time.sleep(1.5)
+    return pages
+
+
 def install(a, out):
     dbg = client()
     token = secrets.token_urlsafe(18)
@@ -366,6 +380,7 @@ def install(a, out):
         if st["licence"]["sha256"] != a.license_sha256.lower():
             raise SystemExit(f"the license on the screen has sha256 {st['licence']['sha256']}, not the one given: read it, and pass its digest only if you accept it")
         d.click("Agree")
+        result["firmware_pages"] = without_firmware(d, shot)
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Disk" and len(s["disks"]) > 0)
         usable = sorted(x["serial"] for x in st["disks"] if x["refusal"] is None)
         if usable != ["ANATHEMAE2E01", "BYSTANDER0001"]:

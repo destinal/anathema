@@ -253,11 +253,13 @@ class Run:
         d.wait(test=lambda s: s["network"]["phase"] == "Online" and s["network"]["apple"] == "Ok", timeout=180)
         d.click("Begin")
         d.wait(test=lambda s: s["ui"]["screen"] == "ThisPc" and s["hardware"]["done"])
+        self.shot("check")
         d.click("Next")
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Licence" and s["licence"]["status"] == "ready", timeout=120)
         if st["licence"]["sha256"] != a.license_sha256.lower():
             raise SystemExit(f"the licence on the screen has sha256 {st['licence']['sha256']}, not the one given")
         d.click("Agree")
+        self.firmware_pages = e2e.without_firmware(d, self.shot)
         return d.wait(test=lambda s: s["ui"]["screen"] == "Disk" and len(s["disks"]) > 0)
 
     def pick_drive(self, serial):
@@ -313,6 +315,7 @@ def beside(a):
     result = {"ok": False}
     try:
         run.to_disk_screen()
+        result["firmware_pages"] = run.firmware_pages
         st = d.state()
         offered = {x["serial"]: x["refusal"] for x in st["disks"]}
         result["offered"] = offered
