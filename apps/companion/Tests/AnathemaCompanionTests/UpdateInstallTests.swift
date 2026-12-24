@@ -327,6 +327,8 @@ final class InstallFlowTests: XCTestCase {
         let whole = await rig(install: try JSONDecoder().decode(InstallInfo.self, from: record))
         XCTAssertTrue(whole.model.undoWarning.contains("Passwords saved since the update will be missing afterwards"))
         XCTAssertTrue(whole.model.undoWarning.contains("not deleted"))
+        XCTAssertTrue(whole.model.undoWarning.contains("Library/Anathema/Kept"))
+        XCTAssertFalse(small.model.undoWarning.contains("Library/Anathema/Kept"))
     }
 
     func testUndoSendsARollbackRequestAndShowsTheSameProgress() async throws {

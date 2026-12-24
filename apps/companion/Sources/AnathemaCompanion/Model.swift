@@ -332,6 +332,8 @@ final class CompanionModel {
         guard info.install?.previous?.keychain == true else { return first }
         return first + "\n\nPasswords saved since the update will be missing afterwards, because the earlier version can't read them. "
             + "They are not deleted: your Mac keeps them in a separate file. Write down any new ones you need."
+            + "\n\nYour apps go on with what they saved last. What they had before the update is kept in your home folder, in Library/Anathema/Kept. "
+            + "If an app looks empty afterwards, its data is still in Library/Containers."
     }
     var undoVersion: String? { info.install?.previous.map { InstallInfo.shown($0.system) } }
 
