@@ -102,7 +102,7 @@ void Translator::emitStageInputs()
 			uint32_t slot = (uint32_t)mdNum(r.keys.at("air.location_index")[0]);
 			v = argsU64(ANA_ARGS_OFF_ADDR + 8 * slot);
 			if (opt.boundsChecks)
-				slotBaseLen[slot] = {v, b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_LEN + 4 * slot)})};
+				slotBaseLen[slot] = baseLen(v, slot);
 		} else if (stage == Stage::Vertex && (r.role == "air.vertex_id" || r.role == "air.instance_id" ||
 		                                      r.role == "air.base_vertex" || r.role == "air.base_instance")) {
 			// all include the draw's bases as in Metal (03 §14.3)

@@ -39,6 +39,8 @@ int main(int argc, char **argv)
 	}
 	std::string kernel = argv[2], out, info;
 	air2spv::Options opt;
+	bool anyVs = false;
+	opt.validate = true;
 	opt.float64 = true; // the host test devices have shaderFloat64; --no-float64 for those without
 	for (int i = 3; i < argc; i++) {
 		if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
@@ -46,6 +48,10 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--subgroup") && i + 1 < argc) opt.subgroupSize = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--no-bounds")) opt.boundsChecks = false;
 		else if (!strcmp(argv[i], "--no-float64")) opt.float64 = false;
+		else if (!strcmp(argv[i], "--branch-checks")) opt.branchChecks = true;
+		else if (!strcmp(argv[i], "--copy-calls")) opt.copyCalls = true;
+		else if (!strcmp(argv[i], "--keep-flow")) opt.keepFlow = true;
+		else if (!strcmp(argv[i], "--any-vs")) anyVs = true; // fragment, for measuring: as if a vertex function had every output it asks for
 		else if (!strcmp(argv[i], "--vs") && i + 2 < argc) { // fragment: link against this vertex function
 			std::ifstream vin(argv[i + 1], std::ios::binary);
 			std::vector<char> vd((std::istreambuf_iterator<char>(vin)), {});
@@ -61,7 +67,26 @@ int main(int argc, char **argv)
 	}
 	std::vector<uint32_t> spv;
 	air2spv::KernelInfo ki;
-	if (!air2spv::translate(data.data(), data.size(), kernel, opt, spv, ki, err)) {
+	bool ok = air2spv::translate(data.data(), data.size(), kernel, opt, spv, ki, err);
+	while (!ok && anyVs && err.rfind("link: fragment input '", 0) == 0 && opt.link.size() < 64) {
+		std::string key = err.substr(22, err.find("' ", 22) - 22);
+		bool there = false;
+		for (auto &l : opt.link)
+			if (l.key == key) { // there, but of the wrong type
+				there = true;
+				l.kind = l.kind == 'f' ? 'u' : 'i';
+			}
+		if (!there) {
+			air2spv::IfaceVar v;
+			v.key = key;
+			v.location = (uint32_t)opt.link.size();
+			opt.link.push_back(v);
+		}
+		ki = {};
+		spv.clear();
+		ok = air2spv::translate(data.data(), data.size(), kernel, opt, spv, ki, err);
+	}
+	if (!ok) {
 		fprintf(stderr, "air2spv: %s: %s\n", kernel.c_str(), err.c_str());
 		return 1;
 	}
@@ -101,6 +126,7 @@ int main(int argc, char **argv)
 			c.write((const char *)ki.constantData.data(), ki.constantData.size());
 		}
 	}
-	fprintf(stderr, "air2spv: %s: %zu words\n", kernel.c_str(), spv.size());
+	fprintf(stderr, "air2spv: %s: %zu words, accesses %u checked, %u without a known buffer\n", kernel.c_str(), spv.size(), ki.checkedAccesses,
+	        ki.uncheckedAccesses);
 	return 0;
 }

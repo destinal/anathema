@@ -9,6 +9,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/IR/PassManager.h>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -40,6 +41,11 @@ struct ArgRole {
 	std::map<std::string, std::vector<const llvm::Metadata *>> keys;
 	bool has(const std::string &k) const { return keys.count(k); }
 };
+
+// shrink.cpp: several calls of one large function share a copy; returns how many copies that saved
+unsigned mergeCalls(llvm::Module &M, llvm::Function &F, const std::vector<ArgRole> &roles, llvm::ModuleAnalysisManager &MAM);
+// what StructurizeCFG split into two ifs in a row becomes if/else again; returns how many
+unsigned unflow(llvm::Function &F);
 
 class Translator {
 public:
@@ -174,7 +180,14 @@ public:
 	std::map<const llvm::Argument *, uint32_t> byvalOff; // byval texture arrays: their copy in thread memory
 	// bounds checks (03 §3.8): accesses whose pointer provably derives from buffer argument `slot` are checked
 	// against [base, base + len) and redirected to the argument block's zeros/sink when outside
-	std::map<uint32_t, std::pair<Id, Id>> slotBaseLen; // slot -> (u64 base, u64 length)
+	struct BaseLen {
+		Id base, len, len32; // u64 address, the length as u64 and as u32
+	};
+	std::map<uint32_t, BaseLen> slotBaseLen;
+	BaseLen baseLen(Id base, uint32_t slot);
+	std::map<Id, uint64_t> knownOff; // addresses at a fixed offset from the start of their own buffer argument
+	Id addOff(Id addr, uint64_t off);
+	Id zerosAddr = 0; // the argument block's zeros
 	std::map<const llvm::Value *, int> slotCache;
 	int slotOf(const llvm::Value *ptr);
 	int curSlot = -1; // provenance of the access being emitted (-1: unchecked)

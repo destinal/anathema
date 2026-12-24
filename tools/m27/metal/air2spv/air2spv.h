@@ -84,6 +84,7 @@ struct KernelInfo {
 	bool usesBarrier = false, usesSimdgroup = false, usesAtomics = false;
 	bool simdEmulated = false; // SIMD-groups emulated in threadgroup memory: the runtime reserves one word per thread
 	                           // after everything else and passes its word index (ANA_SPEC_SIMD_SCRATCH)
+	uint32_t checkedAccesses = 0, uncheckedAccesses = 0; // reads and writes of buffers with and without a range check (tests)
 	std::vector<std::string> notes; // known small differences, logged once per pipeline
 };
 
@@ -93,7 +94,11 @@ struct Options {
 	bool float64 = false; // shaderFloat64: correctly rounded rsqrt (MSL Table 8.1) through double precision
 	bool storage8 = true, storage16 = true;         // 8/16-bit storage access (PhysicalStorageBuffer)
 	bool boundsChecks = true;          // range-check accesses through bound buffer arguments (spec 03 §3.8)
-	bool validate = false;             // the CLI runs spirv-val itself; the runtime may set this
+	// ways to keep shaders small, each off for tests that compare with and without it
+	bool branchChecks = false;         // vertex and fragment loads: a branch around each checked load, not a safe address
+	bool copyCalls = false;            // every call of a large function gets a copy of its own
+	bool keepFlow = false;             // control flow as StructurizeCFG leaves it
+	bool validate = false;             // checks the prepared LLVM function (the CLI does; spirv-val is the tests' business)
 	bool infNanPreserve = true;
 	bool minLod = false;               // shaderResourceMinLod: min_lod_clamp on samples
 	bool gatherExtended = false;       // shaderImageGatherExtended: non-constant gather offsets

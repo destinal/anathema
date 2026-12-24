@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // passes.cpp: LLVM-side preparation of the kernel before emission, and the scan that sizes memory.
-//  - every call is inlined (spec 02 R-AIR-35, 03 §1.7); recursion and indirect calls are refused;
+//  - every call is inlined (spec 02 R-AIR-35, 03 §1.7), several calls of one large function as one copy (shrink.cpp);
+//    recursion and indirect calls are refused;
 //  - SROA removes the allocas it can;
 //  - the CFG is made structured with LLVM's own transforms (03 §1.6): switch lowering, irreducible regions made
 //    reducible, one exit per loop, StructurizeCFG; each loop's latch then gets a block of its own so that no
@@ -16,7 +17,9 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Scalar/StructurizeCFG.h>
@@ -91,6 +94,8 @@ void Translator::prepare()
 	PB.registerFunctionAnalyses(FAM);
 	PB.registerLoopAnalyses(LAM);
 	PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+	if (!opt.copyCalls)
+		mergeCalls(M, F, roles, MAM); // shrink.cpp
 	{
 		ModulePassManager MPM;
 		MPM.addPass(AlwaysInlinerPass(false));
@@ -118,6 +123,14 @@ void Translator::prepare()
 		FPM.addPass(LoopSimplifyPass());
 		FPM.addPass(StructurizeCFGPass(false));
 		FPM.run(F, FAM);
+	}
+	if (!opt.keepFlow)
+		unflow(F); // shrink.cpp
+	if (opt.validate) {
+		std::string why;
+		raw_string_ostream os(why);
+		if (verifyFunction(F, &os))
+			throw Unsupported("the prepared function is not valid: " + why);
 	}
 	// a latch of its own per loop, holding only the back edge
 	{

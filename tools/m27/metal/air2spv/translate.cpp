@@ -444,10 +444,18 @@ Id Translator::fitScalarBuiltin(Id u32, Type *t)
 	throw Unsupported("builtin of type " + typeName(t));
 }
 
+Translator::BaseLen Translator::baseLen(Id base, uint32_t slot)
+{
+	Id len = argsU32(ANA_ARGS_OFF_LEN + 4 * slot);
+	knownOff[base] = 0;
+	return {base, b.op(spv::OpUConvert, tU64, {len}), len};
+}
+
 void Translator::emitBuiltins()
 {
 	Id pcp = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassPushConstant, tU64), {pushVar, b.cU32(stage == Stage::Fragment ? 1 : 0)});
 	argsAddr = b.op(spv::OpLoad, tU64, {pcp});
+	zerosAddr = b.op(spv::OpIAdd, tU64, {argsAddr, b.cU64(ANA_ARGS_OFF_ZEROS)});
 	if (stage != Stage::Kernel) {
 		constAddr = argsU64(ANA_ARGS_OFF_CONST);
 		inactive = b.cBool(false);
@@ -516,7 +524,7 @@ void Translator::emitBuiltins()
 			} else {
 				v = argsU64(ANA_ARGS_OFF_ADDR + 8 * slot);
 				if (opt.boundsChecks)
-					slotBaseLen[slot] = {v, b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_LEN + 4 * slot)})};
+					slotBaseLen[slot] = baseLen(v, slot);
 			}
 		} else if (r.role == "air.thread_position_in_grid")
 			v = fitBuiltin(gpos, t);

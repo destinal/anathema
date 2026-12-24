@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // insts.cpp: LLVM instructions to SPIR-V, and memory access (spec 03 §2, §3, §5).
 #include "internal.h"
+#include <set>
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
@@ -162,44 +163,70 @@ void Translator::storeWords(Type *t, unsigned as, Id off, Id v)
 		throw Unsupported("memory access of " + typeName(t));
 }
 
-// the bound buffer argument a pointer comes from, through GEPs, casts, selects and phis that all agree
-int Translator::slotOf(const Value *p)
+// the bound buffer argument a pointer comes from, through GEPs, casts, selects and phis that all agree (-1: none, not
+// checked). An undefined value is no address, only a path that never uses it (mergeCalls leaves such): it has no say.
+// The whole web of phis is looked at for each pointer: one inside a cycle depends on all of the cycle's others
+int Translator::slotOf(const Value *ptr)
 {
-	auto it = slotCache.find(p);
+	auto it = slotCache.find(ptr);
 	if (it != slotCache.end())
 		return it->second;
-	slotCache[p] = -2; // in progress (phi cycles)
-	int r = -1;
-	if (auto *a = dyn_cast<Argument>(p)) {
-		const ArgRole &role = roles[a->getArgNo()];
-		if ((role.role == "air.buffer" || role.role == "air.indirect_buffer") && role.has("air.location_index")) {
-			auto *c = dyn_cast<ConstantAsMetadata>(role.keys.at("air.location_index")[0]);
-			uint32_t slot = c ? (uint32_t)cast<ConstantInt>(c->getValue())->getZExtValue() : ~0u;
-			if (slotBaseLen.count(slot))
-				r = (int)slot;
+	int r = -2;
+	std::set<const Value *> seen{ptr};
+	std::vector<const Value *> work{ptr};
+	auto from = [&](const Value *v) {
+		if (seen.insert(v).second)
+			work.push_back(v);
+	};
+	while (!work.empty() && r != -1) {
+		const Value *p = work.back();
+		work.pop_back();
+		int slot = -1;
+		if (isa<UndefValue>(p))
+			continue;
+		if (auto *g = dyn_cast<GEPOperator>(p)) {
+			from(g->getPointerOperand());
+			continue;
 		}
-	} else if (auto *g = dyn_cast<GEPOperator>(p))
-		r = slotOf(g->getPointerOperand());
-	else if (auto *c = dyn_cast<CastInst>(p)) {
-		if (c->getOpcode() == Instruction::BitCast || c->getOpcode() == Instruction::AddrSpaceCast)
-			r = slotOf(c->getOperand(0));
-	} else if (auto *ce = dyn_cast<ConstantExpr>(p)) {
-		if (ce->getOpcode() == Instruction::BitCast || ce->getOpcode() == Instruction::AddrSpaceCast)
-			r = slotOf(ce->getOperand(0));
-	} else if (auto *sl = dyn_cast<SelectInst>(p)) {
-		int x = slotOf(sl->getTrueValue()), y = slotOf(sl->getFalseValue());
-		r = x == y || y == -2 ? x : x == -2 ? y : -1;
-	} else if (auto *phi = dyn_cast<PHINode>(p)) {
-		r = -2;
-		for (Value *in : phi->incoming_values()) {
-			int x = slotOf(in);
-			if (x == -2) continue;
-			if (r == -2) r = x;
-			else if (r != x) { r = -1; break; }
+		if (unsigned op = Operator::getOpcode(p); op == Instruction::BitCast || op == Instruction::AddrSpaceCast) {
+			from(cast<Operator>(p)->getOperand(0));
+			continue;
 		}
-		if (r == -2) r = -1;
+		if (auto *sl = dyn_cast<SelectInst>(p)) {
+			from(sl->getTrueValue());
+			from(sl->getFalseValue());
+			continue;
+		}
+		if (auto *phi = dyn_cast<PHINode>(p)) {
+			for (const Value *in : phi->incoming_values())
+				from(in);
+			continue;
+		}
+		if (auto *a = dyn_cast<Argument>(p)) {
+			const ArgRole &role = roles[a->getArgNo()];
+			if ((role.role == "air.buffer" || role.role == "air.indirect_buffer") && role.has("air.location_index")) {
+				auto *c = dyn_cast<ConstantAsMetadata>(role.keys.at("air.location_index")[0]);
+				uint32_t n = c ? (uint32_t)cast<ConstantInt>(c->getValue())->getZExtValue() : ~0u;
+				if (slotBaseLen.count(n))
+					slot = (int)n;
+			}
+		}
+		r = r == -2 || r == slot ? slot : -1;
 	}
-	slotCache[p] = r;
+	if (r == -2)
+		r = -1;
+	return slotCache[ptr] = r;
+}
+
+// addr + off, remembering an offset from a buffer argument's start that is known now (inRange needs one compare for it)
+Id Translator::addOff(Id addr, uint64_t off)
+{
+	if (!off)
+		return addr;
+	Id r = b.op(spv::OpIAdd, tU64, {addr, b.cU64(off)});
+	auto k = knownOff.find(addr);
+	if (k != knownOff.end())
+		knownOff[r] = k->second + off;
 	return r;
 }
 
@@ -207,28 +234,29 @@ int Translator::slotOf(const Value *p)
 // len >= size && off <= len - size (03 §3.8)
 Id Translator::inRange(Id addr, uint64_t size)
 {
-	if (curSlot < 0 || !slotBaseLen.count((uint32_t)curSlot))
+	if (curSlot < 0 || !slotBaseLen.count((uint32_t)curSlot)) {
+		info.uncheckedAccesses++;
 		return 0;
-	auto bl = slotBaseLen.at((uint32_t)curSlot);
-	Id off = b.op(spv::OpISub, tU64, {addr, bl.first});
-	Id fits = b.op(spv::OpUGreaterThanEqual, tBool, {bl.second, b.cU64(size)});
-	Id inside = b.op(spv::OpULessThanEqual, tBool, {off, b.op(spv::OpISub, tU64, {bl.second, b.cU64(size)})});
+	}
+	info.checkedAccesses++;
+	auto &sl = slotBaseLen.at((uint32_t)curSlot);
+	auto k = knownOff.find(addr);
+	if (k != knownOff.end() && k->second < 1u << 31) // the same test with the offset known: one compare
+		return b.op(spv::OpUGreaterThanEqual, tBool, {sl.len32, b.cU32((uint32_t)(k->second + size))});
+	Id off = b.op(spv::OpISub, tU64, {addr, sl.base});
+	Id fits = b.op(spv::OpUGreaterThanEqual, tBool, {sl.len, b.cU64(size)});
+	Id inside = b.op(spv::OpULessThanEqual, tBool, {off, b.op(spv::OpISub, tU64, {sl.len, b.cU64(size)})});
 	return b.op(spv::OpLogicalAnd, tBool, {fits, inside});
 }
 
-// atomics: an address that is safe to access `size` bytes at: itself when inside its buffer, else the argument
-// block's zero (loads) or sink (stores) area
+// atomics, and loads of vertex and fragment functions: an address that is safe to access `size` bytes at: itself when
+// inside its buffer, else the argument block's zero (loads) or sink (stores) area
 Id Translator::checked(Id addr, uint64_t size, bool isStore)
 {
-	if (curSlot < 0 || !slotBaseLen.count((uint32_t)curSlot) || size > 64)
+	Id ok = size > 64 ? 0 : inRange(addr, size);
+	if (!ok)
 		return addr;
-	auto bl = slotBaseLen.at((uint32_t)curSlot);
-	Id off = b.op(spv::OpISub, tU64, {addr, bl.first});
-	Id fits = b.op(spv::OpUGreaterThanEqual, tBool, {bl.second, b.cU64(size)});
-	Id inside = b.op(spv::OpULessThanEqual, tBool, {off, b.op(spv::OpISub, tU64, {bl.second, b.cU64(size)})});
-	Id ok = b.op(spv::OpLogicalAnd, tBool, {fits, inside});
-	Id safe = b.op(spv::OpIAdd, tU64, {argsAddr, b.cU64(isStore ? ANA_ARGS_OFF_SINK : ANA_ARGS_OFF_ZEROS)});
-	return b.op(spv::OpSelect, tU64, {ok, addr, safe});
+	return b.op(spv::OpSelect, tU64, {ok, addr, isStore ? b.op(spv::OpIAdd, tU64, {argsAddr, b.cU64(ANA_ARGS_OFF_SINK)}) : zerosAddr});
 }
 
 // device/constant memory: typed PhysicalStorageBuffer access at the address; aggregates are split
@@ -241,7 +269,7 @@ Id Translator::load(Type *t, unsigned as, Id addr, uint64_t align)
 		std::vector<uint32_t> parts;
 		for (unsigned i = 0; i < st->getNumElements(); i++) {
 			uint64_t o = sl->getElementOffset(i);
-			parts.push_back(load(st->getElementType(i), as, b.op(spv::OpIAdd, tU64, {addr, b.cU64(o)}),
+			parts.push_back(load(st->getElementType(i), as, addOff(addr, o),
 			                     MinAlign(align, o)));
 		}
 		return b.op(spv::OpCompositeConstruct, mapType(t), parts);
@@ -250,7 +278,7 @@ Id Translator::load(Type *t, unsigned as, Id addr, uint64_t align)
 		uint64_t es = DL.getTypeAllocSize(at->getElementType());
 		std::vector<uint32_t> parts;
 		for (uint64_t i = 0; i < at->getNumElements(); i++)
-			parts.push_back(load(at->getElementType(), as, b.op(spv::OpIAdd, tU64, {addr, b.cU64(i * es)}), MinAlign(align, i * es)));
+			parts.push_back(load(at->getElementType(), as, addOff(addr, i * es), MinAlign(align, i * es)));
 		return b.op(spv::OpCompositeConstruct, mapType(t), parts);
 	}
 	if (isBoolish(t)) {
@@ -264,15 +292,19 @@ Id Translator::load(Type *t, unsigned as, Id addr, uint64_t align)
 	if (es == 8) b.capability(spv::CapabilityStorageBuffer8BitAccess);
 	if (es == 16) b.capability(spv::CapabilityStorageBuffer16BitAccess);
 	Id ty = mapType(t);
-	Id ok = inRange(addr, DL.getTypeStoreSize(t));
+	bool select = stage != Stage::Kernel && DL.getTypeStoreSize(t) <= 64 && !opt.branchChecks;
+	if (select)
+		addr = checked(addr, DL.getTypeStoreSize(t), false);
+	Id ok = select ? 0 : inRange(addr, DL.getTypeStoreSize(t));
 	auto doLoad = [&] {
 		Id p = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, ty), {addr});
 		return b.op(spv::OpLoad, ty, {p, spv::MemoryAccessAlignedMask, (uint32_t)std::max<uint64_t>(1, align)});
 	};
 	if (!ok)
 		return doLoad();
-	// a branch, not a select on the address: a selected address kept lavapipe from vectorizing the access (9x
-	// slower vector add); out of range reads 0
+	// kernels: a branch, not a select on the address: a selected address kept lavapipe from vectorizing the access (9x
+	// slower vector add); out of range reads 0. Vertex and fragment functions read constants, one here and one there, and
+	// in CoreAnimation's largest a thousand of them: there a block and a phi each cost the drivers seconds
 	Id doIt = b.newId(), after = b.newId(), before = curLabel;
 	b.opNoResult(spv::OpSelectionMerge, {after, spv::SelectionControlMaskNone});
 	b.opNoResult(spv::OpBranchConditional, {ok, doIt, after});
@@ -297,7 +329,7 @@ void Translator::store(Type *t, unsigned as, Id addr, Id v, uint64_t align)
 		const StructLayout *sl = DL.getStructLayout(st);
 		for (unsigned i = 0; i < st->getNumElements(); i++) {
 			uint64_t o = sl->getElementOffset(i);
-			store(st->getElementType(i), as, b.op(spv::OpIAdd, tU64, {addr, b.cU64(o)}),
+			store(st->getElementType(i), as, addOff(addr, o),
 			      b.op(spv::OpCompositeExtract, mapType(st->getElementType(i)), {v, i}), MinAlign(align, o));
 		}
 		return;
@@ -305,7 +337,7 @@ void Translator::store(Type *t, unsigned as, Id addr, Id v, uint64_t align)
 	if (auto *at = dyn_cast<ArrayType>(t)) {
 		uint64_t es = DL.getTypeAllocSize(at->getElementType());
 		for (uint64_t i = 0; i < at->getNumElements(); i++)
-			store(at->getElementType(), as, b.op(spv::OpIAdd, tU64, {addr, b.cU64(i * es)}),
+			store(at->getElementType(), as, addOff(addr, i * es),
 			      b.op(spv::OpCompositeExtract, mapType(at->getElementType()), {v, (uint32_t)i}), MinAlign(align, i * es));
 		return;
 	}
@@ -380,7 +412,9 @@ Id Translator::gep(GEPOperator *g)
 		Id scaled = es == 1 ? iv : b.op(spv::OpIMul, it, {iv, b.cInt(it, es)});
 		addr = b.op(spv::OpIAdd, it, {addr, scaled});
 	}
-	if (constOff)
+	if (constOff && w)
+		addr = addOff(addr, constOff);
+	else if (constOff)
 		addr = b.op(spv::OpIAdd, it, {addr, b.cInt(it, constOff)});
 	return addr;
 }
