@@ -22,6 +22,9 @@ void aot_err(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_
 int aot_find_fn(u64 pc, void (**fn)(cpu_t *, u32), u32 *entry) { return 0; }
 int aot_is_go(void) { return 0; }
 void aot_go_leave(cpu_t *c) {}
+void aot_fenv(cpu_t *c, u32 which) { abort(); }
+void aot_pthread_stack(cpu_t *c, u64 t, u32 how) { abort(); }
+void aot_longjmp(cpu_t *c, u32 how) { abort(); }
 void aot_call_vaint(cpu_t *c, u64 t, u32 n) { abort(); }
 mach_port_t mach_task_self(void) { return 0; }
 int mach_vm_read_overwrite(mach_port_t t, mach_vm_address_t a, mach_vm_size_t n, mach_vm_address_t d, mach_vm_size_t *g) { memcpy((void *)d, (void *)a, n); *g = n; return 0; }
