@@ -1139,8 +1139,10 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     txeof();
     rxeof();
     readCounters();
-    /* a transmitter that pause frames hold back is no reason for a reset */
-    if (txWatch.stalled(txProd != txCons, txCons, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
+    /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
+     * the ring holds frames that left long ago. A transmitter that pause frames hold back is no reason for a reset. */
+    uint32_t sent = E1000_READ_REG(&sc.hw, TDH(0));
+    if (txWatch.stalled(sent != txProd, sent, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
         watchdog();
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
     src->setTimeoutMS(1000);
