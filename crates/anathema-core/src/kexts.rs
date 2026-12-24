@@ -71,8 +71,9 @@ pub fn linkable() -> impl Iterator<Item = &'static Kext> {
     all().iter().filter(|k| matches!(k.ship, Ship::Always | Ship::Carried))
 }
 
-fn has(assets: &Path, k: &Kext) -> bool {
-    assets.join(k.folder()).join("Contents/Info.plist").is_file()
+/// Is this kext (named without .kext) in the assets?
+pub fn has(assets: &Path, name: &str) -> bool {
+    assets.join(format!("{name}.kext")).join("Contents/Info.plist").is_file()
 }
 
 /// The kexts in the assets that no collection gets, and why: said aloud, a kext used to be ignored without a word.
@@ -117,7 +118,7 @@ pub fn untried(assets: &Path, pci: Option<&[(u16, u16)]>) -> Vec<&'static str> {
 pub fn check(assets: &Path) -> Result<()> {
     let mut bad: Vec<String> = all()
         .iter()
-        .filter(|k| matches!(k.ship, Ship::Required | Ship::Always) && !has(assets, k))
+        .filter(|k| matches!(k.ship, Ship::Required | Ship::Always) && !has(assets, &k.name))
         .map(|k| format!("{} is missing", k.folder()))
         .collect();
     bad.extend(left_out(assets)?);
@@ -127,7 +128,7 @@ pub fn check(assets: &Path) -> Result<()> {
 
 /// Two drivers for one card: which of them macOS starts would be left to chance.
 pub fn no_rivals(have: &BTreeSet<&str>) -> Result<()> {
-    for (a, b) in [("AnathemaEM", "AnathemaGbE")] {
+    for (a, b) in [("AnathemaEM", "AnathemaGbE"), ("AnxWiFi80211", "AnathemaWiFi")] {
         ensure!(!(have.contains(a) && have.contains(b)), "{a} and {b} drive the same cards: the assets may carry one of them");
     }
     Ok(())

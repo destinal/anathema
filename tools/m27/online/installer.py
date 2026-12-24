@@ -129,6 +129,41 @@ def wait_online(seconds=60):
         print("No network connection yet. Use option 2 to connect (Wi-Fi asks for its password there).")
 
 
+def firmware_terms():
+    """The licences of the firmware this PC's cards need, as the core shows them: [event]. Nothing is accepted here."""
+    with tempfile.TemporaryDirectory(dir="/run") as tmp:
+        p = sp.run([CORE, "firmware", "--cache", tmp, "--assets", ASSETS], text=True, stdout=sp.PIPE)
+    events = []
+    for line in p.stdout.splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue
+    terms = [e for e in events if e.get("event") == "firmware-licence"]
+    for e in terms:
+        require(hashlib.sha256(e["text"].encode()).hexdigest() == e["sha256"], "Firmware licence digest mismatch")
+    if p.returncode not in (0, 3):
+        why = next((e["text"] for e in events if e.get("event") == "error"), f"exit {p.returncode}")
+        print(f"The firmware for this PC's Wi-Fi or graphics card can't be offered now: {why}")
+        return []
+    return terms
+
+
+def ask_firmware():
+    """One question per maker; no is a fine answer. The digests of the accepted licences."""
+    accepted = []
+    for e in firmware_terms():
+        maker = {"8086": "Intel", "14c3": "MediaTek", "17cb": "Qualcomm", "10de": "NVIDIA"}.get(e["cards"][0][:4], "a maker")
+        print(f"\nThe {maker} card in this PC ({', '.join(e['cards'])}) needs firmware from {maker}, "
+              f"a download of {e['bytes'] / 1e6:.0f} MB. It has a licence of its own.")
+        without = "the desktop is drawn without the graphics card" if maker == "NVIDIA" else "Wi-Fi doesn't work"
+        input(f"Press Enter to read it. Without it {without}; everything else is the same. ")
+        run("less", "-E", "-", input=e["text"], text=True, env=dict(os.environ, LESSSECURE="1"))
+        if input(f"Type AGREE to accept {maker}'s licence, or press Enter to go on without > ") == "AGREE":
+            accepted.append(e["sha256"])
+    return accepted
+
+
 def engine(*args, password=None, preview=False):
     # Consume the core's JSON stream. Never put account credentials on the command line.
     license_text = None
@@ -642,6 +677,7 @@ def install(usb=False, tail=False, beside=False):
         terms = engine("fetch", "--cache", tmp, preview=True)
     run("less", "-E", "-", input=terms, text=True, env=dict(os.environ, LESSSECURE="1"))
     require(input("Type AGREE to accept Apple's displayed license > ") == "AGREE", "License declined")
+    firmware = ask_firmware()
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         password = getpass.getpass("New password for the anathema account > ")
@@ -681,6 +717,12 @@ def install(usb=False, tail=False, beside=False):
             note("downloading macOS 27.3")
             seen = engine("fetch", "--cache", cache, "--accept-license", "--license-sha256", digest)
             require(seen == terms, "License changed. Installation stopped.")
+            if firmware:
+                note("downloading firmware")
+                # a card without its firmware is no reason to stop: exit 3 means one licence of two was declined
+                if sp.run([CORE, "firmware", "--cache", cache, "--assets", ASSETS, "--accept-licence", ",".join(firmware)],
+                          stdout=sp.DEVNULL).returncode not in (0, 3):
+                    note("some firmware could not be downloaded: that card stays without it, the installation goes on")
             # the engine writes the macOS volume straight onto its partition, so check the drive first
             confirm_drive(disk, seq)
             engine("build", "--cache", cache, "--out", out, "--assets", ASSETS, "--installed",

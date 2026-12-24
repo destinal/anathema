@@ -67,6 +67,10 @@ const OVERRIDES: [&str; 5] = [
     "com.apple.AppleGraphicsDeviceControl",
     "com.apple.iokit.IOAcceleratorFamily2",
 ];
+/// Our Wi-Fi driver with a real Wi-Fi interface, and what it is linked against; without it nothing in the collection needs
+/// them.
+const IO80211_DRIVER: &str = "AnxWiFi80211";
+const IO80211_ROOTS: [&str; 3] = ["com.apple.iokit.IOSkywalkFamily", "com.apple.driver.corecapture", "com.apple.iokit.IO80211Family"];
 /// The networking stack (with the entitlement shim below) and Apple's own drivers: RTL8125CP, USB adapters, VirtIO.
 /// AppleEthernetRL matches every RTL8125/8126 but refuses all revisions except the CP, so a common RTL8125B board has no
 /// en0 without AnathemaRGE. Both can be in one collection: AnathemaRGE's probe reads the chip's revision and wins only
@@ -93,7 +97,7 @@ const AUDIO_ROOT: &str = "com.apple.iokit.IOAudioFamily";
 const AHCI: &str = "com.apple.driver.AppleAHCIPort";
 
 /// What decides the kernel step's output, for its stamp.
-const LINK_REV: u32 = 8;
+const LINK_REV: u32 = 10;
 
 pub fn stamp() -> String {
     // bump LINK_REV whenever the link options in `build` change
@@ -470,6 +474,9 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
     }
     if net {
         roots.extend(NET_ROOTS.map(str::to_string));
+    }
+    if have.iter().any(|k| k.name == IO80211_DRIVER) {
+        roots.extend(IO80211_ROOTS.map(str::to_string));
     }
     if have.iter().any(|k| k.name == "AnathemaHDA") {
         roots.push(AUDIO_ROOT.to_string());

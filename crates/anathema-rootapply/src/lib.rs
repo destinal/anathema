@@ -931,6 +931,23 @@ impl Applier {
             self.t.chown_r(dir, 0, 0);
         }
 
+        // firmware the person fetched under its maker's licence (anathema-core firmware): the drivers read it from there
+        for n in 0.. {
+            let fw = pay.join("firmware").join(n.to_string());
+            if !fw.join("dir").is_file() {
+                break;
+            }
+            let dir = std::fs::read_to_string(fw.join("dir"))?;
+            let mut files = Vec::new();
+            files_under(&fw.join("files"), "", &mut files)?;
+            say(&format!("== firmware: {} files to {dir}", files.len()));
+            self.t.mkdir_p(&dir)?;
+            for r in files {
+                self.t.place(&format!("{dir}/{r}"), 0o644, 0, Some(0), Content::Copy(fw.join("files").join(&r)))?;
+            }
+            self.t.chown_r(&dir, 0, 0);
+        }
+
         say("apply done");
         Ok(())
     }
