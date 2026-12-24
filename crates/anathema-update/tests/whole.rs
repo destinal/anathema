@@ -479,7 +479,7 @@ fn only_a_login_confirms() {
     assert_eq!(pc.apply(ALL), Some(Outcome::Done));
     let run = |n: usize| {
         let (disk_power, asked, restarts) = (Power::new(ALL), Cell::new(0), Cell::new(0));
-        let trial = || {
+        let trial = |_: &dyn Fn()| {
             asked.set(asked.get() + 1);
             Trial::Stuck
         };
@@ -514,7 +514,7 @@ fn a_request_during_the_trial() {
     assert!(pc.loader());
     let (disk_power, asked) = (Power::new(ALL), Cell::new(0));
     let request = pc.env.root().join("Library/Anathema/Updates/requests/one.json");
-    let trial = || {
+    let trial = |_: &dyn Fn()| {
         asked.set(asked.get() + 1);
         if asked.get() > 1 {
             return Trial::Passed;
@@ -534,7 +534,7 @@ fn a_request_during_the_trial() {
 
 #[test]
 fn who_got_in() {
-    use anathema_update::trial::{login_window, sight, usable, watch, Sight, Trial};
+    use anathema_update::trial::{login_window, over_ssh, sight, usable, watch, Seen, Sight, Trial};
     let ps = "  1 /sbin/launchd\n 88 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n 90 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow\n";
     assert_eq!(login_window(ps).as_deref(), Some("88 90"));
     assert_eq!(login_window("1 /sbin/launchd\n88 /x/WindowServer\n"), None);
@@ -556,15 +556,30 @@ fn who_got_in() {
         assert_eq!(sight(console, windows), s, "{console} {windows:?}");
     }
 
-    let time = Cell::new(0);
+    assert_eq!(sight(0, Some("no screen\n")), Sight::NoScreen);
+    // `ps` on 0.1.2 with a single command, with a terminal, before the password, and without anybody
+    assert!(over_ssh("    0     1 sshd-session: ada [postauth]  \n  501   sshd-session: ada@notty  \n"));
+    assert!(over_ssh("  502 sshd-session: bob@ttys000  \n"));
+    assert!(!over_ssh("    0 sshd-session: ada [priv]\n   75 sshd-session: ada [net]\n    0 sshd-session: ada@notty\n  501 grep sshd-session: a@b\n  501 -zsh\n"));
+
+    let (time, nobody) = (Cell::new(0), Cell::new(0));
     let nap = |d: std::time::Duration| {
         time.set(time.get() + d.as_secs());
         assert!(time.get() < 100_000, "for ever");
     };
-    type Seen = (Option<String>, Sight);
-    let when = |f: &dyn Fn(u64) -> Seen| {
-        time.set(0);
-        (watch(&|| f(time.get()), &|| time.get() >= 50_000, &nap), time.get())
+    type Shown = (Option<String>, Sight);
+    // (sees, over ssh, the last time a key was pressed) by the time; also: how often it said that nobody came
+    let all = |f: &dyn Fn(u64) -> Shown, ssh: &dyn Fn(u64) -> bool, key: &dyn Fn(u64) -> Option<u64>| {
+        (time.set(0), nobody.set(0));
+        let look = || {
+            let (t, (session, sight)) = (time.get(), f(time.get()));
+            Seen { session, sight, ssh: ssh(t), idle: key(t).map(|k| std::time::Duration::from_secs(20 + t - k)) }
+        };
+        (watch(&look, &|| time.get() >= 50_000, &|| nobody.set(nobody.get() + 1), &nap), time.get(), nobody.get())
+    };
+    let when = |f: &dyn Fn(u64) -> Shown| {
+        let (end, at, _) = all(f, &|_| false, &|_| Some(0));
+        (end, at)
     };
     let ids = || Some("88 90".to_string());
     // a login at once, and one the next morning
@@ -575,6 +590,7 @@ fn who_got_in() {
     assert_eq!(when(&|t| (ids(), if t % 40 < 30 { Sight::LoginWindow } else { Sight::Nothing })).0, Trial::Asked);
     assert_eq!(when(&|t| (ids(), if t < 60 { Sight::LoginWindow } else { Sight::Nothing })).0, Trial::Asked);
     assert_eq!(when(&|_| (ids(), Sight::Unknown)).0, Trial::Asked);
+    assert_eq!(when(&|_| (ids(), Sight::NoScreen)).0, Trial::Asked);
     // both processes there, no window
     assert_eq!(when(&|t| (if t < 40 { None } else { ids() }, Sight::Nothing)), (Trial::Stuck, 340));
     // a slow PC
@@ -584,6 +600,57 @@ fn who_got_in() {
     assert_eq!(when(&|t| (Some(format!("{} 90", t / 60)), if t % 60 < 20 { Sight::Nothing } else { Sight::LoginWindow })), (Trial::Stuck, 895));
     // the desktop goes back to the login window a few times
     assert_eq!(when(&|t| (Some(format!("{} 90", t / 50)), if t < 500 && t % 50 < 25 { Sight::LoginWindow } else { Sight::Desktop })).0, Trial::Asked);
+
+    // a PC used only over ssh: one short command counts, as soon as the login window has stood for two minutes
+    let window = |_| (ids(), Sight::LoginWindow);
+    let short = |t| t == 30;
+    assert_eq!(all(&window, &short, &|_| Some(0)), (Trial::Passed, 120, 0));
+    assert_eq!(all(&window, &|t| t == 9_000, &|_| Some(0)), (Trial::Passed, 9_000, 1));
+    assert_eq!(all(&|_| (ids(), Sight::NoScreen), &short, &|_| Some(0)), (Trial::Passed, 120, 0));
+    // a screen without a login window: whoever sits there can't get in. No restart under the one who works over ssh
+    let stuck = |_| (ids(), Sight::Nothing);
+    assert_eq!(all(&stuck, &short, &|_| Some(0)), (Trial::Stuck, 300, 0));
+    assert_eq!(all(&stuck, &|t| t < 2_000, &|_| Some(0)), (Trial::Stuck, 2_000, 0));
+    assert_eq!(all(&|_| (None, Sight::Nothing), &|_| true, &|_| Some(0)).0, Trial::Asked);
+    // nobody came: said once, after half an hour. Not when somebody typed and didn't get in, or when that can't be known
+    assert_eq!(all(&window, &|_| false, &|_| Some(0)), (Trial::Asked, 50_000, 1));
+    assert_eq!(all(&window, &|_| false, &|t| Some(if t < 60 { 0 } else { 60 })), (Trial::Asked, 50_000, 0));
+    assert_eq!(all(&window, &|_| false, &|_| None), (Trial::Asked, 50_000, 0));
+    time.set(0);
+}
+
+/// A PC that nobody sits at is started again and again: the update stays, and is still not called good. People who can't
+/// get in still have their three starts.
+#[test]
+fn a_start_without_people_does_not_count() {
+    use anathema_update::trial::Trial;
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    let run = |n: usize, somebody: bool| {
+        let power = Power::new(ALL);
+        let trial = |nobody: &dyn Fn()| {
+            if !somebody {
+                (nobody(), nobody());
+            }
+            panic!("the PC is switched off");
+        };
+        let disk = Disk(pc.mem.clone(), &power);
+        let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
+        (u.session, u.trial) = (format!("s{n}"), &trial);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.process_queue())).is_err());
+        assert_eq!(pc.stage_now(), Some(Stage::New));
+    };
+    for n in 0..8 {
+        assert!(pc.loader(), "quiet start {n}");
+        run(n, false);
+    }
+    for n in 8..11 {
+        assert!(pc.loader(), "start {n}");
+        run(n, true);
+    }
+    assert!(!pc.loader(), "three starts with somebody who can't get in");
+    pc.starts();
+    pc.is(false, "nobody got in");
 }
 
 /// 0.3.0 changes only boot files and stands on the system files of 0.2.0: those stay, also when 0.3.0 is undone.

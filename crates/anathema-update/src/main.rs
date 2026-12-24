@@ -80,7 +80,7 @@ fn main() {
     u.restart = &restart;
     // the name of a request that is still being written begins with a dot
     let asked = || std::fs::read_dir(&requests).is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_string_lossy().starts_with('.')));
-    let trial = || if real { trial::watch(&look, &asked, &std::thread::sleep) } else { Trial::Passed };
+    let trial = |nobody: &dyn Fn()| if real { trial::watch(&look, &asked, nobody, &std::thread::sleep) } else { Trial::Passed };
     u.trial = &trial;
     let login_list = move || {
         if real {
@@ -111,9 +111,14 @@ fn main() {
 }
 
 /// What a person sees now. The list of windows comes from a process of its own: it ends or hangs with WindowServer.
-fn look() -> (Option<String>, trial::Sight) {
-    let ps = std::process::Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output();
-    let Some(ids) = ps.ok().and_then(|o| trial::login_window(&String::from_utf8_lossy(&o.stdout))) else { return (None, trial::Sight::Nothing) };
+fn look() -> trial::Seen {
+    let ps = |what| std::process::Command::new("/bin/ps").args(["-axo", what]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let ssh = trial::over_ssh(&ps("uid=,command="));
+    #[cfg(target_os = "macos")]
+    let idle = anathema_update::mac::idle();
+    #[cfg(not(target_os = "macos"))]
+    let idle = None;
+    let Some(ids) = trial::login_window(&ps("pid=,comm=")) else { return trial::Seen { session: None, sight: trial::Sight::Nothing, ssh, idle } };
     #[cfg(unix)]
     let console = std::fs::metadata("/dev/console").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(0);
     #[cfg(not(unix))]
@@ -122,7 +127,7 @@ fn look() -> (Option<String>, trial::Sight) {
         let server = ids.split(' ').next()?;
         trial::output_within(std::process::Command::new(me).args(["--windows", server]), std::time::Duration::from_secs(20))
     });
-    (Some(ids), trial::sight(console, windows.as_deref()))
+    trial::Seen { session: Some(ids), sight: trial::sight(console, windows.as_deref()), ssh, idle }
 }
 
 fn usage() -> ! {

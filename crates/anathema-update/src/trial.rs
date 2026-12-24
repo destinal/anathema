@@ -1,5 +1,6 @@
-//! When a start on new system files counts as good: when somebody got in. The processes of the login window say little:
-//! with a service missing they run for ever and draw nothing, and the screen keeps the text of the start.
+//! When a start on new system files counts as good: when somebody got in, at the screen or over ssh. The processes of the
+//! login window say little: with a service missing they run for ever and draw nothing, and the screen keeps the text of
+//! the start. That nobody came says nothing about the update.
 
 use std::time::Duration;
 
@@ -10,15 +11,30 @@ const WINDOW_STAYS: u32 = 120 / 5;
 const STUCK: u32 = 300 / 5;
 /// they don't even stay
 const GIVE_UP: u32 = 900 / 5;
+/// Whoever stands before a dead keyboard has switched the PC off long before that.
+const NOBODY_HERE: u32 = 1800 / 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sight {
-    /// nobody is logged in and no program shows a window
+    /// nobody is logged in and no program shows a window, on a screen that is there
     Nothing,
+    /// the same on a PC without a screen (macOS then makes one up and draws the login window there)
+    NoScreen,
     LoginWindow,
     Desktop,
-    /// nobody is logged in, and which windows there are could not be found out
+    /// what there is could not be found out
     Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    /// the processes that show the login window, None while one is missing
+    pub session: Option<String>,
+    pub sight: Sight,
+    /// somebody is logged in over ssh at this moment
+    pub ssh: bool,
+    /// for how long no key was pressed and no mouse moved
+    pub idle: Option<Duration>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,38 +46,52 @@ pub enum Trial {
     Asked,
 }
 
-/// `look`: the processes that show the login window, None while one is missing, and what is on the screen. Waits as long
-/// as it takes for a login while there is a window: whoever can't log in turns the PC off and on again, and the loader
-/// goes back after three such starts.
-pub fn watch(look: &dyn Fn() -> (Option<String>, Sight), asked: &dyn Fn() -> bool, nap: &dyn Fn(Duration)) -> Trial {
-    let (mut last, mut same, mut without, mut since) = ((None, Sight::Nothing), 0, 0, 0);
+/// Waits as long as it takes for a login while there is a window: whoever can't log in turns the PC off and on again, and
+/// the loader goes back after three such starts. `nobody` is called once when the PC has stood ready for half an hour and
+/// nobody has touched it: that start is not one of the three.
+pub fn watch(look: &dyn Fn() -> Seen, asked: &dyn Fn() -> bool, nobody: &dyn Fn(), nap: &dyn Fn(Duration)) -> Trial {
+    let (mut last, mut same, mut without, mut since, mut ready) = ((None, Sight::Nothing), 0, 0, 0, 0);
     // the processes that have shown a window: it may go again when nobody touches the PC
     let mut shown = None;
+    let (mut over_ssh, mut idle, mut touched) = (false, None, false);
     loop {
         if asked() {
             return Trial::Asked;
         }
-        let now = look();
+        let seen = look();
+        let now = (seen.session, seen.sight);
         same = if now.0.is_some() && now == last { same + 1 } else { 0 };
         if matches!(now.1, Sight::LoginWindow | Sight::Desktop) && now.0 != shown {
             (shown, since) = (now.0.clone(), 0);
         }
         let theirs = now.0.is_some() && now.0 == shown;
         since = if theirs { since + 1 } else { 0 };
+        over_ssh |= seen.ssh;
+        // it only grows until a key is pressed
+        touched |= matches!((idle, seen.idle), (Some(before), Some(now)) if now < before);
+        idle = seen.idle.or(idle);
         if now.1 == Sight::Desktop {
             if same >= DESKTOP_STAYS {
                 return Trial::Passed;
             }
-        } else if since > WINDOW_STAYS || now.1 == Sight::Unknown && same >= WINDOW_STAYS {
+        } else if since > WINDOW_STAYS || matches!(now.1, Sight::Unknown | Sight::NoScreen) && same >= WINDOW_STAYS {
+            // over ssh they got in; that says nothing about a screen that shows no login window
+            if over_ssh {
+                return Trial::Passed;
+            }
             without = 0;
+            ready += 1;
+            if ready == NOBODY_HERE && !touched && idle.is_some() {
+                nobody();
+            }
         } else {
             without += 1;
-            if now.1 == Sight::Nothing && !theirs && same >= STUCK {
+            if now.1 == Sight::Nothing && !theirs && same >= STUCK && !seen.ssh {
                 return Trial::Stuck;
             }
         }
         // never under somebody who is logged in
-        if without >= GIVE_UP && now.1 != Sight::Desktop {
+        if without >= GIVE_UP && now.1 != Sight::Desktop && !seen.ssh {
             return Trial::Stuck;
         }
         last = now;
@@ -75,6 +105,15 @@ pub fn login_window(ps: &str) -> Option<String> {
     Some(format!("{} {}", of("/WindowServer")?, of("/loginwindow")?))
 }
 
+/// Is a person logged in over ssh, by `ps -axo uid=,command=`? sshd names the process that serves them after the login, and
+/// only then gives it to them: "sshd-session: ada@ttys000", or "ada@notty" for a single command.
+pub fn over_ssh(ps: &str) -> bool {
+    ps.lines().filter_map(|l| l.trim().split_once(' ')).any(|(uid, command)| {
+        let who = command.trim().strip_prefix("sshd-session: ").and_then(|w| w.split_whitespace().next());
+        uid.parse::<u32>().is_ok_and(|u| u >= 501) && who.is_some_and(|w| w.contains('@'))
+    })
+}
+
 /// `console`: the user id that owns the console, `windows`: what `windows` of mac.rs printed, None when it could not tell.
 pub fn sight(console: u32, windows: Option<&str>) -> Sight {
     match (console >= 501, windows.map(str::trim)) {
@@ -83,6 +122,7 @@ pub fn sight(console: u32, windows: Option<&str>) -> Sight {
         // logged in and nothing drawn: no reason to restart under them, and none to call it good
         (true, _) => Sight::Unknown,
         (false, Some("nothing")) => Sight::Nothing,
+        (false, Some("no screen")) => Sight::NoScreen,
         (false, _) => Sight::Unknown,
     }
 }

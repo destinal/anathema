@@ -15,7 +15,7 @@ use ed25519_dalek::VerifyingKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -57,7 +57,8 @@ pub struct Updater<'a> {
     /// restarts the Mac: files under running programs have changed
     pub restart: &'a dyn Fn(),
     /// waits until somebody has logged in, or until it's clear that nobody can (trial.rs)
-    pub trial: &'a dyn Fn() -> Trial,
+    /// It calls what it's given when nobody came to this PC in this start.
+    pub trial: &'a dyn Fn(&dyn Fn()) -> Trial,
     /// see system.rs
     pub forget_items: &'a dyn Fn(u32, &Path),
     pub login_list: &'a dyn Fn(),
@@ -350,7 +351,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, trial: &|| Trial::Passed, forget_items: &|_, _| {}, login_list: &|| {}, #[cfg(unix)] apps: crate::system::NO_BOXES }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, trial: &|_| Trial::Passed, forget_items: &|_, _| {}, login_list: &|| {}, #[cfg(unix)] apps: crate::system::NO_BOXES }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -1033,6 +1034,35 @@ impl<'a> Updater<'a> {
         }
     }
 
+    /// The loader counts starts that nobody confirmed, for people who can't get in. This one says nothing about that, and
+    /// three quiet nights must not undo an update: the count begins again.
+    fn nobody_came(&self) {
+        let r = (|| -> Result<bool, String> {
+            let fs = open_fs(self.esp)?;
+            let root = fs.root_dir();
+            if !exists(&root, PENDING)? {
+                return Ok(false);
+            }
+            let mut f = root.open_file(PENDING).map_err(fe)?;
+            let mut text = String::new();
+            f.read_to_string(&mut text).map_err(fe)?;
+            // one digit in its place: a power cut leaves the old count or the new one
+            let Some(at) = text.find("\ntries=").map(|i| i + 7).filter(|i| text[*i..].lines().next().is_some_and(|n| n.len() == 1 && n != "0")) else { return Ok(false) };
+            f.seek(std::io::SeekFrom::Start(at as u64)).map_err(fe)?;
+            f.write_all(b"0").map_err(fe)?;
+            f.flush().map_err(fe)?;
+            drop((f, root));
+            fs.unmount().map_err(fe)?;
+            self.esp.settle()?;
+            Ok(true)
+        })();
+        match r {
+            Ok(true) => self.log("system update: ready for half an hour and nobody came, this start does not count"),
+            Ok(false) => {}
+            Err(e) => self.log(&format!("system update: this start still counts: {e}")),
+        }
+    }
+
     /// What the loader left of its undo. With two loaders the first to come back can have started this Mac before the
     /// second was; and the undo files now hold the update that did not start.
     fn end_of_the_way_back(&self, swaps: &[anathema_fat::Swap]) -> Result<(), String> {
@@ -1188,7 +1218,7 @@ impl<'a> Updater<'a> {
                 return false;
             }
             if self.system_on_trial() {
-                match (self.trial)() {
+                match (self.trial)(&|| self.nobody_came()) {
                     Trial::Passed => {}
                     Trial::Asked => return true,
                     Trial::Stuck => {
