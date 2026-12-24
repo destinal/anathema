@@ -59,7 +59,7 @@ mod uefi_app {
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
         AMD_SITE_PA, CP2_PA, DEBUG_BUF_BASE_PA, DEBUG_BUF_INIT_VA, LOG_AREA_LEN, LOG_AREA_MAGIC, LOG_HDR_LEN, LOG_AREA_PA, LOG_PANIC_LEN, LOG_RING_LEN, LOG_SERIAL_LEN, KPUTC_CAVE_PA, KPUTC_SITE_BYTES, KPUTC_SITE_PA, PE_KPUTC_PA, build_kputc_cave, kputc_site_patch, MSGBUF_PA, MSG_MAGIC, CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA, CP_INIT_PA,
         CP_PA, CP_TEXT_INIT_PA, EARLY_VM_PATCHES, FIXED_LOCATOR_PA, AMFI_STANDIN_PATCHES, CSR_INTERNAL_PATCHES, KEXTD_BUSY_PATCHES, LOAD_INIT_PA, LOG_PA,
-        MARKER_MAGIC, NOKEXT_PATCHES, PLATFORM_UUID_DONE_PA, pv_locks_wanted, PV_LOCK_AMD_PATCHES, PV_LOCK_PATCHES, TSC_RATIO_SITE_PA, vm_patches, VM_MAP_EXEC_PA, WORK_INTERVAL_PATCHES,
+        MARKER_MAGIC, NOKEXT_PATCHES, PLATFORM_UUID_DONE_PA, patches_fit, pv_locks_wanted, PV_LOCK_AMD_PATCHES, PV_LOCK_PATCHES, TSC_RATIO_SITE_PA, vm_patches, VM_MAP_EXEC_PA, WORK_INTERVAL_PATCHES,
     };
     use core::arch::asm;
     use uefi::boot::{self, AllocateType, MemoryType};
@@ -1522,6 +1522,25 @@ mod uefi_app {
         l0.ebx == 0x6874_7541 && l0.edx == 0x6974_6e65 && l0.ecx == 0x444d_4163
     }
 
+    /// Whether this KVM guest runs on an AMD (or Hygon) processor, whatever CPUID's vendor says: `-cpu ...,vendor=GenuineIntel`
+    /// is common for macOS guests. There `vmcall` is undefined, and KVM carries it out by writing `vmmcall` over it,
+    /// so one harmless hypercall (KVM_HC_VAPIC_POLL_IRQ, always 0) in a page of our own tells. Only under a KVM.
+    /// None: no page for it, not known.
+    fn kvm_on_amd() -> Option<bool> {
+        if vendor_is_amd() {
+            return Some(true);
+        }
+        let page = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_CODE, 1).ok()?;
+        let code = page.as_ptr();
+        unsafe {
+            core::ptr::copy_nonoverlapping([0x0f, 0x01, 0xc1, 0xc3].as_ptr(), code, 4); // vmcall; ret
+            asm!("call {}", in(reg) code, inout("rax") 1u64 => _);
+            let last = core::ptr::read_volatile(code.add(2));
+            let _ = boot::free_pages(page, 1);
+            Some(last == 0xd9)
+        }
+    }
+
     /// CPUID vendor signatures at 0x40000000 and 0x40000100 (KVM moves its own there when it also offers Hyper-V's)
     fn hv_vendors() -> [[u8; 12]; 2] {
         [0x4000_0000u32, 0x4000_0100].map(|leaf| {
@@ -2265,10 +2284,12 @@ mod uefi_app {
         }
         let kvm_features = if hypervisor { core::arch::x86_64::__cpuid(0x4000_0001).eax } else { 0 };
         let pv_args = with_pv_locks(&args, hypervisor && pv_locks_wanted(true, &hv_vendors()[0], kvm_features));
-        let pv_locks = pv_args.is_some();
-        let args = pv_args.unwrap_or(args);
+        let pv_amd = pv_args.as_ref().and_then(|_| kvm_on_amd());
+        let pv_locks = pv_amd.is_some();
+        let pv_amd = pv_amd == Some(true);
+        let args = pv_args.filter(|_| pv_locks).unwrap_or(args);
         if pv_locks {
-            println!("kvm: waiting for a kernel lock halts the processor instead of spinning (pvticket)");
+            println!("kvm: waiting for a kernel lock halts the processor instead of spinning (pvticket{})", if pv_amd { ", amd" } else { "" });
         }
         // Anthem's -fw_cfg opt/anthem/scanout=1: its display can show direct-scanout blobs, tell the framebuffer kext.
         // The cpuid vendor leaves are only meaningful with the hypervisor bit, so they are read only then.
@@ -3460,6 +3481,13 @@ mod uefi_app {
                 com1("\n");
             }
             let empty: &[Patch] = &[];
+            // on amd the locks need their other wake-up instruction: both patches or none (pvticket=0 stays, so then the kernel spins as before)
+            let pv_locks = pv_locks
+                && (!pv_amd
+                    || PV_LOCK_AMD_PATCHES.iter().all(|p| {
+                        let site = core::slice::from_raw_parts((p.va - KBASE) as *const u8, p.expect.len());
+                        !skip_vas[..skip_n].contains(&p.va) && patches_fit(site, p.va, core::slice::from_ref(p))
+                    }));
             // NECP_PATCHES is left out: its address is from the 27.2 kernel, and a 4-byte expect could match by
             // chance on 27.3. Re-add it with a 27.3 address once someone finds the 27.3 site.
             // the amd list stays last: the loop below finds it with lists.last()
@@ -3471,7 +3499,7 @@ mod uefi_app {
                 WORK_INTERVAL_PATCHES,
                 vm_patches(hypervisor),
                 if pv_locks { PV_LOCK_PATCHES } else { empty },
-                if pv_locks && vendor_is_amd() { PV_LOCK_AMD_PATCHES } else { empty },
+                if pv_locks && pv_amd { PV_LOCK_AMD_PATCHES } else { empty },
                 if have_kext { empty } else { NOKEXT_PATCHES },
                 if want_amd_patch { AMD_PATCHES } else { empty },
             ];

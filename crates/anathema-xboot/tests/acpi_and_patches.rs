@@ -8,7 +8,7 @@ use anathema_xboot::patches::{
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
     EARLY_VM_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
-    vm_patches, pv_locks_wanted, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, PV_LOCK_AMD_PATCHES, PV_LOCK_PATCHES, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
+    patches_fit, vm_patches, pv_locks_wanted, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, PV_LOCK_AMD_PATCHES, PV_LOCK_PATCHES, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
 };
 
 #[test]
@@ -248,6 +248,10 @@ fn pv_locks_only_for_a_kvm_that_wakes_lock_waiters() {
     let mut code = a.expect.to_vec();
     assert_eq!(apply_patch_in_buf(&mut code, a.va, a), PatchOutcome::Applied);
     assert_eq!((&a.expect[5..8], &code[5..8]), (&[0x0f, 0x01, 0xc1][..], &[0x0f, 0x01, 0xd9][..]));
+    // amd gets the locks only when this fits: a kernel with other code there would wake waiters with vmcall, which faults
+    assert!(patches_fit(a.expect, a.va, PV_LOCK_AMD_PATCHES) && patches_fit(&code, a.va, PV_LOCK_AMD_PATCHES));
+    assert!(!patches_fit(&[0u8; 11], a.va, PV_LOCK_AMD_PATCHES) && !patches_fit(&code[..10], a.va, PV_LOCK_AMD_PATCHES));
+    assert!(!patches_fit(a.expect, a.va + 1, PV_LOCK_AMD_PATCHES), "an address before the buffer");
     let mut zeros = [0u8; 16];
     assert_eq!(apply_patch_in_buf(&mut zeros, p.va, p), PatchOutcome::SkippedBytesDiffer);
     assert_eq!(zeros, [0u8; 16]);

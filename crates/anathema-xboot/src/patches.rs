@@ -616,6 +616,15 @@ pub fn apply_dyn_patch_in_buf(buf: &mut [u8], buf_base_va: u64, patch: &DynPatch
     apply_bytes(buf, buf_base_va, patch.va, patch.expect, &patch.replace)
 }
 
+/// Whether all of `list` can go into `buf` (or is there already), without changing it: for patches that are only safe together.
+pub fn patches_fit(buf: &[u8], buf_base_va: u64, list: &[Patch]) -> bool {
+    list.iter().all(|p| {
+        let off = p.va.checked_sub(buf_base_va).and_then(|o| usize::try_from(o).ok());
+        let site = off.and_then(|o| buf.get(o..)).and_then(|b| b.get(..p.expect.len()));
+        site.is_some_and(|b| b == p.expect || b == p.replace)
+    })
+}
+
 pub fn apply_patch_in_buf(buf: &mut [u8], buf_base_va: u64, patch: &Patch) -> PatchOutcome {
     apply_bytes(buf, buf_base_va, patch.va, patch.expect, patch.replace)
 }
