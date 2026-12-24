@@ -6,6 +6,7 @@ use crate::blockdev::Dev;
 use crate::esp::EspOpener;
 use crate::manifest::{self, Manifest};
 use crate::revoked::Channel;
+use crate::trial::Trial;
 use crate::state::*;
 use crate::system::{Parts, BOOT_FILES};
 use crate::trustlist;
@@ -55,8 +56,8 @@ pub struct Updater<'a> {
     pub before_write: &'a dyn Fn(),
     /// restarts the Mac: files under running programs have changed
     pub restart: &'a dyn Fn(),
-    /// waits for the login window and then two minutes in which it stays; false: it didn't (whole.rs)
-    pub steady: &'a dyn Fn() -> bool,
+    /// waits until somebody has logged in, or until it's clear that nobody can (trial.rs)
+    pub trial: &'a dyn Fn() -> Trial,
     /// see system.rs
     pub forget_items: &'a dyn Fn(u32, &Path),
     pub login_list: &'a dyn Fn(),
@@ -349,7 +350,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true, forget_items: &|_, _| {}, login_list: &|| {}, #[cfg(unix)] apps: crate::system::NO_BOXES }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, trial: &|| Trial::Passed, forget_items: &|_, _| {}, login_list: &|| {}, #[cfg(unix)] apps: crate::system::NO_BOXES }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -1128,13 +1129,22 @@ impl<'a> Updater<'a> {
     // ---------------------------------------------------------------- queue
 
     pub fn process_queue(&self) -> Vec<Outcome> {
+        let mut out = Vec::new();
+        // a request that comes during the trial of a new system goes first, then the trial goes on
+        while self.process_once(&mut out) {}
+        out
+    }
+
+    /// True: once more, somebody still has to show that the new system lets people in.
+    fn process_once(&self, out: &mut Vec<Outcome>) -> bool {
         let settled = self.settle_system();
         match &settled {
             // requests stay where they are until then
             Ok(true) => {
                 self.log("system update: restarting");
                 (self.restart)();
-                return vec![Outcome::Done];
+                out.push(Outcome::Done);
+                return false;
             }
             Ok(false) => {}
             Err(e) => self.log(&format!("system update: {e}")),
@@ -1174,12 +1184,21 @@ impl<'a> Updater<'a> {
             }
             // not confirmed while its files are not in order: the loader goes on counting and takes it back
             if settled.is_err() {
-                return vec![Outcome::Failed];
+                out.push(Outcome::Failed);
+                return false;
             }
-            if self.system_on_trial() && !(self.steady)() {
-                // the loader goes on counting, and goes back when this happens at every start
-                self.log("system update: no steady login window in this start, not confirmed");
-                return vec![Outcome::Nothing];
+            if self.system_on_trial() {
+                match (self.trial)() {
+                    Trial::Passed => {}
+                    Trial::Asked => return true,
+                    Trial::Stuck => {
+                        // the loader counts, and goes back when this happens at every start
+                        self.log("system update: no login window in this start, not confirmed: restarting");
+                        (self.restart)();
+                        out.push(Outcome::Done);
+                        return false;
+                    }
+                }
             }
             let o = self.confirm();
             if o != Outcome::Failed {
@@ -1188,10 +1207,10 @@ impl<'a> Updater<'a> {
                     self.log(&format!("Metal layer: {e}"));
                 }
             }
-            return vec![o];
+            out.push(o);
+            return false;
         }
         reqs.sort();
-        let mut out = Vec::new();
         for (_, p, body) in reqs {
             let _ = fs::remove_file(&p);
             let v: Option<Value> = serde_json::from_slice(&body).ok();
@@ -1225,7 +1244,7 @@ impl<'a> Updater<'a> {
             };
             out.push(o);
         }
-        out
+        self.system_on_trial()
     }
 
     fn reject(&self) -> Outcome {

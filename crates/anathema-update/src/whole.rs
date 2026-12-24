@@ -12,33 +12,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::time::Duration;
-
-const LOOK_EVERY: Duration = Duration::from_secs(5);
-const STEADY: u32 = 120 / 5;
-const GIVE_UP: u32 = 900 / 5;
-
-/// `look`: which processes show the login window, None while one is missing. True once they stayed the same for two
-/// minutes, false after a quarter of an hour without that.
-pub fn steady(look: &dyn Fn() -> Option<String>, nap: &dyn Fn(Duration)) -> bool {
-    let (mut last, mut same) = (None, 0);
-    for _ in 0..GIVE_UP {
-        let now = look();
-        same = if now.is_some() && now == last { same + 1 } else { 0 };
-        if same == STEADY {
-            return true;
-        }
-        last = now;
-        nap(LOOK_EVERY);
-    }
-    false
-}
-
-/// The process ids of WindowServer and loginwindow, out of `ps -axo pid=,comm=`.
-pub fn login_window(ps: &str) -> Option<String> {
-    let of = |name: &str| ps.lines().find(|l| l.ends_with(name)).and_then(|l| l.split_whitespace().next());
-    Some(format!("{} {}", of("/WindowServer")?, of("/loginwindow")?))
-}
 
 impl Updater<'_> {
     pub(crate) fn system(&self) -> System<'_> {
@@ -187,8 +160,8 @@ impl Updater<'_> {
         }
     }
 
-    /// A start on new system files that nobody confirmed yet: reaching the helper is not enough, the login window has to.
-    pub(crate) fn system_on_trial(&self) -> bool {
+    /// A start on new system files that nobody confirmed yet: reaching the helper is not enough, somebody has to get in.
+    pub fn system_on_trial(&self) -> bool {
         let s = self.system();
         matches!(s.stage(), Ok(Some((_, Stage::New)))) && !s.begun_here().unwrap_or(false)
     }

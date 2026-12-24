@@ -28,6 +28,7 @@ pub mod settings;
 pub mod state;
 #[cfg(unix)]
 pub mod system;
+pub mod trial;
 pub mod trustlist;
 pub mod updater;
 #[cfg(unix)]

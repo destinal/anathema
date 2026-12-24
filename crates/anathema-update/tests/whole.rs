@@ -473,53 +473,117 @@ fn when_a_file_cannot_be_replaced_the_boot_files_go_back_too() {
 }
 
 #[test]
-fn only_a_steady_login_window_confirms() {
+fn only_a_login_confirms() {
+    use anathema_update::trial::Trial;
     let pc = Pc::new();
     assert_eq!(pc.apply(ALL), Some(Outcome::Done));
-    let run = |n: usize, ok: bool| {
-        let (disk_power, asked) = (Power::new(ALL), Cell::new(0));
-        let (disk, steady) = (Disk(pc.mem.clone(), &disk_power), || {
+    let run = |n: usize| {
+        let (disk_power, asked, restarts) = (Power::new(ALL), Cell::new(0), Cell::new(0));
+        let trial = || {
             asked.set(asked.get() + 1);
-            ok
-        });
+            Trial::Stuck
+        };
+        let restart = || restarts.set(restarts.get() + 1);
+        let disk = Disk(pc.mem.clone(), &disk_power);
         let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
-        (u.session, u.steady) = (format!("s{n}"), &steady);
+        (u.session, u.trial, u.restart) = (format!("s{n}"), &trial, &restart);
         u.process_queue();
-        asked.get()
+        (asked.get(), restarts.get())
     };
     for n in 0..3 {
         assert!(pc.loader(), "start {n}");
-        assert_eq!(run(n, false), 1);
+        assert_eq!(run(n), (1, 1), "nobody has to press the button for the next start");
         assert_eq!(pc.stage_now(), Some(Stage::New));
     }
     assert!(!pc.loader(), "the fourth start is the old version's");
     pc.starts();
-    pc.is(false, "never a login window");
-    // and with one, once
+    pc.is(false, "nobody ever got in");
+    // and with a login, once
     let pc2 = Pc::new();
     assert_eq!(pc2.apply(ALL), Some(Outcome::Done));
     assert_eq!(pc2.starts(), 0);
-    pc2.is(true, "a login window");
+    pc2.is(true, "a login");
+}
+
+/// A request in the first minute after the login is answered at once, and the update is confirmed in the same start all the same.
+#[test]
+fn a_request_during_the_trial() {
+    use anathema_update::trial::Trial;
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    assert!(pc.loader());
+    let (disk_power, asked) = (Power::new(ALL), Cell::new(0));
+    let request = pc.env.root().join("Library/Anathema/Updates/requests/one.json");
+    let trial = || {
+        asked.set(asked.get() + 1);
+        if asked.get() > 1 {
+            return Trial::Passed;
+        }
+        fs::create_dir_all(request.parent().unwrap()).unwrap();
+        fs::write(&request, "{\"action\":\"cancel-build\"}").unwrap();
+        Trial::Asked
+    };
+    let disk = Disk(pc.mem.clone(), &disk_power);
+    let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
+    (u.session, u.trial, u.owner_ok) = ("later".into(), &trial, &|_| true);
+    u.process_queue();
+    assert!(!request.exists());
+    assert_eq!(asked.get(), 2);
+    pc.is(true, "confirmed after the request");
 }
 
 #[test]
-fn what_a_steady_login_window_is() {
-    use anathema_update::whole::{login_window, steady};
+fn who_got_in() {
+    use anathema_update::trial::{login_window, sight, usable, watch, Sight, Trial};
     let ps = "  1 /sbin/launchd\n 88 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n 90 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow\n";
     assert_eq!(login_window(ps).as_deref(), Some("88 90"));
     assert_eq!(login_window("1 /sbin/launchd\n88 /x/WindowServer\n"), None);
+    // what 0.1.2 showed: the list of accounts, "Name and password" without its service (nothing drawn), a desktop
+    let own = [(88, 1280.0, 800.0), (88, 1280.0, 800.0), (88, 28.0, 40.0)];
+    assert!(!usable(&own, 88));
+    assert!(usable(&[own[0], (314, 1280.0, 800.0)], 88));
+    assert!(!usable(&[own[0], (400, 154.0, 30.0)], 88));
+    for (console, windows, s) in [
+        (0, Some("window\n"), Sight::LoginWindow),
+        (0, Some("nothing\n"), Sight::Nothing),
+        (0, Some("unknown\n"), Sight::Unknown),
+        (0, None, Sight::Unknown),
+        (248, Some("window"), Sight::LoginWindow), // Setup Assistant's own account
+        (501, Some("window"), Sight::Desktop),
+        (501, None, Sight::Desktop),
+        (501, Some("nothing"), Sight::Unknown),
+    ] {
+        assert_eq!(sight(console, windows), s, "{console} {windows:?}");
+    }
+
     let time = Cell::new(0);
-    let nap = |d: std::time::Duration| time.set(time.get() + d.as_secs());
-    let when = |f: &dyn Fn(u64) -> Option<String>| {
-        time.set(0);
-        steady(&|| f(time.get()), &nap).then(|| time.get())
+    let nap = |d: std::time::Duration| {
+        time.set(time.get() + d.as_secs());
+        assert!(time.get() < 100_000, "for ever");
     };
-    assert_eq!(when(&|t| (t >= 40).then(|| "88 90".into())), Some(160));
-    // it crashes once after a minute
-    assert_eq!(when(&|t| Some(if t < 60 { "88 90" } else { "99 90" }.into())), Some(180));
-    // and over and over
-    assert_eq!(when(&|t| Some(format!("{} 90", t / 60))), None);
-    assert_eq!(when(&|_| None), None);
+    type Seen = (Option<String>, Sight);
+    let when = |f: &dyn Fn(u64) -> Seen| {
+        time.set(0);
+        (watch(&|| f(time.get()), &|| time.get() >= 50_000, &nap), time.get())
+    };
+    let ids = || Some("88 90".to_string());
+    // a login at once, and one the next morning
+    assert_eq!(when(&|t| if t < 40 { (None, Sight::Nothing) } else if t < 70 { (ids(), Sight::LoginWindow) } else { (ids(), Sight::Desktop) }), (Trial::Passed, 130));
+    assert_eq!(when(&|t| (ids(), if t < 40_000 { Sight::LoginWindow } else { Sight::Desktop })), (Trial::Passed, 40_060));
+    // nobody logs in: never a restart, also when the window goes to sleep or nobody can say what is there
+    assert_eq!(when(&|_| (ids(), Sight::LoginWindow)).0, Trial::Asked);
+    assert_eq!(when(&|t| (ids(), if t % 40 < 30 { Sight::LoginWindow } else { Sight::Nothing })).0, Trial::Asked);
+    assert_eq!(when(&|t| (ids(), if t < 60 { Sight::LoginWindow } else { Sight::Nothing })).0, Trial::Asked);
+    assert_eq!(when(&|_| (ids(), Sight::Unknown)).0, Trial::Asked);
+    // both processes there, no window
+    assert_eq!(when(&|t| (if t < 40 { None } else { ids() }, Sight::Nothing)), (Trial::Stuck, 340));
+    // a slow PC
+    assert_eq!(when(&|t| (ids(), if t < 280 { Sight::Nothing } else if t < 300 { Sight::LoginWindow } else { Sight::Desktop })), (Trial::Passed, 360));
+    // never there, and there only until the next crash
+    assert_eq!(when(&|_| (None, Sight::Nothing)), (Trial::Stuck, 895));
+    assert_eq!(when(&|t| (Some(format!("{} 90", t / 60)), if t % 60 < 20 { Sight::Nothing } else { Sight::LoginWindow })), (Trial::Stuck, 895));
+    // the desktop goes back to the login window a few times
+    assert_eq!(when(&|t| (Some(format!("{} 90", t / 50)), if t < 500 && t % 50 < 25 { Sight::LoginWindow } else { Sight::Desktop })).0, Trial::Asked);
 }
 
 /// 0.3.0 changes only boot files and stands on the system files of 0.2.0: those stay, also when 0.3.0 is undone.

@@ -2,8 +2,9 @@
 
 use crate::blockdev::{Aligned, Dev};
 use crate::esp::DiskSource;
-use core_foundation::base::{kCFAllocatorDefault, CFType, TCFType};
+use core_foundation::base::{kCFAllocatorDefault, CFType, CFTypeRef, TCFType};
 use core_foundation::data::CFData;
+use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use std::ffi::CString;
 use std::os::raw::c_char;
@@ -45,6 +46,53 @@ pub fn chosen_boot_uuid() -> Result<String, String> {
             return Ok(s.to_string().trim().to_string());
         }
         Err("The boot volume record has an unexpected type.".into())
+    }
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFArrayGetCount(a: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
+}
+
+/// "window" when a program other than WindowServer (process `server`) has a usable one on the screen, else "nothing"; None:
+/// there is no answer. A daemon of the system is told about the windows of whoever has the screen (seen in 0.1.2, before
+/// and after a login). CoreGraphics is opened only here: the updater itself never talks to WindowServer.
+pub fn windows(server: i64) -> Option<&'static str> {
+    const ON_SCREEN: u32 = 1;
+    // SAFETY: the signature of CGWindowListCopyWindowInfo; the array follows the create rule, what it holds the get rule
+    unsafe {
+        let lib = libc::dlopen(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics".as_ptr(), libc::RTLD_LAZY);
+        if lib.is_null() {
+            return None;
+        }
+        let f = libc::dlsym(lib, c"CGWindowListCopyWindowInfo".as_ptr());
+        if f.is_null() {
+            return None;
+        }
+        let copy: extern "C" fn(u32, u32) -> CFTypeRef = std::mem::transmute(f);
+        let list = copy(ON_SCREEN, 0);
+        if list.is_null() {
+            return None;
+        }
+        let list = CFType::wrap_under_create_rule(list);
+        let number = |d: CFTypeRef, key: &str| -> Option<f64> {
+            let v = CFDictionaryGetValue(d, CFString::new(key).as_CFTypeRef());
+            (!v.is_null()).then(|| CFType::wrap_under_get_rule(v).downcast::<CFNumber>()?.to_f64()).flatten()
+        };
+        let all: Vec<_> = (0..CFArrayGetCount(list.as_CFTypeRef()))
+            .filter_map(|i| {
+                let w = CFArrayGetValueAtIndex(list.as_CFTypeRef(), i);
+                let b = CFDictionaryGetValue(w, CFString::new("kCGWindowBounds").as_CFTypeRef());
+                if b.is_null() {
+                    return None;
+                }
+                Some((number(w, "kCGWindowOwnerPID")? as i64, number(b, "Width")?, number(b, "Height")?))
+            })
+            .collect();
+        // WindowServer's own background is always there: without it this is no answer
+        (!all.is_empty()).then(|| if crate::trial::usable(&all, server) { "window" } else { "nothing" })
     }
 }
 

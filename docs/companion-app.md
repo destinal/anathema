@@ -63,7 +63,7 @@ A kit is handed out, so it holds our own work and nothing else. `system-update.s
 2. The login keychains are copied, and a journal says that the update has begun. This comes before the first change to the boot partition.
 3. The boot files change places, then the system files, one step each. The Mac restarts.
 4. At every start the helper brings the system files to the side the boot files are on: all new, or all old. A power cut costs one more restart.
-5. The update counts as good when the login window has stayed for two minutes. Until then the loader counts the starts, and after three it goes back; the system files follow.
+5. The update counts as good when somebody has logged in and the desktop has stayed for a minute (`crates/anathema-update/src/trial.rs`). Until then the loader counts the starts, and after three it goes back; the system files follow. When no login window is drawn for five minutes, the helper restarts the PC itself, so nobody has to press the button three times.
 
 Going back puts the login keychain from before the update back too, because the earlier system can't open the newer one. The newer one stays beside it as `login-from-<version>.keychain-db`. The question before going back says so when `previous.keychain` in `install.json` is true.
 

@@ -3,6 +3,7 @@
 
 use anathema_update::blockdev::{Aligned, Dev};
 use anathema_update::esp::EspOpener;
+use anathema_update::trial::{self, Trial};
 use anathema_update::updater::{Outcome, Updater};
 use std::path::PathBuf;
 
@@ -47,6 +48,11 @@ fn main() {
         match a.as_str() {
             // the updater runs this on a new copy before trusting it: exit before touching anything
             "--self-check" => std::process::exit(0),
+            #[cfg(target_os = "macos")]
+            "--windows" => {
+                println!("{}", args.next().and_then(|p| anathema_update::mac::windows(p.parse().ok()?)).unwrap_or("unknown"));
+                std::process::exit(0)
+            }
             "--root" => root = args.next().map(PathBuf::from).unwrap_or_else(|| usage()),
             "--esp" => esp = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
             _ => usage(),
@@ -69,16 +75,13 @@ fn main() {
             let _ = std::process::Command::new("/sbin/shutdown").args(["-r", "now"]).status();
         }
     };
+    let requests = anathema_update::state::Paths::new(&root).requests();
     let mut u = Updater::new(root, anathema_update::embedded_key(), &*opener);
     u.restart = &restart;
-    let steady = move || {
-        let look = || {
-            let out = std::process::Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().ok()?;
-            anathema_update::whole::login_window(&String::from_utf8_lossy(&out.stdout))
-        };
-        !real || anathema_update::whole::steady(&look, &std::thread::sleep)
-    };
-    u.steady = &steady;
+    // the name of a request that is still being written begins with a dot
+    let asked = || std::fs::read_dir(&requests).is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_string_lossy().starts_with('.')));
+    let trial = || if real { trial::watch(&look, &asked, &std::thread::sleep) } else { Trial::Passed };
+    u.trial = &trial;
     let login_list = move || {
         if real {
             let _ = std::process::Command::new("/usr/bin/defaults").args(["write", "/Library/Preferences/com.apple.loginwindow", "SHOWFULLNAME", "-bool", "false"]).status();
@@ -105,6 +108,21 @@ fn main() {
     if outcomes.contains(&Outcome::Failed) {
         std::process::exit(1);
     }
+}
+
+/// What a person sees now. The list of windows comes from a process of its own: it ends or hangs with WindowServer.
+fn look() -> (Option<String>, trial::Sight) {
+    let ps = std::process::Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output();
+    let Some(ids) = ps.ok().and_then(|o| trial::login_window(&String::from_utf8_lossy(&o.stdout))) else { return (None, trial::Sight::Nothing) };
+    #[cfg(unix)]
+    let console = std::fs::metadata("/dev/console").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(0);
+    #[cfg(not(unix))]
+    let console = 0;
+    let windows = std::env::current_exe().ok().and_then(|me| {
+        let server = ids.split(' ').next()?;
+        trial::output_within(std::process::Command::new(me).args(["--windows", server]), std::time::Duration::from_secs(20))
+    });
+    (Some(ids), trial::sight(console, windows.as_deref()))
 }
 
 fn usage() -> ! {
