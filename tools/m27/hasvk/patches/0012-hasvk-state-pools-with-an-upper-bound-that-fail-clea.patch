@@ -24,7 +24,7 @@ Test: hasvk's unit test StatePool.Full, new here.
  src/intel/vulkan_hasvk/anv_batch_chain.c      |   9 +-
  src/intel/vulkan_hasvk/anv_descriptor_set.c   |  16 ++
  src/intel/vulkan_hasvk/anv_device.c           | 101 +++++++---
- src/intel/vulkan_hasvk/anv_image.c            |  48 +++--
+ src/intel/vulkan_hasvk/anv_image.c            |  52 +++--
  src/intel/vulkan_hasvk/anv_pipeline_cache.c   |  12 +-
  src/intel/vulkan_hasvk/anv_private.h          |  91 +++++----
  src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  10 +-
@@ -37,7 +37,7 @@ Test: hasvk's unit test StatePool.Full, new here.
  .../vulkan_hasvk/tests/state_pool_full.c      | 123 ++++++++++++
  .../vulkan_hasvk/tests/state_pool_no_free.c   |   2 +-
  .../vulkan_hasvk/tests/state_pool_padding.c   |   2 +-
- 17 files changed, 480 insertions(+), 142 deletions(-)
+ 17 files changed, 482 insertions(+), 144 deletions(-)
  create mode 100644 src/intel/vulkan_hasvk/tests/state_pool_full.c
 
 diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
@@ -679,7 +679,7 @@ index 0abab31..57fc8b1 100644
  
     *pEvent = anv_event_to_handle(event);
 diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
-index 7128e55..9a6c007 100644
+index 538888b..9a6c007 100644
 --- a/src/intel/vulkan_hasvk/anv_image.c
 +++ b/src/intel/vulkan_hasvk/anv_image.c
 @@ -2172,10 +2172,12 @@ anv_layout_to_fast_clear_type(const struct intel_device_info * const devinfo,
@@ -710,6 +710,17 @@ index 7128e55..9a6c007 100644
  
           enum isl_aux_usage general_aux_usage =
              anv_layout_to_aux_usage(device->info, image, 1UL << iaspect_bit,
+@@ -2504,8 +2507,8 @@ anv_CreateImageView(VkDevice _device,
+             isl.swizzle.b = green_to_blue(isl.swizzle.b);
+             isl.swizzle.a = green_to_blue(isl.swizzle.a);
+ 
+-            iview->planes[vplane].gather_surface_state.state =
+-               alloc_surface_state(device);
++            if (!alloc_surface_state(device, &iview->planes[vplane].gather_surface_state.state))
++               goto fail;
+ 
+             anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
+                                          &isl,
 @@ -2523,7 +2526,9 @@ anv_CreateImageView(VkDevice _device,
              anv_layout_to_aux_usage(device->info, image, 1UL << iaspect_bit,
                                      VK_IMAGE_USAGE_STORAGE_BIT,

@@ -1,16 +1,17 @@
 # hasvk for macOS over AnathemaGPU
 
-Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW: `patches/`, eighteen commits on Mesa `6ba18df` (Mesa's MIT licence; `git am patches/*`). Each builds for Linux.
+Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW: `patches/`, twenty commits on Mesa `6ba18df` (Mesa's MIT licence; `git am patches/*`). Each builds for Linux.
 
 | Patches | What | Of use to Mesa itself |
 |---|---|---|
 | 0001-0004 | bugs on Haswell: writes to 64 and 128-bit storage images lost; `vkCmdDispatch` without groups hung the chip; one sample without attachments; 16-bit float comparisons that Gen7 doesn't have | yes |
 | 0005-0006 | bugs in vertex, tessellation and geometry shaders: reading a storage image aborted; a uniform vector across 16 bytes (scalar layout) got the wrong components (seen in the code that is generated: Arch's 26.3.3 reads `.wxzz` for a vec3 at byte 28; the conformance test compares zeros and passes; `vertimage uniform` checks real values) | yes |
 | 0007-0008 | `textureGather` of the green channel of R32G32 images returned red (`test/gather`: 1,764 wrong values with Arch's 26.3.3 and with ours before, 0 with them) | yes |
-| 0009 | temporary files when real and effective user differ, as in macOS's WindowServer: no device without it | yes |
-| 0010-0011 | full state pools fail with an error; fixed addresses below 2 GiB in place of relocations | perhaps |
-| 0012-0014 | buffer device addresses through one raw surface; 8, 16 and 64-bit integers in all stages (our Metal layer needs them) | perhaps |
-| 0015-0018 | macOS: device info by PCI ID, syncs without libdrm, the kernel's L3 split, the `AnathemaGPU` user client | no |
+| 0009-0010 | fragment shaders of more than 16,383 instructions were refused, and nobody said why: long branches are split, jumps checked one by one (`elk_test_nir_split_long_ifs.cpp`) | yes |
+| 0011 | temporary files when real and effective user differ, as in macOS's WindowServer: no device without it | yes |
+| 0012-0013 | full state pools fail with an error; fixed addresses below 2 GiB in place of relocations | perhaps |
+| 0014-0016 | buffer device addresses through one raw surface; 8, 16 and 64-bit integers in all stages (our Metal layer needs them) | perhaps |
+| 0017-0020 | macOS: device info by PCI ID, syncs without libdrm, the kernel's L3 split, the `AnathemaGPU` user client | no |
 
 ## State, 2026-12-23: runs in macOS 27.3 on a real HD 4600
 
@@ -31,17 +32,20 @@ Two conformance runs side by side while a third program was killed 25 times in t
 Known gaps: views of blocks of compressed 3D images; events set by the CPU while a command buffer waits (hasvk has no event waits on gfx7); NaN in `sign`,
 subnormal halves; bit-6 swizzling of tiled memory must be off (AnathemaHSW turns it off) or reported by parameter 0x10b.
 
-The numbers above are from before 0005 to 0009 and 0013. With 0005, 0006 and 0013, **in macOS 27.3 on the chip**: 11,247 of the 11,276 supported cases of a sample of the whole conformance suite pass, three programs side by side,
+The numbers above are from before 0005 to 0011 and 0015. With 0005, 0006 and 0015, **in macOS 27.3 on the chip**: 11,247 of the 11,276 supported cases of a sample of the whole conformance suite pass, three programs side by side,
 no lost device, no stopped job (2026-12-23). On Linux's i915 (the chip, 2026-12-23): of 27,413 cases sampled from the whole conformance suite 11,276 are supported and 11,106 of them passed in one run
 with three programs side by side. Nine fail alone, too, and the same nine with Arch's hasvk 26.3.3: precision of `sin` (2), border colours with a swizzle (4), random descriptor sets (2), a timestamp (1). Some `max_in_out`
 cases of tessellation run out of registers, with Arch's driver as well. `test/vertimage` reads storage images of nine kinds in a vertex shader: all right. In macOS the same nine fail, and no others.
 
-**Open:** side by side on i915, ours has rare lost devices and whole runs of wrong pictures (2 of 3 tries, never alone; Arch's driver 0 of 3). i915 has one address space for all programs on this chip, and 0011 fixes the
+**Open:** side by side on i915, ours has rare lost devices and whole runs of wrong pictures (2 of 3 tries, never alone; Arch's driver 0 of 3). i915 has one address space for all programs on this chip, and 0013 fixes the
 addresses, so they probably collide there; not proven. In macOS each program has an address space of its own, and three side by side gave no such fault.
 
-**Desktop** (2026-12-23, test VM with the chip, `anhswclient=2`): login screen and desktop drawn with our Metal layer, about 1.3 to 2 ms a frame on the chip; five minutes, two WindowServer kills and one sleep went well.
-**Open:** the glass clock of the login screen has its highlights on the vertical edges, lavapipe and an NVIDIA card have them on the horizontal ones; the rest of that picture differs from lavapipe's by 10 of 255 at most.
-Ruled out so far: the gather bug of 0007-0008, our layer's fixed bindings and missing half floats (lavapipe with both draws it right), loads of small vectors by address (`test/smallload`: 0 wrong on the chip).
+**Desktop** (2026-12-23, test VM with the chip, 1280x800, `anhswclient=2`): login screen and desktop drawn with our Metal layer; five minutes, two WindowServer kills and one sleep went well. Dragging a window: 57 to 60
+frames a second, about 2 ms a frame on the chip, WindowServer at 58 % of a core; drawn by the processor on the same machine 128 % (that run had more load beside it). CoreAnimation's generic shader (52,923 instructions) takes 88 s to
+compile, once for each driver version, beside the login screen; a new WindowServer takes it from the cache.
+The login screen's clock differs from the one on other devices while ordinary programs may not use the chip: SecurityAgent has no Metal device then and hands its distance field over in another format. Lavapipe without a
+device for SecurityAgent draws the same clock, and then 185 of 1,015,600 pixels differ from the chip's by more than 4 of 255.
+With every branch of more than 30 instructions split up (0010 with another limit), on i915: 11,240 of the 11,276 cases pass, the same nine fail, 9 run out of registers as before, 3 lost the device and pass when repeated.
 
 Without the chip, on Mesa's fake device: 82,184 more cases with small types or with vertex, tessellation and geometry shaders, none aborts in the compiler. `elk_test_nir_lower_small_types.cpp` compares every
 lowered operation with NIR's own constant folding.
@@ -49,5 +53,5 @@ lowered operation with NIR's own constant folding.
 ## Tests
 
 `standin/` answers the Anathema backend's IOKit calls on Linux's i915, with every bound buffer pinned at its address, and refuses batches that AnathemaHSW's parser would (`checkbatch.h`); `HSW_DUMP=DIR` keeps the batches for
-AnathemaHSW's `tests/parse_files.cpp`. `test/fulltest` fills the address space and the pools, `test/gather` and `test/smallload` compare gathers and loads with values from the CPU, `test/vkspin` draws turning cubes and prints a sum of all frames. `cts/runlist.sh` runs a list of conformance cases (a crash costs one case).
+AnathemaHSW's `tests/parse_files.cpp`. `test/fulltest` fills the address space and the pools, `test/pipe` builds one pipeline from a fragment shader file, on the fake device, too; `test/gather` and `test/smallload` compare gathers and loads with values from the CPU, `test/vkspin` draws turning cubes and prints a sum of all frames. `cts/runlist.sh` runs a list of conformance cases (a crash costs one case).
 The macOS build needs `mesa_clc` and `vtn_bindgen2` from the same Mesa tree: with older ones some copies abort in `nir_validate_shader`.

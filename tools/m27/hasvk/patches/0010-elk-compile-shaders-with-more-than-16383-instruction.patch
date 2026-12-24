@@ -1,0 +1,874 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 15:50:55 -0700
+Subject: [PATCH] elk: compile shaders with more than 16383 instructions on
+ gfx7
+
+Jumps have 16 bits before Broadwell, in units of half an instruction, and
+programs longer than that were refused as a whole.  A fragment shader of
+macOS's desktop has 52923 instructions, but only 55 of its jumps are too
+long.
+
+Check the jumps themselves on gfx7, and get rid of the long ones:
+
+ - if statements with much in them are split into several with the same
+   condition, one after the other;
+ - ENDIF goes to the next instruction if the end of the block around it is
+   too far away;
+ - the HALT of discarded channels is left out outside of loops if the end of
+   the program is too far away.
+
+A loop that is too long is still refused.  Smaller shaders don't change.
+
+Test: random control flow, run before and after elk_nir_split_long_ifs().
+---
+ src/intel/compiler/elk/elk_eu.h               |  19 ++
+ src/intel/compiler/elk/elk_eu_emit.c          |  50 ++--
+ src/intel/compiler/elk/elk_fs_generator.cpp   |  42 ++-
+ src/intel/compiler/elk/elk_nir.c              |  12 +
+ src/intel/compiler/elk/elk_nir.h              |   2 +
+ .../compiler/elk/elk_nir_split_long_ifs.c     | 266 ++++++++++++++++++
+ .../elk/elk_test_nir_split_long_ifs.cpp       | 241 ++++++++++++++++
+ src/intel/compiler/elk/meson.build            |   2 +
+ 8 files changed, 607 insertions(+), 27 deletions(-)
+ create mode 100644 src/intel/compiler/elk/elk_nir_split_long_ifs.c
+ create mode 100644 src/intel/compiler/elk/elk_test_nir_split_long_ifs.cpp
+
+diff --git a/src/intel/compiler/elk/elk_eu.h b/src/intel/compiler/elk/elk_eu.h
+index 1d56ed4..ffb1d98 100644
+--- a/src/intel/compiler/elk/elk_eu.h
++++ b/src/intel/compiler/elk/elk_eu.h
+@@ -86,6 +86,10 @@ struct elk_codegen {
+    bool automatic_exec_sizes;
+ 
+    bool single_program_flow;
++
++   /** Gfx7: a jump was set that is too long for its 16-bit field */
++   bool jump_too_long;
++
+    const struct elk_isa_info *isa;
+    const struct intel_device_info *devinfo;
+ 
+@@ -1720,6 +1724,21 @@ elk_program_jumps_fit(const struct elk_codegen *p, unsigned start_offset)
+    return (p->next_insn_offset - start_offset) / sizeof(elk_inst) < max_insn;
+ }
+ 
++/**
++ * Return a gfx7+ jump distance for elk_inst_set_jip() or _uip().  One that
++ * can't be encoded sets jump_too_long, and the program must be dropped.
++ */
++static inline int32_t
++elk_check_jump(struct elk_codegen *p, int32_t distance)
++{
++   if (p->devinfo->ver >= 8 ||
++       (distance >= INT16_MIN && distance <= INT16_MAX))
++      return distance;
++
++   p->jump_too_long = true;
++   return CLAMP(distance, INT16_MIN, INT16_MAX);
++}
++
+ void elk_barrier(struct elk_codegen *p, struct elk_reg src);
+ 
+ /* If/else/endif.  Works by manipulating the execution flags on each
+diff --git a/src/intel/compiler/elk/elk_eu_emit.c b/src/intel/compiler/elk/elk_eu_emit.c
+index c665524..9ae7fa5 100644
+--- a/src/intel/compiler/elk/elk_eu_emit.c
++++ b/src/intel/compiler/elk/elk_eu_emit.c
+@@ -1295,8 +1295,10 @@ patch_IF_ELSE(struct elk_codegen *p,
+ 	 /* As of gfx6, there is no IFF and IF must point to the ENDIF. */
+          elk_inst_set_gfx6_jump_count(devinfo, if_inst, br*(endif_inst - if_inst));
+       } else {
+-         elk_inst_set_uip(devinfo, if_inst, br * (endif_inst - if_inst));
+-         elk_inst_set_jip(devinfo, if_inst, br * (endif_inst - if_inst));
++         elk_inst_set_uip(devinfo, if_inst,
++                          elk_check_jump(p, br * (endif_inst - if_inst)));
++         elk_inst_set_jip(devinfo, if_inst,
++                          elk_check_jump(p, br * (endif_inst - if_inst)));
+       }
+    } else {
+       elk_inst_set_exec_size(devinfo, else_inst, elk_inst_exec_size(devinfo, if_inst));
+@@ -1325,9 +1327,11 @@ patch_IF_ELSE(struct elk_codegen *p,
+                                       br * (endif_inst - else_inst));
+       } else {
+ 	 /* The IF instruction's JIP should point just past the ELSE */
+-         elk_inst_set_jip(devinfo, if_inst, br * (else_inst - if_inst + 1));
++         elk_inst_set_jip(devinfo, if_inst,
++                          elk_check_jump(p, br * (else_inst - if_inst + 1)));
+ 	 /* The IF instruction's UIP and ELSE's JIP should point to ENDIF */
+-         elk_inst_set_uip(devinfo, if_inst, br * (endif_inst - if_inst));
++         elk_inst_set_uip(devinfo, if_inst,
++                          elk_check_jump(p, br * (endif_inst - if_inst)));
+ 
+          if (devinfo->ver >= 8) {
+             /* Set the ELSE instruction to use branch_ctrl with a join
+@@ -1339,10 +1343,12 @@ patch_IF_ELSE(struct elk_codegen *p,
+              * Wa_220160235, which could cause the program to continue
+              * running with all channels disabled.
+              */
+-            elk_inst_set_jip(devinfo, else_inst, br * (endif_inst - else_inst - 1));
++            elk_inst_set_jip(devinfo, else_inst,
++                          elk_check_jump(p, br * (endif_inst - else_inst - 1)));
+             elk_inst_set_branch_control(devinfo, else_inst, true);
+          } else {
+-            elk_inst_set_jip(devinfo, else_inst, br * (endif_inst - else_inst));
++            elk_inst_set_jip(devinfo, else_inst,
++                          elk_check_jump(p, br * (endif_inst - else_inst)));
+          }
+ 
+          if (devinfo->ver >= 8) {
+@@ -1350,7 +1356,8 @@ patch_IF_ELSE(struct elk_codegen *p,
+              * JIP and UIP both should point to ENDIF on those
+              * platforms.
+              */
+-            elk_inst_set_uip(devinfo, else_inst, br * (endif_inst - else_inst));
++            elk_inst_set_uip(devinfo, else_inst,
++                          elk_check_jump(p, br * (endif_inst - else_inst)));
+          }
+       }
+    }
+@@ -1661,12 +1668,14 @@ elk_WHILE(struct elk_codegen *p)
+       if (devinfo->ver >= 8) {
+          elk_set_dest(p, insn, retype(elk_null_reg(), ELK_REGISTER_TYPE_D));
+          elk_set_src0(p, insn, elk_imm_d(0));
+-         elk_inst_set_jip(devinfo, insn, br * (do_insn - insn));
++         elk_inst_set_jip(devinfo, insn,
++                          elk_check_jump(p, br * (do_insn - insn)));
+       } else if (devinfo->ver == 7) {
+          elk_set_dest(p, insn, retype(elk_null_reg(), ELK_REGISTER_TYPE_D));
+          elk_set_src0(p, insn, retype(elk_null_reg(), ELK_REGISTER_TYPE_D));
+          elk_set_src1(p, insn, elk_imm_w(0));
+-         elk_inst_set_jip(devinfo, insn, br * (do_insn - insn));
++         elk_inst_set_jip(devinfo, insn,
++                          elk_check_jump(p, br * (do_insn - insn)));
+       } else {
+          elk_set_dest(p, insn, elk_imm_w(0));
+          elk_inst_set_gfx6_jump_count(devinfo, insn, br * (do_insn - insn));
+@@ -2580,20 +2589,20 @@ elk_set_uip_jip(struct elk_codegen *p, int start_offset)
+       case ELK_OPCODE_BREAK: {
+          int block_end_offset = elk_find_next_block_end(p, offset);
+          assert(block_end_offset != 0);
+-         elk_inst_set_jip(devinfo, insn, (block_end_offset - offset) / scale);
++         elk_inst_set_jip(devinfo, insn, elk_check_jump(p, (block_end_offset - offset) / scale));
+ 	 /* Gfx7 UIP points to WHILE; Gfx6 points just after it */
+          elk_inst_set_uip(devinfo, insn,
+-	    (elk_find_loop_end(p, offset) - offset +
+-             (devinfo->ver == 6 ? 16 : 0)) / scale);
++	    elk_check_jump(p, (elk_find_loop_end(p, offset) - offset +
++             (devinfo->ver == 6 ? 16 : 0)) / scale));
+ 	 break;
+       }
+ 
+       case ELK_OPCODE_CONTINUE: {
+          int block_end_offset = elk_find_next_block_end(p, offset);
+          assert(block_end_offset != 0);
+-         elk_inst_set_jip(devinfo, insn, (block_end_offset - offset) / scale);
++         elk_inst_set_jip(devinfo, insn, elk_check_jump(p, (block_end_offset - offset) / scale));
+          elk_inst_set_uip(devinfo, insn,
+-            (elk_find_loop_end(p, offset) - offset) / scale);
++            elk_check_jump(p, (elk_find_loop_end(p, offset) - offset) / scale));
+ 
+          assert(elk_inst_uip(devinfo, insn) != 0);
+          assert(elk_inst_jip(devinfo, insn) != 0);
+@@ -2604,10 +2613,15 @@ elk_set_uip_jip(struct elk_codegen *p, int start_offset)
+          int block_end_offset = elk_find_next_block_end(p, offset);
+          int32_t jump = (block_end_offset == 0) ?
+                         1 * br : (block_end_offset - offset) / scale;
+-         if (devinfo->ver >= 7)
+-            elk_inst_set_jip(devinfo, insn, jump);
+-         else
++         if (devinfo->ver >= 7) {
++            /* It only skips instructions that no channel would execute, so a
++             * jump that is too long can go to the next one instead.
++             */
++            elk_inst_set_jip(devinfo, insn,
++                             devinfo->ver >= 8 || jump <= INT16_MAX ? jump : br);
++         } else {
+             elk_inst_set_gfx6_jump_count(devinfo, insn, jump);
++         }
+ 	 break;
+       }
+ 
+@@ -2627,7 +2641,7 @@ elk_set_uip_jip(struct elk_codegen *p, int start_offset)
+ 	 if (block_end_offset == 0) {
+             elk_inst_set_jip(devinfo, insn, elk_inst_uip(devinfo, insn));
+ 	 } else {
+-            elk_inst_set_jip(devinfo, insn, (block_end_offset - offset) / scale);
++            elk_inst_set_jip(devinfo, insn, elk_check_jump(p, (block_end_offset - offset) / scale));
+ 	 }
+          assert(elk_inst_uip(devinfo, insn) != 0);
+          assert(elk_inst_jip(devinfo, insn) != 0);
+diff --git a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+index 587223b..9c62d57 100644
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp
+@@ -198,12 +198,14 @@ class ip_record : public brw_exec_node {
+ public:
+    DECLARE_RALLOC_CXX_OPERATORS(ip_record)
+ 
+-   ip_record(int ip)
++   ip_record(int ip, bool optional)
+    {
+       this->ip = ip;
++      this->optional = optional;
+    }
+ 
+    int ip;
++   bool optional;
+ };
+ 
+ bool
+@@ -237,9 +239,14 @@ elk_fs_generator::patch_halt_jumps()
+       elk_inst *patch = &p->store[patch_ip->ip];
+ 
+       assert(elk_inst_opcode(p->isa, patch) == ELK_OPCODE_HALT);
+-      if (devinfo->ver >= 6) {
++      if (devinfo->ver == 7 && patch_ip->optional &&
++          (ip - patch_ip->ip) * scale > INT16_MAX) {
++         memset(patch, 0, sizeof(*patch));
++         elk_inst_set_opcode(p->isa, patch, ELK_OPCODE_NOP);
++      } else if (devinfo->ver >= 6) {
+          /* HALT takes a half-instruction distance from the pre-incremented IP. */
+-         elk_inst_set_uip(p->devinfo, patch, (ip - patch_ip->ip) * scale);
++         elk_inst_set_uip(p->devinfo, patch,
++                          elk_check_jump(p, (ip - patch_ip->ip) * scale));
+       } else {
+          elk_set_src1(p, patch, elk_imm_d((ip - patch_ip->ip) * scale));
+       }
+@@ -1256,13 +1263,22 @@ elk_fs_generator::generate_ddy(const elk_fs_inst *inst,
+ }
+ 
+ void
+-elk_fs_generator::generate_halt(elk_fs_inst *)
++elk_fs_generator::generate_halt(elk_fs_inst *inst)
+ {
+    /* This HALT will be patched up at FB write time to point UIP at the end of
+     * the program, and at elk_uip_jip() JIP will be set to the end of the
+     * current block (or the program).
+     */
+-   this->discard_halt_patches.push_tail(new(mem_ctx) ip_record(p->nr_insn));
++   /* The predicated ones are for discarded channels.  Those don't write
++    * anything anymore, so they may as well go on to the end of the program if
++    * that is too far away for a jump, but not in a loop: they may never leave
++    * it.
++    */
++   const bool optional = inst->predicate != ELK_PREDICATE_NONE &&
++                         p->loop_stack_depth == 0;
++
++   this->discard_halt_patches.push_tail(new(mem_ctx) ip_record(p->nr_insn,
++                                                               optional));
+    elk_HALT(p);
+ }
+ 
+@@ -1521,8 +1537,10 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+       if (inst->opcode == ELK_SHADER_OPCODE_UNDEF)
+          continue;
+ 
+-      /* Emit nothing more once a jump might not fit. */
+-      if (!elk_program_jumps_fit(p, start_offset))
++      /* Emit nothing more once a jump might not fit.  On gfx7 the jumps
++       * themselves are checked.
++       */
++      if (devinfo->ver < 7 && !elk_program_jumps_fit(p, start_offset))
+          continue;
+ 
+       struct elk_reg src[4], dst;
+@@ -2167,7 +2185,12 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+       }
+    }
+ 
+-   if (!elk_program_jumps_fit(p, start_offset)) {
++   if (devinfo->ver >= 7)
++      elk_set_uip_jip(p, start_offset);
++
++   if (devinfo->ver >= 7 ? p->jump_too_long :
++                           !elk_program_jumps_fit(p, start_offset)) {
++      p->jump_too_long = false;
+       elk_shader_perf_log(compiler, params->log_data,
+                           "SIMD%d shader too large to encode its jumps\n",
+                           dispatch_width);
+@@ -2197,7 +2220,8 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+       return -1;
+    }
+ 
+-   elk_set_uip_jip(p, start_offset);
++   if (devinfo->ver < 7)
++      elk_set_uip_jip(p, start_offset);
+ 
+    /* end of program sentinel */
+    elk_disasm_new_inst_group(elk_disasm_info, p->next_insn_offset);
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index b4eae57..c3f75e5 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -1602,6 +1602,18 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
+       OPT(intel_nir_lower_non_uniform_barycentric_at_sample);
+    }
+ 
++   /* Nothing after this merges if statements again.  A NIR instruction becomes
++    * a handful of ours at most in the long run, and 16383 is the limit.
++    */
++   if (is_scalar && devinfo->ver == 7 &&
++       OPT(elk_nir_split_long_ifs, 3000)) {
++      /* The backend can't have empty if statements. */
++      OPT(nir_opt_copy_prop);
++      OPT(nir_opt_remove_phis);
++      OPT(nir_opt_dce);
++      OPT(nir_opt_dead_cf);
++   }
++
+    OPT(nir_lower_bool_to_int32);
+    OPT(nir_opt_copy_prop);
+    OPT(nir_opt_dce);
+diff --git a/src/intel/compiler/elk/elk_nir.h b/src/intel/compiler/elk/elk_nir.h
+index dfb307f..bc2ea1c 100644
+--- a/src/intel/compiler/elk/elk_nir.h
++++ b/src/intel/compiler/elk/elk_nir.h
+@@ -192,6 +192,8 @@ bool elk_nir_lower_shading_rate_output(nir_shader *nir);
+ 
+ bool elk_nir_lower_sparse_intrinsics(nir_shader *nir);
+ 
++bool elk_nir_split_long_ifs(nir_shader *nir, unsigned limit);
++
+ struct elk_nir_lower_storage_image_opts {
+    const struct intel_device_info *devinfo;
+ 
+diff --git a/src/intel/compiler/elk/elk_nir_split_long_ifs.c b/src/intel/compiler/elk/elk_nir_split_long_ifs.c
+new file mode 100644
+index 0000000..e31aa62
+--- /dev/null
++++ b/src/intel/compiler/elk/elk_nir_split_long_ifs.c
+@@ -0,0 +1,266 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "elk_nir.h"
++#include "nir_builder.h"
++#include "nir_control_flow.h"
++
++/* Before Broadwell a jump reaches 16383 instructions at most, so an if
++ * statement with more in it can't be encoded.  Split those into several with
++ * the same condition, one after the other:
++ *
++ *    if (c) {           if (c) {
++ *       A;                 A;
++ *       B;              }
++ *    } else {      ->   if (c) {
++ *       C;                 B;
++ *    }                  }
++ *                       if (!c) {
++ *                          C;
++ *                       }
++ *
++ * Values that go from one part to the next, and those that leave the if
++ * statement through a phi, become registers for the time being.
++ *
++ * Loops can't be split.  A shader with a loop that is too long, or with a
++ * block that is too long without any control flow in it, stays too long.
++ */
++
++struct split_state {
++   unsigned limit;
++   bool progress;
++};
++
++static unsigned cf_list_cost(struct exec_list *list);
++
++static unsigned
++cf_node_cost(nir_cf_node *node)
++{
++   switch (node->type) {
++   case nir_cf_node_block:
++      return exec_list_length(&nir_cf_node_as_block(node)->instr_list);
++   case nir_cf_node_if: {
++      nir_if *nif = nir_cf_node_as_if(node);
++      return 3 + cf_list_cost(&nif->then_list) + cf_list_cost(&nif->else_list);
++   }
++   case nir_cf_node_loop:
++      return 2 + cf_list_cost(&nir_cf_node_as_loop(node)->body);
++   default:
++      UNREACHABLE("Invalid CF node type");
++   }
++}
++
++static unsigned
++cf_list_cost(struct exec_list *list)
++{
++   unsigned cost = 0;
++
++   foreach_list_typed(nir_cf_node, node, node, list)
++      cost += cf_node_cost(node);
++
++   return cost;
++}
++
++/* Constants, and what the backend wants to see right in the source of an
++ * instruction, are copied to where they are used instead of going through a
++ * register.
++ */
++static bool
++is_rematerialized(const nir_instr *instr)
++{
++   if (instr->type == nir_instr_type_load_const ||
++       instr->type == nir_instr_type_undef)
++      return true;
++
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++   case nir_intrinsic_load_barycentric_pixel:
++   case nir_intrinsic_load_barycentric_centroid:
++   case nir_intrinsic_load_barycentric_sample:
++   case nir_intrinsic_load_barycentric_at_sample:
++   case nir_intrinsic_load_barycentric_at_offset:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++rematerialize_in_use_blocks(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (!is_rematerialized(instr))
++      return false;
++
++   nir_def *def = nir_instr_def(instr);
++   bool progress = false;
++
++   nir_foreach_use_including_if_safe(src, def) {
++      const nir_cursor use = nir_before_src(src);
++      if (nir_cursor_current_block(use) == instr->block)
++         continue;
++
++      b->cursor = use;
++      nir_instr *copy = nir_instr_clone(b->shader, instr);
++      nir_builder_instr_insert(b, copy);
++      nir_src_rewrite(src, nir_instr_def(copy));
++      progress = true;
++   }
++
++   return progress;
++}
++
++/* Values defined in the list are only used in the block they are defined in,
++ * and no block of the list has phis.  What is defined further inside leaves
++ * its if statement or loop (in LCSSA form) through phis only.
++ */
++static void
++lower_list_to_regs(struct exec_list *list)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_block)
++         nir_lower_phis_to_regs_block(nir_cf_node_as_block(node), true);
++   }
++
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_block)
++         nir_lower_ssa_defs_to_regs_block(nir_cf_node_as_block(node));
++   }
++}
++
++/* Moves everything from the cursor to the end of the list to a new if
++ * statement right behind nif.
++ */
++static nir_if *
++move_behind(nir_if *nif, nir_def *condition, nir_cursor begin,
++            struct exec_list *list)
++{
++   nir_cf_list extracted;
++   nir_cf_extract(&extracted, begin, nir_after_cf_list(list));
++
++   nir_builder b = nir_builder_at(nir_after_cf_node(&nif->cf_node));
++   nir_if *moved = nir_push_if(&b, condition);
++   nir_pop_if(&b, moved);
++   nir_cf_reinsert(&extracted, nir_before_cf_list(&moved->then_list));
++
++   return moved;
++}
++
++/* Splits an if statement without else.  Returns the last one of its parts. */
++static nir_if *
++split_then_list(struct split_state *state, nir_if *nif)
++{
++   struct util_dynarray starts;
++   util_dynarray_init(&starts, NULL);
++
++   unsigned cost = 0;
++   foreach_list_typed(nir_cf_node, node, node, &nif->then_list) {
++      /* The parts begin with a block, as every list does. */
++      if (node->type != nir_cf_node_block)
++         continue;
++
++      nir_cf_node *next = nir_cf_node_next(node);
++      const unsigned next_cost =
++         cf_node_cost(node) + (next ? cf_node_cost(next) : 0);
++
++      if (cost > 0 && cost + next_cost > state->limit) {
++         util_dynarray_append(&starts, nir_cf_node_as_block(node));
++         cost = 0;
++      }
++      cost += next_cost;
++   }
++
++   nir_if *last = nif;
++   while (util_dynarray_num_elements(&starts, nir_block *) > 0) {
++      nir_block *start = util_dynarray_pop(&starts, nir_block *);
++      nir_if *moved = move_behind(nif, nif->condition.ssa,
++                                  nir_before_block(start), &nif->then_list);
++      if (last == nif)
++         last = moved;
++   }
++
++   util_dynarray_fini(&starts);
++   return last;
++}
++
++static nir_if *
++split_if(struct split_state *state, nir_if *nif)
++{
++   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
++   nir_lower_phis_to_regs_block(after, true);
++   lower_list_to_regs(&nif->then_list);
++   lower_list_to_regs(&nif->else_list);
++
++   nir_if *else_if = NULL;
++   if (!nir_cf_list_is_empty_block(&nif->else_list)) {
++      nir_builder b = nir_builder_at(nir_before_cf_node(&nif->cf_node));
++      nir_def *not_condition = nir_inot(&b, nif->condition.ssa);
++      else_if = move_behind(nif, not_condition,
++                            nir_before_cf_list(&nif->else_list),
++                            &nif->else_list);
++   }
++
++   nir_if *last = split_then_list(state, nif);
++   if (else_if)
++      last = split_then_list(state, else_if);
++
++   state->progress = true;
++   return last;
++}
++
++/* From the inside out, so that an if statement that is split in the end has
++ * only short ones in it.
++ */
++static void
++split_list(struct split_state *state, struct exec_list *list)
++{
++   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(list),
++                                      node);
++
++   for (; node; node = nir_cf_node_next(node)) {
++      if (node->type == nir_cf_node_loop) {
++         split_list(state, &nir_cf_node_as_loop(node)->body);
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         split_list(state, &nif->then_list);
++         split_list(state, &nif->else_list);
++
++         if (cf_node_cost(node) > state->limit)
++            node = &split_if(state, nif)->cf_node;
++      }
++   }
++}
++
++bool
++elk_nir_split_long_ifs(nir_shader *nir, unsigned limit)
++{
++   bool too_long = false;
++   nir_foreach_function_impl(impl, nir)
++      too_long |= cf_list_cost(&impl->body) > limit;
++
++   if (!too_long)
++      return false;
++
++   /* Values may leave loops only through phis, see lower_list_to_regs(). */
++   bool progress = false;
++   NIR_PASS(progress, nir, nir_convert_to_lcssa, false, false);
++   NIR_PASS(progress, nir, nir_shader_instructions_pass,
++            rematerialize_in_use_blocks, nir_metadata_control_flow, NULL);
++
++   nir_foreach_function_impl(impl, nir) {
++      struct split_state state = {
++         .limit = limit,
++      };
++      split_list(&state, &impl->body);
++
++      if (state.progress) {
++         nir_progress(true, impl, nir_metadata_none);
++         nir_lower_reg_intrinsics_to_ssa_impl(impl);
++      }
++      progress |= state.progress;
++   }
++
++   return progress;
++}
+diff --git a/src/intel/compiler/elk/elk_test_nir_split_long_ifs.cpp b/src/intel/compiler/elk/elk_test_nir_split_long_ifs.cpp
+new file mode 100644
+index 0000000..94887ef
+--- /dev/null
++++ b/src/intel/compiler/elk/elk_test_nir_split_long_ifs.cpp
+@@ -0,0 +1,241 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <gtest/gtest.h>
++#include <vector>
++
++#include "elk_nir.h"
++#include "elk_nir_options.h"
++#include "nir_builder.h"
++#include "nir_constant_expressions.h"
++
++/* Random shaders with nested if statements and loops, whose conditions are
++ * bits of an input.  They must store the same with and without
++ * elk_nir_split_long_ifs().
++ */
++
++static uint32_t seed;
++
++static uint32_t
++rnd(uint32_t n)
++{
++   seed = seed * 1103515245u + 12345u;
++   return (seed >> 16) % n;
++}
++
++struct source {
++   nir_builder b;
++   nir_def *conditions;
++   nir_variable *vars[4];
++};
++
++static nir_def *
++condition(source *s)
++{
++   return nir_i2b(&s->b, nir_iand_imm(&s->b, s->conditions, 1u << rnd(32)));
++}
++
++static void
++statements(source *s, unsigned depth)
++{
++   nir_builder *b = &s->b;
++
++   for (unsigned i = 0, n = 2 + rnd(5); i < n; i++) {
++      nir_def *x = nir_load_var(b, s->vars[rnd(4)]);
++      nir_def *y = nir_load_var(b, s->vars[rnd(4)]);
++      nir_variable *dst = s->vars[rnd(4)];
++
++      switch (depth == 0 ? 0 : rnd(4)) {
++      case 0:
++      case 1:
++         nir_store_var(b, dst, nir_iadd(b, nir_imul_imm(b, x, 3 + rnd(90)), y), 1);
++         break;
++      case 2: {
++         nir_if *nif = nir_push_if(b, condition(s));
++         statements(s, depth - 1);
++         if (rnd(3)) {
++            nir_push_else(b, nif);
++            statements(s, depth - 1);
++         }
++         nir_pop_if(b, nif);
++
++         /* A value from before the if statement, after it */
++         nir_store_var(b, dst, nir_ixor(b, x, nir_load_var(b, dst)), 1);
++         break;
++      }
++      case 3: {
++         /* Runs once or twice */
++         nir_variable *count =
++            nir_local_variable_create(b->impl, glsl_uint_type(), "count");
++         nir_store_var(b, count, nir_imm_int(b, 0), 1);
++         const unsigned times = 1 + rnd(2);
++
++         nir_loop *loop = nir_push_loop(b);
++         nir_def *c = nir_load_var(b, count);
++         nir_break_if(b, nir_uge_imm(b, c, times));
++         nir_store_var(b, count, nir_iadd_imm(b, c, 1), 1);
++         statements(s, depth - 1);
++         if (rnd(2)) {
++            nir_if *nif = nir_push_if(b, condition(s));
++            statements(s, depth - 1);
++            nir_jump(b, nir_jump_break);
++            nir_pop_if(b, nif);
++         }
++         statements(s, depth - 1);
++         nir_pop_loop(b, loop);
++         break;
++      }
++      }
++   }
++}
++
++static unsigned
++longest_if(struct exec_list *list, unsigned *length)
++{
++   unsigned longest = 0;
++
++   *length = 0;
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      unsigned a = 0, b = 0;
++      if (node->type == nir_cf_node_block) {
++         a = exec_list_length(&nir_cf_node_as_block(node)->instr_list);
++      } else if (node->type == nir_cf_node_loop) {
++         longest = MAX2(longest, longest_if(&nir_cf_node_as_loop(node)->body, &a));
++      } else {
++         nir_if *nif = nir_cf_node_as_if(node);
++         longest = MAX2(longest, longest_if(&nif->then_list, &a));
++         longest = MAX2(longest, longest_if(&nif->else_list, &b));
++         longest = MAX2(longest, a + b);
++      }
++      *length += a + b;
++   }
++
++   return longest;
++}
++
++/* Runs the shader and collects what it stores. */
++static void
++run(nir_shader *nir, uint32_t conditions, std::vector<uint32_t> &stored)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_index_ssa_defs(impl);
++   std::vector<nir_const_value> values(impl->ssa_alloc);
++   std::vector<std::pair<unsigned, nir_const_value>> phis;
++
++   nir_block *previous = NULL;
++   nir_block *block = nir_start_block(impl);
++   for (unsigned steps = 0; block != impl->end_block; steps++) {
++      ASSERT_LT(steps, 1000000u);
++
++      phis.clear();
++      nir_foreach_phi(phi, block) {
++         nir_foreach_phi_src(src, phi) {
++            if (src->pred == previous)
++               phis.push_back({phi->def.index, values[src->src.ssa->index]});
++         }
++      }
++      for (auto &phi : phis)
++         values[phi.first] = phi.second;
++
++      nir_foreach_instr(instr, block) {
++         switch (instr->type) {
++         case nir_instr_type_load_const:
++            values[nir_instr_as_load_const(instr)->def.index] =
++               nir_instr_as_load_const(instr)->value[0];
++            break;
++         case nir_instr_type_alu: {
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            nir_const_value *srcs[NIR_MAX_VEC_COMPONENTS];
++            unsigned bit_size = 0;
++            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++               srcs[i] = &values[alu->src[i].src.ssa->index];
++               if (nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]) == 0)
++                  bit_size = alu->src[i].src.ssa->bit_size;
++            }
++            if (nir_alu_type_get_type_size(nir_op_infos[alu->op].output_type) == 0)
++               bit_size = alu->def.bit_size;
++            nir_const_value result;
++            nir_eval_const_opcode(alu->op, &result, NULL, 1,
++                                  bit_size ? bit_size : 32, srcs, 0);
++            values[alu->def.index] = result;
++            break;
++         }
++         case nir_instr_type_intrinsic: {
++            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            if (intrin->intrinsic == nir_intrinsic_load_vertex_id) {
++               values[intrin->def.index] = nir_const_value_for_uint(conditions, 32);
++            } else {
++               ASSERT_EQ(intrin->intrinsic, nir_intrinsic_store_ssbo);
++               stored.push_back(values[intrin->src[0].ssa->index].u32);
++            }
++            break;
++         }
++         default:
++            break;
++         }
++      }
++
++      nir_if *nif = nir_block_get_following_if(block);
++      previous = block;
++      block = nif && !values[nif->condition.ssa->index].b ?
++              block->successors[1] : block->successors[0];
++   }
++}
++
++TEST(elk_nir_split_long_ifs, random)
++{
++   glsl_type_singleton_init_or_ref();
++   unsigned split = 0, shortened = 0;
++
++   for (unsigned n = 0; n < 400; n++) {
++      seed = n;
++      source s = {};
++      s.b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
++                                           &elk_scalar_nir_options, "n%u", n);
++      nir_builder *b = &s.b;
++      s.conditions = nir_load_vertex_id(b);
++      for (unsigned i = 0; i < 4; i++) {
++         s.vars[i] = nir_local_variable_create(b->impl, glsl_uint_type(), "v");
++         nir_store_var(b, s.vars[i], nir_imm_int(b, 7 + i), 1);
++      }
++      statements(&s, 4);
++      for (unsigned i = 0; i < 4; i++)
++         nir_store_ssbo(b, nir_load_var(b, s.vars[i]), nir_imm_int(b, 0),
++                        nir_imm_int(b, 4 * i), .align_mul = 4);
++
++      nir_shader *nir = b->shader;
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(_, nir, nir_opt_dce);
++
++      const unsigned limit = 20 + rnd(60);
++      unsigned length;
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      const unsigned before = longest_if(&impl->body, &length);
++
++      nir_shader *after = nir_shader_clone(NULL, nir);
++      if (elk_nir_split_long_ifs(after, limit)) {
++         nir_validate_shader(after, "after elk_nir_split_long_ifs");
++         split++;
++         impl = nir_shader_get_entrypoint(after);
++         if (longest_if(&impl->body, &length) < before)
++            shortened++;
++      }
++
++      for (unsigned i = 0; i < 16; i++) {
++         const uint32_t conditions = rnd(65536) << 16 | rnd(65536);
++         std::vector<uint32_t> want, got;
++         run(nir, conditions, want);
++         run(after, conditions, got);
++         EXPECT_EQ(want.size(), 4u) << "shader " << n;
++         EXPECT_EQ(want, got) << "shader " << n;
++      }
++
++      ralloc_free(after);
++      ralloc_free(nir);
++   }
++
++   EXPECT_GT(split, 100u);
++   EXPECT_GT(shortened, split / 2);
++   glsl_type_singleton_decref();
++}
+diff --git a/src/intel/compiler/elk/meson.build b/src/intel/compiler/elk/meson.build
+index 1aa61b2..500ebc3 100644
+--- a/src/intel/compiler/elk/meson.build
++++ b/src/intel/compiler/elk/meson.build
+@@ -72,6 +72,7 @@ libintel_compiler_elk_files = files(
+   'elk_nir_attribute_workarounds.c',
+   'elk_nir_lower_alpha_to_coverage.c',
+   'elk_nir_lower_cs_intrinsics.c',
++  'elk_nir_split_long_ifs.c',
+   'elk_nir_lower_storage_image.c',
+   'elk_nir_options.h',
+   'elk_nir_options.c',
+@@ -160,6 +161,7 @@ if with_tests
+         'elk_test_fs_copy_propagation.cpp',
+         'elk_test_fs_saturate_propagation.cpp',
+         'elk_test_jump_range.cpp',
++        'elk_test_nir_split_long_ifs.cpp',
+         'elk_test_simd_selection.cpp',
+         'elk_test_vec4_cmod_propagation.cpp',
+         'elk_test_vec4_copy_propagation.cpp',

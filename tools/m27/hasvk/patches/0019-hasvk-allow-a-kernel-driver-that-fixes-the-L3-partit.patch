@@ -15,10 +15,10 @@ pipeline and don't write the L3 registers.  Nothing sets it yet.
  6 files changed, 27 insertions(+), 4 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
-index 4817be8..e64a91d 100644
+index 415f7ea..fdd11d2 100644
 --- a/src/intel/vulkan_hasvk/anv_pipeline.c
 +++ b/src/intel/vulkan_hasvk/anv_pipeline.c
-@@ -1809,7 +1809,9 @@ anv_pipeline_setup_l3_config(struct anv_pipeline *pipeline, bool needs_slm)
+@@ -1811,7 +1811,9 @@ anv_pipeline_setup_l3_config(struct anv_pipeline *pipeline, bool needs_slm)
     const struct intel_l3_weights w =
        intel_get_default_l3_weights(devinfo, true, needs_slm);
  

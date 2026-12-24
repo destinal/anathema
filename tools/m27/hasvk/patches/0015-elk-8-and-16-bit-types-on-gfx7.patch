@@ -22,7 +22,7 @@ moves, so shaders with such types ran into assertions:
  create mode 100644 src/intel/compiler/elk/elk_test_nir_lower_small_types.cpp
 
 diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
-index b4eae57..74515ea 100644
+index c3f75e5..63a14eb 100644
 --- a/src/intel/compiler/elk/elk_nir.c
 +++ b/src/intel/compiler/elk/elk_nir.c
 @@ -769,8 +769,15 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
@@ -171,7 +171,7 @@ index b4eae57..74515ea 100644
     do {
        progress = false;
        OPT(nir_opt_algebraic_before_ffma);
-@@ -1608,6 +1682,13 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
+@@ -1620,6 +1694,13 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
  
     OPT(nir_lower_locals_to_regs, 32);
  
@@ -186,7 +186,7 @@ index b4eae57..74515ea 100644
        /* Re-index SSA defs so we print more sensible numbers. */
        nir_foreach_function_impl(impl, nir) {
 diff --git a/src/intel/compiler/elk/elk_nir.h b/src/intel/compiler/elk/elk_nir.h
-index dfb307f..8392b0d 100644
+index bc2ea1c..1338156 100644
 --- a/src/intel/compiler/elk/elk_nir.h
 +++ b/src/intel/compiler/elk/elk_nir.h
 @@ -192,6 +192,8 @@ bool elk_nir_lower_shading_rate_output(nir_shader *nir);
@@ -195,9 +195,9 @@ index dfb307f..8392b0d 100644
  
 +bool elk_nir_lower_small_types(nir_shader *nir);
 +
- struct elk_nir_lower_storage_image_opts {
-    const struct intel_device_info *devinfo;
+ bool elk_nir_split_long_ifs(nir_shader *nir, unsigned limit);
  
+ struct elk_nir_lower_storage_image_opts {
 diff --git a/src/intel/compiler/elk/elk_nir_lower_small_types.c b/src/intel/compiler/elk/elk_nir_lower_small_types.c
 new file mode 100644
 index 0000000..3c4b9f3
@@ -806,7 +806,7 @@ index 0000000..337616c
 +   glsl_type_singleton_decref();
 +}
 diff --git a/src/intel/compiler/elk/meson.build b/src/intel/compiler/elk/meson.build
-index 1aa61b2..897837d 100644
+index 500ebc3..ae27644 100644
 --- a/src/intel/compiler/elk/meson.build
 +++ b/src/intel/compiler/elk/meson.build
 @@ -72,6 +72,7 @@ libintel_compiler_elk_files = files(
@@ -814,14 +814,14 @@ index 1aa61b2..897837d 100644
    'elk_nir_lower_alpha_to_coverage.c',
    'elk_nir_lower_cs_intrinsics.c',
 +  'elk_nir_lower_small_types.c',
+   'elk_nir_split_long_ifs.c',
    'elk_nir_lower_storage_image.c',
    'elk_nir_options.h',
-   'elk_nir_options.c',
-@@ -160,6 +161,7 @@ if with_tests
+@@ -161,6 +162,7 @@ if with_tests
          'elk_test_fs_copy_propagation.cpp',
          'elk_test_fs_saturate_propagation.cpp',
          'elk_test_jump_range.cpp',
 +        'elk_test_nir_lower_small_types.cpp',
+         'elk_test_nir_split_long_ifs.cpp',
          'elk_test_simd_selection.cpp',
          'elk_test_vec4_cmod_propagation.cpp',
-         'elk_test_vec4_copy_propagation.cpp',

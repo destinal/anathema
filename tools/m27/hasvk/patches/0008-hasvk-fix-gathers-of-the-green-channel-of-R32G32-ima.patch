@@ -41,7 +41,7 @@ index 2d18913..0abab31 100644
  
        device->border_colors =
 diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
-index 59cdce4..7128e55 100644
+index 59cdce4..538888b 100644
 --- a/src/intel/vulkan_hasvk/anv_image.c
 +++ b/src/intel/vulkan_hasvk/anv_image.c
 @@ -2392,6 +2392,13 @@ anv_image_aspect_get_planes(VkImageAspectFlags aspect_mask)
@@ -79,8 +79,8 @@ index 59cdce4..7128e55 100644
 +            isl.swizzle.b = green_to_blue(isl.swizzle.b);
 +            isl.swizzle.a = green_to_blue(isl.swizzle.a);
 +
-+            if (!alloc_surface_state(device, &iview->planes[vplane].gather_surface_state.state))
-+               goto fail;
++            iview->planes[vplane].gather_surface_state.state =
++               alloc_surface_state(device);
 +
 +            anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
 +                                         &isl,

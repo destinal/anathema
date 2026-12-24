@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 15:50:53 -0700
+Subject: [PATCH] hasvk: say why a fragment shader doesn't compile
+
+The backend's message was dropped, and the application only got
+VK_ERROR_OUT_OF_HOST_MEMORY.  Return VK_ERROR_UNKNOWN: an application
+can't do anything about it, and trying again later doesn't help.
+---
+ src/intel/vulkan_hasvk/anv_pipeline.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index a7f5585..229ab99 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -890,6 +890,8 @@ anv_pipeline_compile_fs(const struct elk_compiler *compiler,
+       prev_stage->prog_data.vue.vue_map.slots_valid;
+ 
+    fs_stage->code = elk_compile_fs(compiler, &params);
++   if (fs_stage->code == NULL)
++      mesa_logw("fragment shader doesn't compile: %s", params.base.error_str);
+ 
+    fs_stage->num_stats = (uint32_t)fs_stage->prog_data.fs.dispatch_8 +
+                          (uint32_t)fs_stage->prog_data.fs.dispatch_16 +
+@@ -1358,7 +1360,7 @@ anv_graphics_pipeline_compile(struct anv_graphics_pipeline *pipeline,
+       }
+       if (stages[s].code == NULL) {
+          ralloc_free(stage_ctx);
+-         result = vk_error(pipeline->base.device, VK_ERROR_OUT_OF_HOST_MEMORY);
++         result = vk_error(pipeline->base.device, VK_ERROR_UNKNOWN);
+          goto fail;
+       }
+ 

@@ -76,7 +76,7 @@ index c0aea76..54c24fc 100644
        map->surface_to_descriptor[map->surface_count].set =
           ANV_DESCRIPTOR_SET_SHADER_CONSTANTS;
 diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
-index a7f5585..4817be8 100644
+index 229ab99..415f7ea 100644
 --- a/src/intel/vulkan_hasvk/anv_pipeline.c
 +++ b/src/intel/vulkan_hasvk/anv_pipeline.c
 @@ -461,6 +461,106 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
