@@ -723,6 +723,8 @@ static void aot_stay_loaded(void) {
         aot_err("m27aot[%s]: cannot stay loaded: unloading it will crash\n", aot_name);
 }
 
+__attribute__((weak, visibility("hidden"))) void (*aot_sw_begin)(void); /* set by aot_swhook.c, when that is linked in */
+
 static u64 aot_sigtramp; /* libsystem's _sigtramp, which calls every signal handler (aot_enter_c) */
 
 __attribute__((constructor)) static void aot_install_crash(void) {
@@ -758,6 +760,7 @@ __attribute__((constructor)) static void aot_install_crash(void) {
     sa.sa_sigaction = aot_sigill;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigaction(SIGILL, &sa, NULL);
+    if (aot_sw_begin) aot_sw_begin();
 }
 
 static void aot_die(void) __attribute__((noreturn));

@@ -26,6 +26,9 @@ extern const char aot_name[];
 extern const u8 aot_stubs_hi[];
 void aot_enter_arm(cpu_t *c, eframe *f);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+extern u32 mach_task_self_;
+int mach_vm_protect(u32 task, u64 at, u64 size, int set_maximum, int protection);
+int mach_vm_region_recurse(u32 task, u64 *at, u64 *size, u32 *depth, int *info, u32 *count);
 u32 notify_register_check(const char *, int *);
 u32 notify_set_state(int, u64);
 u64 mach_absolute_time(void);
@@ -413,6 +416,66 @@ static void door(cpu_t *c, eframe *f) {
 
 // for aot_enter_c. Not from a constructor: that takes another section header, and small libraries have no room for it
 __attribute__((visibility("hidden"))) void (*aot_sw_door)(cpu_t *c, eframe *f) = door;
+
+// ---- the outer nil of a T??, read by native code ----
+// The program's closures and functions also write values into memory that only native generic code reads (Combine's compactMap
+// given a closure that returns an (any P)??), and no door is passed on that way. Such code asks the value witnesses of T, and
+// those of the types a T?? is made of most often are the runtime's own. x86_64 numbers the impossible references 0, 2, 4 ..., as
+// an odd one could be a tagged object; arm64 0, 1, 2 .... So a 1 there can only be arm64's second one, the outer nil: the
+// tables are given a function that says so, and leaves everything else to the one they had. It is one word in each table, in this
+// process's own copy of the page. What native code writes stays as it is.
+static const struct { const char *type; u32 at; } nil_types[] = { // where the reference is that has the impossible values
+    {"yp", 24}, {"s23CustomStringConvertible_p", 24}, {"s23CustomStringConvertible_s28CustomDebugStringConvertiblep", 24}, // the tables go by the number of protocols
+    {"yXl", 0}, {"s23CustomStringConvertible_Xl", 0}, {"s23CustomStringConvertible_s28CustomDebugStringConvertibleXl", 0},
+    {"Bo", 0}, {"BO", 0}, {"Bb", 0}, {"s5Error_p", 0}, {"SS", 8}, {"SaySiG", 0}, {"SDySSSiG", 0}, {"ShySiG", 0},
+};
+#define NIL_TYPES 14
+_Static_assert(sizeof nil_types / sizeof *nil_types == NIL_TYPES, "one function for each");
+typedef u32 get_tag_t(const void *v, u32 empties, const void *md);
+static get_tag_t *nil_was[NIL_TYPES];
+#define NIL_FN(i) static u32 nil_tag_##i(const void *v, u32 empties, const void *md) { \
+        u64 ref; \
+        memcpy(&ref, (const u8 *)v + nil_types[i].at, 8); \
+        return ref == 1 ? 2 : nil_was[i](v, empties, md); \
+    }
+#define EACH_NIL(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13)
+EACH_NIL(NIL_FN)
+#define NIL_NAME(i) nil_tag_##i,
+static get_tag_t *const nil_tag[NIL_TYPES] = {EACH_NIL(NIL_NAME)};
+
+static int set_word(u64 *at, u64 v) {
+    enum { READ = 1, WRITE = 2, COPY = 16 };
+    // tables lie in constant pages, in ones the library writes too (they must stay writable), or the runtime allocated them
+    u64 start = (u64)at, size = 0, page = (u64)at & ~4095ull;
+    u32 depth = 64, n = 12; // VM_REGION_SUBMAP_SHORT_INFO_COUNT_64; the protection is its first word
+    int info[19] = {0};
+    if (mach_vm_region_recurse(mach_task_self_, &start, &size, &depth, info, &n) || start > (u64)at) return 0;
+    if (!(info[0] & WRITE) && mach_vm_protect(mach_task_self_, page, 4096, 0, READ | WRITE | COPY)) return 0;
+    __atomic_store_n(at, v, __ATOMIC_RELEASE);
+    if (!(info[0] & WRITE)) mach_vm_protect(mach_task_self_, page, 4096, 0, info[0]);
+    return 1;
+}
+static void nil_fault(const char *what, u32 i) {
+    char b[160];
+    if (verbose) write(2, b, (size_t)snprintf(b, sizeof b, "m27aot swift[%s:%d]: %s %s\n", aot_name, (int)getpid(), what, nil_types[i].type));
+}
+static void begin(void) {
+    const void *(*by_name)(const char *, size_t, const void *, const void *);
+    *(void **)&by_name = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
+    if (!by_name || off()) return;
+    for (u32 i = 0; i < NIL_TYPES; i++) {
+        const void *md = by_name(nil_types[i].type, strlen(nil_types[i].type), NULL, NULL);
+        u64 *slot = md ? (u64 *)((u8 *const *)md)[-1] + 6 : NULL; // getEnumTagSinglePayload
+        if (!slot) { nil_fault("no type", i); continue; }
+        int again = 0;
+        for (u32 k = 0; k < i; k++) again |= *slot == (u64)nil_tag[k]; // two of them share a table
+        if (again) continue;
+        if (translated((const void *)*slot)) return; // another image of the program has been here
+        nil_was[i] = (get_tag_t *)*slot;
+        if (!set_word(slot, (u64)nil_tag[i])) nil_fault("can't write the table of", i);
+    }
+}
+__attribute__((visibility("hidden"))) void (*aot_sw_begin)(void) = begin;
 
 // ---- the next element of a sequence, from native code ----
 void aot_call_generic(cpu_t *c, u64 target);
