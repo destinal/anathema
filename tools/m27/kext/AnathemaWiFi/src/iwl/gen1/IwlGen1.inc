@@ -44,7 +44,7 @@ public:
 			post(EV_CHUNK);
 	}
 	void handlePacket(const uint8_t *pkt, uint32_t len) override;
-	void handleTxResp(const uint8_t *p, uint32_t len) override;
+	void handleTxResp(uint32_t, const uint8_t *p, uint32_t len) override;
 	int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
 	    uint32_t *respLen = nullptr, uint32_t ms = 2000) override;
 	int sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *body, uint32_t bodyLen, bool encrypt,
@@ -54,11 +54,12 @@ public:
 	int addContexts(const Bss &b) override;
 	void removeContexts() override;
 	int addStation(bool assoc) override;
-	int addDataQueue() override;
+	int addDataQueue(int which) override;
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc) override;
 	void removePairwiseKey() override;
 	void configureTlc() override;
 	int protectSession() override;
+	bool canHt() const override { return false; }           /* the rates are ours to choose there: not done */
 	uint8_t txFifoMask(int ac) const override { return (uint8_t)(1u << ac); }  /* FIFOs 0 to 3 here */
 	int movePhyContext(uint8_t channel) override;
 	void flushStation() override;
@@ -693,7 +694,7 @@ void IwlGen1Backend::handlePacket(const uint8_t *pkt, uint32_t len)
 	IwlBackend::handlePacket(pkt, len);
 }
 
-void IwlGen1Backend::handleTxResp(const uint8_t *p, uint32_t len)
+void IwlGen1Backend::handleTxResp(uint32_t, const uint8_t *p, uint32_t len)
 {
 	if (len < TX_RESP_V3_SSN_OFF + 4)
 		return;
@@ -1301,7 +1302,7 @@ int IwlGen1Backend::addStation(bool assoc)
 }
 
 /* the queue has been on since the runtime image started: a join only takes it into use */
-int IwlGen1Backend::addDataQueue()
+int IwlGen1Backend::addDataQueue(int)
 {
 	if (!dataQueueOn)
 		return kWiFiErrIO;

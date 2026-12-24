@@ -25,6 +25,8 @@
 #define LINK_CONTEXT_MODIFY_QOS_PARAMS  IWL_BIT(3)
 #define LINK_CONTEXT_MODIFY_BEACON_TIMING IWL_BIT(4)
 #define LINK_PROT_FLG_TGG_PROTECT       IWL_BIT(0)      /* not the bit MAC_CONTEXT_CMD has for it */
+#define LINK_PROT_FLG_HT_PROT           IWL_BIT(1)
+#define LINK_PROT_FLG_FAT_PROT          IWL_BIT(2)
 
 /* MAC_CONTEXT_CONFIG_CMD_API_S_VER_2, for a BSS client */
 struct iwl_mac_config_cmd_v2_client {

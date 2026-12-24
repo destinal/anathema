@@ -49,6 +49,8 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "iwl_devices.h"
 #include "bss_params.h"
 #include "rx_frame.h"
+#include "tx_done.h"
+#include "../mlme/assoc.h"
 #include "gen3/iwl_gen3.h"
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
@@ -87,6 +89,15 @@ struct DmaBlock {
 	uint8_t *va;
 	uint64_t pa;
 	size_t len;
+};
+
+/* a send queue: the ring of TFDs, its byte counts, one buffer per slot. ID: the firmware's number, -1 none */
+struct TxQueue {
+	DmaBlock tfd{}, bc{}, buf{};
+	int id = -1;
+	uint32_t write = 0, read = 0;
+	uint32_t waiting() const { return (write - read) & (kDataQueueSize - 1); }
+	bool full() const { return ((write + 1) & (kDataQueueSize - 1)) == read; }
 };
 
 struct Bss {
@@ -198,14 +209,20 @@ public:
 	unsigned nFwSec = 0;
 	DmaBlock rxFree{}, rxUsed{}, rxStatus{}, rxBufs{};
 	DmaBlock cmdTfd{}, cmdBuf{};
-	DmaBlock dataTfd{}, dataBc{}, dataBuf{};
+	/* 0: management, and all data on a network without WMM; 1: TID 0, QoS data, which the firmware numbers and aggregates.
+	 * The 9000 family has only the first, by these names */
+	TxQueue txq[2];
+	DmaBlock &dataTfd = txq[0].tfd, &dataBc = txq[0].bc, &dataBuf = txq[0].buf;
 	uint32_t rxRead = 0;      /* ring position of the next filled RB */
 	uint32_t rxWrite = 0;     /* free RBDs handed to the device */
 	uint32_t cmdWrite = 0;
-	int dataQueue = -1;
-	uint32_t dataWrite = 0, dataRead = 0;
+	int &dataQueue = txq[0].id;
+	uint32_t &dataWrite = txq[0].write, &dataRead = txq[0].read;
 	volatile bool txFull = false;      /* tx() said Busy: tell the client when there is room again */
 	uint64_t txFullCount = 0;
+	anx_ht_peer ht{};         /* what the access point says: its beacon, then its association answer */
+	bool htAsked = false, htOn = false;     /* 802.11n in our association request; agreed on */
+	bool qosOn = false;       /* this association does WMM: all data has the QoS field and goes through txq[1] */
 	IOSimpleLock *txLock = nullptr;
 	uint16_t txSeq = 0;
 
@@ -304,7 +321,7 @@ public:
 	volatile bool ctlBusy = false;        /* the control thread is running a request */
 	volatile bool tlcSet = false;         /* TLC_MNG_CONFIG accepted: data frames use the firmware's rates */
 	struct anx_wpa wpa;
-	uint8_t mgmtFrame[512];
+	uint8_t mgmtFrame[2048];        /* an association answer is often longer than 512 */
 	uint32_t mgmtLen = 0;
 	uint8_t eapolFrame[512];
 	uint32_t eapolLen = 0;
@@ -370,7 +387,25 @@ public:
 	void handleRxMpdu(const uint8_t *p, uint32_t len);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t status);
 	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel);
-	virtual void handleTxResp(const uint8_t *p, uint32_t len);
+	virtual void handleTxResp(uint32_t queue, const uint8_t *p, uint32_t len);
+	virtual bool canHt() const { return true; }
+	void handleBlockAck(const uint8_t *p, uint32_t len);
+	bool txDone(uint32_t queue, uint32_t to);
+	void answerBlockAck(const uint8_t *body, uint32_t len);
+	void agreeHt(const uint8_t *ies, uint32_t n);
+	anx_ht_own ownHt() const;
+	/* AC as the commands count: BK, BE, VI, VO */
+	template <class T> void putEdca(T *ac) const
+	{
+		static const uint8_t from[4] = { ANX_AC_BK, ANX_AC_BE, ANX_AC_VI, ANX_AC_VO };
+		for (int i = 0; i < 4; i++) {
+			const auto &e = ht.ac[from[i]];
+			ac[i].cw_min = (uint16_t)((1u << e.ecw_min) - 1);
+			ac[i].cw_max = (uint16_t)((1u << e.ecw_max) - 1);
+			ac[i].aifsn = e.aifsn;
+			ac[i].edca_txop = (uint16_t)(e.txop * 32);
+		}
+	}
 	void interrupt(IOInterruptEventSource *, int);
 	virtual void fhCauses(uint32_t) {}      /* DMA causes a generation has of its own, as interrupt() read them */
 	void pollTick(IOTimerEventSource *);
@@ -395,7 +430,7 @@ public:
 	int addPhyContext(uint8_t channel);
 	void removePhyContext();
 	virtual void removeContexts();
-	void removeDataQueue();
+	void removeDataQueue(int which);
 	virtual int addStation(bool assoc);
 	virtual int macContext(uint32_t action, bool assoc);
 	virtual uint8_t txFifoMask(int ac) const { return acFifoMask(ac); }
@@ -424,8 +459,8 @@ public:
 	void dropDevice(int reason);
 	void blockRadio(int why);
 	void radioSwitch();
-	bool txPending() const { return ((dataWrite - dataRead) & (kDataQueueSize - 1)) != 0; }
-	virtual int addDataQueue();
+	bool txPending() const { return txq[0].waiting() || txq[1].waiting(); }
+	virtual int addDataQueue(int which);
 	bool keyThere(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len) const;
 	void keyTaken(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, bool ok);
 	void askCountry();
@@ -848,7 +883,8 @@ IwlBackend::~IwlBackend()
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	OSSafeReleaseNULL(map);
-	DmaBlock *const blocks[] = { &ctxt, &rxFree, &rxUsed, &rxStatus, &rxBufs, &cmdTfd, &cmdBuf, &dataTfd, &dataBc, &dataBuf };
+	DmaBlock *const blocks[] = { &ctxt, &rxFree, &rxUsed, &rxStatus, &rxBufs, &cmdTfd, &cmdBuf, &dataTfd, &dataBc, &dataBuf,
+	    &txq[1].tfd, &txq[1].bc, &txq[1].buf };
 	for (DmaBlock *b : blocks)
 		freeDma(*b);
 	for (auto &b : fwSec)
@@ -1028,8 +1064,10 @@ void IwlBackend::transStop()
 	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	alive = false;
 	IOSimpleLockLock(txLock);
-	dataQueue = -1;
-	dataWrite = dataRead = 0;
+	for (TxQueue &q : txq) {
+		q.id = -1;
+		q.write = q.read = 0;
+	}
 	txClosed = true;
 	IOSimpleLockUnlock(txLock);
 }
@@ -1258,7 +1296,7 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 		/* a response to a host command (or a TX response for a data frame) */
 		if (SEQ_TO_QUEUE(seq) != 0) {
 			if (cmd == TX_CMD && group == 0)
-				handleTxResp(p, plen);
+				handleTxResp(SEQ_TO_QUEUE(seq), p, plen);
 			return;
 		}
 		IOLockLock(evLock);
@@ -1272,6 +1310,9 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 		return;
 	}
 	switch (WIDE_ID(group, cmd)) {
+	case WIDE_ID(LEGACY_GROUP, BA_NOTIF):
+		handleBlockAck(p, plen);
+		break;
 	case WIDE_ID(LEGACY_GROUP, UCODE_ALIVE_NTFY):
 		if (plen >= 2 && le16(p) == IWL_ALIVE_STATUS_OK) {
 			LOG("firmware ALIVE (status 0x%04x, lmac %u.%u, umac %u.%u)", le16(p), plen >= 12 ? le32(p + 4) : 0,
@@ -1357,23 +1398,44 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 	}
 }
 
-void IwlBackend::handleTxResp(const uint8_t *p, uint32_t len)
+/* the slots of QUEUE before TO are over */
+bool IwlBackend::txDone(uint32_t queue, uint32_t to)
 {
-	if (len < TX_RESP_SSN_OFF + 4)
-		return;
-	uint16_t status = le16(p + TX_RESP_STATUS_OFF);
-	uint32_t ssn = le32(p + TX_RESP_SSN_OFF);
+	bool wake = false, ok = false;
 	IOSimpleLockLock(txLock);
-	/* everything before the scheduler's SSN is done */
-	dataRead = ssn & (kDataQueueSize - 1);
-	txProgressMs = nowMs();
-	bool wake = txFull;
-	txFull = false;
+	for (TxQueue &q : txq)
+		if (q.id >= 0 && (uint32_t)q.id == queue && iwl_tx_moves(q.read, q.write, to, kDataQueueSize)) {
+			q.read = to & (kDataQueueSize - 1);
+			ok = true;
+		}
+	if (ok) {
+		txProgressMs = nowMs();
+		wake = txFull;
+		txFull = false;
+	}
 	IOSimpleLockUnlock(txLock);
 	if (wake)
 		client->wifiTxSpace();
-	if ((status & TX_STATUS_MSK) != TX_STATUS_SUCCESS)
+	return ok;
+}
+
+void IwlBackend::handleTxResp(uint32_t queue, const uint8_t *p, uint32_t len)
+{
+	/* one status of 4 bytes per frame, then the scheduler's SSN: everything before it is done */
+	uint32_t more = len && p[0] > 1 ? 4u * (p[0] - 1u) : 0;
+	if (len < TX_RESP_SSN_OFF + more + 4)
+		return;
+	txDone(queue, le32(p + TX_RESP_SSN_OFF + more));
+	if ((le16(p + TX_RESP_STATUS_OFF) & TX_STATUS_MSK) != TX_STATUS_SUCCESS)
 		stats.txErrors++;
+}
+
+/* an aggregate was acknowledged, all of it or a part (iwx_rx_compressed_ba) */
+void IwlBackend::handleBlockAck(const uint8_t *p, uint32_t len)
+{
+	uint32_t queue, to;
+	for (uint32_t i = 0; iwl_ba_entry(p, len, i, &queue, &to); i++)
+		txDone(queue, to);
 }
 
 void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
@@ -1537,7 +1599,27 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		anx_bss_params p;
 		anx_bss_params_parse(&p, f + 26, len - 26, 0, channel);
 		announceSwitch(p);
+	} else if (sub == 0xd0 && assocDone) {
+		answerBlockAck(f + 24, len - 24);
 	}
+}
+
+/* the access point wants to send aggregates. They are not put back in order here yet, so it is told no; it has to be told
+ * something, else it waits and asks again */
+void IwlBackend::answerBlockAck(const uint8_t *body, uint32_t len)
+{
+	anx_ba q;
+	if (anx_ba_parse(&q, body, len) != ANX_ADDBA_REQ)
+		return;
+	uint8_t hdr[24], b[ANX_ADDBA_LEN];
+	wle16(hdr, 0x00d0);
+	wle16(hdr + 2, 0);
+	memcpy(hdr + 4, cur.r.bssid, 6);
+	memcpy(hdr + 10, mac, 6);
+	memcpy(hdr + 16, cur.r.bssid, 6);
+	uint32_t n = anx_addba_answer(b, &q, ANX_BA_DECLINED, anx_ba_window(&q, ANX_BA_WINDOW));
+	int r = sendFrame(hdr, 24, b, n, false, true);
+	LOG("block ack session for TID %u asked for by the access point: declined%s", q.tid, r ? ", but the answer was not sent" : "");
 }
 
 /* a beacon of the AP we are with: what it asks of its clients now, and its clock */
@@ -1702,7 +1784,10 @@ uint32_t IwlBackend::basicRate() const
 int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *body, uint32_t bodyLen, bool encrypt,
     bool mgmt, bool tlcRate)
 {
-	if (dataQueue < 0)
+	/* by the kind of frame, not by MGMT: EAPOL has the QoS field too */
+	const bool qos = (hdr[0] & 0x8c) == 0x88;
+	TxQueue &q = txq[qos];
+	if (q.id < 0)
 		return kWiFiErrNotUp;
 	uint32_t pad = (hdrLen & 3) ? 2 : 0;
 	const uint32_t cmdLen = gen3 ? sizeof(iwl_tx_cmd_gen3) : sizeof(iwl_tx_cmd_gen2);
@@ -1715,16 +1800,16 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrNotUp;
 	}
-	if (((dataWrite + 1) & (kDataQueueSize - 1)) == dataRead) {
+	if (q.full()) {
 		IOSimpleLockUnlock(txLock);
 		return kWiFiErrBusy;
 	}
-	uint32_t idx = dataWrite & (kDataQueueSize - 1);
-	uint8_t *b = dataBuf.va + (size_t)idx * kTxBufSize;
+	uint32_t idx = q.write & (kDataQueueSize - 1);
+	uint8_t *b = q.buf.va + (size_t)idx * kTxBufSize;
 	iwl_cmd_header *h = (iwl_cmd_header *)b;
 	h->cmd = TX_CMD;
 	h->group_id = 0;
-	h->sequence = QUEUE_TO_SEQ(dataQueue) | INDEX_TO_SEQ(idx);
+	h->sequence = QUEUE_TO_SEQ(q.id) | INDEX_TO_SEQ(idx);
 	iwl_tx_cmd_gen2 g3tc, *tc = gen3 ? &g3tc : (iwl_tx_cmd_gen2 *)(b + 4);   /* gen3: rewritten below */
 	bzero(tc, sizeof *tc);
 	tc->len = (uint16_t)(hdrLen + bodyLen);
@@ -1741,25 +1826,25 @@ int IwlBackend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t *bo
 		gen3PutTxCmd(b + 4, *tc);
 	uint8_t *mh = b + 4 + cmdLen;
 	memcpy(mh, hdr, hdrLen);
-	/* non-QoS frames: we number them (the firmware numbers QoS data only) */
-	wle16(mh + 22, (uint16_t)((txSeq++ & 0xfff) << 4));
+	/* we number all but QoS data, which the firmware numbers */
+	wle16(mh + 22, qos ? 0 : (uint16_t)((txSeq++ & 0xfff) << 4));
 	if (pad) { mh[hdrLen] = 0; mh[hdrLen + 1] = 0; }
 	memcpy(mh + hdrLen + pad, body, bodyLen);
 
-	iwl_tfh_tfd *tfd = (iwl_tfh_tfd *)dataTfd.va + idx;
+	iwl_tfh_tfd *tfd = (iwl_tfh_tfd *)q.tfd.va + idx;
 	bzero(tfd, sizeof *tfd);
 	tfd->num_tbs = 1;
 	tfd->tbs[0].tb_len = (uint16_t)total;
-	tfd->tbs[0].addr = dataBuf.pa + (uint64_t)idx * kTxBufSize;
+	tfd->tbs[0].addr = q.buf.pa + (uint64_t)idx * kTxBufSize;
 	/* byte count table entry: the scheduler sizes the transmission from it, so a wrong one shows only on a card (or
 	 * on a model that checks it) */
-	((uint16_t *)dataBc.va)[idx] = gen3 ? iwl_gen3_bc_entry(hdrLen + bodyLen, tfd->num_tbs) :
+	((uint16_t *)q.bc.va)[idx] = gen3 ? iwl_gen3_bc_entry(hdrLen + bodyLen, tfd->num_tbs) :
 	    iwl_gen2_bc_entry(hdrLen + bodyLen, tfd->num_tbs);
 	if (!txPending())
 		txProgressMs = nowMs();         /* the watchdog counts from here */
-	dataWrite++;
+	q.write++;
 	__sync_synchronize();
-	wr(HBUS_TARG_WRPTR, ((uint32_t)dataQueue << 16) | wrPtr(dataWrite));
+	wr(HBUS_TARG_WRPTR, ((uint32_t)q.id << 16) | wrPtr(q.write));
 	IOSimpleLockUnlock(txLock);
 	return kWiFiOK;
 }
@@ -1777,11 +1862,13 @@ int IwlBackend::tx(const void *frame, size_t len)
 		txFull = true;
 		return kWiFiErrBusy;
 	}
-	uint8_t hdr[24];
+	uint8_t hdr[26];
+	const uint32_t hl = qosOn ? 26 : 24;
 	uint8_t body[2400];
 	if (len - 14 + 8 > sizeof body)
 		return kWiFiErrInval;
-	wle16(hdr, 0x0108);                     /* data, ToDS */
+	wle16(hdr, qosOn ? 0x0188 : 0x0108);    /* data, ToDS */
+	wle16(hdr + 24, 0);                     /* TID 0, acknowledged */
 	wle16(hdr + 2, 0);
 	memcpy(hdr + 4, cur.r.bssid, 6);        /* RA = the AP */
 	memcpy(hdr + 10, mac, 6);               /* TA = us (the frame's source must be us) */
@@ -1793,11 +1880,11 @@ int IwlBackend::tx(const void *frame, size_t len)
 	/* keysSet goes true only once the pairwise key is installed, after message 4 left: from then on EAPOL too is
 	 * encrypted (the group key handshake), unless the AP asked in clear: it repeats message 3 that way when message 4
 	 * was lost, and has no key yet to read a protected answer with */
-	int r = sendFrame(hdr, 24, body, (uint32_t)(len - 14 + 8), keysSet && (!eapol || eapolProtected), false, !eapol);
+	int r = sendFrame(hdr, hl, body, (uint32_t)(len - 14 + 8), keysSet && (!eapol || eapolProtected), false, !eapol);
 	if (r == kWiFiErrBusy) {
 		IOSimpleLockLock(txLock);
 		/* a TX response may have come in since sendFrame looked: then there is room already */
-		bool full = ((dataWrite + 1) & (kDataQueueSize - 1)) == dataRead;
+		bool full = txq[hl == 26].full();
 		if (full) {
 			txFull = true;
 			txFullCount++;
@@ -1823,8 +1910,10 @@ int IwlBackend::sendEapol(const uint8_t *eapol, size_t len, bool protect)
 	memcpy(eth + 6, mac, 6);
 	eth[12] = 0x88; eth[13] = 0x8e;
 	memcpy(eth + 14, eapol, len);
-	uint8_t hdr[24], body[8 + 512];
-	wle16(hdr, 0x0108);
+	uint8_t hdr[26], body[8 + 512];
+	const uint32_t hl = qosOn ? 26 : 24;
+	wle16(hdr, qosOn ? 0x0188 : 0x0108);
+	wle16(hdr + 24, 0);
 	wle16(hdr + 2, 0);
 	memcpy(hdr + 4, cur.r.bssid, 6);
 	memcpy(hdr + 10, mac, 6);
@@ -1835,7 +1924,7 @@ int IwlBackend::sendEapol(const uint8_t *eapol, size_t len, bool protect)
 	/* EAPOL of the 4-way handshake goes out unencrypted (the PTK is installed after message 4); later ones (the
 	 * group key handshake) are protected with the PTK, as 802.11 wants once a pairwise key is in place. A message the
 	 * AP sent in clear although we have the key is a repeat by an AP that has not: it is answered in clear */
-	return sendFrame(hdr, 24, body, (uint32_t)(8 + len), protect, true);
+	return sendFrame(hdr, hl, body, (uint32_t)(8 + len), protect, true);
 }
 
 /* ---- firmware operation ---------------------------------------------------------------------------------- */
@@ -2341,6 +2430,12 @@ int IwlBackend::macContext(uint32_t action, bool assoc)
 		for (int i = 0; i < 4; i++) {
 			m.ac[i].cw_min = 15; m.ac[i].cw_max = 1023; m.ac[i].aifsn = 2; m.ac[i].fifos_mask = txFifoMask(i);
 		}
+		if (qosOn) {
+			putEdca(m.ac);
+			m.qos_flags = MAC_QOS_FLG_UPDATE_EDCA | (htOn ? MAC_QOS_FLG_TGN : 0);
+		}
+		if (htOn && (ht.protect == 1 || ht.protect == 3))
+			m.protection_flags |= MAC_PROT_FLG_HT_PROT | MAC_PROT_FLG_FAT_PROT;
 		uint32_t bi = cur.r.beaconInterval ? cur.r.beaconInterval : 100;
 		m.sta.bi = bi;
 		m.sta.dtim_interval = bi * bssTold.dtimPeriod;
@@ -2463,29 +2558,38 @@ int IwlBackend::addStation(bool assoc)
 	a.station_type = IWL_STA_LINK;
 	a.station_flags_msk = 0;
 	a.assoc_id = assoc ? aid : 0;
-	a.tid_disable_tx = 0xffff & ~(1u << IWL_MGMT_TID);
+	a.tid_disable_tx = 0xffff & ~((1u << IWL_MGMT_TID) | (qosOn ? 1u : 0));
+	if (qosOn && staAdded)
+		a.modify_mask = STA_MODIFY_TID_DISABLE_TX;
+	if (htOn && assoc) {
+		a.station_flags = (uint32_t)ht.ampdu_exp << STA_FLG_MAX_AGG_SIZE_SHIFT | (uint32_t)ht.density << STA_FLG_MPDU_DENS_SHIFT |
+		    (ownHt().streams > 1 && ht.mcs[1] ? STA_FLG_MIMO_EN_MIMO2 : 0);
+		a.station_flags_msk = STA_FLG_MAX_AGG_SIZE_MSK | STA_FLG_MPDU_DENS_MSK | STA_FLG_FAT_EN_MSK | STA_FLG_MIMO_EN_MSK;
+	}
 	int r = sendCmd(ADD_STA, 12, &a, sizeof a);
 	if (!r)
 		staAdded = true;
 	return r;
 }
 
-int IwlBackend::addDataQueue()
+int IwlBackend::addDataQueue(int which)
 {
-	if (dataQueue >= 0)
+	TxQueue &t = txq[which];
+	const uint8_t tid = which ? 0 : IWL_MGMT_TID;
+	if (t.id >= 0)
 		return kWiFiOK;
-	if (!dataTfd.va && (!allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) || !allocDma(dataBc, 4096) ||
-	    !allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize)))
+	if (!t.tfd.va && (!allocDma(t.tfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) || !allocDma(t.bc, 4096) ||
+	    !allocDma(t.buf, (size_t)kDataQueueSize * kTxBufSize)))
 		return kWiFiErrNoMem;
-	bzero(dataTfd.va, dataTfd.len);
+	bzero(t.tfd.va, t.tfd.len);
 	iwl_scd_queue_cfg_cmd q;
 	bzero(&q, sizeof q);
 	q.operation = IWL_SCD_QUEUE_ADD;
 	q.u.add.sta_mask = 1u << kStaId;
-	q.u.add.tid = IWL_MGMT_TID;          /* non-QoS data and management (the AP has no QoS) */
+	q.u.add.tid = tid;
 	q.u.add.cb_size = 5;                 /* TFD_QUEUE_CB_SIZE(256) = log2(256) - 3 */
-	q.u.add.bc_dram_addr = dataBc.pa;
-	q.u.add.tfdq_dram_addr = dataTfd.pa;
+	q.u.add.bc_dram_addr = t.bc.pa;
+	q.u.add.tfdq_dram_addr = t.tfd.pa;
 	iwl_tx_queue_cfg_rsp rsp;
 	uint32_t n = sizeof rsp;
 	bzero(&rsp, sizeof rsp);
@@ -2495,16 +2599,17 @@ int IwlBackend::addDataQueue()
 	if (made < 0) {
 		LOG("SCD_QUEUE_CONFIG: no queue (%u bytes, queue %u flags 0x%x)", n, rsp.queue_number, rsp.flags);
 		/* should there be one after all: the next one for this station and TID would stop the firmware (0x20103522) */
-		removeDataQueue();
+		removeDataQueue(which);
 		return kWiFiErrIO;
 	}
 	IOSimpleLockLock(txLock);
-	dataQueue = made;
-	dataWrite = wrPtr(rsp.write_pointer);
-	dataRead = rsp.write_pointer & (kDataQueueSize - 1);
-	txClosed = false;
+	t.id = made;
+	t.write = wrPtr(rsp.write_pointer);
+	t.read = rsp.write_pointer & (kDataQueueSize - 1);
+	if (!which)
+		txClosed = false;
 	IOSimpleLockUnlock(txLock);
-	LOG("data queue %d for station %d (TID %d), flags 0x%x, from %u", dataQueue, kStaId, IWL_MGMT_TID, rsp.flags,
+	LOG("data queue %d for station %d (TID %d), flags 0x%x, from %u", t.id, kStaId, tid, rsp.flags,
 	    rsp.write_pointer);
 	return kWiFiOK;
 }
@@ -2571,9 +2676,32 @@ int IwlBackend::sendAuth()
 	return sendFrame(hdr, 24, body, 6, false, true);
 }
 
+anx_ht_own IwlBackend::ownHt() const
+{
+	anx_ht_own o{};
+	o.streams = (validTx & 3) == 3 && (validRx & 3) == 3 ? 2 : 1;
+	o.sgi20 = 1;
+	o.ampdu_exp = 3;                /* 64 KiB */
+	o.density = 5;                  /* 4 us */
+	o.rx_stbc = 1;
+	return o;
+}
+
+/* the elements of the association answer: what holds from here on */
+void IwlBackend::agreeHt(const uint8_t *ies, uint32_t n)
+{
+	anx_ht_peer a;
+	anx_ht_parse(&a, ies, n);
+	if (!a.edca)                    /* not repeated: what the beacon said */
+		memcpy(a.ac, ht.ac, sizeof a.ac);
+	qosOn = htAsked && a.wmm;
+	htOn = htAsked && anx_ht_usable(&a, 1);
+	ht = a;
+}
+
 int IwlBackend::sendAssoc(const WiFiJoinParams &p)
 {
-	uint8_t hdr[24], body[256];
+	uint8_t hdr[24], body[1024];
 	uint32_t o = 0;
 	wle16(hdr, 0x0000);                      /* association request */
 	wle16(hdr + 2, 0);
@@ -2596,9 +2724,9 @@ int IwlBackend::sendAssoc(const WiFiJoinParams &p)
 	if (p.security == kWiFiSecWPA2PSK && !(p.flags & kJoinExternalSupplicant)) {
 		memcpy(body + o, wpa.ie, wpa.ie_len); o += wpa.ie_len;
 	}
-	if (p.extraIEs && p.extraIEsLen && o + p.extraIEsLen <= sizeof body) {
-		memcpy(body + o, p.extraIEs, p.extraIEsLen); o += p.extraIEsLen;
-	}
+	const anx_ht_own own = ownHt();
+	if (!(o = anx_assoc_put(body, o, sizeof body, htAsked ? &own : nullptr, p.extraIEs, p.extraIEs ? p.extraIEsLen : 0)))
+		return kWiFiErrInval;
 	return sendFrame(hdr, 24, body, o, false, true);
 }
 
@@ -2656,9 +2784,19 @@ void IwlBackend::configureTlc()
 	if (!c.chains)
 		c.chains = IWL_TLC_MNG_CHAIN_A_MSK;
 	c.non_ht_rates = supp;
+	if (htOn) {
+		const anx_ht_own own = ownHt();
+		c.mode = IWL_TLC_MNG_MODE_HT;
+		c.ht_rates[0][0] = ht.mcs[0];
+		c.ht_rates[1][0] = own.streams > 1 ? ht.mcs[1] : 0;
+		c.sgi_ch_width_supp = ht.sgi20 ? 1u << IWL_TLC_MNG_CH_WIDTH_20MHZ : 0;
+		c.max_mpdu_len = 3839;
+		c.flags = own.streams > 1 && ht.rx_stbc ? IWL_TLC_MNG_FLG_STBC : 0;
+	}
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, TLC_MNG_CONFIG_CMD), 4, &c, sizeof c);
 	tlcSet = (r == kWiFiOK);
-	LOG("TLC: legacy rates 0x%03x, chains 0x%x: %s", supp, c.chains, tlcSet ? "the firmware picks data rates" :
+	LOG("TLC: %s, MCS 0x%02x%02x, legacy rates 0x%03x, chains 0x%x: %s", htOn ? "802.11n" : qosOn ? "WMM only" : "no 802.11n",
+	    c.ht_rates[1][0], c.ht_rates[0][0], supp, c.chains, tlcSet ? "the firmware picks data rates" :
 	    "refused, staying on the basic rate");
 }
 
@@ -2718,6 +2856,10 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	for (auto &q : lastSeq)
 		q = 0xffff;
 	anx_bss_params_parse(&bssTold, cur.ies, cur.r.iesLen, cur.r.capability, cur.r.channel);
+	/* the only pairwise cipher here is CCMP, which 802.11n allows */
+	anx_ht_parse(&ht, cur.ies, cur.r.iesLen);
+	htAsked = canHt() && anx_ht_usable(&ht, 1);
+	qosOn = htOn = false;
 	IOLockLock(evLock);
 	bssNow = bssTold;
 	bcnSeen = timingTold = false;
@@ -2746,7 +2888,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	setLink(kLinkAssociating, 0);
 
 	int r;
-	if ((r = addContexts(cur)) || (r = addStation(false)) || (r = addDataQueue())) {
+	if ((r = addContexts(cur)) || (r = addStation(false)) || (r = addDataQueue(0))) {
 		LOG("join: firmware setup failed (%d)", r);
 		doDisconnect(1, false);
 		return r;
@@ -2790,11 +2932,16 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	LOG("authenticated");
 	ok = false;
 	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
-		sendAssoc(p);
+		if (sendAssoc(p) == kWiFiErrInval) {
+			LOG("association request: its elements (%u bytes from the system) do not fit", (unsigned)p.extraIEsLen);
+			doDisconnect(1, true);
+			return kWiFiErrInval;
+		}
 		if (waitEvents(EV_ASSOC, 300) & EV_ASSOC) {
 			IOLockLock(evLock);
 			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
 			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
+			agreeHt(mgmtFrame + 30, st == 0 && mgmtLen > 30 ? mgmtLen - 30 : 0);
 			IOLockUnlock(evLock);
 			if (st != 0) {
 				LOG("association refused (status %u)", st);
@@ -2813,6 +2960,11 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	LOG("associated, AID %u", aid);
 	assocDone = true;
 	setAssociated();
+	if (qosOn && addDataQueue(1) != kWiFiOK) {
+		LOG("no queue for QoS data: without WMM and 802.11n");
+		qosOn = htOn = false;
+		setAssociated();
+	}
 	configureTlc();
 	{
 		/* let every multicast frame of this BSS through (ARP, IPv6 neighbour discovery, mDNS): the stack above
@@ -2967,15 +3119,17 @@ void IwlBackend::flushStation()
 	bzero(&rsp, sizeof rsp);
 	if (!sendCmd(TXPATH_FLUSH, 2, &fl, sizeof fl, &rsp, &n)) {
 		for (uint32_t i = 0; i < rsp.n && i < 16; i++) {
-			if (rsp.q[i].queue != dataQueue)
-				continue;
-			IOSimpleLockLock(txLock);
-			uint32_t left = (dataWrite - rsp.q[i].after) & (kDataQueueSize - 1);
-			uint32_t gone = (rsp.q[i].after - dataRead) & (kDataQueueSize - 1);
-			dataRead = rsp.q[i].after & (kDataQueueSize - 1);
-			IOSimpleLockUnlock(txLock);
-			if (gone || left)
-				LOG("%u frames thrown away on leaving, %u left", gone, left);
+			for (TxQueue &q : txq) {
+				if (q.id < 0 || rsp.q[i].queue != q.id)
+					continue;
+				IOSimpleLockLock(txLock);
+				uint32_t left = (q.write - rsp.q[i].after) & (kDataQueueSize - 1);
+				uint32_t gone = (rsp.q[i].after - q.read) & (kDataQueueSize - 1);
+				q.read = rsp.q[i].after & (kDataQueueSize - 1);
+				IOSimpleLockUnlock(txLock);
+				if (gone || left)
+					LOG("%u frames thrown away on leaving, %u left", gone, left);
+			}
 		}
 	}
 	drain(false);
@@ -2996,25 +3150,28 @@ void IwlBackend::unprotectSession()
 }
 
 /* the firmware keeps the queue by station and TID, its number is not in the command */
-void IwlBackend::removeDataQueue()
+void IwlBackend::removeDataQueue(int which)
 {
 	iwl_scd_queue_cfg_cmd q;
 	bzero(&q, sizeof q);
 	q.operation = IWL_SCD_QUEUE_REMOVE;
 	q.u.remove.sta_mask = 1u << kStaId;
-	q.u.remove.tid = IWL_MGMT_TID;
+	q.u.remove.tid = which ? 0 : IWL_MGMT_TID;
 	iwl_tx_queue_cfg_rsp rsp;
 	uint32_t n = sizeof rsp;
 	sendCmd(WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD), 3, &q, sizeof q, &rsp, &n);
 	IOSimpleLockLock(txLock);
-	dataQueue = -1;
+	txq[which].id = -1;
+	txq[which].write = txq[which].read = 0;
 	IOSimpleLockUnlock(txLock);
 }
 
 void IwlBackend::removeContexts()
 {
-	if (dataQueue >= 0)
-		removeDataQueue();
+	for (int i = 1; i >= 0; i--)
+		if (txq[i].id >= 0)
+			removeDataQueue(i);
+	qosOn = htOn = false;
 	if (mld)
 		mldRemoveContexts();            /* leaves nothing of the MAC, link and station for the rest */
 	if (staAdded) {
@@ -3081,7 +3238,7 @@ void IwlBackend::groupRekey()
 		/* message 4 goes out under the old key, and so do data frames already queued: let the data queue drain
 		 * before the key changes, or the AP drops them (it has switched keys), then remove the old key and add the
 		 * new one. Without extended key IDs both keys use id 0, so they cannot overlap. */
-		for (int i = 0; i < 100 && (dataWrite & (kDataQueueSize - 1)) != dataRead; i++)
+		for (int i = 0; i < 100 && txPending(); i++)
 			IOSleep(2);
 		removePairwiseKey();
 		keyIn[0].valid = false;

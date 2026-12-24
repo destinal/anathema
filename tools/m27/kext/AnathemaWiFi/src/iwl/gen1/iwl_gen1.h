@@ -312,7 +312,6 @@ static_assert(sizeof(struct iwl_phy_context_cmd_v1) == 40, "phy context v1");
 
 /* fw/api/sta.h */
 enum { IWL_STA_AUX_ACTIVITY = 4 };
-#define STA_MODIFY_TID_DISABLE_TX       IWL_BIT(1)
 #define STA_MODIFY_QUEUES               IWL_BIT(7)
 #define IWL_MVM_AUX_STA_ID              1
 #define MAC_INDEX_AUX                   4

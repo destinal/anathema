@@ -232,6 +232,7 @@ struct iwl_cmd_header_wide {
 #define IWL_ADD_STA_SUCCESS             1       /* its answer, in the low byte; most others say 0 */
 #define REMOVE_STA                      0x19
 #define TX_CMD                          0x1c
+#define BA_NOTIF                        0xc5
 #define TXPATH_FLUSH                    0x1e
 #define MAC_CONTEXT_CMD                 0x28
 #define BINDING_CONTEXT_CMD             0x2b
@@ -393,6 +394,10 @@ struct iwl_binding_cmd {
 #define MAC_FILTER_IN_BEACON            IWL_BIT(6)
 #define MAC_FILTER_ACCEPT_GRP           IWL_BIT(2)
 #define MAC_PROT_FLG_TGG_PROTECT        IWL_BIT(3)
+#define MAC_PROT_FLG_HT_PROT            IWL_BIT(23)
+#define MAC_PROT_FLG_FAT_PROT           IWL_BIT(24)
+#define MAC_QOS_FLG_UPDATE_EDCA         IWL_BIT(0)
+#define MAC_QOS_FLG_TGN                 IWL_BIT(1)      /* 802.11n is on */
 #define MAC_FLG_SHORT_SLOT              IWL_BIT(4)
 #define MAC_FLG_SHORT_PREAMBLE          IWL_BIT(5)
 #define NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED IWL_BIT(0)
@@ -442,6 +447,14 @@ struct iwl_mac_ctx_cmd {
 #define STA_MODE_MODIFY                 1
 #define IWL_STA_LINK                    0
 #define STA_FLG_MAX_AGG_SIZE_64K        (3 << 19)
+#define STA_FLG_MAX_AGG_SIZE_SHIFT      19
+#define STA_FLG_MAX_AGG_SIZE_MSK        (0xfu << 19)
+#define STA_FLG_MPDU_DENS_SHIFT         23
+#define STA_FLG_MPDU_DENS_MSK           (7u << 23)
+#define STA_FLG_FAT_EN_MSK              (3u << 26)
+#define STA_FLG_MIMO_EN_MIMO2           (1u << 28)
+#define STA_FLG_MIMO_EN_MSK             (3u << 28)
+#define STA_MODIFY_TID_DISABLE_TX       (1 << 1)
 struct iwl_mvm_add_sta_cmd {
 	uint8_t add_modify;
 	uint8_t awake_acs;
@@ -726,6 +739,7 @@ struct iwl_umac_scan_complete {
 enum { IWL_TLC_MNG_CH_WIDTH_20MHZ = 0 };
 enum { IWL_TLC_MNG_CHAIN_A_MSK = 1 << 0, IWL_TLC_MNG_CHAIN_B_MSK = 1 << 1 };
 enum { IWL_TLC_MNG_MODE_NON_HT = 0, IWL_TLC_MNG_MODE_HT = 1 };
+enum { IWL_TLC_MNG_FLG_STBC = 1 << 0 };
 enum { IWL_TLC_NSS_MAX = 2, IWL_TLC_MCS_PER_BW_NUM_V4 = 3 };
 /* legacy rate indices (enum iwl_rates): bit n of non_ht_rates */
 enum {
