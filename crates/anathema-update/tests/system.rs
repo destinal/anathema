@@ -5,7 +5,7 @@
 use anathema_update::settings::Setting;
 use anathema_update::state::Paths;
 use serde_json::json;
-use anathema_update::system::{BootFiles, Part, Parts, Settled, Stage, System};
+use anathema_update::system::{AppSide, BootFiles, Part, Parts, Settled, Stage, System, NO_BOXES};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::fs;
@@ -100,7 +100,7 @@ impl Mac {
         let s = System { paths: Paths::new(self.root()), session: session.into(), first_uid: uid, before_write: &step, forget_items: &|u, k| {
             assert_eq!(u, uid);
             fs::write(k, fs::read_to_string(k).unwrap().replace("old", "old, less")).unwrap();
-        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap() };
+        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap(), apps: AppSide { boxed: &|| self.version_now() == "new", ..NO_BOXES } };
         (catch_unwind(AssertUnwindSafe(|| f(&s))).ok(), n.get())
     }
     fn ready(&self) {
@@ -124,6 +124,10 @@ impl Mac {
         }
         assert!(all.iter().all(|x| *x == all[0]), "{at}: mixed {all:?}");
         if all[0] { "new" } else { "old" }
+    }
+    /// the system this start runs, by its first program
+    fn version_now(&self) -> &'static str {
+        if fs::read_to_string(self.root().join("usr/bin/p0")).unwrap().starts_with("new") { "new" } else { "old" }
     }
     fn keychain(&self) -> String {
         fs::read_to_string(self.root().join(KC)).unwrap()
@@ -456,4 +460,38 @@ fn the_list_only_names_settings_in_preference_files() {
     bad(&|s| s.new = Some(json!([null])));
     bad(&|s| s.mode = 0o666);
     assert!(parse(vec![good.clone(), good]).is_err());
+}
+
+/// The note in Stickies: copied before the first login to the new version, brought along on the way back, wherever the power goes.
+#[test]
+fn the_persons_notes_come_along_both_ways() {
+    let (out, inside) = ("Users/ada/Library/Stickies/note", "Users/ada/Library/Containers/com.apple.Stickies/Data/Library/Stickies/note");
+    let read = |m: &Mac, p: &str| fs::read_to_string(m.root().join(p)).unwrap_or_default();
+    let updated = |m: &Mac| {
+        fs::create_dir_all(m.root().join(out).parent().unwrap()).unwrap();
+        fs::write(m.root().join(out), "mine").unwrap();
+        m.ready();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        // not while the old version still runs
+        m.run("a", None, |s| s.settle(BootFiles::New).and_then(|_| s.boxes_again())).0.unwrap().unwrap();
+        assert_eq!(read(m, inside), "");
+    };
+    let into = |s: &System| s.settle(BootFiles::New).and_then(|_| s.boxes_again()).unwrap();
+    every_cut(&updated, &into, &|m, at| {
+        m.run("c", None, |s| into(s)).0.unwrap();
+        assert_eq!((read(m, inside).as_str(), read(m, out).as_str()), ("mine", "mine"), "{at}");
+    });
+    let undone = |m: &Mac| {
+        updated(m);
+        m.run("b", None, |s| into(s)).0.unwrap();
+        fs::write(m.root().join(inside), "mine and more").unwrap();
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        // still logged in to the new system
+        assert_eq!(read(m, inside), "mine and more");
+    };
+    every_cut(&undone, &|s| drop(s.settle(BootFiles::Old).unwrap()), &|m, at| {
+        starts(m, BootFiles::Old);
+        assert_eq!((read(m, out).as_str(), read(m, inside).as_str()), ("mine and more", ""), "{at}");
+        assert_eq!(read(m, "Users/ada/Library/Anathema/Kept/0.1.3/Library/Stickies/note"), "mine", "{at}");
+    });
 }

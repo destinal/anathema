@@ -4,10 +4,13 @@
 //! An update can also replace system programs on the volume (`programs`).
 //! It also replaces Anathema.app itself (`app`), and leaves signed drivers and the wanted macOS build on the ESP
 //! for the installer (`drivers`). At the first start it brings the first account's
-//! home to what a new account has on macOS 27.3 (`home`).
+//! home to what a new account has on macOS 27.3 (`home`). Data that apps kept outside their containers up to 0.1.2 is
+//! copied into them (`boxes`).
 
 pub mod app;
 pub mod blockdev;
+#[cfg(unix)]
+pub mod boxes;
 pub mod drivers;
 pub mod esp;
 #[cfg(unix)]

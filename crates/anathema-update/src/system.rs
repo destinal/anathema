@@ -17,13 +17,14 @@
 use crate::home;
 use crate::layer::{Layer, JOB};
 use crate::programs::{path_ok, sync_dir};
+use crate::boxes::{self, App, Mover};
 use crate::settings::{self, Setting};
 use crate::state::{log_line, write_atomic, Paths};
 use crate::updater::{fe, private_dir};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::CStr;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -136,6 +137,19 @@ struct Home {
     done: bool,
 }
 
+/// How far the persons' data is on its way between the places of a version without containers and the containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Boxes {
+    /// both versions have containers, or neither
+    #[default]
+    Same,
+    /// to be copied before anybody logs in to the new version
+    Waiting,
+    /// begun or done; the way back has to bring it along
+    In,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Journal {
     version: String,
@@ -156,6 +170,8 @@ struct Journal {
     /// the next start looks at them once more
     #[serde(default)]
     look_again: bool,
+    #[serde(default)]
+    boxes: Boxes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +227,21 @@ pub struct System<'a> {
     pub forget_items: &'a dyn Fn(u32, &Path),
     /// the login window shows the list of accounts from the next start on
     pub login_list: &'a dyn Fn(),
+    pub apps: AppSide<'a>,
 }
+
+/// What the containers of apps need to know of the running Mac.
+#[derive(Clone, Copy)]
+pub struct AppSide<'a> {
+    /// this start puts apps into containers
+    pub boxed: &'a dyn Fn() -> bool,
+    /// where the apps of the person with this home folder lie
+    pub folders: &'a dyn Fn(&Path) -> Vec<PathBuf>,
+    pub running: &'a dyn Fn(&Path) -> bool,
+}
+
+/// A Mac without containers.
+pub const NO_BOXES: AppSide<'static> = AppSide { boxed: &|| false, folders: &|_| Vec::new(), running: &|_| false };
 
 impl Parts {
     pub fn parse(b: &[u8], version: &str) -> Result<Parts, String> {
@@ -443,16 +473,17 @@ impl System<'_> {
             files.push(Entry { path: p.path.clone(), old: old.map_or(0, |m| m.ino()), new: laid.map_or(0, |m| m.ino()) });
         }
         let settings = settings::plan(&parts.settings, &|p| self.paths.system(p), &|w| self.note(&parts.version, &w));
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false })
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same })
     }
 
     /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
     /// brings the system files to the side the boot files are on, whatever happens until then. `old_items`: the version
-    /// that goes knows its programs by their hash alone.
+    /// that goes knows its programs by their hash alone, and its apps don't live in containers.
     pub fn begin(&self, old_items: bool) -> Result<(), String> {
         let mut j = self.journal()?.filter(|j| j.stage == Stage::Ready).ok_or("no update is ready")?;
         j.homes = self.keep_keychains(&j.version)?;
         j.old_items = old_items;
+        j.boxes = if old_items { Boxes::Waiting } else { Boxes::Same };
         j.begun_in = self.session.clone();
         j.look_again = !j.settings.is_empty();
         j.stage = Stage::Exchanging;
@@ -514,6 +545,22 @@ impl System<'_> {
         if j.stage == Stage::Old && j.back_in != self.session && j.homes.iter().any(|h| !h.done) {
             self.keychains_back(&mut j)?;
         }
+        if done == Settled::Nothing && j.begun_in != self.session {
+            match (j.stage, j.boxes) {
+                (Stage::New | Stage::Confirmed, Boxes::Waiting) if (self.apps.boxed)() => {
+                    self.boxes_in(&j.version, true);
+                    j.boxes = Boxes::In;
+                    self.save(&j)?;
+                }
+                (Stage::Old, Boxes::In) if j.back_in != self.session => {
+                    if self.boxes_out(&j.version) {
+                        j.boxes = Boxes::Same;
+                        self.save(&j)?;
+                    }
+                }
+                _ => {}
+            }
+        }
         let resting = matches!((j.stage, &j.begun_in, &j.back_in), (Stage::New, at, _) | (Stage::Old, _, at) if *at != self.session);
         if j.look_again && done == Settled::Nothing && resting {
             // a service of the version that ran then has written its file back since
@@ -537,12 +584,65 @@ impl System<'_> {
         Ok(done)
     }
 
+    /// At every start, after [`System::settle`]: data that came later (a home of a version without containers, restored or
+    /// copied to this one), and what could not be copied the first time.
+    pub fn boxes_again(&self) -> Result<(), String> {
+        let j = self.journal()?;
+        if (self.apps.boxed)() && !j.as_ref().is_some_and(|j| j.boxes == Boxes::Waiting || matches!(j.stage, Stage::Exchanging | Stage::GoingBack)) {
+            self.boxes_in(&j.map_or("restored".into(), |j| j.version), false);
+        }
+        Ok(())
+    }
+
+    /// `f` for the home of every person: the folder, its owner's boxed apps, the owner.
+    fn each_home(&self, version: &str, f: &dyn Fn(&Mover, &[App], u32)) {
+        let Ok(users) = File::open(self.paths.users()) else { return };
+        for e in fs::read_dir(self.paths.users()).into_iter().flatten().flatten() {
+            let Ok(name) = e.file_name().into_string() else { continue };
+            let Some(home) = home::cstr(&name).ok().and_then(|n| home::open_at(&users, &n, home::dir_flags(), 0).ok()) else { continue };
+            let Some(uid) = home.metadata().ok().map(|m| m.uid()).filter(|u| *u >= self.first_uid) else { continue };
+            if name.eq_ignore_ascii_case("Shared") {
+                continue;
+            }
+            let say = |w: String| log_line(&self.paths, &format!("app data of {name}: {w}"));
+            let apps = boxes::apps(&(self.apps.folders)(&e.path()));
+            f(&Mover { home, version: version.into(), before_write: self.before_write, running: self.apps.running, say: &say }, &apps, uid);
+        }
+    }
+
+    fn boxes_in(&self, version: &str, first: bool) {
+        self.each_home(version, &|m, apps, uid| {
+            let at = self.paths.boxes(uid);
+            let mut done: BTreeSet<String> = fs::read(&at).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            if let Err(e) = m.move_in(apps, first, &mut done, &|d| write_atomic(&at, &serde_json::to_vec(d)?, 0o600)) {
+                (m.say)(format!("not looked through: {e}"));
+            }
+        });
+    }
+
+    fn boxes_out(&self, version: &str) -> bool {
+        let whole = std::cell::Cell::new(true);
+        self.each_home(version, &|m, apps, uid| match m.move_out(apps) {
+            Ok(true) => {
+                (self.before_write)();
+                let _ = fs::remove_file(self.paths.boxes(uid));
+            }
+            Ok(false) => whole.set(false),
+            Err(e) => {
+                whole.set(false);
+                (m.say)(format!("not brought back: {e}"));
+            }
+        });
+        whole.get()
+    }
+
     fn go_back(&self, j: &mut Journal) -> Result<(), String> {
         j.stage = Stage::GoingBack;
         j.look_again = !j.settings.is_empty();
         if !self.session.is_empty() && j.begun_in == self.session {
             // the new system never ran: the keychains are as the old one left them, with what was saved since the copy
             j.homes.clear();
+            j.boxes = Boxes::Same;
         }
         self.save(j)?;
         self.move_all(j, false)?;

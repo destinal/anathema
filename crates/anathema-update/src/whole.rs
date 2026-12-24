@@ -42,7 +42,7 @@ pub fn login_window(ps: &str) -> Option<String> {
 
 impl Updater<'_> {
     pub(crate) fn system(&self) -> System<'_> {
-        System { paths: self.paths.clone(), session: self.session.clone(), first_uid: crate::home::FIRST_UID, before_write: self.before_write, forget_items: self.forget_items, login_list: self.login_list }
+        System { paths: self.paths.clone(), session: self.session.clone(), first_uid: crate::home::FIRST_UID, before_write: self.before_write, forget_items: self.forget_items, login_list: self.login_list, apps: self.apps }
     }
 
     /// `key=` of a file the updater or the loader left on the boot partition; None: no such file.

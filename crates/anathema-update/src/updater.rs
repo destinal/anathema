@@ -60,6 +60,8 @@ pub struct Updater<'a> {
     /// see system.rs
     pub forget_items: &'a dyn Fn(u32, &Path),
     pub login_list: &'a dyn Fn(),
+    #[cfg(unix)]
+    pub apps: crate::system::AppSide<'a>,
 }
 
 #[cfg(target_os = "macos")]
@@ -347,7 +349,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true, forget_items: &|_, _| {}, login_list: &|| {} }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true, forget_items: &|_, _| {}, login_list: &|| {}, #[cfg(unix)] apps: crate::system::NO_BOXES }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -1163,6 +1165,12 @@ impl<'a> Updater<'a> {
         }
         if reqs.is_empty() {
             self.recover_app();
+            #[cfg(unix)]
+            if settled.is_ok() {
+                if let Err(e) = self.system().boxes_again() {
+                    self.log(&format!("app data: {e}"));
+                }
+            }
             // not confirmed while its files are not in order: the loader goes on counting and takes it back
             if settled.is_err() {
                 return vec![Outcome::Failed];

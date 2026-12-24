@@ -19,6 +19,8 @@ pub struct Signed {
     pub ident: String,
     /// the explicit designated requirement, as stored
     pub requirement: Option<Vec<u8>>,
+    /// the entitlements, as the XML they were signed as
+    pub entitlements: Option<Vec<u8>>,
     pub adhoc: bool,
     pub cms: bool,
     /// every page matches its hash (false when the pages were not looked at)
@@ -133,6 +135,7 @@ pub fn read<R: Read + Seek>(r: &mut R, pages: bool) -> Option<Signed> {
                         }
                     }
                 }
+                (5, 0xfade_7171) if out.entitlements.is_none() => out.entitlements = Some(blob.get(8..)?.to_vec()),
                 (0x10000, 0xfade_0b01) if len > 8 => out.cms = true,
                 _ => {}
             }

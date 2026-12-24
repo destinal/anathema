@@ -95,6 +95,12 @@ fn main() {
     {
         u.forget_items = &forget;
     }
+    let boxed = move || real && anathema_update::boxes::in_use();
+    let running = |program: &std::path::Path| anathema_update::boxes::running(program);
+    #[cfg(unix)]
+    {
+        u.apps = anathema_update::system::AppSide { boxed: &boxed, folders: &anathema_update::boxes::folders, running: &running };
+    }
     let outcomes = u.process_queue();
     if outcomes.contains(&Outcome::Failed) {
         std::process::exit(1);

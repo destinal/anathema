@@ -83,6 +83,10 @@ impl Paths {
     pub fn home_repaired(&self, uid: u32) -> PathBuf {
         self.abs(&format!("/Library/Anathema/home-repaired-{uid}"))
     }
+    /// what has been copied into this account's containers
+    pub fn boxes(&self, uid: u32) -> PathBuf {
+        self.abs(&format!("Library/Anathema/Updates/boxes-{uid}.json"))
+    }
     pub fn users(&self) -> PathBuf {
         self.abs("/Users")
     }
