@@ -10,6 +10,12 @@ protocol Thing: AnyObject { var id: Int { get } }
 struct Local: Player { var name: String }
 struct Big: Player, Remote { var a = 1, b = 2, c = 3, d = 4; var name: String; var far = 9 }
 final class Node: Thing { let id: Int; init(_ i: Int) { id = i } }
+final class Unread { // the outer nil stands for "not made yet", and the program destroys it through the type's witnesses
+    let name: String
+    lazy var player: (any Player)? = Local(name: name)
+    init(_ n: String) { name = n }
+    deinit { print("gone", name) }
+}
 struct Holder<T> { var tag: Int; var value: T? }
 
 // 1: a value, 2: an inner nil, 3: the outer nil
@@ -56,6 +62,7 @@ func through<T>(_ what: String, _ make: @escaping (Int) -> T??, _ show: @escapin
         for i in 1...6 { s.send(i) }
         c.cancel()
         print("holder", n)
+        for i in 1...2 { let u = Unread("u\(i)"); if i == 2 { print(u.player?.name ?? "nil") } }
         // an array of them, destroyed and copied by the runtime
         var all: [(any Player)??] = []
         for i in 1...6 { all.append(pick(i, Local(name: "x\(i)") as any Player)) }
