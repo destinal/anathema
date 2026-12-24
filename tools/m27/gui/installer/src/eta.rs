@@ -111,6 +111,11 @@ impl Estimator {
         }
     }
 
+    /// Stage `i` starts to count something else, from a number that is not known yet.
+    pub fn recount(&mut self, i: usize) {
+        self.samples[i].clear();
+    }
+
     /// Units per second over the recent past, once there is enough to say. None once nothing has moved for a while: the
     /// speed it had says nothing any more.
     pub fn rate(&self, i: usize, now: f64) -> Option<f64> {

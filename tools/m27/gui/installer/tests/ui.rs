@@ -1711,6 +1711,9 @@ fn an_interrupted_installation_goes_on_with_its_download_after_a_new_confirmatio
     assert!(!st.click("Erase and install"));
     assert!(st.click("Erase and continue"));
     st.wait("the checking", |s| s.install.stages.iter().any(|x| x.title == anathema_installer::backend::CHECKING)).unwrap();
+    st.wait("the end of the checking", |s| s.install.stages.iter().any(|x| x.id == "download" && x.title.starts_with("Downloading"))).unwrap();
+    let (done, total) = st.app.backend.state(|s| s.install.stages.iter().find(|x| x.id == "download").map(|x| (x.done, x.total)).unwrap());
+    assert!(total == 0 || done < total, "{done} of {total}: what was checked is not shown as downloaded");
     st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.title.starts_with("Downloading") && x.done > 0)).unwrap();
     st.wait("the end of the download", |s| s.install.waiting_for_account).unwrap();
     assert_eq!((count(&sim.erased), count(&sim.again), count(&sim.beside)), (0, 1, 0), "the drive is not laid out anew");

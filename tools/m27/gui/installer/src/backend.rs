@@ -1032,7 +1032,20 @@ impl Run<'_> {
                 explicit |= timed;
                 if id == "kept" || id == "download" {
                     let title = if id == "kept" { CHECKING } else { downloading };
-                    self.sh.set(|s| s.install.stages[Self::index("download")].title = title);
+                    let i = Self::index("download");
+                    // what was looked at is not what is downloaded: until the download's own count comes there is none
+                    // (a full bar and "Finishing this step" stood there with half of the download to go)
+                    let checked = self.sh.set(|s| {
+                        let st = &mut s.install.stages[i];
+                        let checked = std::mem::replace(&mut st.title, title) == CHECKING && title != CHECKING;
+                        if checked {
+                            (st.done, st.total) = (0, 0);
+                        }
+                        checked
+                    });
+                    if checked {
+                        self.est.lock().unwrap().recount(i);
+                    }
                 }
                 self.sh.core_log("info", format!("== {title}"));
                 // the kernel made beside another step is not a stage of its own: the startup files come last
