@@ -14,6 +14,11 @@ path = "src/lib.rs"
 name = "anathema-core"
 path = "src/main.rs"
 
+[features]
+# TEST installations only (src/ready.rs): takes translations made earlier from a store instead of making them again.
+# The scripts that pack a release refuse a program built with it.
+ready-files = []
+
 [dependencies]
 anathema-kc = { path = "../anathema-kc" }
 anathema-media = { path = "../anathema-media" }

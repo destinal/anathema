@@ -28,7 +28,7 @@
 #   - the companion app in the bundle has the version of the system this release installs
 #   - the bundle's core can bind a download to the licence that was read, its m27aot has the Cranelift backend and its
 #     runtime objects are new enough for that m27aot
-#   - no test-runtime marker (the bundle's runtime must have its manifest)
+#   - no test-runtime marker (the bundle's runtime must have its manifest), nothing that uses ready files
 #   - the bundle has AnathemaDriveGuard.kext: without it macOS changes the drives of a firmware RAID
 #   - the debug port: its code is in the installer and stays closed unless a boot parameter (anathema.debug)
 #     opens it; no command line made here has that parameter, the stick's cmdline.txt has only comment lines,
@@ -88,6 +88,7 @@ head_commit=$(git -C "$src" rev-parse HEAD)
 # still belong to this source, and the installer is the newer one (a fix to the installer after the bundle was cut).
 git -C "$src" merge-base --is-ancestor "$cut_from" "$head_commit" || { echo "pack-from-bundle.sh: the bundle was cut from $cut_from, which the checkout ($head_commit) does not contain" >&2; exit 1; }
 [ -z "$(git -C "$src" diff --name-only "$cut_from" "$head_commit" | grep -v -e '^tools/m27/gui/' -e '^tools/release/' -e '^tools/notices/' -e '^tools/m27/online/' -e '^docs/' -e '^crates/anathema-update/tests/' -e '^.github/workflows/' -e '^crates/anathema-flash/' -e '^installers/')" ] || { echo "pack-from-bundle.sh: the checkout differs from the bundle's commit $cut_from in something the engine is built from" >&2; exit 1; }
+"$here/no-ready-files.sh" "$b"
 [ -f "$b/assets/rt/rt.manifest" ] || { echo "pack-from-bundle.sh: the bundle's runtime has no manifest (a test runtime)" >&2; exit 1; }
 # each of these would only show on the user's PC: at the download, at the first program, or as a panic at launchd
 for k in AnathemaAMFI AnathemaSandbox; do [ -f "$b/assets/$k.kext/Contents/MacOS/$k" ] || { echo "pack-from-bundle.sh: the bundle has no $k.kext; macOS does not start without it" >&2; exit 1; }; done
@@ -236,6 +237,7 @@ while True:
 (cd "$work/verify/opt/anathema" && find anathema-core assets -type f | sort) | diff - "$work/bundle-files.txt" > /dev/null || { echo "pack-from-bundle.sh: the image's engine folder does not hold exactly the bundle's files" >&2; exit 1; }
 (cd "$work/verify/opt/anathema" && sha256sum $(cut -c67- "$work/build-info.sha256")) > "$dist/engine-sha256.txt"
 echo "engine files identical to the bundle: $(grep -c ': OK$' "$dist/engine-check.txt") of $(wc -l < "$work/build-info.sha256") (dist/engine-sha256.txt)"
+"$here/no-ready-files.sh" "$work/verify"
 [ ! -e "$work/verify/etc/anathema/dev-rt" ] || { echo "pack-from-bundle.sh: a test-runtime marker is in the image" >&2; exit 1; }
 for f in anathema-installer.efi anathema-installer-safe.efi; do
 	python3 "$img/mkefi.py" --in "$dist/$f" --show > "$dist/$f.show.txt"
