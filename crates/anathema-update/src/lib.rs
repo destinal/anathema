@@ -20,6 +20,8 @@ pub mod manifest;
 pub mod prepare;
 pub mod programs;
 pub mod revoked;
+#[cfg(unix)]
+pub mod settings;
 pub mod state;
 #[cfg(unix)]
 pub mod system;

@@ -2,7 +2,9 @@
 //! the next start must end on one whole version, the person's login keychain must be one that version can open, and
 //! nothing the person saved may be gone.
 #![cfg(unix)]
+use anathema_update::settings::Setting;
 use anathema_update::state::Paths;
+use serde_json::json;
 use anathema_update::system::{BootFiles, Part, Parts, Settled, Stage, System};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -12,6 +14,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
 const N: usize = 12;
+/// settings the update brings: into a file others write in, one of them instead of what the version before had, and into two new files
+const PREFS: [&str; 3] = ["Library/Preferences/com.example.plist", "private/var/root/Library/Preferences/com.example.das.plist", "Library/Preferences/FeatureFlags/Domain/Example.plist"];
 const KC: &str = "Users/ada/Library/Keychains/login.keychain-db";
 
 fn sha(b: &[u8]) -> String {
@@ -23,12 +27,28 @@ struct Mac {
     parts: Parts,
 }
 
+fn settings() -> Vec<Setting> {
+    let s = |i: usize, key: &str, old: serde_json::Value, new, mode| Setting { file: format!("/{}", PREFS[i]), key: key.into(), old: serde_json::from_value(old).unwrap(), new, mode };
+    vec![
+        s(0, "check", json!([true, "yes"]), Some(json!(false)), 0o644),
+        s(0, "more", json!([null]), Some(json!(7)), 0o644),
+        s(0, "gone", json!([[1, "a"]]), None, 0o644),
+        s(1, "plugged", json!([null]), Some(json!(0.0)), 0o600),
+        s(2, "One", json!([null]), Some(json!({"Enabled": false})), 0o644),
+        s(2, "Two", json!([null]), Some(json!({"Enabled": false})), 0o644),
+    ]
+}
+fn before_prefs() -> plist::Value {
+    let list = plist::Value::Array(vec![1.into(), "a".into()]);
+    plist::Value::Dictionary([("check", true.into()), ("gone", list), ("mine", plist::Date::from(std::time::SystemTime::UNIX_EPOCH).into())].into_iter().map(|(k, v): (_, plist::Value)| (k.to_string(), v)).collect())
+}
+
 impl Mac {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         // macOS's temp folder is behind a link
         let r = dir.path().canonicalize().unwrap();
-        for d in ["usr/bin", "usr/libexec", "Users/ada/Library/Keychains", "Users/Shared"] {
+        for d in ["private/var/root/Library/Preferences", "Library/Preferences/FeatureFlags/Domain", "usr/bin", "usr/libexec", "Users/ada/Library/Keychains", "Users/Shared"] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
         let v = "0.1.3";
@@ -48,7 +68,16 @@ impl Mac {
         files.push(Part { path: "/usr/libexec/added".into(), old: vec![], new: Some(sha(b"new")), mode: 0o755, own: false });
         files.push(Part { path: "/usr/libexec/gone".into(), old: vec![sha(b"old")], new: None, mode: 0, own: false });
         fs::write(r.join(KC), "kc old").unwrap();
-        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default() } }
+        before_prefs().to_file_xml(r.join(PREFS[0])).unwrap();
+        fs::set_permissions(r.join(PREFS[0]), fs::Permissions::from_mode(0o640)).unwrap();
+        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings() } }
+    }
+    fn pref(&self, i: usize) -> Option<plist::Dictionary> {
+        fs::read(self.root().join(PREFS[i])).ok().map(|b| plist::from_bytes(&b).unwrap())
+    }
+    /// a file of settings as macOS or the person writes it
+    fn write_pref(&self, i: usize, keys: &[(&str, plist::Value)]) {
+        plist::Value::Dictionary(keys.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()).to_file_binary(self.root().join(PREFS[i])).unwrap();
     }
     fn root(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
@@ -80,6 +109,13 @@ impl Mac {
         let mut all: Vec<bool> = (0..N).map(|i| fs::read_to_string(self.root().join(format!("usr/bin/p{i}"))).unwrap().starts_with("new")).collect();
         all.push(self.root().join("usr/libexec/added").exists());
         all.push(!self.root().join("usr/libexec/gone").exists());
+        let (p, first) = (self.pref(0).unwrap(), before_prefs().into_dictionary().unwrap());
+        assert_eq!(p["mine"], first["mine"], "{at}");
+        all.push(p["check"] == false.into() && p["more"] == 7.into() && !p.contains_key("gone"));
+        all.push(p != first);
+        for i in [1, 2] {
+            all.push(self.pref(i).is_some());
+        }
         assert!(all.iter().all(|x| *x == all[0]), "{at}: mixed {all:?}");
         if all[0] { "new" } else { "old" }
     }
@@ -180,7 +216,7 @@ fn any_part_of_the_exchanges_may_be_lost() {
             m.ready();
             let mut left = 0;
             // cut before the journal says that all are in place
-            m.run("a", Some(2 + N + 2), |s| s.begin(true).and_then(|_| s.exchange()));
+            m.run("a", Some(2 + N + 2 + settings().len()), |s| s.begin(true).and_then(|_| s.exchange()));
             assert_eq!(m.stage(), Stage::Exchanging);
             assert_eq!(m.version("before"), "new");
             let laid = Paths::new(m.root()).whole_system().join("0.1.3/files/usr/bin");
@@ -226,7 +262,7 @@ fn a_wrong_file_stops_it_before_anything_changes() {
 #[test]
 fn the_list_only_names_system_files() {
     let parse = |path: &str, version: &str| {
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { path: path.into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default() };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { path: path.into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: vec![] };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), version)
     };
     parse("/usr/bin/a", "0.1.3").unwrap();
@@ -318,4 +354,77 @@ fn the_way_back_leaves_a_login_window_that_comes() {
         m.run("b", None, |s| s.undo()).0.unwrap().unwrap();
         assert_eq!(m.root().join("login-list").exists(), new);
     }
+}
+
+/// Only what a released version left there is changed. The person's own value stays, in the update and on the way back.
+#[test]
+fn a_setting_of_the_persons_own_stays() {
+    let m = Mac::new();
+    m.write_pref(0, &[("check", "no".into()), ("mine", 1.into())]);
+    m.write_pref(1, &[("plugged", 3600.into())]);
+    fs::write(m.root().join(PREFS[2]), "damaged").unwrap();
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    starts(&m, BootFiles::New);
+    let p = m.pref(0).unwrap();
+    assert_eq!((&p["check"], &p["mine"], &p["more"], p.len()), (&"no".into(), &1.into(), &7.into(), 3));
+    assert_eq!(m.pref(1).unwrap()["plugged"], 3600.into());
+    assert_eq!(fs::read_to_string(m.root().join(PREFS[2])).unwrap(), "damaged");
+    // what the update wrote, the person has changed since
+    m.write_pref(0, &[("check", "no".into()), ("mine", 1.into()), ("more", 8.into())]);
+    m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+    starts(&m, BootFiles::Old);
+    assert_eq!(m.pref(0).unwrap()["more"], 8.into());
+    assert_eq!(m.pref(1).unwrap()["plugged"], 3600.into());
+}
+
+/// The version that was running keeps such a file in memory and may write it once more before the restart.
+#[test]
+fn a_setting_written_over_before_the_restart_is_made_again() {
+    let m = Mac::new();
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    let mode = |i: usize| fs::metadata(m.root().join(PREFS[i])).unwrap().mode() & 0o777;
+    assert_eq!([mode(0), mode(1), mode(2)], [0o640, 0o600, 0o644]);
+    assert!(fs::read(m.root().join(PREFS[0])).unwrap().starts_with(b"<?xml"));
+    m.write_pref(1, &[("uuid", 1.into())]);
+    starts(&m, BootFiles::New);
+    let p = m.pref(1).unwrap();
+    assert_eq!((&p["plugged"], &p["uuid"]), (&0.0.into(), &1.into()));
+    // once: from here on it's the person's
+    m.write_pref(1, &[("uuid", 1.into())]);
+    starts(&m, BootFiles::New);
+    assert_eq!(m.pref(1).unwrap().len(), 1);
+    m.write_pref(1, &[("plugged", 0.0.into()), ("uuid", 1.into())]);
+    m.run("b", None, |s| s.undo()).0.unwrap().unwrap();
+    m.write_pref(1, &[("plugged", 0.0.into()), ("uuid", 2.into())]);
+    starts(&m, BootFiles::Old);
+    let p = m.pref(1).unwrap();
+    assert_eq!((p.len(), &p["uuid"]), (1, &2.into()), "macOS has written into it: the file stays, the setting goes");
+    assert!(m.pref(2).is_none(), "empty and ours");
+}
+
+#[test]
+fn the_list_only_names_settings_in_preference_files() {
+    let good = settings()[1].clone();
+    let parse = |s: Vec<Setting>| {
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { path: "/usr/bin/a".into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: s };
+        Parts::parse(&serde_json::to_vec(&p).unwrap(), "0.1.3")
+    };
+    parse(settings()).unwrap();
+    parse(vec![Setting { file: "/private/var/db/com.apple.xpc.launchd/disabled.plist".into(), ..good.clone() }]).unwrap();
+    for f in ["/Library/Preferences/../x.plist", "/Library/Preferences/x", "/Users/ada/Library/Preferences/x.plist", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/Library/LaunchDaemons/x.plist", "/usr/bin/a"] {
+        assert!(parse(vec![Setting { file: f.into(), ..good.clone() }]).is_err(), "{f}");
+    }
+    let bad = |f: &dyn Fn(&mut Setting)| {
+        let mut s = good.clone();
+        f(&mut s);
+        assert!(parse(vec![s.clone()]).is_err(), "{s:?}");
+    };
+    bad(&|s| s.key.clear());
+    bad(&|s| s.old.clear());
+    bad(&|s| s.old = vec![s.new.clone()]);
+    bad(&|s| s.new = Some(json!([null])));
+    bad(&|s| s.mode = 0o666);
+    assert!(parse(vec![good.clone(), good]).is_err());
 }

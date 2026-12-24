@@ -17,6 +17,7 @@
 use crate::home;
 use crate::layer::{Layer, JOB};
 use crate::programs::{path_ok, sync_dir};
+use crate::settings::{self, Setting};
 use crate::state::{log_line, write_atomic, Paths};
 use crate::updater::{fe, private_dir};
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,9 @@ pub struct Parts {
     /// sha256 of the boot files the new system was started with, by their place on the boot partition ([`BOOT_FILES`])
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub boot: BTreeMap<String, String>,
+    /// single keys in preference files (`settings`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<Setting>,
 }
 
 /// What a start stands on beside the kext collection, which every update of the whole system brings. One of another
@@ -142,6 +146,11 @@ struct Journal {
     /// [`OLD_ITEMS`] are still to go
     #[serde(default)]
     old_items: bool,
+    #[serde(default)]
+    settings: Vec<settings::Change>,
+    /// the next start looks at them once more
+    #[serde(default)]
+    look_again: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +227,13 @@ impl Parts {
         }
         if p.boot.iter().any(|(f, h)| !BOOT_FILES.contains(&f.as_str()) || !hash(h)) {
             return Err("the list of boot files: bad entry".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &p.settings {
+            s.check()?;
+            if !seen.insert((s.file.to_lowercase(), &s.key)) || p.files.iter().any(|f| f.path.eq_ignore_ascii_case(&s.file)) {
+                return Err(format!("{} in {}: there twice", s.key, s.file));
+            }
         }
         if let Some(l) = &p.layer {
             l.check()?;
@@ -411,7 +427,8 @@ impl System<'_> {
             }
             files.push(Entry { path: p.path.clone(), old: old.map_or(0, |m| m.ino()), new: laid.map_or(0, |m| m.ino()) });
         }
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), files, homes: Vec::new(), old_items: false })
+        let settings = settings::plan(&parts.settings, &|p| self.paths.system(p), &|w| self.note(&parts.version, &w));
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false })
     }
 
     /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
@@ -422,6 +439,7 @@ impl System<'_> {
         j.homes = self.keep_keychains(&j.version)?;
         j.old_items = old_items;
         j.begun_in = self.session.clone();
+        j.look_again = !j.settings.is_empty();
         j.stage = Stage::Exchanging;
         self.save(&j)
     }
@@ -481,6 +499,17 @@ impl System<'_> {
         if j.stage == Stage::Old && j.back_in != self.session && j.homes.iter().any(|h| !h.done) {
             self.keychains_back(&mut j)?;
         }
+        let resting = matches!((j.stage, &j.begun_in, &j.back_in), (Stage::New, at, _) | (Stage::Old, _, at) if *at != self.session);
+        if j.look_again && done == Settled::Nothing && resting {
+            // a service of the version that ran then has written its file back since
+            match self.turn_settings(&j, j.stage == Stage::New) {
+                Ok(0) => {}
+                Ok(n) => self.note(&j.version, &format!("{n} settings made again")),
+                Err(e) => self.note(&j.version, &e),
+            }
+            j.look_again = false;
+            self.save(&j)?;
+        }
         if j.stage == Stage::New && done == Settled::Nothing && j.old_items && j.begun_in != self.session {
             for h in &j.homes {
                 (self.before_write)();
@@ -495,6 +524,7 @@ impl System<'_> {
 
     fn go_back(&self, j: &mut Journal) -> Result<(), String> {
         j.stage = Stage::GoingBack;
+        j.look_again = !j.settings.is_empty();
         if !self.session.is_empty() && j.begun_in == self.session {
             // the new system never ran: the keychains are as the old one left them, with what was saved since the copy
             j.homes.clear();
@@ -507,6 +537,14 @@ impl System<'_> {
         }
         j.stage = Stage::Old;
         self.save(j)
+    }
+
+    fn note(&self, version: &str, what: &str) {
+        log_line(&self.paths, &format!("system update {version}: {what}"));
+    }
+
+    fn turn_settings(&self, j: &Journal, forward: bool) -> Result<usize, String> {
+        settings::turn(&j.settings, forward, &|p| self.paths.system(p), self.before_write, &|w| self.note(&j.version, &w))
     }
 
     fn move_all(&self, j: &Journal, forward: bool) -> Result<(), String> {
@@ -536,7 +574,8 @@ impl System<'_> {
                 flags(&by, &at)?;
             }
         }
-        log_line(&self.paths, &format!("system update {}: {moved} of {} files changed places, {}", j.version, j.files.len(), if forward { "forward" } else { "back" }));
+        let set = self.turn_settings(j, forward)?;
+        self.note(&j.version, &format!("{moved} of {} files changed places, {set} of {} settings, {}", j.files.len(), j.settings.len(), if forward { "forward" } else { "back" }));
         // one for the whole volume: a thousand single ones take minutes, and no order among the exchanges is needed
         #[cfg(target_os = "linux")]
         // SAFETY: an open folder
