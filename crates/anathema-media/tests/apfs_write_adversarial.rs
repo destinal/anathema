@@ -1016,7 +1016,13 @@ fn host_special_files_and_modes() {
     std::fs::write(r.join("noperm"), b"x").unwrap();
     std::fs::set_permissions(r.join("noperm"), std::fs::Permissions::from_mode(0o000)).unwrap(); // owner can still read? no -> expect clean error or success
     sh(&format!("mkfifo '{}/fifo'", r.display()));
-    let _sock = std::os::unix::net::UnixListener::bind(r.join("sock")).unwrap();
+    // a socket's address has room for 104 bytes on macOS, and its temp folder alone takes half of them: by a short way in
+    let short = std::path::PathBuf::from(format!("/tmp/anx-{}", std::process::id()));
+    let _ = std::fs::remove_file(&short);
+    std::os::unix::fs::symlink(&r, &short).unwrap();
+    let sock = std::os::unix::net::UnixListener::bind(short.join("sock"));
+    std::fs::remove_file(&short).unwrap();
+    let _sock = sock.unwrap();
     std::os::unix::fs::symlink("nowhere", r.join("dangling")).unwrap();
     std::os::unix::fs::symlink(".", r.join("loop")).unwrap();
     std::fs::write(r.join("f"), b"hi").unwrap();

@@ -8,6 +8,8 @@ For installed 0.1.2 and later. The background is in [Companion app](companion-ap
 
 **The list of system programs.** The update's list holds the programs of the new version, and for 0.1.2 also the ones that are replaced, because 0.1.2 has no list of its own. On a Mac that has one the helper joins the two: the new collection and the one before it get the same list, so that either can start whatever the power does. Programs that the update before replaced, and that are on the disk no more, leave the list.
 
+**Settings.** Some of what the installer writes are single keys in files that macOS and people use as well. [`settings.txt`](../tools/release/settings.txt) lists every one of them and says what an update does; the installer's tests fail for a key that is not there. Those marked `bring` are read from both installations. On a Mac such a key is changed only where it is still as the version before left it, a person's own value stays, and the undo puts back what was there.
+
 `0.1.3` stands for the new version.
 
 **1. Install the new version** from the image that will be published, on an empty disk (a raw file). Start it once, log in, shut it down.
