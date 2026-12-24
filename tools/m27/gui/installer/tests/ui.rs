@@ -69,14 +69,25 @@ fn firmware_licences_are_asked_one_by_one_and_may_be_declined() {
     assert!(log.contains("firmware: 1 accepted") && log.contains("firmware: downloaded"), "{log}");
 }
 
+/// "Install…" on the drive screen. Choosing a drive starts a look for other systems on it, and until that ends the
+/// button asks a different question, so a busy PC is waited for.
+fn press_install(st: &mut Stage) {
+    st.wait("the look for other systems", |s| !matches!(s.other, OtherSystem::Looking)).unwrap();
+    assert!(st.click("Install…"));
+}
+
 /// From the disk screen to the running installation.
 fn confirm_and_fill_account(st: &mut Stage) {
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
-    // the question has to be on the screen for a moment before "erase" is taken
+    // the question has to be on the screen for a moment before "erase" is taken; the further frames are for a busy PC,
+    // where the one right after the wait can still be without the question's buttons
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("Full name"));
     st.type_text("Ada Lovelace");
@@ -158,10 +169,11 @@ fn a_swapped_disk_is_not_erased() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     // between the choice and the confirmation the disk is replaced by another with the same name
     st.sim.swap_disk();
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
     st.wait("the refusal", |s| s.install.phase == Phase::Failed).unwrap();
     let f = st.app.backend.state(|s| s.install.failure.clone()).unwrap();
@@ -176,8 +188,9 @@ fn failed_start(scenario: &str) -> Stage {
     let mut st = stage(scenario);
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
     st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
     st
@@ -237,7 +250,7 @@ fn a_hasty_answer_does_not_erase() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     // Enter, Space and a click on the red button, all within the first second
     for _ in 0..3 {
         st.key(Key::Enter, 0.05);
@@ -246,7 +259,7 @@ fn a_hasty_answer_does_not_erase() {
     }
     assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Idle);
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
-    assert_ne!(st.app.screen, Screen::Account);
+    assert_ne!(st.app.screen, Screen::Region);
 }
 
 /// A tiny deterministic generator: the fuzz must be the same on every run.
@@ -328,13 +341,23 @@ fn stray_input_during_an_installation_does_not_change_its_outcome() {
     assert!(dialogs_seen > 0, "the stray input never even opened a question: the test proves nothing");
 }
 
-#[test]
-fn a_held_key_cannot_stop_the_installation_but_a_person_can() {
-    let mut st = stage("speed=20");
-    to_disk_screen(&mut st);
-    confirm_and_fill_account(&mut st);
+/// Opens "Stop installing?" and waits until its answer is taken. The question is longer once the drive has been written
+/// to, and its buttons move down with it: it is opened after that, or on a busy PC "Stop" moves between the frame a
+/// click is aimed by and the click, and the installation runs on.
+fn open_stop_question(st: &mut Stage) {
+    st.wait("the first write", |s| !s.written.is_empty()).unwrap();
     assert!(st.click("Stop installing"));
     assert_eq!(st.app.dialog, Dialog::Stop);
+    st.step_dt(vec![], 2.5);
+    st.settle();
+}
+
+#[test]
+fn a_held_key_cannot_stop_the_installation_but_a_person_can() {
+    let mut st = stage("speed=4");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    open_stop_question(&mut st);
     // the safe answer has the focus; Tab moves to "Stop", then Enter is leaned on for ten seconds
     st.key(Key::Tab, 0.1);
     let m = egui::Modifiers::default();
@@ -346,9 +369,10 @@ fn a_held_key_cannot_stop_the_installation_but_a_person_can() {
     assert!(!log_text(&st).contains("stopping the installation was confirmed"));
     // a person: opens the question, reads it, and answers
     if st.app.dialog == Dialog::None {
-        assert!(st.click("Stop installing"));
+        open_stop_question(&mut st);
     }
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Stop"), "after two quiet seconds the answer is taken");
     st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
 }
@@ -405,9 +429,11 @@ fn a_shown_password_is_still_hidden_from_the_debug_port() {
     let mut st = stage("speed=4");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert!(st.click("Next"));
     assert!(st.click("Password"));
     st.type_text(PASSWORD);
     // the user chooses to see what they type: on their screen it shows
@@ -525,9 +551,12 @@ fn a_login_typed_again_for_another_drive_is_the_one_that_counts() {
     if st.app.disk_choice.is_none() {
         assert!(st.click("500 GB Samsung drive"));
     }
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("User name"));
     st.key(Key::End, 0.05);
@@ -604,7 +633,8 @@ fn a_connection_without_an_answer_is_given_up_after_a_while() {
     assert_eq!(st.app.screen, Screen::Install);
     st.sim.set_internet(true);
     assert!(st.click("Try again"));
-    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    // until the answer to the click is taken up, the installation still counts as failed
+    st.wait("the end", |s| s.install.phase == Phase::Done).unwrap();
     assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done);
 }
 
@@ -852,9 +882,12 @@ fn a_full_name_the_core_would_refuse_is_refused_on_the_account_screen() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("Full name"));
     // a control character, as a paste could bring one in
@@ -896,9 +929,11 @@ fn a_user_name_macos_has_already_is_refused_on_the_account_screen() {
 
 fn confirm_and_fill_account_as(st: &mut Stage, user: &str) {
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase and install"));
+    assert!(st.click("Next"));
     assert!(st.click("User name"));
     st.type_text(user);
     assert!(st.click("Full name"));
@@ -921,6 +956,8 @@ fn tall_stage(scenario: &str) -> Stage {
 }
 
 fn fill_account(st: &mut Stage) {
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("Full name"));
     st.type_text("Ada Lovelace");
@@ -943,10 +980,11 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
     assert_eq!(region.partition, None);
     assert!(region.size >= REGION_MIN);
     assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     let Dialog::Beside(d, r) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
     assert_eq!((d.id.as_str(), r), ("nvme0n1", region));
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Install next to it"));
     fill_account(&mut st);
     st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
@@ -970,8 +1008,9 @@ fn the_done_screen_says_what_the_firmware_really_took() {
         let mut st = stage(scenario);
         to_disk_screen(&mut st);
         assert!(st.click("500 GB Samsung drive"));
-        assert!(st.click("Install…"));
+        press_install(&mut st);
         st.step_dt(vec![], 2.5);
+        st.settle();
         assert!(st.click("Install next to it"));
         fill_account(&mut st);
         st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
@@ -1012,7 +1051,7 @@ fn the_whole_drive_is_still_a_choice_and_asks_its_own_question() {
     assert!(st.click("500 GB Samsung drive"));
     assert!(st.click("Erase the whole drive and use all of it. Everything on it is deleted."));
     assert_eq!(st.app.chosen_place(), Place::Whole);
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
 
@@ -1023,7 +1062,7 @@ fn a_drive_without_enough_free_space_is_only_offered_as_a_whole_drive() {
     assert!(st.click("500 GB Samsung drive"));
     assert_eq!(st.app.chosen_place(), Place::Whole);
     assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_none(), "nothing to choose between");
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
 
@@ -1040,6 +1079,7 @@ fn an_unfinished_installation_can_be_erased_after_a_confirmation_and_nothing_els
     assert!(st.click("Erase it"));
     assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 0, "a click straight after the question opens is not an answer");
     st.step_dt(vec![], 2.5);
+    st.settle();
     assert!(st.click("Erase it"));
     st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_) | StartOver::Failed(..))).unwrap();
     assert_eq!(st.app.backend.state(|s| s.start_over.clone()), StartOver::Done("sdb".into()));
@@ -1078,7 +1118,7 @@ fn a_drive_with_unrecognised_data_is_not_called_empty_and_can_still_be_erased_af
     assert!(what_is_lost(&d)[0].contains("may be encrypted"));
     assert!(st.click(&d.friendly()));
     st.step_dt(vec![], 0.1);
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)), "{:?}", st.app.dialog);
 }
 
@@ -1091,7 +1131,7 @@ fn only_a_blank_usb_drive_is_a_target_and_the_installer_stick_never() {
     assert_eq!(by("sdd").refusal, Some(Refusal::BootMedium), "the stick the installer started from never is");
     assert!(st.click("128 GB Kingston USB drive"));
     assert_eq!(st.app.chosen_place(), Place::Whole);
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
 
@@ -1113,11 +1153,10 @@ fn the_log_is_copied_to_the_stick_when_it_ends_and_has_no_password_in_it() {
 
 #[test]
 fn a_stopped_installation_also_leaves_its_log_on_the_stick() {
-    let mut st = stage("speed=20");
+    let mut st = stage("speed=4");
     to_disk_screen(&mut st);
     confirm_and_fill_account(&mut st);
-    assert!(st.click("Stop installing"));
-    st.step_dt(vec![], 2.5);
+    open_stop_question(&mut st);
     assert!(st.click("Stop"));
     st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
     assert!(st.app.stopped_note().starts_with("The drive was erased") && st.app.power_question().starts_with("The drive was erased"));
@@ -1146,12 +1185,13 @@ fn a_button_held_down_for_a_while_is_still_pressed() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Install…"));
+    press_install(&mut st);
     st.step_dt(vec![], 2.5);
+    st.settle();
     let w = st.widget("Erase and install").unwrap();
     let p = egui::pos2((w.x + w.w / 2.0) / st.ppp, (w.y + w.h / 2.0) / st.ppp);
     st.click_at(p, 1.5);
-    assert_eq!(st.app.screen, Screen::Account);
+    assert_eq!(st.app.screen, Screen::Region);
 }
 
 /// The line about the download changes its words while somebody fills in the fields under it. A field that moves away from
@@ -1164,9 +1204,11 @@ fn the_login_fields_stay_where_they_are_while_the_download_goes_on() {
         st.settle();
         to_disk_screen(&mut st);
         assert!(st.click("500 GB Samsung drive"));
-        assert!(st.click("Install…"));
+        press_install(&mut st);
         st.step_dt(vec![], 2.5);
+        st.settle();
         assert!(st.click("Erase and install"));
+        assert!(st.click("Next"));
         let at = |st: &Stage| st.widget("Password").map(|w| (w.x, w.y)).expect("the password field");
         let (first, mut looks) = (at(&st), 0);
         let done = |s: &State| s.install.stages.iter().any(|s| s.id == "download" && s.state == StageState::Done);
@@ -1254,7 +1296,7 @@ fn another_system_is_named_and_the_person_chooses_which_one_starts() {
         assert!(st.click("500 GB Samsung drive"));
         st.wait("the look for other systems", |s| matches!(s.other, anathema_installer::model::OtherSystem::Named { .. })).unwrap();
         st.settle();
-        assert!(st.click("Install…"));
+        press_install(&mut st);
         assert!(matches!(st.app.dialog, Dialog::Which(_)), "{:?}", st.app.dialog);
         assert_eq!(st.app.start_choice, anathema_installer::model::Start::Other, "keeping what starts today is preselected");
         if pick_mac {
@@ -1263,6 +1305,7 @@ fn another_system_is_named_and_the_person_chooses_which_one_starts() {
         assert!(st.click("Continue"));
         assert!(matches!(st.app.dialog, Dialog::Beside(..)), "{:?}", st.app.dialog);
         st.step_dt(vec![], 2.5);
+        st.settle();
         assert!(st.click("Install next to it"));
         fill_account(&mut st);
         st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
@@ -1291,4 +1334,122 @@ fn a_copy_of_the_chosen_drive_is_pointed_out() {
     st.settle();
     let all = st.app.snap.disks.clone();
     assert!(copy_note(&all, &all[0]).unwrap().contains("D1A7C4") && copy_note(&all, &all[1]).unwrap().contains("512345") && copy_note(&all, &all[2]).is_none());
+}
+
+/// From the disk screen to the region page.
+fn to_region_page(st: &mut Stage) {
+    to_disk_screen(st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Install…"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Region);
+}
+
+fn finish_login(st: &mut Stage) {
+    assert!(st.click("Full name"));
+    st.type_text("Ada Lovelace");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Repeat password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Install"));
+}
+
+#[test]
+fn a_person_can_simply_go_on_and_the_guess_reaches_the_engine() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    for said in ["Time zone: New York, United States", "Region: United States", "Language: English"] {
+        assert!(st.widget(said).is_some(), "{said}");
+    }
+    // Return is enough
+    st.key(Key::Enter, 0.05);
+    assert_eq!(st.app.screen, Screen::Account);
+    finish_login(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    let log = log_text(&st);
+    assert!(log.contains("--timezone America/New_York --region US --language en"), "{log}");
+}
+
+#[test]
+fn the_zone_of_the_other_system_is_the_first_guess() {
+    let mut st = stage("speed=900,zone=W. Europe Standard Time");
+    to_region_page(&mut st);
+    assert!(st.widget("Time zone: Berlin, Germany").is_some());
+    assert!(st.widget("Region: Germany").is_some());
+    // the keyboard is still the U.S. one, so the language is English
+    assert!(st.widget("Language: English").is_some());
+}
+
+#[test]
+fn zone_region_and_language_are_searched_and_chosen_by_keyboard() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    for (link, typed, said) in [
+        ("Change the time zone", "sydney", "Time zone: Sydney, Australia"),
+        ("Change the region", "united king", "Region: United Kingdom"),
+        ("Change the language", "deutsch", "Language: German (Deutsch)"),
+    ] {
+        assert!(st.click(link), "{link}");
+        st.settle();
+        st.type_text(typed);
+        st.key(Key::Enter, 0.05);
+        st.settle();
+        assert_eq!(st.app.dialog, Dialog::None, "{link}");
+        assert_eq!(st.app.screen, Screen::Region, "Return in the list does not leave the page");
+        assert!(st.widget(said).is_some(), "{said}");
+    }
+    // a row is clicked too, and Escape changes nothing
+    assert!(st.click("Change the time zone"));
+    st.settle();
+    st.type_text("tokyo");
+    assert!(st.click("Tokyo, Japan"));
+    assert!(st.widget("Time zone: Tokyo, Japan").is_some());
+    assert!(st.click("Change the time zone"));
+    st.settle();
+    st.key(Key::Escape, 0.05);
+    assert!(st.widget("Time zone: Tokyo, Japan").is_some());
+    // the region that was chosen stays when the zone changes
+    assert!(st.widget("Region: United Kingdom").is_some());
+    assert!(st.click("Next"));
+    assert!(st.click("Back"));
+    assert_eq!(st.app.screen, Screen::Region);
+    assert!(st.click("Next"));
+    finish_login(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    assert!(log_text(&st).contains("--timezone Asia/Tokyo --region GB --language de"), "{}", log_text(&st));
+}
+
+#[test]
+fn a_zone_chosen_by_hand_takes_the_region_with_it() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    assert!(st.click("Change the time zone"));
+    st.settle();
+    st.type_text("paris");
+    st.key(Key::Enter, 0.05);
+    st.settle();
+    assert!(st.widget("Region: France").is_some());
+}
+
+#[test]
+fn the_list_is_walked_with_the_arrow_keys() {
+    let mut st = stage("speed=900");
+    to_region_page(&mut st);
+    assert!(st.click("Change the region"));
+    st.settle();
+    st.type_text("united");
+    // "United Arab Emirates", then the one below it
+    st.key(Key::ArrowDown, 0.05);
+    st.key(Key::Enter, 0.05);
+    st.settle();
+    assert!(st.widget("Region: United Kingdom").is_some());
+    // opened again with nothing typed, the arrows start at what is chosen
+    assert!(st.click("Change the region"));
+    st.settle();
+    st.key(Key::ArrowDown, 0.05);
+    st.key(Key::Enter, 0.05);
+    st.settle();
+    assert!(st.widget("Region: United States").is_some());
 }
