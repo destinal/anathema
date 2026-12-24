@@ -14,8 +14,15 @@ remove the standalone `-v` argument from `/anathema/xargs.txt`. Keep
 `serial=3` if you need serial diagnostic output. Keep the generated file
 local. No font or artwork is required to build the loader.
 
-xboot centers the image on black before the final handoff pause. Earlier
-firmware and loader messages may still be visible. The kernel takes over
-the display and controls any progress indicator. Add `-v` back to keep
-the diagnostic bands. Missing, all-black or incorrectly sized images
-leave the diagnostic path active.
+xboot centers the image on black before the final handoff pause. The kernel
+takes over the display and controls any progress indicator. Add `-v` back to
+keep the diagnostic bands.
+
+# A start without text
+
+Without `-v` xboot writes nothing on the screen, with or without a boot
+graphic: what the firmware left there, usually the PC maker's logo, stands
+over the kernel's own thin progress bar. Lines go to `boot.log` and the
+serial port as before. Hold V while the PC starts to see the text of that one
+start. A page that needs a person (a damaged file, two copies of the drive,
+Resize BAR) is always shown. New installations still start with `-v`.

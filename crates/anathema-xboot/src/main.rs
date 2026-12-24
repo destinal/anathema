@@ -69,20 +69,8 @@ mod uefi_app {
     use uefi::prelude::*;
     use anathema_xboot::stops;
     use uefi::cstr16;
+    use core::sync::atomic::Ordering::Relaxed;
 
-    /// A line on the firmware's text console, which may be missing or report an error: a program that started us can hold
-    /// the screen (seen on a real PC with our start menu). uefi's own `println!` panics then, before the first log write.
-    fn say(args: core::fmt::Arguments) {
-        if firmware_there() && console_there() {
-            let _ = uefi::system::with_stdout(|o| o.write_fmt(args));
-        }
-    }
-    fn firmware_there() -> bool {
-        uefi::table::system_table_raw().is_some_and(|st| !unsafe { st.as_ref() }.boot_services.is_null())
-    }
-    fn console_there() -> bool {
-        uefi::table::system_table_raw().is_some_and(|st| !unsafe { st.as_ref() }.stdout.is_null())
-    }
     macro_rules! print {
         ($($arg:tt)*) => { say(format_args!($($arg)*)) };
     }
@@ -90,12 +78,67 @@ mod uefi_app {
         ($($arg:tt)*) => { say(format_args!("{}\n", format_args!($($arg)*))) };
     }
 
+    /// A line on the firmware's text console, which may be missing or report an error: a program that started us can hold
+    /// the screen (seen on a real PC with our start menu). uefi's own `println!` panics then, before the first log write.
+    fn say(args: core::fmt::Arguments) {
+        if QUIET.load(Relaxed) {
+            // one processor and no interrupts of ours: nobody else is in here
+            if firmware_there() {
+                let _ = unsafe { (*core::ptr::addr_of_mut!(HELD)).write_fmt(args) };
+            }
+            return;
+        }
+        if firmware_there() && console_there() {
+            let _ = uefi::system::with_stdout(|o| o.write_fmt(args));
+        }
+    }
+    /// A start without -v (quiet.rs): lines go to HELD, not to the screen.
+    static QUIET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    static mut HELD: String = String::new();
+
+    /// From here on lines are shown: something needs a person, or somebody asked for the text.
+    fn end_quiet() {
+        QUIET.store(false, Relaxed);
+    }
+
+    /// During a quiet start: has V been pressed? Then the lines so far are shown, and those that follow.
+    fn text_key() -> bool {
+        use uefi::proto::console::text::Key;
+        if !QUIET.load(Relaxed) || uefi::table::system_table_raw().is_none_or(|st| unsafe { st.as_ref() }.stdin.is_null()) {
+            return false;
+        }
+        let mut asked = false;
+        // a key held down comes again and again; a broken keyboard must not keep us here
+        for _ in 0..64 {
+            match uefi::system::with_stdin(|i| i.read_key()) {
+                Ok(Some(Key::Printable(c))) => asked |= anathema_xboot::quiet::is_text_key(char::from(c)),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        if asked {
+            end_quiet();
+            let held = core::mem::take(unsafe { &mut *core::ptr::addr_of_mut!(HELD) });
+            if console_there() {
+                let _ = uefi::system::with_stdout(|o| o.clear());
+            }
+            print!("{}", held);
+        }
+        asked
+    }
+    fn firmware_there() -> bool {
+        uefi::table::system_table_raw().is_some_and(|st| !unsafe { st.as_ref() }.boot_services.is_null())
+    }
+    fn console_there() -> bool {
+        uefi::table::system_table_raw().is_some_and(|st| !unsafe { st.as_ref() }.stdout.is_null())
+    }
     /// What is wrong is kept in \anathema\boot.log, and whoever started us goes on: the start menu, or the firmware with
     /// its next entry. (uefi's own handler switches the PC off, with nothing written anywhere.)
     #[panic_handler]
     fn panic(info: &core::panic::PanicInfo) -> ! {
         static AGAIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         let first = !AGAIN.swap(true, core::sync::atomic::Ordering::Relaxed);
+        end_quiet();
         com1("anathema-xboot: panic\n");
         if first && firmware_there() {
             let text = alloc::format!("anathema-xboot: {}\n", info);
@@ -135,6 +178,7 @@ mod uefi_app {
     /// What happened and what to do, on a clean screen, until Enter. D shows the technical reason on its own screen. A test boot, which
     /// nobody may be watching, gives `seconds`; without a keyboard or a screen the wait is just that long too.
     fn stop_page(stop: &stops::Stop, detail: &str, seconds: u64) {
+        end_quiet();
         let keyboard = firmware_there() && uefi::table::system_table_raw().is_some_and(|st| !unsafe { st.as_ref() }.stdin.is_null());
         if !keyboard || !console_there() {
             boot::stall(core::time::Duration::from_secs(seconds.min(10)));
@@ -909,6 +953,7 @@ mod uefi_app {
         };
         recount(1);
         let text = twin::screen(&places);
+        end_quiet();
         if console_there() {
             let _ = uefi::system::with_stdout(|o| o.clear());
         }
@@ -2027,6 +2072,7 @@ mod uefi_app {
         print!("{}", note);
         com1(&note);
         if done == Outcome::RolledBack {
+            end_quiet();
             println!("\nThe files macOS starts from were damaged, so the version from before the last\nupdate is being put back.");
             boot::stall(core::time::Duration::from_secs(5));
             // boot.log first: take_back's writes have to be the last ones, also when only some of them succeed
@@ -2048,6 +2094,17 @@ mod uefi_app {
         fail(&stops::START_FILES, &trustlist::stop_message(fault))
     }
 
+    /// The boot arguments as they are in the files, a test boot's first. Only for looking: take_try has the last word.
+    fn boot_args_of_this_start() -> String {
+        use anathema_xboot::update::Esp;
+        let mut args = None;
+        with_volume(|v| {
+            args = v.read("anathema/xargs-try.txt").or_else(|| v.read("anathema/xargs.txt"));
+            args.is_some()
+        });
+        args.map_or_else(|| String::from(DEFAULT_ARGS), |a| String::from_utf8_lossy(&a).into_owned())
+    }
+
     fn take_back(why: &mut String) -> bool {
         with_volume(|v| anathema_xboot::update::take_back(v, why))
     }
@@ -2062,6 +2119,8 @@ mod uefi_app {
     pub(super) fn run() -> Status {
         let _ = boot::set_watchdog_timer(0, 0x10000, None);
         com1_init();
+        // before the first line. Nothing is written yet: update::mend has to be the first to do that
+        QUIET.store(!anathema_xboot::quiet::wants_text(&boot_args_of_this_start()), Relaxed);
         println!("anathema-xboot: native x86_64 macOS kernel loader");
         let mut prev_trail = String::new();
         unsafe {
@@ -2136,6 +2195,7 @@ mod uefi_app {
             let _ = fs.write(cstr16!("\\anathema\\update.log"), &log);
         }
         if update == anathema_xboot::update::Outcome::RolledBack {
+            end_quiet();
             println!("\nThe last system update did not start, so the version from before it is being\nput back.");
             boot::stall(core::time::Duration::from_micros(2_000_000));
             let mut why = String::new();
@@ -2270,6 +2330,12 @@ mod uefi_app {
         let (args, fwcfg_note) = fwcfg::with_scanout_arg(&args, &fwcfg_probe);
         println!("{}", fwcfg_note);
         let args = anathema_xboot::update::with_started_arg(&args, started_from());
+        let args = if text_key() {
+            println!("V pressed: showing text");
+            anathema_xboot::quiet::with_text(&args)
+        } else {
+            args
+        };
         // a graphics card that the firmware put above 4 GiB and that has no room below: macOS may leave it there
         let mut pci64_note = String::from("pci64: no MCFG, not checked");
         let mut too_large_card = false;
@@ -3268,6 +3334,7 @@ mod uefi_app {
         }
         // nothing to be done here, so at least say it while the screen still works
         if too_large_card {
+            end_quiet();
             println!("\nThe graphics card has a memory window (BAR) over 1 GiB, which macOS cannot use.");
             println!("The picture will probably stand still in a moment. Turn Resize BAR (Smart Access Memory) off");
             println!("in the PC's firmware setup, then start again.\n");
@@ -3326,12 +3393,11 @@ mod uefi_app {
         drop(early);
         let pause = if too_large_card { 20 } else { 4 };
         println!("leaving boot services (pausing {} s)", pause);
-        if !args.split_whitespace().any(|arg| arg == "-v") {
+        if !anathema_xboot::quiet::wants_text(&args) {
+            // no coloured bars over the logo; the kernel's Video description stays as it is
+            unsafe { FB_BASE = 0; }
             if let Ok(mask) = fs.read(cstr16!("\\anathema\\xlogo.raw")) {
                 if show_boot_graphic(&mask) {
-                    // Suppress only drawing markers. Keep the kernel's Video
-                    // description and serial diagnostics intact.
-                    unsafe { FB_BASE = 0; }
                     com1("anathema-xboot: custom boot graphic displayed\n");
                 }
             }
