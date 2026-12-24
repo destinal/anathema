@@ -1300,6 +1300,12 @@ re_init(struct rl_softc *sc)
 	CSR_WRITE_4(sc, RL_TXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_tx_list_pa));
 	CSR_WRITE_4(sc, RL_TXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_tx_list_pa));
 
+	/*
+	 * Not before: until here the chip may still hold the ring addresses of whoever had it last (the firmware's network
+	 * boot, another system before a warm restart), and it reads there as soon as it may (seen on an RTL8111G, DMAR faults).
+	 */
+	sc->sc_busmaster(sc->sc_ctx, 1);
+
 	if (sc->rl_flags & RL_FLAG_RXDV_GATED)
 		CSR_WRITE_4(sc, RL_MISC, CSR_READ_4(sc, RL_MISC) &
 		    ~0x00080000);
@@ -1423,6 +1429,10 @@ re_stop(struct rl_softc *sc)
 	DELAY(1000);
 	CSR_WRITE_2(sc, RL_IMR, 0x0000);
 	CSR_WRITE_2(sc, RL_ISR, 0xFFFF);
+
+	/* "stop" is a request: reset, then take the right to transfer away, before anybody reuses the rings' memory */
+	re_reset(sc);
+	sc->sc_busmaster(sc->sc_ctx, 0);
 
 	/* OpenBSD: mii_down; the PHY state is simply forgotten */
 	sc->mii_active = 0;
