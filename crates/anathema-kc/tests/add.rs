@@ -109,10 +109,11 @@ fn what_is_refused_and_why() {
     assert_eq!(refused(&d, &K { id: "as.vit9696.Lilu", ..Default::default() }.write(&d)).0, "patcher");
     assert_eq!(refused(&d, &K { libs: &[("as.vit9696.Lilu", "1.2")], ..Default::default() }.write(&d)).0, "patcher");
     assert_eq!(refused(&d, &K { libs: &[("org.example.other", "1.0")], ..Default::default() }.write(&d)), ("needs-other", one("org.example.other")));
-    // the family says it fits drivers made for 2.0 to 3.4
+    // the family stands for 2.0 to 3.4; the kernel starts the driver all the same, so it is only said
     for v in ["1.9", "3.5", "x"] {
-        assert_eq!(refused(&d, &K { libs: &[("com.apple.family", v)], ..Default::default() }.write(&d)), ("needs-other", vec![format!("com.apple.family {v}")]));
+        assert_eq!(ask(&d, &K { libs: &[(KPI, "9.0"), ("com.apple.family", v)], ..Default::default() }.write(&d)).unwrap().versions, [format!("com.apple.family {v}")]);
     }
+    assert!(ask(&d, &K { libs: &[(KPI, "9.0"), ("com.apple.family", "2.0")], ..Default::default() }.write(&d)).unwrap().versions.is_empty());
     assert_eq!(refused(&d, &K { exports: vec![("__ZN6Family10gMetaClassE", 0x4100)], ..Default::default() }.write(&d)), ("class-clash", one("Family")));
     assert_eq!(refused(&d, &K { exports: vec![("__ZN9IOService10gMetaClassE", 0x4100)], ..Default::default() }.write(&d)), ("class-clash", one("IOService")));
     let long = format!("<key>x</key><string>{}</string>", "y".repeat(520 << 10));
@@ -213,7 +214,7 @@ fn real_drivers_against_real_parts() {
         let t = std::time::Instant::now();
         let r = check(&d, &[], Path::new(k)).unwrap();
         let what = match r {
-            Ok(f) => format!("fits: {:?}, in place of {:?}, private {:?}, {} bytes", f.kexts, f.replaces, f.private, f.linked.xkc.len()),
+            Ok(f) => format!("fits: {:?}, in place of {:?}, private {:?}, versions {:?}, {} bytes", f.kexts, f.replaces, f.private.len(), f.versions, f.linked.xkc.len()),
             Err(r) => format!("refused: {r:?}"),
         };
         println!("{:.1} s {k}\n    {what}", t.elapsed().as_secs_f32());

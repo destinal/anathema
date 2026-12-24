@@ -52,6 +52,8 @@ pub struct Fits {
     pub replaces: Vec<Replaced>,
     /// functions macOS keeps for its own drivers (Apple's tools would refuse them): they can change with every update
     pub private: Vec<String>,
+    /// libraries it was made for in a version this system's doesn't stand for, with that version
+    pub versions: Vec<String>,
     pub linked: Output,
 }
 
@@ -256,8 +258,10 @@ pub fn check(parts: &Path, kept: &[PathBuf], kext: &Path) -> Result<Result<Fits,
         return Ok(Err(Refused::new("already-added", [main.0.clone()])));
     }
 
-    // what it needs. The kernel starts a driver only if each library says it still fits drivers made for that version.
-    let mut lacks = Vec::new();
+    // what it needs. A library says which versions of itself it still stands for. 27.3 starts a driver all the same when
+    // that doesn't fit (AnathemaAccel asks for IOAcceleratorFamily2 1.0.0, which stands for 2.0.0 and up, and runs in
+    // every installation), so it is only something to say.
+    let (mut lacks, mut versions) = (Vec::new(), Vec::new());
     for (id, b) in &mine {
         for (lib, wants) in libraries(b) {
             if lib == "com.apple.kernel" || lib.starts_with("com.apple.kernel.") || cfg.drop_lib.contains(&lib) {
@@ -270,7 +274,7 @@ pub fn check(parts: &Path, kept: &[PathBuf], kext: &Path) -> Result<Result<Fits,
                     let since = text(l, "OSBundleCompatibleVersion").unwrap_or("");
                     let ok = matches!((version(&wants), version(since), version(now)), (Some(w), Some(s), Some(n)) if s <= w && w <= n);
                     if !ok {
-                        lacks.push(format!("{lib} {wants}"));
+                        versions.push(format!("{lib} {wants}"));
                     }
                 }
                 Some(_) => {}
@@ -333,7 +337,7 @@ pub fn check(parts: &Path, kept: &[PathBuf], kext: &Path) -> Result<Result<Fits,
     }
     let private = linked.private.iter().filter(|v| mine.iter().any(|(k, _)| *k == v.kext)).map(|v| v.symbol.clone()).collect();
     replaces.retain(|r| builtin.contains(&r.kext.id));
-    Ok(Ok(Fits { kexts: mine.iter().map(|(id, b)| describe(id, b)).collect(), replaces, private, linked }))
+    Ok(Ok(Fits { kexts: mine.iter().map(|(id, b)| describe(id, b)).collect(), replaces, private, versions, linked }))
 }
 
 fn put(cfg: &mut Config, have: &mut Vec<(String, Bundle)>, id: String, b: Bundle) {
