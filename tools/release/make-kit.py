@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """make-kit.py --new DISK --old DISK --version V --assets DIR --rt DIR --bin DIR --tools DIR --kdk DIR --source URL
-             --notes FILE --key PEM (--sums FILE | --test) [--package FILE] [--minutes N] [--jobs N] --out OUT
+             --notes FILE [--key PEM] (--sums FILE | --test) [--package FILE] [--minutes N] [--jobs N] --out OUT
 
 From one installation of the new version that has started to a signed update of the whole system, OUT/release. Everything
 about the system is read from that installation; every program, every other file and the kext collection are made here the
@@ -16,11 +16,13 @@ way a Mac makes them and have to be the installation's, or there is no release. 
   --kdk      the unpacked Kernel Debug Kit (the folder named like the build)
   --source   the address of the InstallAssistant.pkg at Apple; --package is a copy of it, or its SharedSupport.dmg, here
   --sums     hashes of our files, written where they were built. With --test they are taken from the kit itself: such a
-             release is for our own machines and says so in OUT/release.txt
+             release is for our own machines and says so; a disk with another number is taken then
+  --key      the Ed25519 key. Without it the run ends with OUT/to-sign, a small folder with sign.sh for the computer
+             that has the key. OUT and to-sign hold Apple's kexts: only what is in the release folder may go out
 
 Linux needs qemu-storage-daemon for a qcow2 disk, and mtools. About 45 GB for OUT and an hour. OUT/mac.tar is what a Mac needs to make the
 programs with --bin's own tools (`sh try.sh` in the unpacked folder): do that before a release for everybody."""
-import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, tarfile, time
+import argparse, hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
@@ -88,7 +90,7 @@ def pack(a, out, download):
     for d, _, names in os.walk(kit):
         for n in names:
             # the names of the people and machines that built it
-            if m := re.search(rb"/(?:home|Users)/(?!runner/|USER\b)[A-Za-z0-9._-]+/", open(os.path.join(d, n), "rb").read()): no(f"{os.path.relpath(os.path.join(d, n), kit)} holds a private path, {m[0].decode()}: build it with --remap-path-prefix")
+            if m := re.search(rb"/(?:home|Users)/(?!runner/|Shared/)[A-Za-z0-9._-]+/", open(os.path.join(d, n), "rb").read()): no(f"{os.path.relpath(os.path.join(d, n), kit)} holds a private path, {m[0].decode()}: build it with --remap-path-prefix")
     with tarfile.open(os.path.join(out, "kit.tar"), "w", format=tarfile.USTAR_FORMAT) as t:
         def plain(e): e.uid = e.gid = 0; e.uname = e.gname = ""; e.mtime = 0; return e
         t.add(kit, ".", filter=plain)
@@ -136,13 +138,13 @@ r=$?; [ $r = 0 ] || tail -3 try.log; echo "programs made on this Mac: $(find out
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for n in ("new", "old", "version", "assets", "rt", "bin", "tools", "kdk", "source", "notes", "key", "out"): p.add_argument("--" + n, required=True)
-    p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
+    for n in ("new", "old", "version", "assets", "rt", "bin", "tools", "kdk", "source", "notes", "out"): p.add_argument("--" + n, required=True)
+    p.add_argument("--key"); p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
     p.add_argument("--spare", type=int, default=7 << 29); p.add_argument("--minutes", type=int, default=45); p.add_argument("--jobs", type=int, default=os.cpu_count())
     a = p.parse_args()
     if bool(a.sums) == a.test: no("--sums FILE for a release, or --test for one of our own machines")
-    for n in ("new", "old", "assets", "rt", "bin", "tools", "kdk", "notes", "key", "out"): setattr(a, n, os.path.abspath(getattr(a, n)))
-    a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums)
+    for n in ("new", "old", "assets", "rt", "bin", "tools", "kdk", "notes", "out"): setattr(a, n, os.path.abspath(getattr(a, n)))
+    a.key = a.key and os.path.abspath(a.key); a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums)
     o = lambda n: os.path.join(a.out, n)
     a.set = o("set"); media, core = (os.path.join(a.tools, n) for n in ("anathema-media", "anathema-core"))
     os.makedirs(o("tmp"), exist_ok=True)
@@ -174,7 +176,7 @@ def main():
             f = o(f"{n}.install.json")
             if not os.path.exists(f): run(f"install.json of --{n}", [media, "apfs-edit", d + "@p2", "--volume", "M27", "get", "/Library/Anathema/install.json", "--out", f], o("read.log"))
             info[n] = json.load(open(f))
-        if info["new"]["system"] != a.version: no(f"the new installation calls itself {info['new']['system']}, not {a.version}: after the update its number would be wrong")
+        if info["new"]["system"] != a.version: (print if a.test else no)(f"the new installation calls itself {info['new']['system']}, not {a.version}: an image like that must not go out")
         if [int(x) for x in info["old"]["system"].split(".")] >= [int(x) for x in a.version.split(".")]: no(f"--old is version {info['old']['system']}")
         if os.path.exists(os.path.join(a.rt, "rt.manifest")):
             c = re.search(r"^commit (\w{8})", open(os.path.join(a.rt, "rt.manifest")).read(), re.M)
@@ -231,19 +233,32 @@ def main():
             for src, n in ((o("pack/kit"), "kit"), (o("keep/originals"), "keep/originals"), (o("system"), "system"), (o("tmp/programs.json"), "programs.json"), (o("tmp/try.sh"), "try.sh"), (o("tmp/none"), "keep/boot/xkc.bin")): t.add(src, n)
     step("mac.tar", mac)
 
-    b = o("set/boot/"); before = json.load(open(o("set/started.json")))["boot_before"]; boot = json.load(open(o("set/started.json")))["boot"]
+    # what is signed, in one small folder: the key may be on another computer
+    started = json.load(open(o("set/started.json"))); boot, before = started["boot"], started["boot_before"]
     changed = [f for f in boot if boot[f] != before[f] and f not in ("EFI/BOOT/BOOTX64.EFI", "anathema/xkernel")]
-    if a.test:
-        with open(o("sums.test"), "w") as s:
-            for d, _, names in sorted(os.walk(o("pack/kit"))):
-                for n in sorted(names): s.write(f"{sha(os.path.join(d, n))}  ./{os.path.relpath(os.path.join(d, n), o('pack/kit'))}\n")
-            for f in boot: s.write(f"{sha(b + os.path.basename(f))}  {os.path.basename(f)}\n")
-    if os.path.isdir(o("release")): shutil.rmtree(o("release"))
-    if os.path.exists(o("release.txt")): os.remove(o("release.txt"))
-    run("system-update.sh", ["bash", os.path.join(HERE, "system-update.sh"), "--notes", a.notes, "--macos-version", a.macos, "--macos-build", a.build, "--started", o("set/started.json"), "--system", o("pack/parts.json"), "--kit", o("pack/kit.tar"), "--sums", a.sums or o("sums.test"),
-        a.version, o("release"), a.key, f"{o('collection/xkc.bin')}={XKC}", f"{b}BOOTX64.EFI=esp:EFI/BOOT/BOOTX64.EFI:loader", *(f"{b}{os.path.basename(f)}=esp:{f}:other" for f in changed)], o("release.txt"))
-    if a.test: open(o("release.txt"), "a").write("TEST: the hashes of our files were taken from the kit itself. Not for other people's machines.\n")
-    print(open(o("release.txt")).read(), end="")
+    def to_sign(to):
+        os.makedirs(to)
+        for f in (o("set/started.json"), o("pack/parts.json"), o("pack/kit.tar"), o("collection/xkc.bin"), o("set/boot/BOOTX64.EFI"), *(o("set/boot/" + os.path.basename(f)) for f in changed)): shutil.copy(f, to)
+        shutil.copy(a.notes, os.path.join(to, "notes.txt"))
+        if a.sums: shutil.copy(a.sums, os.path.join(to, "sums"))
+        else:
+            with open(os.path.join(to, "sums"), "w") as s:
+                for d, _, names in sorted(os.walk(o("pack/kit"))):
+                    for n in sorted(names): s.write(f"{sha(os.path.join(d, n))}  ./{os.path.relpath(os.path.join(d, n), o('pack/kit'))}\n")
+                for f in boot: s.write(f"{sha(o('set/boot/' + os.path.basename(f)))}  {os.path.basename(f)}\n")
+        args = ["--notes", "notes.txt", "--macos-version", a.macos, "--macos-build", a.build, "--started", "started.json", "--system", "parts.json", "--kit", "kit.tar", "--sums", "sums"]
+        files = [f"xkc.bin={XKC}", "BOOTX64.EFI=esp:EFI/BOOT/BOOTX64.EFI:loader", *(f"{os.path.basename(f)}=esp:{f}:other" for f in changed)]
+        test = "" if a.sums else 'echo "TEST: the hashes of our files were taken from the kit itself. Not for other people\'s machines."\n'
+        open(os.path.join(to, "sign.sh"), "w").write(f"""#!/bin/bash
+# sign.sh CHECKOUT KEY.pem OUT: signs this update with the scripts of the checkout it was made with
+set -e; r=$(realpath "$1"); k=$(realpath "$2"); mkdir -p "$3"; o=$(realpath "$3"); cd "$(dirname "$0")"
+bash "$r/tools/release/system-update.sh" {shlex.join(args)} {a.version} "$o" "$k" {shlex.join(files)}
+{test}""")
+    step("to-sign", to_sign)
+    if a.key:
+        if os.path.isdir(o("release")): shutil.rmtree(o("release"))
+        if os.path.exists(o("release.txt")): os.remove(o("release.txt"))
+        run("sign.sh", ["bash", o("to-sign/sign.sh"), REPO, a.key, o("release")], o("release.txt")); print(open(o("release.txt")).read(), end="")
     say("done. Before it goes out: OUT/mac.tar on a Mac, then docs/system-release.md, step 3")
 
 
