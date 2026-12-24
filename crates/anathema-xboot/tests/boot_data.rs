@@ -1,6 +1,6 @@
 use anathema_xboot::boot_data::{
     align_up, build_fake_system_table, crc32, efi_memory_map_len, finalize_boot_args_mmap, init_boot_args, pages,
-    prepare_efi_memory_map, ring_text, set_boot_args_video, tsc_ratio_from_delta, bus_for_lapic, write_amfi_standin,
+    prepare_efi_memory_map, ring_text, set_boot_args_video, tsc_ratio_from_delta, tsc_100ms_by_pm_timer, bus_for_lapic, write_amfi_standin,
     write_identity_tables_and_gdt, write_runtime_stub, kc_takes_over_amfi, amfi_pairing, sandbox_pairing, AMFI_TAKE_OVER_TEXT, SANDBOX_POLICY_TEXT,
 };
 use anathema_xboot::macho::{rd32, rd64, KBASE};
@@ -23,6 +23,12 @@ fn aligns_pages_computes_crc32_and_clamps_tsc_ratio() {
     assert_eq!(tsc_ratio_from_delta(240_000_000), 24);
     assert_eq!(tsc_ratio_from_delta(246_000_000), 25);
     assert_eq!(tsc_ratio_from_delta(10_000_000_000), 80);
+
+    // a stall of 100.2 ms, over the end of a 24 bit timer; no timer, a dead one, one that disagrees
+    assert_eq!(tsc_100ms_by_pm_timer(200_400_000, Some(0xff_ff00), Some(358_671 - 0x100)), Some(199_999_949));
+    assert_eq!(tsc_100ms_by_pm_timer(200_400_000, None, None), None);
+    assert_eq!(tsc_100ms_by_pm_timer(200_400_000, Some(u32::MAX), Some(u32::MAX)), None);
+    assert_eq!(tsc_100ms_by_pm_timer(200_400_000, Some(0), Some(1_000_000)), None);
 
     // krackan: 1996 MHz tsc, 24 MHz apic timer
     assert_eq!(bus_for_lapic(1_996_251_000, 24_000_000), (24_051_216, 83));
@@ -66,9 +72,11 @@ fn builds_runtime_stub_amfi_standin_and_fake_system_table() {
     // a collection without the takeover (main-era, or M27_AMFI_POLICY=0) is refused, with the way out named
     let why = amfi_pairing(&kc, true).unwrap_err();
     assert!(why.contains("does not take over") && why.contains("xkc.bin") && why.contains("BOOTX64.EFI"), "{why}");
-    // the way back, on a line of its own: the previous loader, or the install stick
+    // the way back: the previous loader, then help, and only then the install stick, which erases
     let last = why.lines().last().unwrap();
-    assert!(why.lines().count() == 2 && last.contains("previous BOOTX64.EFI back") && last.contains("install stick"), "{why}");
+    let lines: Vec<&str> = why.lines().collect();
+    assert!(lines.len() == 4 && lines[1].contains("previous BOOTX64.EFI back") && lines[2].contains("anathema.summyt.net/help"), "{why}");
+    assert!(last.contains("install stick") && last.contains("erases the drive you choose, with your files on it"), "{why}");
     assert!(amfi_pairing(&kc, false).is_ok());
     kc[1000..1000 + AMFI_TAKE_OVER_TEXT.len()].copy_from_slice(AMFI_TAKE_OVER_TEXT);
     assert!(kc_takes_over_amfi(&kc));
