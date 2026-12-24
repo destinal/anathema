@@ -633,7 +633,6 @@ IOReturn AnathemaRE::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaRE::setPowerState(unsigned long state, IOService *) {
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        pci->setBusMasterEnable(true);
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
