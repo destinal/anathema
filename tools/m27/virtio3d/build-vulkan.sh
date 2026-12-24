@@ -226,8 +226,29 @@ rm -rf "$B/mesa"
 # Mesa's device-select layer: the loader lists drivers in no particular order on macOS (it sorts them on Linux
 # only), so with both drivers the CPU could come first; the layer puts a GPU first (MESA_VK_DEVICE_SELECT works too)
 MESA_TARGETS="$MESA_TARGETS src/vulkan/device-select-layer/libVkLayer_MESA_device_select.dylib"
-nice ninja -C "$B/mesa" -j"$JOBS" $MESA_TARGETS \
-	>"$B/mesa-build.log" 2>&1 || { grep -E "error|FAILED" "$B/mesa-build.log" | head -20; die "mesa build failed"; }
+mesa() {
+	nice ninja -C "$B/mesa" -j"$JOBS" $MESA_TARGETS >"$B/mesa-build.log" 2>&1 ||
+		{ grep -E "error|FAILED" "$B/mesa-build.log" | head -20; die "mesa build failed"; }
+}
+# Mesa leaves the entry points that nothing implements undefined and weak: null at run time. On macOS dyld looks for each
+# of those names, over 1800 in a driver, in every library of the process: 0.5 to 1.4 s of processor time in every program
+# that starts Vulkan. So a first link says which they are, and a second one, for each driver with its own list, has NULL
+# in their places (mesa/0006). The finished drivers go into $B/drivers: the next one's list changes the shared code.
+undefined() { llvm-nm -m -u "$1" | sed -n 's/.*weak external _\([A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' | sort; }
+all=$MESA_TARGETS
+mesa
+rm -rf "$B/drivers"; mkdir -p "$B/drivers"
+for t in $all; do case $t in */libvulkan_*.dylib) ;; *) continue ;; esac
+	log "$(basename "$t") again, without the names nothing implements"
+	undefined "$B/mesa/$t" >"$B/nulls"
+	[ -s "$B/nulls" ] || die "$(basename "$t"): no name without an implementation: has Mesa changed?"
+	find "$B/mesa" -name '*entrypoints.c' -delete
+	MESA_TARGETS=$t VK_ENTRYPOINTS_MISSING=$B/nulls mesa
+	cp "$B/mesa/$t" "$B/drivers/"
+	left=$(undefined "$B/drivers/$(basename "$t")" | wc -l)
+	log "$(basename "$t"): $(wc -l <"$B/nulls") names for dyld to look up before, $left now"
+	[ "$left" = 0 ] || die "$(basename "$t") still makes dyld look for $left names"
+done
 
 log "Vulkan loader $VK"
 rm -rf "$B/loader"
@@ -266,7 +287,7 @@ rm -rf "$P"
 mkdir -p "$P$PREFIX/lib" "$P$PREFIX/bin" "$P$PREFIX/icd.d" "$P/usr/local/share/vulkan/icd.d" "$P/usr/local/lib"
 cp -a "$B/stage$PREFIX/lib/"libvulkan*.dylib "$P$PREFIX/lib/"
 if want venus; then
-	cp "$B/mesa/src/virtio/vulkan/libvulkan_virtio.dylib" "$P$PREFIX/lib/"
+	cp "$B/drivers/libvulkan_virtio.dylib" "$P$PREFIX/lib/"
 	cp "$B/mesa/src/virtio/vulkan/virtio_icd.x86_64.json" "$P$PREFIX/icd.d/anathema_venus_icd.x86_64.json"
 	cp "$B/mesa/src/virtio/vulkan/virtio_icd.x86_64.json" "$P/usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json"
 fi
@@ -278,7 +299,7 @@ sed "s|\"library_path\": *\"[^\"]*\"|\"library_path\": \"$PREFIX/lib/libVkLayer_
 grep -q "$PREFIX/lib/libVkLayer_MESA_device_select.dylib" "$P/usr/local/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json" \
 	|| die "device-select manifest: library_path not set"
 if want lavapipe; then
-	cp "$B/mesa/src/gallium/targets/lavapipe/libvulkan_lvp.dylib" "$P$PREFIX/lib/"
+	cp "$B/drivers/libvulkan_lvp.dylib" "$P$PREFIX/lib/"
 	cp "$B/mesa/src/gallium/targets/lavapipe/lvp_icd.x86_64.json" "$P$PREFIX/icd.d/anathema_lvp_icd.x86_64.json"
 	cp "$B/mesa/src/gallium/targets/lavapipe/lvp_icd.x86_64.json" "$P/usr/local/share/vulkan/icd.d/anathema_lvp_icd.x86_64.json"
 fi

@@ -17,6 +17,7 @@ Intel or any machine without a virtio-gpu device. The 3D side is on where the de
 | Build of Mesa (Venus and lavapipe), LLVM for lavapipe, the Khronos loader and vulkaninfo on Linux | `build-vulkan.sh` | MIT (fetches Mesa: MIT; LLVM: Apache-2.0 WITH LLVM-exception; loader, tools, headers: Apache-2.0) |
 | Patch: zero-copy present (the swapchain's host-visible buffer is the IOSurface WindowServer composites; `MESA_WSI_METAL_ZERO_COPY=0` for the copy) and direct scanout of a full-screen window (`MESA_WSI_METAL_SCANOUT=1`, off by default) | `mesa/0005-*` | MIT |
 | Patches: ICD exports on darwin (from the Metal layer's lavapipe build), device-select layer without libdrm | `mesa/0003-*`, `mesa/0004-*` | MIT |
+| Patch: NULL for entry points nothing implements, so that dyld doesn't look for 1811 (Venus) and 2375 (lavapipe) names in every program | `mesa/0006-*` | MIT |
 | Tests | `anvgpu-test.c` (the user client), `anvgpu-remap-test.c`, `anvgpu-ring-test.c`, `anvgpu-stat.c`; Vulkan: `vktest/` (compute, offscreen render with a checksum, transfers), `vktri/` (a spinning triangle or cube in windows: resize, minimize, several windows, MVK) | MIT |
 
 ## Host side
