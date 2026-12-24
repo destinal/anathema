@@ -1,6 +1,6 @@
 # Driver manager: the interface between the engine and its users (app page, Terminal)
 
-Version 1, 2026-12-24, a draft: the engine is being written against it. **All answers are codes**; the app writes its own words, the
+Version 1, 2026-12-24, a draft: the engine is being written against it. Changes are listed at the end. **All answers are codes**; the app writes its own words, the
 suggested English is only what the Terminal tool prints.
 
 ## 1. Pieces
@@ -85,7 +85,7 @@ A new `try` replaces a waiting trial. Kept drivers stay on in the trial start.
 | `not-admin` | this account is no administrator | Only an administrator of this PC can add or remove drivers. |
 | `check-first` | no (or too old) check for this sha256 | Check the file again first. |
 | `refused` | + `refused` as above | as above |
-| `no-parts` | installation from before 0.1.3 | This installation was made before drivers could be added. Install Anathema 0.1.3 or newer (your files stay)... |
+| `no-parts` | installation from before 0.1.3 | This installation can't add drivers yet. Update Anathema to 0.1.3 or newer first. |
 | `parts-other` | parts don't belong to this system (an update brought another collection) | The files needed to add drivers don't match this version of Anathema. |
 | `no-room` | + `needed_mb`, `free_mb` | Not enough room on the boot partition: N MB needed, N MB free. |
 | `disk-full` | macOS volume | Not enough free space on the macOS drive. |
@@ -165,3 +165,13 @@ While something is on trial, or a notice is from this start, the service keeps `
 - 12-24, 4 (app worker's proposal, agreed): `anathema-driver notice` first reads /Applications/Anathema.app/Contents/Info.plist. Key `AnathemaDriversPage` (integer) = 1, the interface version the page
   speaks: it runs `/usr/bin/open -b net.summyt.anathema` and ends. Missing, unreadable or another number: its own window. It runs as the logged-in user, never as root, and the key decides nothing else.
 - 12-24, 5: new warning `other-version`: made for another version of a library. Not a reason to refuse: 27.3 starts such drivers (AnathemaAccel is one).
+- 12-24, 6 (for aiyan's page, hub #2516). Only additions, but for one wrong sentence:
+  1. `no-parts`, Terminal text: "This installation can't add drivers yet. Update Anathema to 0.1.3 or newer first." The old one promised that a new installation keeps the files; it erases them. Code and meaning are the same.
+     An update of the app alone doesn't bring the parts; the system update has to.
+  2. `state` gets `"builtin":[{"id":"net.summyt.anathema.re","name":"AnathemaRE","version":"1.1","in_use":true|false|null,"replaced_by":null|"<id of the added driver that runs in its place now>"}]`: the drivers
+     that come with Anathema (ours, not Apple's). `in_use`: it runs a device of this PC in this start; null = not known. Empty while `ready` is false.
+  3. `check` gets `"size"` (bytes of the driver, all its files) and `maker.copyright` (a text of the file or null, NOT verified, like `signer`).
+  4. `remove` of a driver that is `waiting-for-restart` is `cancel`: at once, administrator, no password. A kept one with `running:false` goes at once too (`restart_needed` says whether a restart is left to do), but with the password.
+  5. Names of the page: waiting = `waiting-for-restart`, trying = `on-trial`, kept = `kept`, leaving = `removing`, left out = `off-bad-starts`. The page also has to show `trial-over`, `trial-failed` and `off-after-update`: listed, not in use.
+  6. This start is the trial: `this_start` = "trial", and the driver is `on-trial`. A trial that failed: `notice.code` = `trial-failed`, and the driver has this state.
+  7. No switch for "off, but still there": remove it, add the file again. Double click opens `.kext` only; `.zip` and `.dmg` come through "Add a Driver" or by dropping them.
