@@ -686,6 +686,13 @@ fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs:
     r
 }
 
+/// The library of ours a program loads at its start if the system has it: iconservicesagent draws the app icons with Metal
+/// on the processor where there is no GPU (tools/m27/metal/runtime/softicons.m; it comes with the Metal layer).
+fn weak_dylib(rel: &str) -> Option<&'static str> {
+    (rel == "System/Library/CoreServices/iconservicesagent")
+        .then_some("/System/Library/Extensions/AnathemaMetal.bundle/Contents/Frameworks/libanasofticons.dylib")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn one_from(tool: &Path, rt: &Path, how: How, rel: &str, src: &Path, out: &Path, jobs: usize, name: &str, bin: &Path) -> Result<()> {
     let tmp = out.join(format!("{name}.x86.tmp"));
@@ -710,6 +717,9 @@ fn one_from(tool: &Path, rt: &Path, how: How, rel: &str, src: &Path, out: &Path,
         cmd.env("M27AOT_CL_CGLUE", "1");
     } else {
         cmd.env_remove("M27AOT_CL_CGLUE");
+    }
+    if let Some(d) = weak_dylib(rel) {
+        cmd.arg("--weak-dylib").arg(d);
     }
     if let Some(c) = how.clang {
         // the bundled compiler, by path (m27aot takes it from M27AOT_CC before looking on PATH)
@@ -899,6 +909,14 @@ pub fn assemble(inputs: &Path, aot_dir: &Path, tree: &Path, base: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icon_agent_loads_the_library_the_metal_layer_ships() {
+        let build = include_str!("../../../tools/m27/metal/build-macos.sh");
+        let lib = weak_dylib("System/Library/CoreServices/iconservicesagent").unwrap();
+        assert!(build.contains(&format!("-install_name {lib} ")), "tools/m27/metal/build-macos.sh builds another install name");
+        assert_eq!(weak_dylib("System/Library/CoreServices/iconservicesd"), None);
+    }
 
     #[test]
     fn an_aot_list_file_names_exactly_what_is_translated() {

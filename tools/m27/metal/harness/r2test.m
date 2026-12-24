@@ -326,6 +326,81 @@ static void px8(id<MTLTexture> t, int x, int y, uint8_t out[4])
 	[t getBytes:out bytesPerRow:4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
 }
 
+// a pipeline without a fragment function still rasterizes: it marks the stencil where a second draw may write (RenderBox
+// draws the outlines of its clip shapes so; dropped, every app icon came out empty)
+static void noFragmentCase(void)
+{
+	id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 16, 16, NO, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8 width:16 height:16 mipmapped:NO];
+	sd.usage = MTLTextureUsageRenderTarget;
+	sd.storageMode = MTLStorageModePrivate;
+	id<MTLRenderPipelineState> p[2];
+	for (int k = 0; k < 2; k++) {
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [t2Lib newFunctionWithName:@"v_pos"];
+		d.fragmentFunction = k ? [t2Lib newFunctionWithName:@"f_red"] : nil;
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+		p[k] = [dev newRenderPipelineStateWithDescriptor:d error:nil];
+	}
+	MTLStencilDescriptor *mark = [MTLStencilDescriptor new], *test = [MTLStencilDescriptor new];
+	mark.depthStencilPassOperation = MTLStencilOperationReplace;
+	test.stencilCompareFunction = MTLCompareFunctionEqual;
+	id<MTLDepthStencilState> ds[2];
+	for (int k = 0; k < 2; k++) {
+		MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+		d.frontFaceStencil = d.backFaceStencil = k ? test : mark;
+		ds[k] = [dev newDepthStencilStateWithDescriptor:d];
+	}
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = rt;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.stencilAttachment.texture = [dev newTextureWithDescriptor:sd];
+	rp.stencilAttachment.loadAction = MTLLoadActionClear;
+	static const float left[16] = {-1, -1, 0, 1, -1, 1, 0, 1, 0, -1, 0, 1, 0, 1, 0, 1}, all[16] = {-1, -1, 0, 1, -1, 1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1};
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+	[e setStencilReferenceValue:1];
+	for (int k = 0; k < 2 && p[0] && p[1]; k++) {
+		[e setRenderPipelineState:p[k]];
+		[e setDepthStencilState:ds[k]];
+		[e setVertexBytes:k ? all : left length:sizeof all atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	}
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	uint8_t a[4], b[4];
+	px8(rt, 4, 8, a);
+	px8(rt, 12, 8, b);
+	result("nofragment", a[0] == 255 && b[0] == 0, @"stencil marked by a pipeline without a fragment function: left %d want 255, right %d want 0", a[0], b[0]);
+}
+// equal descriptors may share a pipeline state (runtime/kept.mm); one that differs in a single field must not
+static void keptCase(void)
+{
+	MTLRenderPipelineDescriptor *(^desc)(int) = ^(int change) {
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [t2Lib newFunctionWithName:@"v_pos"];
+		d.fragmentFunction = [t2Lib newFunctionWithName:change == 1 ? @"f_position" : @"f_red"];
+		d.colorAttachments[0].pixelFormat = change == 2 ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+		d.colorAttachments[0].writeMask = change == 3 ? MTLColorWriteMaskGreen : MTLColorWriteMaskAll;
+		d.colorAttachments[0].blendingEnabled = change == 4;
+		d.rasterizationEnabled = change != 5;
+		if (change == 6) d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+		return d;
+	};
+	id<MTLRenderPipelineState> first = [dev newRenderPipelineStateWithDescriptor:desc(0) error:nil];
+	int shared = 0, missing = first ? 0 : 1;
+	for (int c = 1; c <= 6; c++) {
+		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:desc(c) error:nil];
+		if (!p) missing++;
+		if (p == first) shared++;
+	}
+	id<MTLRenderPipelineState> again = [dev newRenderPipelineStateWithDescriptor:desc(0) error:nil];
+	result("kept", !shared && !missing && again, @"%d of 6 different descriptors got the first one's pipeline, %d got none; an equal one got %s", shared, missing,
+	       again == first ? "the same" : "another");
+}
+
 static void t2Cases(void)
 {
 	NSError *e = nil;
@@ -334,6 +409,8 @@ static void t2Cases(void)
 		result("t2", NO, @"library: %@", e);
 		return;
 	}
+	noFragmentCase();
+	keptCase();
 	MTLTextureUsage rtu = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 	MTLClearColor black = MTLClearColorMake(0, 0, 0, 0);
 	// 03-T2-01/02/16: the top-left triangle, culling with the default winding (clockwise on screen = front)

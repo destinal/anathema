@@ -508,7 +508,15 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"no compute function");
 		return nil;
 	}
-	AnaComputePipeline *p = [[AnaComputePipeline alloc] initWithDevice:self function:fn descriptor:desc error:error];
+	__block NSError *why = nil;
+	AnaComputePipeline * (^make)(void) = ^{
+		NSError *e = nil;
+		AnaComputePipeline *x = [[AnaComputePipeline alloc] initWithDevice:self function:fn descriptor:desc error:&e];
+		why = e;
+		return x;
+	};
+	AnaComputePipeline *p = [self keepsPipelines] ? anaKeptPipeline(anaPipelineKey(desc), make) : make();
+	if (!p && error) *error = why;
 	// any reflection flag (unknown bits too) gives reflection built from the AIR metadata (R4.9.3)
 	if (p && reflection && (options & ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss))
 		*reflection = anaComputeReflection(p.info);
@@ -607,15 +615,29 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 {
 	return [[AnaDepthStencilState alloc] initWithDevice:self descriptor:d];
 }
+- (BOOL)keepsPipelines { return _vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; } // kept.mm
+- (AnaRenderPipeline *)renderPipeline:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
+{
+	__block NSError *why = nil;
+	AnaRenderPipeline * (^make)(void) = ^{
+		NSError *e = nil;
+		AnaRenderPipeline *x = [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:&e];
+		why = e;
+		return x;
+	};
+	AnaRenderPipeline *p = [self keepsPipelines] ? anaKeptPipeline(anaPipelineKey(d), make) : make();
+	if (!p && error) *error = why;
+	return p;
+}
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
 {
-	return [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
+	return [self renderPipeline:d error:error];
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)error
 {
 	if (r) *r = nil;
-	AnaRenderPipeline *p = [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
+	AnaRenderPipeline *p = [self renderPipeline:d error:error];
 	if (p && r && (o & ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss)) { // reflection from the AIR metadata
 		air2spv::KernelInfo vs = p.vsInfo, fs = p.fsInfo;
 		*r = anaRenderReflection(vs, p.rasterizes ? &fs : nullptr);

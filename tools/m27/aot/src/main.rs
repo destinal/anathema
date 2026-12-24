@@ -682,6 +682,7 @@ fn real_main() -> Result<(), String> {
     let mut stamp = false;
     let mut name_arg: Option<String> = None;
     let (mut rt_objs, mut build_rt_dir, mut sign_only, mut ident_arg) = (None, None, None, None);
+    let mut weak_dylibs: Vec<String> = vec![];
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -695,6 +696,11 @@ fn real_main() -> Result<(), String> {
             }
             "--entitlements" => {
                 ents = Some(args[i + 1].clone());
+                i += 1
+            }
+            // a library of ours the program loads at its start, if it is there (repeatable)
+            "--weak-dylib" => {
+                weak_dylibs.push(args.get(i + 1).ok_or("--weak-dylib needs an install name")?.clone());
                 i += 1
             }
             "--jobs" => {
@@ -802,10 +808,13 @@ fn real_main() -> Result<(), String> {
     let mut tm = Timer::new();
     let data = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
     // an input m27aot cannot take (not arm64, encrypted, an odd file type) exits 2, not 3
-    let m = macho::Macho::parse(data).map_err(|e| {
+    let mut m = macho::Macho::parse(data).map_err(|e| {
         EXIT_CLASS.store(2, std::sync::atomic::Ordering::SeqCst);
         e
     })?;
+    for d in &weak_dylibs {
+        m.add_weak_dylib(d);
+    }
     if m.encrypted {
         EXIT_CLASS.store(2, std::sync::atomic::Ordering::SeqCst);
         return Err(format!("{input}: encrypted (LC_ENCRYPTION_INFO_64 with cryptid set)"));

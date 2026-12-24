@@ -952,6 +952,13 @@ impl Applier {
                 self.t.place(&format!("{dir}/{r}"), if exec { 0o755 } else { 0o644 }, 0, Some(0), Content::Copy(b.join(&r)))?;
             }
             self.t.chown_r(dir, 0, 0);
+            // the bundle's own job: compiles the app icons' shaders before anybody logs in (metal/runtime/iconshaders.m)
+            let job = "net.summyt.anathema.iconshaders.plist";
+            let src = b.join("Contents/Resources").join(job);
+            if src.is_file() {
+                self.t.mkdir_p("/Library/LaunchDaemons")?;
+                self.inst(&src, &format!("/Library/LaunchDaemons/{job}"), 0o644, 0, 0)?;
+            }
         }
 
         say("apply done");

@@ -384,6 +384,7 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
     assert!(st.success());
     put(&pay, "gpu/AnathemaMetal.bundle/Contents/Info.plist", b"info");
     put(&pay, "gpu/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal", b"gate");
+    put(&pay, "gpu/AnathemaMetal.bundle/Contents/Resources/net.summyt.anathema.iconshaders.plist", b"job");
     put(&pay, "aot/list.tsv", b"");
     put(&pay, "aot/MenuBarAgent.app/Contents/Info.plist", b"info");
     put(&pay, "creds/user", b"alice\n");
@@ -415,6 +416,9 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
         assert_eq!((e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["uid"].as_u64(), e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["mode"].as_u64().map(|m| m & 0o7777)), (Some(0), Some(0o755)));
         assert_eq!(e("/usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json")["uid"].as_u64(), Some(0));
         assert_eq!(e("/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal")["mode"].as_u64().map(|m| m & 0o7777), Some(0o755));
+        let job = "/Library/LaunchDaemons/net.summyt.anathema.iconshaders.plist"; // launchd takes only root's, writable by nobody else
+        assert_eq!(fs::read(tree.join(&job[1..])).unwrap(), b"job");
+        assert_eq!((e(job)["uid"].as_u64(), e(job)["gid"].as_u64(), e(job)["mode"].as_u64().map(|m| m & 0o7777)), (Some(0), Some(0), Some(0o644)));
         // the package's own /Library entry (0700 here) does not change the system's folder
         if let Some(l) = m.get("/Library") {
             assert_eq!((l["gid"].as_u64(), l["mode"].as_u64().map(|m| m & 0o7777)), (Some(80), Some(0o755)), "/Library changed: {l}");

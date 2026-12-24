@@ -280,6 +280,19 @@ impl Macho {
         Ok(m)
     }
 
+    /// One more LC_LOAD_WEAK_DYLIB, behind the others: imports name their library by its number, so none may move.
+    pub fn add_weak_dylib(&mut self, install_name: &str) {
+        let size = (24 + install_name.len() + 1).next_multiple_of(8);
+        let mut raw = Vec::with_capacity(size);
+        // cmd, cmdsize, name offset, timestamp, current and compatibility version
+        for v in [LC_LOAD_WEAK_DYLIB, size as u32, 24, 2, 0x10000, 0x10000] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(install_name.as_bytes());
+        raw.resize(size, 0);
+        self.cmds.push(LoadCmd { cmd: LC_LOAD_WEAK_DYLIB, raw });
+    }
+
     fn parse_chained(&mut self, h: usize) -> Result<(), String> {
         let d = &self.data;
         let starts_off = rd32(d, h + 4) as usize;
@@ -816,5 +829,40 @@ mod dyld_info_tests {
             let e = bound(b, "bind").unwrap_err();
             assert!(e.contains(want), "{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod weak_dylib_tests {
+    use super::*;
+
+    #[test]
+    fn a_weak_dylib_goes_behind_the_others() {
+        // an arm64 dylib with a __TEXT of one page and one library of its own
+        let mut f = vec![0u8; 0x4000];
+        let own = b"/usr/lib/libSystem.B.dylib\0\0\0\0\0\0";
+        let mut cmds: Vec<u8> = vec![];
+        for v in [LC_SEGMENT_64, 72] {
+            cmds.extend_from_slice(&v.to_le_bytes());
+        }
+        cmds.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+        for v in [0u64, 0x4000, 0, 0x4000] {
+            cmds.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [5u32, 5, 0, 0, LC_LOAD_DYLIB, 24 + own.len() as u32, 24, 2, 0, 0] {
+            cmds.extend_from_slice(&v.to_le_bytes());
+        }
+        cmds.extend_from_slice(own);
+        for (i, v) in [0xfeed_facfu32, 0x0100_000c, 0, 6, 2, cmds.len() as u32, 0, 0].into_iter().enumerate() {
+            f[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        f[32..32 + cmds.len()].copy_from_slice(&cmds);
+        let mut m = Macho::parse(f).unwrap();
+        m.add_weak_dylib("/a/libours.dylib");
+        let last = m.cmds.last().unwrap();
+        assert_eq!(m.cmds.iter().map(|c| c.cmd).collect::<Vec<_>>(), [LC_SEGMENT_64, LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB]);
+        // 24 bytes, the name, its zero, filled up to a multiple of 8
+        assert_eq!((last.raw.len(), rd32(&last.raw, 4), rd32(&last.raw, 8)), (48, 48, 24));
+        assert_eq!(cstr(&last.raw, 24), "/a/libours.dylib");
     }
 }

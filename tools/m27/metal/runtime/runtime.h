@@ -66,6 +66,9 @@ std::vector<uint8_t> anaFunctionAIR(id<MTLFunction> fn); // -[MTLFunction bitcod
 air2spv::Options anaTranslatorOptions(AnaVk *vk);
 // a pipeline descriptor's linked functions (functions + privateFunctions) for the translator; WHAT names the stage in the log
 std::vector<air2spv::Options::Linked> anaLinkedFunctions(MTLLinkedFunctions *lf, const char *what);
+NSData *anaPipelineKey(MTLRenderPipelineDescriptor *d); // kept.mm
+NSData *anaPipelineKey(MTLComputePipelineDescriptor *d);
+id anaKeptPipeline(NSData *key, id (^make)(void));
 NSMethodSignature *anaForwardSignature(SEL s); // object.mm: the unimplemented-selector safety net
 void anaForwardZero(id self, NSInvocation *inv);
 

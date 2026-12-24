@@ -48,7 +48,7 @@ for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd gr
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
 done
-for s in calltimes twin vk object device buffer pipeline queue sync reflection formats texture render; do
+for s in calltimes twin vk object device kept buffer pipeline queue sync reflection formats texture render; do
 	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
@@ -75,6 +75,15 @@ LLVMSYS=$("$LLVM_MACOS/bin/llvm-config" --link-static --system-libs | sed 's/-lz
 $LD -dylib -install_name @rpath/libanametal.dylib -exported_symbols_list "$OUT/exports.txt" -o "$B/Frameworks/libanametal.dylib" "${objs[@]}" \
 	-L"$("$LLVM_MACOS/bin/llvm-config" --libdir)" $LLVMLIBS $LLVMSYS \
 	-framework Foundation -framework Metal -framework IOKit -framework IOSurface -lobjc -lc++ -lSystem
+# iconservicesagent's own way to a device where there is no GPU (runtime/softicons.m)
+clang $T -O2 -fobjc-arc -Wall -c "$here/runtime/softicons.m" -o "$OUT/obj/softicons.o"
+$LD -dylib -install_name /System/Library/Extensions/AnathemaMetal.bundle/Contents/Frameworks/libanasofticons.dylib \
+	-o "$B/Frameworks/libanasofticons.dylib" "$OUT/obj/softicons.o" -framework Foundation -framework CoreImage -framework Metal -lobjc -lSystem
+# and the program that has root's agent compile its shaders ahead (runtime/iconshaders.m), started by launchd
+clang $T -O2 -fobjc-arc -Wall -c "$here/runtime/iconshaders.m" -o "$OUT/obj/iconshaders.o"
+$LD -execute -o "$B/MacOS/iconshaders" "$OUT/obj/iconshaders.o" -framework Foundation -framework AppKit -framework CoreGraphics \
+	-framework SystemConfiguration -framework UniformTypeIdentifiers -lobjc -lSystem
+cp "$here/runtime/net.summyt.anathema.iconshaders.plist" "$B/Resources/"
 # the test programs: mtltest (Metal API), airgen (fixtures), vkrun (native Vulkan baseline, against the loader)
 for p in mtltest; do
 	clang $T -O2 -fobjc-arc -c "$here/harness/$p.m" -o "$OUT/obj/$p.o"
@@ -88,6 +97,8 @@ clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtlwin.m" -o "$OUT/obj/mtlwin.o"
 $LD -execute -o "$OUT/mtlwin" "$OUT/obj/mtlwin.o" -framework Foundation -framework AppKit -framework Metal -framework QuartzCore -framework IOSurface -framework CoreGraphics -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtldevs.m" -o "$OUT/obj/mtldevs.o"
 $LD -execute -o "$OUT/mtldevs" "$OUT/obj/mtldevs.o" -framework Foundation -framework Metal -lobjc -lSystem
+clang $T -O2 -fobjc-arc -Wall -c "$here/harness/softicons.m" -o "$OUT/obj/softicons-test.o"
+$LD -execute -o "$OUT/softicons" "$OUT/obj/softicons-test.o" -framework Foundation -framework Metal -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/sevtest.m" -o "$OUT/obj/sevtest.o"
 $LD -execute -o "$OUT/sevtest" "$OUT/obj/sevtest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
 clang $T -O2 -fobjc-arc -c "$here/fixtures/airgen.m" -o "$OUT/obj/airgen.o"
