@@ -125,6 +125,10 @@ pub trait Platform: Send + Sync {
     // ---- network
     fn ifaces(&self) -> Vec<Iface>;
     fn link_up(&self, iface: &str);
+    /// An Android phone is on a USB cable, whether it shares its connection or not.
+    fn phone(&self) -> bool {
+        false
+    }
     /// Asks the network for an address and applies it. Blocks for at most `wait`; without an answer it goes on asking,
     /// until `release`, another `dhcp` or `apply_static` on that interface.
     fn dhcp(&self, iface: &str, wait: Duration) -> Result<Ipv4, String>;
