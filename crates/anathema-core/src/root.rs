@@ -314,8 +314,15 @@ impl Targets {
     }
 }
 
-/// Why standin_keep.tsv leaves `rel` untranslated.
+/// Apple's malware scanners: launchd runs them in the background with root's rights and they remove what they match.
+/// No system made so far has had them, and taking whole apps must not switch them on by itself.
+const SCANNERS: &str = "Library/Apple/System/Library/CoreServices/XProtect.app/";
+
+/// Why `rel` stays untranslated on purpose (standin_keep.tsv, and the scanners).
 fn kept_out(rel: &str) -> Option<&'static str> {
+    if rel.starts_with(SCANNERS) {
+        return Some("malware scanners");
+    }
     KEEP.lines().filter_map(|l| l.split_once('\t')).find(|(p, _)| *p == rel).map(|(_, why)| why)
 }
 
@@ -1005,6 +1012,7 @@ mod tests {
         assert!(!all.wants("usr/libexec/newd"));
         assert!(!all.wants("System/Library/Old.app"));
         assert!(!all.wants("usr/bin/shortcuts"));
+        assert!(!all.wants("Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtectRemediatorX"));
     }
 
     #[test]
