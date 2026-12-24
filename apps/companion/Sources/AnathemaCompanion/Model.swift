@@ -228,8 +228,9 @@ final class CompanionModel {
         confirmLaunch()
         showLastResult()
         resetBuild()
-        services?.setCheckJob(autoCheck)
         if autoCheck { await checkForUpdates(manual: false) }
+        // after that check: launchd starts a new job at once, and it must find that today is done
+        services?.setCheckJob(autoCheck)
     }
 
     /// What status.json says about a job that ended while nobody was looking. Read once.

@@ -100,6 +100,16 @@ final class DailyCheckTests: XCTestCase {
         XCTAssertEqual(rig.model.offers, ["app-0.2.0"])
     }
 
+    func testTheJobIsSetUpOnlyOnceTheAppHasChecked() async {
+        let rig = AppUpdateTests().rig(), calls = Hits(), feed = rig.feed
+        var j = job(calls)
+        j.load = { _ in calls.add(feed.count > 0 ? "after the check" : "before the check") }
+        rig.model.services?.checkJob = j
+        await rig.model.launch()
+        for _ in 0..<100 where calls.all.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(calls.all, ["after the check"], "the job would ask and speak up while the app is being opened")
+    }
+
     // MARK: the launchd job
 
     private func job(_ calls: Hits) -> CheckJob {
