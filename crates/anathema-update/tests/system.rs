@@ -288,12 +288,12 @@ fn the_tool_is_asked_for_exactly_these_items() {
     use anathema_update::system::{forget_old_items, OLD_ITEMS};
     let d = tempfile::tempdir().unwrap();
     let (tool, said) = (d.path().join("tool"), d.path().join("said"));
-    fs::write(&tool, format!("#!/bin/sh\necho \"$HOME $*\" >> {}\n[ $3 != {} ]\n", said.display(), OLD_ITEMS[0].0)).unwrap();
+    fs::write(&tool, format!("#!/bin/sh\necho \"$HOME $*\" >> {}\n[ $3 != {} ]\n", said.display(), OLD_ITEMS[0][1])).unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let uid = fs::metadata(d.path()).unwrap().uid();
     forget_old_items(tool.to_str().unwrap(), uid, std::path::Path::new("/Users/ada/Library/Keychains/login.keychain-db"));
     let k = "/Users/ada/Library/Keychains/login.keychain-db";
-    assert_eq!(fs::read_to_string(said).unwrap(), format!("/Users/ada delete-generic-password -s com.apple.accessibility.guestpass {k}\n/Users/ada delete-generic-password -s com.apple.continuity.encryption -a handoff-own-encryption-key {k}\n/Users/ada delete-generic-password -s com.apple.scopedbookmarksagent.xpc.encrypted {k}\n"));
+    assert_eq!(fs::read_to_string(said).unwrap(), format!("/Users/ada delete-generic-password -s com.apple.accessibility.guestpass -a deviceUUID {k}\n/Users/ada delete-generic-password -s com.apple.continuity.encryption -a handoff-own-encryption-key {k}\n/Users/ada delete-generic-password -s com.apple.scopedbookmarksagent.xpc.encrypted -l com.apple.scopedbookmarksagent.xpc.encrypted {k}\n"));
 }
 
 /// Back on a version whose login window can't ask for name and password: a person who switched that on would be locked out.

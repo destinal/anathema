@@ -40,13 +40,14 @@ const KEYCHAIN_MAX: u64 = 256 << 20;
 /// 0.1.2 don't have it.
 const NAME_AND_PASSWORD: &str = "/System/Library/PrivateFrameworks/PlatformSSO.framework/Support/PlatformSSOUIAgent.app/Contents/MacOS/PlatformSSOUIAgent";
 
-/// Service and account of what the programs of 0.1.0 to 0.1.2 kept for themselves in a login keychain: a random name for
-/// this Mac (Accessibility), Handoff's own key (sharingd), and the key of remembered file permissions
-/// (ScopedBookmarkAgent). The person has typed in none of it. talagentd replaces its own by itself.
-pub const OLD_ITEMS: [(&str, Option<&str>); 3] = [
-    ("com.apple.accessibility.guestpass", None),
-    ("com.apple.continuity.encryption", Some("handoff-own-encryption-key")),
-    ("com.apple.scopedbookmarksagent.xpc.encrypted", None),
+/// What the programs of 0.1.0 to 0.1.2 kept for themselves in a login keychain, as `security` finds it: exactly these, by
+/// service and account (the last has none: service and label). A random name for this Mac (Accessibility), Handoff's own key
+/// (sharingd), and the key of remembered file permissions (ScopedBookmarkAgent). The person has typed in none of it, and
+/// macOS wrote no creator into them. talagentd replaces its own by itself.
+pub const OLD_ITEMS: [[&str; 4]; 3] = [
+    ["-s", "com.apple.accessibility.guestpass", "-a", "deviceUUID"],
+    ["-s", "com.apple.continuity.encryption", "-a", "handoff-own-encryption-key"],
+    ["-s", "com.apple.scopedbookmarksagent.xpc.encrypted", "-l", "com.apple.scopedbookmarksagent.xpc.encrypted"],
 ];
 
 /// The signed list: every file that differs between the versions the update is for and the new one.
@@ -163,9 +164,9 @@ pub enum Settled {
 pub fn forget_old_items(tool: &str, uid: u32, keychain: &Path) {
     use std::os::unix::process::CommandExt;
     let Some(home) = keychain.ancestors().nth(3) else { return };
-    for (service, account) in OLD_ITEMS {
+    for item in OLD_ITEMS {
         let mut c = std::process::Command::new(tool);
-        c.args(["delete-generic-password", "-s", service]).args(account.iter().flat_map(|a| ["-a", *a])).arg(keychain);
+        c.arg("delete-generic-password").args(item).arg(keychain);
         c.env_clear().env("HOME", home).current_dir("/").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         // SAFETY: no arguments
         if unsafe { libc::geteuid() } == 0 {

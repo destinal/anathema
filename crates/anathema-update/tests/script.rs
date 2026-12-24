@@ -292,7 +292,7 @@ fn a_kit_goes_out_without_the_kext_collection() {
     std::fs::write(p("parts.json"), &list).unwrap();
     let recipe = serde_json::json!({"format":1,"source":"https://swcdn.apple.com/a/InstallAssistant.pkg","spare":1000,"download":50,
         "translate":{"bin/x":70},"place":{"bin/x":"bin/x.real"},"minutes":45,"patch":{"/c/cache":[{"at":1,"new":"ff"}]},"insert":{"/l/ws.plist":[{"at":1,"new":"61"}]},"copy":{"/l/b.plist":"/l/a.plist"}});
-    let index = format!("anathema file index 1\nbuild 26C62\nchunks 0\nfiles 2\n0\t30\t{0}\tbin/x\n30\t5\t{1}\tbin/other\n", "0".repeat(64), sha_hex(b"Apple's own"));
+    let index = format!("anathema file index 1\nbuild 26C62\nchunks 2\n0\t12\t9\t16\t0\t{0}\n1\t40\t9\t16\t16\t{0}\t77\t9\nfiles 2\n0\t30\t{0}\tbin/x\n30\t5\t{1}\tbin/other\n", "0".repeat(64), sha_hex(b"Apple's own"));
     let sums = |kit: &std::collections::BTreeMap<&str, Vec<u8>>| {
         let loader = std::iter::once(("BOOTX64.EFI", sha_hex(b"MZ our loader")));
         let l: String = kit.iter().map(|(n, d)| (*n, sha_hex(d))).chain(loader).map(|(n, h)| format!("{h}  {n}\n")).collect();

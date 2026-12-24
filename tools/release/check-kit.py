@@ -57,7 +57,7 @@ def index(data):
     """path: (size, hash) of Apple's files. Nothing but those numbers may be in it."""
     rows = data.decode("utf-8").splitlines()
     start = next((i for i, l in enumerate(rows) if re.fullmatch(r"files \d+", l)), None)
-    head = r"anathema file index 1|build \w+|chunks \d+|[0-9\t]+[0-9a-f]{64}"
+    head = r"anathema file index 1|build \w+|chunks \d+|[0-9\t]+[0-9a-f]{64}(\t\d+\t\d+)?"
     if start is None or not all(re.fullmatch(head, l) for l in rows[:start]): no("files.txt of the kit is not a file index")
     out = {}
     for l in rows[start + 1:]:
