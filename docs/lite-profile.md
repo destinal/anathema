@@ -48,7 +48,7 @@ QEMU, 26C62, standard VGA (WindowServer draws with the CPU), 4 CPUs, 6 GB unless
 | until the CPU is quiet (60 s below 0.3 threads) | 597 s | 153 s | 124 s | not taken the same way yet |
 | CPU seconds spent until then | 1239 | 182 | 104 | not taken the same way yet |
 | CPU over 10 quiet minutes, whole VM | 0.07 threads | 0.07 threads | 0.05 threads | not taken yet |
-| own memory of a copy of a saved VM (host load 3 to 24): idle 2 min | 248 MB | 388 MB | | 129 MB |
+| own memory of a copy of a saved VM (standard and lite-test on an AMD laptop, lite-min on an Intel PC): idle 2 min | 248 MB | 388 MB | | 129 MB |
 | ... with TextEdit / with Safari too | 1779 / 2018 MB | 1425 / 1475 MB | | 629 MB / 1508 MB |
 | least memory that still ran all nine test apps | 3 GB, 48 MB left | not tried below 3 GB | | 2 GB (first version), 562 MB left |
 
@@ -115,7 +115,7 @@ The same scripts ran on the standard image and on lite-test (saved VMs, 2026-12-
 |---|---|---|---|
 | an app's window, typing, menus, dragging, save panel | yes: same result | yes: same result | |
 | an app starts, works, crashes: nine apps (Finder, Terminal, TextEdit, System Settings, Calculator, Preview, Safari, one Intel, one translated) | yes: same verdict for all nine, the crashes of Preview and of the translated one too | yes: same verdict but for Preview, which ended at once; fixed since | |
-| every app is started for 8 s (66 apps): stays or ends | 63 of 66 the same: Siri AI ends; **Clock and Journal crashed only on the standard** | the same 63 | app crashes that need the background services (one run each) |
+| every app is started for 8 s (66 apps): stays or ends | not compared on one machine yet | 64 the same, both on one Intel PC; Siri AI ends, Games ended once (it is unstable without Metal on the standard too) | windows that come late on a busy machine |
 | text in six scripts, image, video, WebGL in Safari (self-check page) | yes: same numbers | yes: same numbers | |
 | a program that crashes leaves its report | yes | yes | |
 | settings pages | yes for 50 of 53 pages (each opened and photographed on both) | no | Spotlight (loads for ever), Software Update ("unable to check"), Screen Time (its extension crashes) |
