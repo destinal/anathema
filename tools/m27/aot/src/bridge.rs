@@ -626,6 +626,14 @@ const SWIFT_ARGS: &[(&str, &str)] = &[
         "$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC",
         "w w ww w b b w d i b d b b b",
     ),
+    // AppSubscriptions.UserSubscriptionContextData.init: subscriptionStatus (by address, its library may still change it),
+    // subscriptionIAPId, isAutoRenewEnabled, isSubscriptionPurchaser and three ages in x0..x7, then four Int32 packed in two
+    // words and the address of an OfferType?. Freeform writes one into its usage data: the case number was junk and the
+    // library jumped through the end of its table while encoding it, some seconds after every start.
+    (
+        "$s16AppSubscriptions27UserSubscriptionContextDataV18subscriptionStatus0G5IAPId18isAutoRenewEnabled0jD9Purchaser0G6AgeMos07currentdoP005trialoP00R10StartMonth0rS4Year0gsT00gsU09offerTypeAcA0dH0O_SSSgSbSgSbs5Int32VA6uA05OfferW0OSgtcfC",
+        "w ww b b i i i i i i i w",
+    ),
 ];
 
 /// The stack arguments of such a function as SWIFT_PK lists them: (x86 stack slot, arm stack offset, size). Both sides take
@@ -1738,6 +1746,9 @@ mod csig_db_tests {
         let mb = "_$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC";
         let super::Kind::SwiftPk(pk) = super::classify(mb) else { panic!("MenuBar.init copied word by word") };
         assert_eq!(pk, [(2, 0, 4), (3, 4, 1), (4, 5, 1), (5, 6, 1), (6, 7, 1)]);
+        // UserSubscriptionContextData.init: four Int32 in two arm words, then the address of an OfferType?
+        let usage = super::SWIFT_ARGS.iter().find(|e| e.0.contains("27UserSubscriptionContextDataV")).unwrap();
+        assert_eq!(super::swift_stack(usage.1), [(2, 0, 4), (3, 4, 4), (4, 8, 4), (5, 12, 4), (6, 16, 8)]);
         for (n, p) in super::SWIFT_ARGS {
             assert!(!crate::swiftpk_db::SWIFT_PK.iter().any(|e| e.0 == *n), "{n} is in both tables");
             let super::Kind::SwiftPk(pk) = super::classify(&format!("_{n}")) else { panic!("{n}") };
