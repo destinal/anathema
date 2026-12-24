@@ -17,10 +17,13 @@ use std::path::Path;
 
 /// The account the installer made.
 pub const FIRST_UID: u32 = 501;
-/// The mode the installer set before this repair existed; only a folder with exactly this mode is changed.
+/// The mode the installer set before this repair existed, and a program that makes a folder; only a folder with exactly this mode is changed.
 const OLD_MODE: u32 = 0o755;
-/// The folders the repair may close. Others with the old mode were made by the user or a program and stay as they are.
-const OURS: &[&str] = &["Library", "Library/Caches", "Library/Preferences"];
+/// The folders the repair may close: private on a new home of macOS 27.3. The installers up to 0.1.2 made none of the last six,
+/// so the first program that wanted one made it, some of them open to everybody (Pictures at the first login, where the photo
+/// library goes). Whoever opened one on purpose can't be told apart: it is closed this once, never again, and the log names it.
+/// Others with the old mode were made by the user or a program and stay as they are.
+const OURS: &[&str] = &["Library", "Library/Caches", "Library/Preferences", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures"];
 /// Folders a new home gets. The others come with the first login or don't matter to anyone.
 const RESTORED: &[&str] = &["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Public/Drop Box"];
 
