@@ -34,6 +34,7 @@
     {"kext": "NVClean", "id": "net.summyt.anathema.nvclean", "ship": "no", "for": "NVIDIA graphics: Turing, Ampere, Blackwell", "tested": "pc", "why": "the installer doesn't fetch its firmware and Vulkan driver yet"},
     {"kext": "AnathemaMetalNub", "id": "net.summyt.anathema.metalnub", "ship": "no", "for": "test route from programs to an NVIDIA card", "tested": "pc", "why": "NVClean needs no second route in an installation"},
     {"kext": "AnathemaPlatform", "id": "net.summyt.anathema.platform", "ship": "no", "for": "laptop battery, lid and brightness", "tested": "model", "why": "needs the boot argument anacpi_events=1"},
+    {"kext": "AnathemaCPPC", "id": "net.summyt.anathema.cppc", "ship": "no", "for": "AMD processors reach their full clock sooner", "tested": "pc", "why": "it ran on one processor, a Ryzen AI 7 350; the laptop stick (M27_LAPTOP=1) has it"},
     {"kext": "AnathemaUSBConsole", "id": "net.summyt.anathema.usbconsole", "ship": "no", "for": "a console on a USB serial adapter", "tested": "model", "why": "a tool for developers"}
   ]
 }
