@@ -66,8 +66,10 @@ struct re_eri { uint16_t reg; uint32_t clear, set; };	/* clear 0xffffffff: the w
 struct re_fifo {
 	uint32_t	rev;		/* TXCFG, with the chip's own revision */
 	uint32_t	rxcfg;
-	uint8_t		tdfnr;		/* descriptors fetched at once */
-	uint8_t		mtps;		/* largest frame to send, in 128 bytes */
+	uint8_t		tdfnr;		/* descriptors fetched at once; 0: Realtek's driver doesn't set it */
+	uint8_t		mtps;		/* largest frame to send, in 128 bytes; 0: the same */
+	uint8_t		jumbo1;		/* the second jumbo bit, in CFG4 */
+	uint8_t		early;		/* bits of register 0x1b to clear */
 	const struct re_eri *eri;	/* when to fetch and to store, levels for pause frames */
 };
 
@@ -1594,14 +1596,69 @@ static const struct re_eri re_eri_8168h[] = {		/* its MACFG_68, 69, 74, 75 */
 	{ 0x0e8, 0xffffffff, 0x00100006 }, { 0x5f0, 0x00000f0f, 0 }, { 0x2fc, 0x7, 0x1 }, { 0x1b0, 0x1000, 0 }, { 0 }
 };
 
+static const struct re_eri re_eri_8168evl[] = {		/* its MACFG_38 */
+	{ 0x0c8, 0xffffffff, 0x00100002 }, { 0x0e8, 0xffffffff, 0x00100006 }, { 0 }
+};
+static const struct re_eri re_eri_8168evl2[] = {	/* its MACFG_39 */
+	{ 0x0c8, 0xffffffff, 0x00100002 }, { 0x0e8, 0xffffffff, 0x00100006 }, { 0x1b0, 0, 0x10 },
+	{ 0x0cc, 0xffffffff, 0x50 }, { 0x0d0, 0xffffffff, 0x07ff0060 }, { 0 }
+};
+static const struct re_eri re_eri_8168f[] = {		/* its MACFG_50 to 52 */
+	{ 0x0c8, 0xffffffff, 0x00100002 }, { 0x0e8, 0xffffffff, 0x00100006 }, { 0x1b0, 0, 0x10 },
+	{ 0x0cc, 0xffffffff, 0x50 }, { 0x0d0, 0xffffffff, 0x60 }, { 0x1d0, 0, 0x10 }, { 0 }
+};
+static const struct re_eri re_eri_8402[] = {		/* its MACFG_53 */
+	{ 0x0c8, 0xffffffff, 0x00000002 }, { 0x0e8, 0xffffffff, 0x00000006 }, { 0 }
+};
+/*
+ * These two can have a management controller that shares register 0x5f0 (its
+ * driver takes a lock for it), so that one is left alone here.
+ */
+static const struct re_eri re_eri_8168ep[] = {		/* its MACFG_61, 62, 67 */
+	{ 0x0c8, 0xffffffff, 0x00080002 }, { 0x0cc, 0x0000ffff, 0x2f }, { 0x0d0, 0x0000ffff, 0x5f },
+	{ 0x0e8, 0xffffffff, 0x00100006 }, { 0x2fc, 0x7, 0x3 }, { 0x1b0, 0x1000, 0 }, { 0 }
+};
+static const struct re_eri re_eri_8168fp[] = {		/* its MACFG_70 to 73 */
+	{ 0x0c8, 0xffffffff, 0x00080002 }, { 0x0cc, 0x0000ffff, 0x2f }, { 0x0d0, 0x0000ffff, 0x5f },
+	{ 0x0e8, 0xffffffff, 0x00100006 }, { 0x2fc, 0x3, 0x1 }, { 0x1b0, 0x1000, 0 }, { 0 }
+};
+
+/* the 8168B, the 8101, 8102, 8105 and 8106E and the PCI chips have no such settings in Realtek's driver */
 static const struct re_fifo re_fifos[] = {
-	{ 0x4c000000, 0x8f00, 4, 0x3f, re_eri_8168g },	/* 8168G */
-	{ 0x4c100000, 0x8f00, 4, 0x3f, re_eri_8168g },
-	{ 0x50800000, 0x8f00, 4, 0x3f, re_eri_8168g },	/* 8168GU, 8106EUS */
-	{ 0x50900000, 0x8f00, 4, 0x3f, re_eri_8168g },
-	{ 0x5c800000, 0x8f00, 4, 0x3f, re_eri_8168g },	/* 8411B */
-	{ 0x54000000, 0x8f00, 4, 0x3f, re_eri_8168h },	/* 8168H, 8107E */
-	{ 0x54100000, 0x8f00, 4, 0x3f, re_eri_8168h },
+	{ 0x3c000000, 0xc700, 0, 0, 0x02, 0, NULL },	/* 8168C, CP */
+	{ 0x3c200000, 0xc700, 0, 0, 0x02, 0, NULL },
+	{ 0x3c400000, 0xc700, 0, 0, 0x02, 0, NULL },
+	{ 0x3c900000, 0xc700, 0, 0, 0x02, 0, NULL },
+	{ 0x3cb00000, 0xc700, 0, 0, 0x02, 0, NULL },
+	{ 0x28100000, 0x8700, 8, 0, 0x02, 0, NULL },	/* 8168D */
+	{ 0x28200000, 0x8700, 8, 0, 0x02, 0, NULL },
+	{ 0x28300000, 0x8700, 8, 0, 0x02, 0, NULL },
+	{ 0x28800000, 0x8700, 8, 0, 0x02, 0, NULL },	/* 8168DP */
+	{ 0x28900000, 0x8700, 8, 0, 0x02, 0, NULL },
+	{ 0x28a00000, 0x8700, 8, 0, 0x02, 0, NULL },
+	{ 0x28b00000, 0x8700, 8, 0, 0x02, 0, NULL },
+	{ 0x2c100000, 0x8700, 8, 0x0c, 0x01, 0, NULL },	/* 8168E */
+	{ 0x2c200000, 0x8700, 8, 0x0c, 0x01, 0, NULL },
+	{ 0x2c800000, 0xbf00, 8, 0x3f, 0x02, 7, re_eri_8168evl },	/* 8168E-VL */
+	{ 0x2c900000, 0xbf00, 8, 0x3f, 0x02, 7, re_eri_8168evl2 },
+	{ 0x48000000, 0xbf00, 8, 0x3f, 0x02, 7, re_eri_8168f },	/* 8168F */
+	{ 0x48100000, 0xbf00, 8, 0x3f, 0x02, 7, re_eri_8168f },
+	{ 0x48800000, 0xbf00, 8, 0x3f, 0x02, 0, re_eri_8168f },	/* 8411 */
+	{ 0x44000000, 0xe700, 0, 0x3f, 0, 0, re_eri_8402 },
+	{ 0x4c000000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168g },	/* 8168G */
+	{ 0x4c100000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168g },
+	{ 0x50800000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168g },	/* 8168GU, 8106EUS */
+	{ 0x50900000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168g },
+	{ 0x5c800000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168g },	/* 8411B */
+	{ 0x54000000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168h },	/* 8168H, 8107E */
+	{ 0x54100000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168h },
+	{ 0x50000000, 0x8f00, 0, 0x3f, 0x02, 7, re_eri_8168ep },	/* 8168EP */
+	{ 0x50100000, 0x8f00, 0, 0x3f, 0x02, 7, re_eri_8168ep },
+	{ 0x50200000, 0x8f00, 0, 0x3f, 0x02, 7, re_eri_8168ep },
+	{ 0x54900000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168fp },	/* 8168FP */
+	{ 0x54a00000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168fp },
+	{ 0x54b00000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168fp },
+	{ 0x54c00000, 0x8f00, 4, 0x3f, 0x02, 7, re_eri_8168fp },
 };
 
 static const struct re_fifo *
@@ -1621,18 +1678,22 @@ re_fifo_setup(struct rl_softc *sc)
 
 	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_WRITECFG);
 
-	for (e = f->eri; e->reg != 0; e++)
+	for (e = f->eri; e != NULL && e->reg != 0; e++)
 		re_eri_set(sc, e->reg, e->clear, e->set);
-	CSR_WRITE_1(sc, 0x1b, CSR_READ_1(sc, 0x1b) & ~0x07);
-	CSR_WRITE_1(sc, RL_TDFNR, f->tdfnr);
+	if (f->early != 0)
+		CSR_WRITE_1(sc, 0x1b, CSR_READ_1(sc, 0x1b) & ~f->early);
+	if (f->tdfnr != 0)
+		CSR_WRITE_1(sc, RL_TDFNR, f->tdfnr);
 
 	/*
-	 * OpenBSD sets the 8168C's jumbo bits on these too, and they may still
-	 * be there from an older driver; Realtek's knows no such bits here.
+	 * OpenBSD sets the 8168C's jumbo bits on all but the 8101 family;
+	 * Realtek's driver clears them at this MTU up to the 8168E and knows no
+	 * such bits later.  They may still be there from an older driver.
 	 */
 	CSR_WRITE_1(sc, RL_CFG3, CSR_READ_1(sc, RL_CFG3) & ~RL_CFG3_JUMBO_EN0);
-	CSR_WRITE_1(sc, RL_CFG4, CSR_READ_1(sc, RL_CFG4) & ~RL_CFG4_JUMBO_EN1);
-	CSR_WRITE_1(sc, RL_EARLY_TX_THRESH, f->mtps);
+	CSR_WRITE_1(sc, RL_CFG4, CSR_READ_1(sc, RL_CFG4) & ~f->jumbo1);
+	if (f->mtps != 0)
+		CSR_WRITE_1(sc, RL_EARLY_TX_THRESH, f->mtps);
 
 	CSR_WRITE_1(sc, RL_EECMD, RL_EEMODE_OFF);
 }
