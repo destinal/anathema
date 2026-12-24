@@ -275,7 +275,9 @@ fn failure_injection_leaves_the_esp_untouched() {
         let dir = env.staged("0.2.0");
         write_update(&dir, &manifest_json("0.2.0", None, &files), &files);
         let out = updater(&env, &op).apply(dir.to_str().unwrap());
-        if n < total {
+        // the file system writes a directory entry once more when its clock, in steps of 2 s, has moved on meanwhile: a run
+        // can have a few writes less than the counted one
+        if op.writes.load(Ordering::SeqCst) > n {
             assert_eq!(out, Outcome::Failed, "write {n} of {total} should fail the update");
             assert_eq!(env.status()["state"], "failed", "n={n}");
             assert_eq!(snapshot(&mem), before, "ESP changed after failure at write {n}");
@@ -286,7 +288,7 @@ fn failure_injection_leaves_the_esp_untouched() {
         }
         n += if n < 40 { 1 } else { 5 };
     }
-    assert!(failed > 10);
+    assert!(failed > 40 && failed > total / 6, "{failed} of {total}");
 }
 
 /// An update that fails before it changed a file leaves the one before it as it was, and that one can still be undone. Only
