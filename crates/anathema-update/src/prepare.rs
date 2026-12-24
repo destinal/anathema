@@ -218,6 +218,17 @@ impl Updater<'_> {
         Err(error.map_or("The update could not be prepared.".into(), |e| format!("{}.", e.trim_end_matches('.'))))
     }
 
+    /// Without a request, a preparation that is still "working" died with the Mac: the app would show its last bar until it
+    /// gave up waiting. What was made is kept, so it counts as stopped.
+    pub(crate) fn prepare_was_cut(&self) {
+        let Some(s) = fs::read(self.paths.status()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
+        if s["action"] == "prepare" && s["state"] == "working" {
+            let version = s["version"].as_str().unwrap_or("");
+            self.log(&format!("system update {version}: preparing was cut short, it can go on"));
+            self.set("done", "prepare", version, "stopped", 0.0, "Stopped. You can continue later.");
+        }
+    }
+
     /// launchd starts no second helper while this one runs, so it looks for that request itself.
     fn told_to_stop(&self) -> bool {
         let Ok(rd) = fs::read_dir(self.paths.requests()) else { return false };

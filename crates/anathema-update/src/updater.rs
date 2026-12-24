@@ -1165,6 +1165,7 @@ impl<'a> Updater<'a> {
         }
         if reqs.is_empty() {
             self.recover_app();
+            self.prepare_was_cut();
             #[cfg(unix)]
             if settled.is_ok() {
                 if let Err(e) = self.system().boxes_again() {

@@ -180,7 +180,7 @@ impl Pc {
         self.helper("one", power, |u| u.apply(dir.to_str().unwrap())).0
     }
     fn stage_now(&self) -> Option<Stage> {
-        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| () };
+        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| (), apps: anathema_update::system::NO_BOXES };
         s.stage().unwrap().map(|x| x.1)
     }
     /// The loader, with what it is about to start looked at. False: it went back and resets.
@@ -773,6 +773,14 @@ fn the_mac_makes_the_new_files_itself() {
     let pid: i32 = fs::read_to_string(folder.join("keep/pid")).unwrap().trim().parse().unwrap();
     // SAFETY: only asks whether the group is still there
     assert_eq!(unsafe { libc::kill(-pid, 0) }, -1, "something still runs");
+
+    // the power went in the middle: the record says "working" and nobody is left who works
+    let cut = json!({"state": "working", "action": "prepare", "version": V, "message": "Preparing the new system.", "step": "translate", "progress": 0.503, "at": "2026-12-24T21:07:21Z"});
+    fs::write(Paths::new(pc.env.root()).status(), cut.to_string()).unwrap();
+    pc.starts();
+    let s = status();
+    assert_eq!((&s["state"], &s["step"], &s["version"]), (&json!("done"), &json!("stopped"), &json!(V)), "the app would go on showing half a bar");
+    assert_ne!(s["at"], cut["at"]);
 
     // it can't: said in its own words
     hand(r#"echo '{"event":"error","text":"This update needs 9 GB of free space, and there are 3 GB"}'; exit 1"#, 34);
