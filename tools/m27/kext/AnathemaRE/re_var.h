@@ -230,6 +230,7 @@ struct rl_softc {
 	void			*sc_ctx;
 	void			(*sc_input)(void *ctx, const uint8_t *data, int len, int csum);
 	void			(*sc_txdone)(void *ctx);
+	void			(*sc_busmaster)(void *ctx, int on);	/* may the chip read and write memory by itself? */
 	void			(*sc_ierror)(void *ctx);
 	void			(*sc_oerror)(void *ctx, int collisions);
 };
