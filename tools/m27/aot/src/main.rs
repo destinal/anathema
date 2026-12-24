@@ -329,6 +329,12 @@ fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&st
         eprintln!("m27aot: {ident}: signed without an entitlement our build leaves out (codesign.rs, LEFT_OUT)");
         ents_bytes = Some(less);
     }
+    if keep_reqs && codesign::apples_own(orig) {
+        if let Some(more) = ents_bytes.as_deref().map(codesign::with_long_id).transpose()?.flatten() {
+            eprintln!("m27aot: {ident}: com.apple.application-identifier added beside application-identifier (codesign.rs, with_long_id)");
+            ents_bytes = Some(more);
+        }
+    }
     // the input's DER blob is reused when its XML blob is the very file given
     let der = match (like, &ents_bytes) {
         (Some(l), Some(e)) if l.ents_xml.as_deref().map(|x| &x[8..]) == Some(&e[..]) => l.ents_der.as_deref(),

@@ -338,6 +338,48 @@ pub fn without_left_out(ident: &str, xml: &[u8]) -> Result<Option<Vec<u8>>, Stri
     Ok(out)
 }
 
+const SHORT_ID: &str = "application-identifier";
+const LONG_ID: &str = "com.apple.application-identifier";
+
+/// CHANGES ENTITLEMENTS. `xml` with `com.apple.application-identifier` beside an `application-identifier`, with the same
+/// value; None when the program has no short one or has the long one already.
+///
+/// 27.3's arm64 programs may carry only the short name. On an Apple silicon Mac the libraries answer a question for the long
+/// name with it (SecTask, xpc_copy_entitlement_for_token and SecCode all do). Apple's x86_64 libraries, which translated
+/// programs run on, say there is none, and MediaServices, Security and about 70 others ask for it: mediaremoted turned its own
+/// agent away 200 times a second. Nobody learns more from the second name than on a real Mac.
+///
+/// Only for Apple's own programs, see `apples_own`.
+pub fn with_long_id(xml: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Some(r) = entry_range(xml, SHORT_ID)? else { return Ok(None) };
+    if entry_range(xml, LONG_ID)?.is_some() {
+        return Ok(None);
+    }
+    let entry = std::str::from_utf8(&xml[r.clone()]).map_err(|_| "plist: not UTF-8".to_string())?;
+    let value = &entry[entry.find("</key>").ok_or("plist: no </key>")? + "</key>".len()..];
+    if !value.trim_start().starts_with("<string>") {
+        return Err(format!("{SHORT_ID} is not a string"));
+    }
+    Ok(Some([&xml[..r.end], format!("<key>{LONG_ID}</key>{value}").as_bytes(), &xml[r.end..]].concat()))
+}
+
+/// Is this the signature of a program of the system itself? It says so twice: a platform byte in the CodeDirectory, and a
+/// designated requirement that is exactly `identifier "<its own>" and anchor apple`. Neither is proof, since anybody can write
+/// both into a file. So the caller asks only while building the system from Apple's image (`--keep-requirements`), where
+/// every file is Apple's; the translator of a user's apps never does.
+pub fn apples_own(id: &Identity) -> bool {
+    let (Some(ident), Some(set)) = (&id.ident, &id.reqs) else { return false };
+    // a set with the one requirement of type 3, then the expression: and, ident <length, padded text>, anchor apple
+    let mut want = vec![];
+    for v in [6u32, 2, ident.len() as u32] {
+        want.extend_from_slice(&v.to_be_bytes());
+    }
+    want.extend_from_slice(ident.as_bytes());
+    want.resize(want.len().next_multiple_of(4), 0);
+    want.extend_from_slice(&3u32.to_be_bytes());
+    id.platform != 0 && be32(set, 8) == Some(1) && be32(set, 12) == Some(3) && set.get(32..) == Some(&want[..])
+}
+
 /// Where `key` and its value stand in the top dictionary of a property list.
 fn entry_range(xml: &[u8], key: &str) -> Result<Option<std::ops::Range<usize>>, String> {
     let mut p = PlistParser { s: xml, p: 0 };
@@ -850,6 +892,39 @@ pub(crate) mod tests {
         let off = 32 + rd32(&out, 20) as usize - 16;
         let sb = &out[rd32(&out, off + 8) as usize..];
         assert_eq!(sb[be32(sb, 16).unwrap() as usize + 38], 0);
+    }
+
+    #[test]
+    fn the_long_application_identifier_is_added_beside_the_short_one() {
+        let doc = |mid: &str| format!("<?xml version=\"1.0\"?><!DOCTYPE plist><plist version=\"1.0\"><dict><key>a</key><true/>{mid}<key>z</key><dict><key>application-identifier</key><string>no</string></dict></dict></plist>");
+        let short = "<key>application-identifier</key>\n\t<string>com.apple.x &amp; y</string>";
+        let long = "<key>com.apple.application-identifier</key>\n\t<string>com.apple.x &amp; y</string>";
+        let both = doc(&format!("{short}{long}"));
+        assert_eq!(super::with_long_id(doc(short).as_bytes()).unwrap().unwrap(), both.as_bytes());
+        // both there, in either order and with another value; only the long one; none (the one further down isn't the program's)
+        let other = "<key>com.apple.application-identifier</key><string>TEAM.other</string>";
+        for d in [both, doc(&format!("{other}{short}")), doc(other), doc("")] {
+            assert!(super::with_long_id(d.as_bytes()).unwrap().is_none(), "{d}");
+        }
+        assert!(super::with_long_id(doc("<key>application-identifier</key><true/>").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn only_the_systems_own_programs_count_as_apples() {
+        let set = apple_dr();
+        let id = |ident: &str, reqs: Option<&[u8]>, platform| Identity { ident: Some(ident.into()), reqs: reqs.map(|r| r.to_vec()), platform, ..Default::default() };
+        let own = "com.apple.airport.airportd";
+        assert!(super::apples_own(&id(own, Some(&set), 27)));
+        assert!(!super::apples_own(&id(own, Some(&set), 0)), "no platform byte");
+        assert!(!super::apples_own(&id(own, None, 27)), "no requirement");
+        assert!(!super::apples_own(&id("com.example.app", Some(&set), 27)), "somebody else's requirement");
+        // Developer ID and App Store apps: `anchor apple generic` (15) instead of `anchor apple` (3)
+        let mut dev = set.clone();
+        let n = dev.len();
+        dev[n - 4..].copy_from_slice(&15u32.to_be_bytes());
+        assert!(!super::apples_own(&id(own, Some(&dev), 27)), "a developer's program");
+        dev.extend_from_slice(&[0; 4]);
+        assert!(!super::apples_own(&id(own, Some(&dev), 27)));
     }
 
     #[test]
