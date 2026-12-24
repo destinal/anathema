@@ -60,6 +60,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -177,6 +178,10 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
     bool asleep;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
@@ -218,10 +223,11 @@ private:
     uint32_t txdCmd;         /* que->tx.sc_txd_cmd */
     int activeCsum;          /* que->tx.active_checksum_context */
     uint32_t activeIphlen;   /* the IP header length that context was made for */
-    bool kickPending, txProgress, rxDropping;
+    bool kickPending, rxDropping;
     uint8_t rxAsm[kBufSize];   /* a frame spread over several descriptors, gathered (que->rx.fmp) */
     uint32_t rxAsmLen;
-    uint32_t txTimer;        /* ifp->if_timer: seconds left before em_watchdog */
+    AnaTxWatch txWatch;      /* in place of ifp->if_timer */
+    bool ringsOurs;          /* the chip holds our ring addresses, not a previous owner's */
 
     uint8_t enaddr[ETHER_ADDR_LEN];   /* sc_ac.ac_enaddr: the address in use, maybe set by the user */
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
@@ -398,10 +404,35 @@ void AnathemaEM::flushDescRings() {
     uint32_t tdlen = EM_READ_REG(hw, E1000_TDLEN(0));
     uint16_t hangState = pci->configRead16(PCICFG_DESC_RING_STATUS);
     if (!(hangState & FLUSH_DESC_REQUIRED) || !tdlen) return;
-    LOG("flushing the descriptor rings before the reset");
+    LOG("flushing the descriptor rings before the reset%s", ringsOurs ? "" : " (they are a previous owner's)");
+    /*
+     * The one place where a chip of ours has to transfer before its reset. If the rings are the firmware's or another
+     * system's, the memory behind them is somebody else's by now: empty ours in their place.
+     */
+    if (!ringsOurs) {
+        EM_WRITE_REG(hw, E1000_RCTL, EM_READ_REG(hw, E1000_RCTL) & ~E1000_RCTL_EN);
+        EM_WRITE_REG(hw, E1000_TCTL, EM_READ_REG(hw, E1000_TCTL) & ~E1000_TCTL_EN);
+        E1000_WRITE_FLUSH(hw);
+        IOSleep(10);
+        bzero(rxRing.va, kNumRx * sizeof(struct em_rx_desc));
+        txProd = txCons = 0;
+        EM_WRITE_REG(hw, E1000_TDBAL(0), (uint32_t)txRing.pa);
+        EM_WRITE_REG(hw, E1000_TDBAH(0), (uint32_t)(txRing.pa >> 32));
+        EM_WRITE_REG(hw, E1000_TDLEN(0), kNumTx * sizeof(struct em_tx_desc));
+        EM_WRITE_REG(hw, E1000_TDH(0), 0);
+        EM_WRITE_REG(hw, E1000_TDT(0), 0);
+        EM_WRITE_REG(hw, E1000_RDBAL(0), (uint32_t)rxRing.pa);
+        EM_WRITE_REG(hw, E1000_RDBAH(0), (uint32_t)(rxRing.pa >> 32));
+        EM_WRITE_REG(hw, E1000_RDLEN(0), kNumRx * sizeof(struct em_rx_desc));
+        EM_WRITE_REG(hw, E1000_RDH(0), 0);
+        EM_WRITE_REG(hw, E1000_RDT(0), 0);
+        ringsOurs = true;
+    }
+    anaPCIMaster(pci, true);
     flushTxRing();
     hangState = pci->configRead16(PCICFG_DESC_RING_STATUS);
     if (hangState & FLUSH_DESC_REQUIRED) flushRxRing();
+    anaPCIQuiet(pci);
 }
 
 /* em_hardware_init: global reset, NVM check, flow control watermarks, shared-code init, link check */
@@ -641,14 +672,9 @@ void AnathemaEM::readCounters() {
     estats->dot3RxExtraEntry.resourceErrors += rnbc;
 }
 
-/* em_watchdog: the transmit unit made no progress for EM_TX_TIMEOUT seconds */
+/* em_watchdog: the transmit unit made no progress for ANA_TX_TIMEOUT seconds */
 void AnathemaEM::watchdog() {
     struct em_hw *hw = &sc.hw;
-    /* if we are in this routine because of pause frames, then don't reset the hardware */
-    if (E1000_READ_REG(hw, STATUS) & E1000_STATUS_TXOFF) {
-        txTimer = EM_TX_TIMEOUT;
-        return;
-    }
     LOG("watchdog: head %u tail %u TDH %u TDT %u", txProd, txCons, E1000_READ_REG(hw, TDH(0)),
         E1000_READ_REG(hw, TDT(0)));
     watchdogEvents++;
@@ -703,7 +729,6 @@ void AnathemaEM::hwInit() {
     txProd = txCons = txSinceRs = txKicked = txLastFirst = 0;
     activeCsum = OFFLOAD_NONE;
     activeIphlen = 0;
-    txTimer = 0;
     initTransmitUnit();
 
     /* em_setup_receive_structures and em_rxfill: every descriptor gets its own fixed buffer */
@@ -717,6 +742,9 @@ void AnathemaEM::hwInit() {
     setupQueuesMsix();
     iff();
     em_clear_hw_cntrs(hw);
+
+    ringsOurs = true;
+    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
 
     /* clears any pending interrupt, then raises a link event so the link is looked at once */
     E1000_READ_REG(hw, ICR);
@@ -738,7 +766,8 @@ void AnathemaEM::hwStop() {
     disableIntr();
     if (sc.hw.mac_type >= em_pch_spt) flushDescRings();
     em_reset_hw(&sc.hw);
-    txTimer = 0;
+    ringsOurs = false;
+    anaPCIQuiet(pci);
     if (linkActive) {
         linkActive = false;
         linkSpeed = linkDuplex = 0;
@@ -883,7 +912,6 @@ UInt32 AnathemaEM::outputPacket(mbuf_t m, void *) {
     txEop[first] = (int16_t)prod;
     txLastFirst = first;
     txProd = next;
-    txTimer = EM_TX_TIMEOUT;   /* set timeout in case hardware has problems transmitting */
 
     /*
      * em_start writes the tail (TDT) once for all the frames it takes off the queue. The output queue gives no sign
@@ -938,8 +966,6 @@ void AnathemaEM::txeof() {
         txRs[txCons] = false;
         txCons = (uint32_t)(last + 1) % kNumTx;
     }
-    txProgress = true;
-    if (txCons == txProd) txTimer = 0;
 }
 
 /* em_receive_checksum (82543 or newer), from the frame's last descriptor. The TCPCS bit stands for UDP too there;
@@ -1113,12 +1139,9 @@ void AnathemaEM::tick(IOTimerEventSource *src) {
     txeof();
     rxeof();
     readCounters();
-    /* ifp->if_timer counts down only while frames are pending and none has completed since the last tick */
-    if (txTimer) {
-        if (txProgress) txTimer = EM_TX_TIMEOUT;
-        else if (--txTimer == 0) watchdog();
-    }
-    txProgress = false;
+    /* a transmitter that pause frames hold back is no reason for a reset */
+    if (txWatch.stalled(txProd != txCons, txCons, !linkActive || (E1000_READ_REG(&sc.hw, STATUS) & E1000_STATUS_TXOFF)))
+        watchdog();
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
     src->setTimeoutMS(1000);
 }
@@ -1186,7 +1209,7 @@ bool AnathemaEM::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1435,7 +1458,6 @@ IOReturn AnathemaEM::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        pci->setBusMasterEnable(true);
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
