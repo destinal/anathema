@@ -55,6 +55,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -113,6 +114,10 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    void systemWillShutdown(IOOptionBits specifier) override {
+        anaNetShutdown(this, workLoop, specifier);
+        IOEthernetController::systemWillShutdown(specifier);
+    }
     bool asleep;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
@@ -152,6 +157,7 @@ private:
     union ixgbe_adv_rx_desc *rx;
     int16_t txEop[kNumTx];   /* per first descriptor of a frame: its last descriptor, else -1 */
     uint32_t txProd, txCons, rxNext;
+    AnaTxWatch txWatch;
     bool rxDropping;
 
     uint8_t mta[IXGBE_ETH_LENGTH_OF_ADDRESS * MAX_NUM_MULTICAST_ADDRESSES];
@@ -554,6 +560,7 @@ void AnathemaIX::hwInit() {
     }
     IXGBE_WRITE_FLUSH(&hw);
     __sync_synchronize();
+    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
     IXGBE_WRITE_REG(&hw, IXGBE_RDT(0), kNumRx - 1);
 
     /* Enable Receive engine */
@@ -567,6 +574,7 @@ void AnathemaIX::hwInit() {
     if (hw.phy.type == ixgbe_phy_none) {
         if (hw.phy.ops.identify(&hw) == IXGBE_ERR_SFP_NOT_SUPPORTED) {
             LOG("unsupported SFP+ module type was detected");
+            hwStop();
             return;
         }
     }
@@ -596,6 +604,7 @@ void AnathemaIX::hwStop() {
     hw.mac.ops.reset_hw(&hw);
     hw.adapter_stopped = FALSE;
     hw.mac.ops.stop_adapter(&hw);
+    anaPCIQuiet(pci);
     if (hw.mac.type == ixgbe_mac_82599EB) hw.mac.ops.stop_mac_link_on_d3(&hw);
     /* Turn off the laser */
     if (hw.mac.ops.disable_tx_laser) hw.mac.ops.disable_tx_laser(&hw);
@@ -878,6 +887,13 @@ void AnathemaIX::tick(IOTimerEventSource *src) {
     updateLinkStatus();
     txeof();
     rxeof();
+    /* a transmitter that pause frames hold back is no reason for a reset */
+    if (txWatch.stalled(txProd != txCons, txCons, !linkUp || (IXGBE_READ_REG(&hw, IXGBE_TFCS) & IXGBE_TFCS_TXOFF))) {
+        LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
+            IXGBE_READ_REG(&hw, IXGBE_TDH(0)), IXGBE_READ_REG(&hw, IXGBE_TDT(0)));
+        if (stats) stats->outputErrors++;
+        hwInit();
+    }
     if (queue && txFree() >= kTxDescPerPacket) queue->service(IOBasicOutputQueue::kServiceAsync);
     src->setTimeoutMS(1000);
 }
@@ -1004,7 +1020,7 @@ bool AnathemaIX::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1167,7 +1183,6 @@ IOReturn AnathemaIX::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaIX::setPowerState(unsigned long state, IOService *) {
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        pci->setBusMasterEnable(true);
         ixgbe_init_hw(&hw);
         if (hw.mac.ops.enable_tx_laser) hw.mac.ops.enable_tx_laser(&hw);
         if (hw.phy.ops.set_phy_power) hw.phy.ops.set_phy_power(&hw, TRUE);
