@@ -627,12 +627,8 @@ impl Program {
         let mut want = 0u64;
         if !same.is_empty() {
             for (&a, _) in self.insns.range(s..e) {
-                if self.table_dispatch(a) {
-                    for (_, (_, i)) in self.insns.range(a.saturating_sub(16)..a) {
-                        if let Insn::Ld { rn, addr: Addr::Reg { .. }, .. } = *i {
-                            want |= 1 << rn;
-                        }
-                    }
+                if let Some(rn) = self.dispatch_base(a) {
+                    want |= 1 << rn;
                 }
             }
         }
@@ -814,10 +810,7 @@ impl Program {
         // the base registers of the dispatches' register-indexed loads
         let base_regs: BTreeSet<u8> = dispatches
             .iter()
-            .flat_map(|&(a, _)| self.insns.range(a.saturating_sub(16)..a).filter_map(|(_, (_, i))| match *i {
-                Insn::Ld { rn, addr: Addr::Reg { .. }, .. } if rn != SP && rn != ZR => Some(rn),
-                _ => None,
-            }))
+            .filter_map(|&(a, _)| self.dispatch_base(a).filter(|&rn| rn != SP && rn != ZR))
             .collect();
         // The cases each dispatch is taken to have while propagating: none at first; then, for every dispatch whose
         // target the propagation knows, its table read ending at any other table base the range loads and at the
@@ -1048,6 +1041,16 @@ impl Program {
                 };
                 set(r, rd, v)
             }
+            Insn::Bl { off } if calls.helpers.contains(&a) => {
+                // its instructions run in the caller's registers, copies too: with -Oz `mov x16, x26`, which puts a parked
+                // table base back, is in an outlined function
+                let mut x = (a as i64 + off) as u64;
+                while let Some((_, i)) = self.insns.get(&x).filter(|(_, i)| !matches!(i, Insn::Ret { .. })) {
+                    self.transfer(m, x, i, r, calls);
+                    x += 4;
+                }
+                r[30] = V::Unk;
+            }
             Insn::Bl { .. } => match calls.clobbers.get(&a) {
                 Some(&mask) => {
                     for k in 0..31 {
@@ -1141,16 +1144,46 @@ impl Program {
         false
     }
 
-    /// True if the `br` at `a` dispatches through a jump table: a register-indexed load of a byte, halfword or word entry
-    /// (`ldrb`/`ldrh`/`ldrsw ..., [base, index, lsl #n]`) and an add of it to a base come just before it.
+    /// The `br`s that dispatch through a jump table whose cases were not found: running one stops the program ("not a known
+    /// function start").
+    pub fn unresolved_tables(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.insns.iter().filter(|(a, (_, i))| matches!(i, Insn::Br { .. }) && !self.resolved.contains_key(a) && self.table_dispatch(**a)).map(|(&a, _)| a).collect();
+        v.sort();
+        v
+    }
+
+    /// True if the `br` at `a` dispatches through a jump table.
     fn table_dispatch(&self, a: u64) -> bool {
-        let Some((_, Insn::Br { rn })) = self.insns.get(&a) else { return false };
-        let back: Vec<&Insn> = self.insns.range(a.saturating_sub(16)..a).rev().map(|(_, (_, i))| i).collect();
-        let adds = back.iter().any(|i| match **i {
-            Insn::AddSubSh { sub: false, set: false, rd, .. } | Insn::AddSubExt { sub: false, set: false, rd, .. } => rd == *rn,
-            _ => false,
-        });
-        adds && back.iter().any(|i| matches!(**i, Insn::Ld { size, addr: Addr::Reg { .. }, .. } if size <= 2))
+        self.dispatch_base(a).is_some()
+    }
+
+    /// The register with the table's address, if the `br` at `a` dispatches through a jump table: the target is a sum, and
+    /// one side of it a register-indexed load of a byte, halfword or word entry (`ldrb`/`ldrh`/`ldrsw ..., [base, index,
+    /// lsl #n]`). Follows the registers back from the `br`: the compiler puts instructions of the cases in between, and
+    /// with -Oz calls of outlined ones.
+    fn dispatch_base(&self, a: u64) -> Option<u8> {
+        let Some((_, Insn::Br { rn })) = self.insns.get(&a) else { return None };
+        let mut want = vec![*rn];
+        let mut summed = false;
+        for (_, (_, i)) in self.insns.range(a.saturating_sub(64)..a).rev() {
+            match *i {
+                Insn::B { .. } | Insn::Br { .. } | Insn::Blr { .. } | Insn::Ret { .. } | Insn::Eret => return None,
+                Insn::Ld { size, rt, rn, addr: Addr::Reg { .. }, .. } if summed && size <= 2 && want.contains(&rt) => return Some(rn),
+                Insn::AddSubSh { sub: false, set: false, rd, rn, rm, .. } | Insn::AddSubExt { sub: false, set: false, rd, rn, rm, .. } if !summed && want == [rd] => {
+                    want = vec![rn, rm];
+                    summed = true;
+                    continue;
+                }
+                _ => {}
+            }
+            let mut w = vec![];
+            writes(i, &mut w);
+            want.retain(|r| !w.contains(r));
+            if want.is_empty() {
+                return None;
+            }
+        }
+        None
     }
 
     /// The cases of a `br` into a row of `b` instructions, as hand-written assembly has them (tract's kernels, in every
@@ -1625,6 +1658,7 @@ impl Program {
             };
             if ok {
                 c.clobbers.insert(a, mask);
+                c.helpers.insert(a);
                 continue;
             }
             // any other callee keeps x19..x28, but for a fragment of the machine outliner, which may set one for its caller
@@ -1751,12 +1785,14 @@ fn defs_of(a: u64, ins: &Insn, calls: &Calls, out: &mut Vec<u8>) {
 
 /// What resolve_indirect knows about the image's direct calls to its own functions, by call address. `clobbers`: the
 /// registers a short callee that only falls through to its `ret` may write (LLVM's outlined helpers, which the caller
-/// counts on to keep the rest: Chiri keeps a table target in x12 across `bl OUTLINED_FUNCTION`). `noret`: calls to
+/// counts on to keep the rest: Chiri keeps a table target in x12 across `bl OUTLINED_FUNCTION`). `helpers`: the calls to
+/// such a callee, whose instructions the scan can go through in the caller's place. `noret`: calls to
 /// a function no path of which returns (a Rust panic wrapper: the next instruction is only reached by jumps; neohtop
 /// has one between a table base and its loop).
 #[derive(Default)]
 struct Calls {
     clobbers: HashMap<u64, u32>,
+    helpers: std::collections::HashSet<u64>,
     noret: std::collections::HashSet<u64>,
 }
 
@@ -2359,6 +2395,50 @@ pub(crate) mod tests {
             Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 44]),
             other => panic!("br x9 not resolved: {:?}", other.is_some()),
         }
+    }
+
+    #[test]
+    fn instructions_of_the_cases_between_the_table_load_and_the_br() {
+        // The same with three instructions between the sum and the `br` (clang -Oz moves what the cases have in common up
+        // there). The load was looked for in the last four only, so the parked base was not followed; the table, listed as
+        // a function start in the code, then got a jump written over its first entry.
+        //   6: mov s15, v0.s[3]  7: mov s14, v0.s[1]  8: nop  9: br x9  10: mov x21, x27 ... 13: cbnz x0, 2  14: ret
+        let code = [
+            0x9000_003b, 0x9104_037b, 0x9240_0108, 0x1000_00e9, 0x3868_6b6a, 0x8b0a_0929, 0x5e1c_040f, 0x5e0c_040e, 0xd503_201f, 0xd61f_0120, 0xaa1b_03f5, 0xf940_03fb,
+            0xaa15_03fb, cbnz_x0(-11), RET,
+        ];
+        let p = with_table(&code, &[CODE], &[0, 4, 1]);
+        match p.resolved.get(&(CODE + 36)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 40, CODE + 56]),
+            other => panic!("br x9 not resolved: {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn table_base_put_back_by_an_outlined_helper() {
+        // A random program (-Oz): as in table_base_parked_in_another_register_round_the_loop, but the copy that puts the base back is in an outlined function.
+        //   0..8: as there  9: bl 12  10: cbnz x0, 2  11: ret      12: mov x27, x21  13: ret
+        let code = [
+            0x9000_003b, 0x9104_037b, 0x9240_0108, 0x1000_0089, 0x3868_6b6a, 0x8b0a_0929, 0xd61f_0120, 0xaa1b_03f5, 0xf940_03fb, 0x9400_0003, cbnz_x0(-8), RET,
+            0xaa15_03fb, RET,
+        ];
+        let p = with_table(&code, &[CODE, CODE + 48], &[0, 4, 1]);
+        assert!(p.unresolved_tables().is_empty());
+        match p.resolved.get(&(CODE + 24)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 44]),
+            other => panic!("br x9 not resolved: {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn a_table_that_is_not_followed_is_reported() {
+        // As above, but the base comes back from memory: nobody knows the cases.   12: ldr x27, [sp]
+        let code = [
+            0x9000_003b, 0x9104_037b, 0x9240_0108, 0x1000_0089, 0x3868_6b6a, 0x8b0a_0929, 0xd61f_0120, 0xaa1b_03f5, 0xf940_03fb, 0x9400_0003, cbnz_x0(-8), RET,
+            0xf940_03fb, RET,
+        ];
+        let p = with_table(&code, &[CODE, CODE + 48], &[0, 4, 1]);
+        assert_eq!(p.unresolved_tables(), vec![CODE + 24]);
     }
 
     #[test]

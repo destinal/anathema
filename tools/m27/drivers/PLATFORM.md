@@ -54,9 +54,27 @@ work, not x86 AMD fixes.
 
 ### Power management
 
-27.3 has no `AppleIntelCPUPowerManagement`, and XCPM is patched out on AMD, so there is no frequency or
-idle-state control: the processor runs at the firmware's settings and boost. Fine on desktops. On an AMD laptop
-expect high idle power and heat. A proper fix is our own P-state / CPPC driver, not started.
+27.3 has no `AppleIntelCPUPowerManagement`, and XCPM is patched out on AMD. Measured on one laptop (Ryzen AI 7 350,
+package and core energy, APERF and MPERF, 26C62, on mains, screen on the firmware's framebuffer):
+
+- Idle needs no driver there. With the kernel's plain `hlt` the cores together take 0.05 W and the package
+  5.5 W. Entering the firmware's C3 (`_CST`, a read of I/O port 0x415) on every idle saves 1 W more but wakes 0.45 ms
+  late. Choosing it by the next timer or by the last idle times, one simple rule each, saved nothing.
+- Clock: at full load the processor boosts on its own. After a pause it stays at its base clock for 0.4 to 0.7 s.
+
+`AnathemaCPPC` turns on the hardware P-states (CPPC, CPUID `8000_0008` EBX bit 27) with the firmware's own limits and
+energy preference 0x80. Boot-arg `anxcppc=0` leaves them off. The same build, one boot each, three repeats:
+
+| | `anxcppc=0` | CPPC on |
+|---|---|---|
+| Fixed work after a 50 ms pause, Zen 5 / Zen 5c core | 2.48 / 3.54 ms | 1.77 / 2.72 ms |
+| Until the clock is up under steady load | 416 / 662 ms | 235 / 363 ms |
+| Four threads, 30 short jobs per second each | 5.96 W | 6.70 W |
+| Idle | 5.50 W | 5.58 W |
+| One thread, all 16 threads | 21.0 W, 27.3 W | 21.3 W, 27.2 W, same speed |
+
+So it makes the machine quicker, not cooler. Not tried: on battery, other processors, and S3 (it writes the registers
+again on wake).
 
 ### Open
 
@@ -64,6 +82,30 @@ expect high idle power and heat. A proper fix is our own P-state / CPPC driver, 
 - The SSDT builder stops at 32 threads (Threadripper and 7950X3D-class parts with more are cut off).
 - Not checked: the kernel's non-monotonic-time panic (AMD_Vanilla patches it out) on boards whose TSCs disagree,
   and Zen 4 behaviour of apps that need AMD_Vanilla's mmap patches.
+
+## Misaligned SSE accesses of programs
+
+Legacy SSE instructions with a 128-bit memory operand (`movaps`, `addpd (mem)`, ...) fault on a real processor when the
+address is not a multiple of 16. Rosetta doesn't check that, and in macOS 27 Apple's x86_64 frameworks run under Rosetta
+only, so some do it: VectorKit died with it in every map. The loader hooks `user_trap` for general-protection faults
+(`crates/anathema-xboot/src/ssealign.rs`), and `AnathemaACPIPlatform/ssealign` carries the access out with the program's own
+rights. Everything else faults as before.
+
+- Boot-arg `anssealign`, or `sudo sysctl kern.anssealign=`: 1 (default) carries out all, 2 all but those on the thread's stack,
+  0 none. `kern.anssealign_count` and `kern.anssealign_stack` count.
+- The kernel log names each program that does it (`AnathemaSSE: ...`). An operand on the stack mostly means a translator bug
+  that left the stack 8 bytes off: those are logged apart ("stack off by 8, likely a translator bug", with image and offset).
+  Test runs should use 2, so that such bugs still crash.
+- Not covered: VEX forms (`vmovaps`), `fxsave`, `cmpxchg16b`, MMX destinations, `fs:`/`gs:` operands.
+- What a program can do with it: nothing it could not do by itself. The instruction is read once into the kernel's own copy and only that copy is
+  decoded, so another thread that rewrites it changes nothing half-way. Memory is reached with `copyin`/`copyout` only: kernel, unmapped and read-only
+  addresses are refused and the program gets the fault it got before. The arithmetic is a fixed stub per instruction, chosen by CPUID, with
+  floating-point exceptions masked. An access costs its own thread 0.6 to 1.9 microseconds (in a VM) with interrupts on; other programs keep their speed.
+- A hardware watchpoint on such an operand is not reported (as with an address given to `read()`). A store over two pages whose second one is
+  read-only can leave its first half written before the fault.
+- Tests: `ssealign/tests/run.sh` (x86_64 Linux) compares every instruction with the processor, runs the kernel side against hostile programs in a made-up
+  address space, takes each guard out once and expects a test to fail (`mutate.py`), and fuzzes the decoder. `cpu_test.c` and `in_macos.c` do the
+  same against the running kernel.
 
 ## Laptops
 
@@ -78,23 +120,41 @@ the fixed power button, embedded controller queries, GPIO-signalled ACPI events 
 
 ### Keyboard and pointer
 
-- `AnathemaPS2` publishes a HID keyboard with LEDs and three volume keys, plus a HID mouse. The logged mouse ID
+These three are linked into every collection whose assets carry them (`kc.rs`, step 70; `M27_INPUT=0` leaves them out).
+Each looks into ACPI first and touches no port, pin or register on a PC without its device.
+
+- `AnathemaPS2` publishes a HID keyboard with LEDs and three volume keys, plus a HID mouse. It starts only where ACPI has a
+  PS/2 keyboard or mouse node that is present (`PNP0303`, `PNP030B`, `PNP0F13` and their kin, also as a compatible id:
+  `ATK3001`, `HPQ8001`, `SYN....`), and looks for a mouse only if there is a mouse node. The FADT's 8042 flag says
+  nothing: an ASUS M712UA has it clear, and its keyboard is an i8042 one. Boot-arg `anps2=1` looks at the ports without a
+  node, `anps2=0` keeps the driver away. The logged mouse ID
   identifies basic three-byte packets (0), a wheel (3) or a wheel and two side buttons (4). The driver probes again
-  on wake. Horizontal scrolling and touchpad gestures are unsupported. The driver uses the firmware's
-  `PNP0303`/`PNP0F13` interrupts when available and otherwise polls every 8 ms.
+  on wake. Horizontal scrolling and touchpad gestures are unsupported.
 - `AnathemaI2CHID`: our own DesignWare I2C driver for Intel LPSS (PCI ids in `Info.plist`, Skylake to Meteor
   Lake), Intel LPSS in ACPI mode (`INT33C2`/`INT33C3` on Haswell, `INT3432`/`INT3433` on Broadwell; it opens their
-  clock gate at 0x800) and AMD `AMDI0010`, then HID-over-I2C for each `PNP0C50` child in the ACPI tree. The bus timing
+  clock gate at 0x800; `INT3442` to `INT3447` on Skylake and Kaby Lake, never tried) and AMD `AMDI0010`, then HID-over-I2C
+  for each `PNP0C50` child in the ACPI tree. A controller without such a child is left alone. The bus timing
   comes from the firmware's `SSCN` and `FMCN` where it has them, and the bus runs in standard mode when a device's
   `_CRS` asks for 100 kHz or less (as OpenBSD's `dwiic_acpi` and Linux do). A device with an I/O APIC interrupt in
   `_CRS` is interrupt driven. One with a GPIO interrupt (`GpioInt`) is interrupt driven when a driver has taken its GPIO
   controller (`AnathemaAMDGPIO`), else polled. A PCI controller's ACPI node is found by its `_ADR` below the PCI root:
-  our platform driver publishes no `acpi-path`. Precision touchpads stay in mouse mode.
+  our platform driver publishes no `acpi-path`. Precision touchpads stay in mouse mode. Two faults that Knaphixis found on
+  a real HP with Raptor Lake are handled: the node may lack the property `_ADR` where the tables have it as a method (then
+  it is evaluated; in QEMU the property was there with a method too, so that one is not reproduced), and the PCI function may come out of the firmware in D3, where `enablePCIPowerManagement` does not
+  wake it (then the driver writes D0 to the PMCSR).
 - `AnathemaAMDGPIO`: OpenBSD's `amdgpio(4)` for the GPIO controller of AMD's FCH (`AMDI0030`, `AMD0030`), as an
   `IOInterruptController`: on Ryzen laptops the touchpad's interrupt is a `GpioInt` on it. A client names the
   controller (`InterruptControllerName`) and `{ pin, GpioInt flags }` in its `IOInterruptControllers` and
-  `IOInterruptSpecifiers`, then uses an `IOInterruptEventSource` as with any interrupt. Pins cannot be read or driven
-  yet: nothing needs it.
+  `IOInterruptSpecifiers`, then uses an `IOInterruptEventSource` as with any interrupt. AMD desktops have the controller
+  too: until a client asks for a pin, the driver leaves the pins and the controller's interrupt alone. Pins cannot be read
+  or driven yet: nothing needs it.
+- Interrupts are not trusted (`shared/input_watch.h`). PS/2 and I2C HID also read their device by the clock now and then
+  (every 250 ms until the interrupt has brought data, once a second after that). If that finds data three times with no
+  interrupt between, or 200 interrupts in a row find nothing, the device is polled every 8 ms from then on, and the log says
+  why. IRQ 1's trigger is wrong in the tables of several laptops. `AnathemaACPIPlatform` takes it from the MADT's
+  override when there is one, also when that says edge and active high, else from `_CRS`, as Linux does.
+- What was found is in the registry, also when a driver did not start: `ioreg -l -w0 | grep -E 'Anathema(PS2|I2CHID|AMDGPIO)
+  state'` (ids, interrupt, HID descriptor read or not, polled or interrupt, counts). `dmesg` has usually lost those lines.
 - Both set `HIDDefaultBehavior` on their HID devices: 27's `IOHIDEventDriver` matches that property, and without it
   reports arrive and nothing happens.
 
@@ -185,7 +245,9 @@ the firmware's PEP `_DSM` and every device in D3.
 
 ## Building
 
-`M27_LAPTOP=1` with `70-stick.sh` or `70-stick-portable.sh` adds the four kexts. Off by default.
+Keyboard and touchpad (`AnathemaPS2`, `AnathemaI2CHID`, `AnathemaAMDGPIO`) are in by default where step 70 builds kexts
+from source; `M27_INPUT=0` leaves them out. `M27_LAPTOP=1` with `70-stick.sh` or `70-stick-portable.sh` adds
+`AnathemaPlatform`, `AnathemaCPPC` and `anacpi_events=1`. Off by default.
 
 Host tests:
 
@@ -193,6 +255,7 @@ Host tests:
     cd tools/m27/kext/AnathemaPlatform && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
     cd tools/m27/kext/AnathemaI2CHID   && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
     cd tools/m27/kext/AnathemaAMDGPIO  && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
+    cd tools/m27/kext/AnathemaCPPC     && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
     ANATHEMA_KERNEL=<KDK>/System/Library/Kernels/kernel cargo test -p anathema-xboot
 
 For QEMU, Anthem's fork has models of all of it but the embedded controller (`acpi-battery`, `acpi-ac-adapter`,

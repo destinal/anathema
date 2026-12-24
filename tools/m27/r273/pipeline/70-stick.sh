@@ -51,6 +51,7 @@ python3 -I "$P/gen_ahci_override.py" "$S/ext_ovr/AppleAHCIPort.kext" "$KDK273/Ex
 
 # ---- 3. AnathemaAccel (built in a copy so the repo stays clean)
 log "AnathemaAccel"
+rm -rf "$S/shared"; cp -R "$M27T/kext/shared" "$S/shared"   # the kext copies next to it include ../shared/*.h
 rm -rf "$S/accel_src" "$S/ext_ana"
 cp -R "$M27T/kext/AnathemaAccel" "$S/accel_src"
 (cd "$S/accel_src" && bash ./build.sh) >"$S/accel_build.log" 2>&1 || { tail -20 "$S/accel_build.log" >&2; die "AnathemaAccel build failed (log: $S/accel_build.log)"; }
@@ -168,14 +169,18 @@ case ${M27_WIFI:-0} in
     fi ;;
   *) die "M27_WIFI must be native or intel, not '$M27_WIFI'" ;;
 esac
-# M27_LAPTOP=1 (experimental, off by default): Anathema's own laptop drivers, built from source. PS/2 keyboard and
-# touchpad (kext/AnathemaPS2), and ACPI battery, AC, lid, backlight and embedded controller (kext/AnathemaPlatform).
-# Each stays unloaded on a machine without the hardware. Not run on a real laptop yet. Boot-arg anacpi_events=1 gives
-# them the firmware's ACPI events (Notify()); without it they poll.
-LAPTOP_ARGS=
-if [ "${M27_LAPTOP:-0}" = 1 ]; then
-  LAPTOP_ARGS=" anacpi_events=1"
-  for k in AnathemaPS2 AnathemaPlatform AnathemaI2CHID AnathemaAMDGPIO; do
+# A laptop's own keyboard and touchpad, in by default (M27_INPUT=0 leaves them out): PS/2 (kext/AnathemaPS2) and HID over
+# I2C (kext/AnathemaI2CHID), with the AMD GPIO controller of AMD laptops (kext/AnathemaAMDGPIO). They look for their
+# devices in ACPI and touch nothing without them. M27_LAPTOP=1 (experimental, off by default) adds ACPI battery, AC, lid,
+# backlight and embedded controller (kext/AnathemaPlatform), and boot-arg anacpi_events=1, which gives it the firmware's
+# ACPI events (Notify()); without it it polls. It also adds AMD's hardware P-states (kext/AnathemaCPPC, boot-arg
+# anxcppc=0 turns it off).
+LAPTOP_ARGS= INPUT_KEXTS=
+[ "${M27_INPUT:-1}" != 1 ] || INPUT_KEXTS="AnathemaPS2 AnathemaI2CHID AnathemaAMDGPIO"
+if [ "${M27_LAPTOP:-0}" = 1 ]; then INPUT_KEXTS="$INPUT_KEXTS AnathemaPlatform AnathemaCPPC" LAPTOP_ARGS=" anacpi_events=1"; fi
+if [ -n "$INPUT_KEXTS" ]; then
+  cp -R "$M27T/kext/shared" "$S/"
+  for k in $INPUT_KEXTS; do
     [ -d "$M27T/kext/$k" ] || continue
     log "$k"
     rm -rf "$S/${k}_src"
@@ -217,6 +222,8 @@ cp -R "$M27T/kext/AnathemaAMFI" "$S/amfi_src"
 (cd "$S/amfi_src" && ANX_TRUST_CACHE=$TC bash ./build.sh) >"$S/amfi_build.log" 2>&1 || { tail -20 "$S/amfi_build.log" >&2; die "AnathemaAMFI build failed (log: $S/amfi_build.log)"; }
 cp -R "$S/amfi_src/AnathemaAMFI.kext" "$S/ext_ana/"
 
+# AppleKeyStore, as in anathema-core's kc.rs: the software key bag of a Mac without a Secure Enclave. Without it the
+# keychain cannot encrypt a data protection item (0xe00002bc), and routined ends and starts again every 10 s
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
 python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
@@ -233,7 +240,9 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel net.summyt.anathema.usbmap net.summyt.anathema.amfi $NET_ROOTS $FB_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel net.summyt.anathema.usbmap net.summyt.anathema.amfi com.apple.driver.AppleKeyStore $NET_ROOTS $FB_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+# AnathemaAMFI answers its entitlement question; bound to the stub it would refuse every caller (0xe00002c1)
+! grep -A200 '^UNRESOLVED' "$S/kcbuild.log" | grep -q AMFIEntitlementGetBoolEP5ucredPKcPb || die "AppleKeyStore's entitlement question is unresolved (log: $S/kcbuild.log)"
 python3 -I - "$S/xkc_raw.bin" "$S/xkc.bin" <<'PY'
 import sys
 d = bytearray(open(sys.argv[1], 'rb').read())
@@ -251,7 +260,7 @@ grep -aqF "AnathemaAMFI: takes over the AMFI interface" "$S/xkc.bin" ||
 
 # ---- 5. UEFI loader
 log "anathema-xboot loader"
-(cd "$REPO" && CARGO_TARGET_DIR="$S/target" cargo build --release --locked --target x86_64-unknown-uefi -p anathema-xboot) >"$S/loader_build.log" 2>&1 \
+CARGO_TARGET_DIR="$S/target" "$REPO/tools/build-loader.sh" --locked >"$S/loader_build.log" 2>&1 \
   || { tail -20 "$S/loader_build.log" >&2; die "loader build failed (log: $S/loader_build.log)"; }
 cp "$S/target/x86_64-unknown-uefi/release/anathema-xboot.efi" "$S/BOOTX64.EFI"
 
