@@ -26,7 +26,7 @@ mod uefi_app {
     };
     use anathema_xboot::boot_data::{
         align_up, build_fake_system_table, finalize_boot_args_mmap, gop_framebuffer_base, init_boot_args, pages,
-        efi_memory_map_len, prepare_efi_memory_map, ring_text, set_boot_args_video, tsc_ratio_from_delta, bus_for_lapic, write_amfi_standin,
+        efi_memory_map_len, prepare_efi_memory_map, ring_text, set_boot_args_video, tsc_ratio_from_delta, tsc_100ms_by_pm_timer, bus_for_lapic, write_amfi_standin,
         amfi_pairing, write_amfi_trace, AMFI_TRACE_SIZE, AMFI_TRACE_ENTS_OFF,
         with_vm_lock_timeout, without_serial_arg, write_identity_tables_and_gdt, write_runtime_stub, AMFI_GLOBAL_PA,
         DEFAULT_ARGS,
@@ -37,6 +37,7 @@ mod uefi_app {
     use anathema_xboot::usbmap;
     use anathema_xboot::tco;
     use anathema_xboot::trustlist;
+    use anathema_xboot::tsc;
     use anathema_xboot::twin;
     use anathema_xboot::pci64;
     use anathema_xboot::rebar::{self, Config as _};
@@ -47,7 +48,7 @@ mod uefi_app {
     use anathema_xboot::macho::find_symbols;
     use anathema_xboot::report::{
         after_call_tramp, checkpoint_site, checkpoint_tramp, prologue_len, reset_tramp, sanitize, tail_lines, CHECKPOINTS, HDR_COUNTS, HDR_HOOKED,
-        HDR_RING, HDR_SEQ, HDR_TRAMPS, HDR_WATCHDOG_DEADLINE, HDR_WATCHDOG_MSG, MAX_CHECKPOINTS, RESET_HOOKS, RING_LEN,
+        HDR_RING, HDR_SEQ, HDR_TRAMPS, HDR_TSC, HDR_WATCHDOG_DEADLINE, HDR_WATCHDOG_MSG, MAX_CHECKPOINTS, RESET_HOOKS, RING_LEN,
         boot_context, previous_context, HDR_CONTEXT, watchdog, WATCHDOG_MSG,
     };
     use core::fmt::Write;
@@ -66,6 +67,7 @@ mod uefi_app {
     use uefi::proto::media::file::{Directory, File, FileAttribute, FileHandle, FileInfo, FileMode};
     use uefi::mem::memory_map::MemoryMap;
     use uefi::prelude::*;
+    use anathema_xboot::stops;
     use uefi::cstr16;
 
     /// A line on the firmware's text console, which may be missing or report an error: a program that started us can hold
@@ -98,9 +100,8 @@ mod uefi_app {
         if first && firmware_there() {
             let text = alloc::format!("anathema-xboot: {}\n", info);
             com1(&text);
-            print!("{}", text);
-            log_panic(&text);
-            boot::stall(core::time::Duration::from_secs(10));
+            append_log(&text);
+            stop_page(&stops::CRASHED, &text, 10);
             let _ = unsafe { boot::exit(boot::image_handle(), Status::ABORTED, 0, core::ptr::null_mut()) };
         }
         // the firmware is gone, or the panic is one of the lines above
@@ -111,7 +112,7 @@ mod uefi_app {
     }
 
     /// Adds a line to boot.log. The volume is not asked for exclusively: `run` may hold it.
-    fn log_panic(text: &str) {
+    fn append_log(text: &str) {
         use uefi::proto::media::fs::SimpleFileSystem;
         use boot::OpenProtocolAttributes::GetProtocol;
         let ask = |handle| boot::OpenProtocolParams { handle, agent: boot::image_handle(), controller: None };
@@ -124,6 +125,52 @@ mod uefi_app {
             let _ = f.set_position(uefi::proto::media::file::RegularFile::END_OF_FILE);
             let _ = f.write(text.as_bytes());
             let _ = f.flush();
+        }
+    }
+
+    /// How long the page of a stop stays when nobody presses a key. The PC then goes on as it did before: to the
+    /// start menu, or the firmware's next entry.
+    const PAGE_SECONDS: u64 = 300;
+
+    /// What happened and what to do, on a clean screen, until Enter. D shows the technical reason on its own screen. A test boot, which
+    /// nobody may be watching, gives `seconds`; without a keyboard or a screen the wait is just that long too.
+    fn stop_page(stop: &stops::Stop, detail: &str, seconds: u64) {
+        let keyboard = firmware_there() && uefi::table::system_table_raw().is_some_and(|st| !unsafe { st.as_ref() }.stdin.is_null());
+        if !keyboard || !console_there() {
+            boot::stall(core::time::Duration::from_secs(seconds.min(10)));
+            return;
+        }
+        let show = |details: bool| {
+            let _ = uefi::system::with_stdout(|o| o.clear());
+            if details {
+                print!("{}{}", stops::Details(detail), stops::BACK_FOOT);
+            } else {
+                print!("{}{}", stop, stops::PAGE_FOOT);
+            }
+        };
+        show(false);
+        // keys pressed before this page do not count
+        let _ = uefi::system::with_stdin(|i| i.reset(false));
+        let mut left = seconds.saturating_mul(20);
+        let mut details = false;
+        while left > 0 {
+            use uefi::proto::console::text::Key;
+            match uefi::system::with_stdin(|i| i.read_key()) {
+                Ok(Some(Key::Printable(c))) if matches!(char::from(c), '\r' | '\n') => {
+                    if !details {
+                        return;
+                    }
+                    (details, left) = (false, seconds.saturating_mul(20));
+                    show(details);
+                }
+                Ok(Some(Key::Printable(c))) if !details && matches!(char::from(c), 'd' | 'D') => {
+                    (details, left) = (true, seconds.saturating_mul(20));
+                    show(details);
+                }
+                _ => {}
+            }
+            boot::stall(core::time::Duration::from_millis(50));
+            left -= 1;
         }
     }
 
@@ -180,6 +227,15 @@ mod uefi_app {
             let xsdt = acpi_table(core::ptr::read_unaligned((rsdp + 24) as *const u64));
             xsdt_entries(xsdt).map(|at| acpi_table(at)).find(|t| t.starts_with(sig))
         }
+    }
+
+    /// The ACPI power management timer (3.579545 MHz on every PC), None without one.
+    fn acpi_pm_timer() -> Option<u32> {
+        let port = u32::from_le_bytes(acpi_find(b"FACP")?.get(76..80)?.try_into().ok()?);
+        let port = u16::try_from(port).ok().filter(|&p| p != 0)?;
+        let v: u32;
+        unsafe { core::arch::asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)) };
+        Some(v)
     }
 
     // every table the XSDT lists
@@ -1616,6 +1672,7 @@ mod uefi_app {
     /// reset hook id and checkpoint counters, and the three text buffers.
     struct PrevRun {
         hdr: Vec<u8>,
+        tsc: Vec<u8>,
         msgbuf: Vec<u8>,
         panic: Vec<u8>,
         kprintf: Vec<u8>,
@@ -1767,6 +1824,7 @@ mod uefi_app {
             let oldest = if count > LOG_SERIAL_LEN { (count % LOG_SERIAL_LEN) as usize } else { 0 };
             Some(PrevRun {
                 hdr: bytes(LOG_AREA_PA, HDR_TRAMPS).to_vec(),
+                tsc: bytes(LOG_AREA_PA + HDR_TSC, tsc::TABLE_LEN as u64).to_vec(),
                 // shortcut: msgbuf read as not wrapped (512 KB ring, a boot writes far less), upgrade if logs get longer
                 msgbuf: ring_text(bytes(LOG_AREA_PA + LOG_HDR_LEN, LOG_RING_LEN), 0),
                 panic: ring_text(bytes(LOG_AREA_PA + LOG_HDR_LEN + LOG_RING_LEN, LOG_PANIC_LEN), 0),
@@ -1775,16 +1833,17 @@ mod uefi_app {
         }
     }
 
-    fn fail(msg: &str) -> Status {
-        fail_for(msg, 10)
+    /// Ends the start: `detail` to the serial port and boot.log, `stop` to the person.
+    fn fail(stop: &stops::Stop, detail: &str) -> Status {
+        fail_for(stop, detail, PAGE_SECONDS)
     }
 
-    fn fail_for(msg: &str, seconds: u64) -> Status {
-        println!("anathema-xboot: {}", msg);
+    fn fail_for(stop: &stops::Stop, detail: &str, seconds: u64) -> Status {
         com1("anathema-xboot: ");
-        com1(msg);
+        com1(detail);
         com1("\n");
-        boot::stall(core::time::Duration::from_secs(seconds));
+        append_log(&alloc::format!("{}", stops::Log(stop, detail)));
+        stop_page(stop, detail, seconds);
         Status::LOAD_ERROR
     }
 
@@ -1952,7 +2011,8 @@ mod uefi_app {
     fn unusable_list(fault: trustlist::Fault, trial: bool) -> Status {
         use anathema_xboot::update::{undo_damaged, Esp, Outcome};
         if trial {
-            return fail(&alloc::format!("the test kext collection is not started: its list of system programs {fault}. The next start uses the installed one."));
+            let detail = alloc::format!("the test kext collection is not started: its list of system programs {fault}. The next start uses the installed one.");
+            return fail_for(&stops::TEST_FILES, &detail, 30);
         }
         let mut note = String::new();
         let done = on_boot_volume(|v| {
@@ -1967,15 +2027,25 @@ mod uefi_app {
         print!("{}", note);
         com1(&note);
         if done == Outcome::RolledBack {
+            println!("\nThe files macOS starts from were damaged, so the version from before the last\nupdate is being put back.");
             boot::stall(core::time::Duration::from_secs(5));
+            // boot.log first: take_back's writes have to be the last ones, also when only some of them succeed
+            let mut detail = trustlist::stop_message(fault);
+            append_log(&alloc::format!("{}", stops::Log(&stops::START_FILES, &detail)));
             let mut why = String::new();
             if take_back(&mut why) {
                 uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
             }
-            print!("{}", why);
             com1(&why);
+            com1("anathema-xboot: ");
+            com1(&detail);
+            com1("\n");
+            detail.push('\n');
+            detail.push_str(&why);
+            stop_page(&stops::START_FILES, &detail, PAGE_SECONDS);
+            return Status::LOAD_ERROR;
         }
-        fail_for(&trustlist::stop_message(fault), 60)
+        fail(&stops::START_FILES, &trustlist::stop_message(fault))
     }
 
     fn take_back(why: &mut String) -> bool {
@@ -2022,7 +2092,7 @@ mod uefi_app {
         let update = check_update(&mut update_note);
         let fs_proto = match boot::get_image_file_system(boot::image_handle()) {
             Ok(p) => p,
-            Err(_) => return fail("cannot open the boot file system"),
+            Err(_) => return fail(&stops::UNREADABLE, "cannot open the boot file system"),
         };
         let mut fs = FileSystem::new(fs_proto);
         // Stay on the filesystem that loaded us. The UEFI filesystem writer flushes
@@ -2066,6 +2136,7 @@ mod uefi_app {
             let _ = fs.write(cstr16!("\\anathema\\update.log"), &log);
         }
         if update == anathema_xboot::update::Outcome::RolledBack {
+            println!("\nThe last system update did not start, so the version from before it is being\nput back.");
             boot::stall(core::time::Duration::from_micros(2_000_000));
             let mut why = String::new();
             if take_back(&mut why) {
@@ -2141,7 +2212,7 @@ mod uefi_app {
                 let h = boot::find_handles::<uefi::proto::media::fs::SimpleFileSystem>().ok()?.into_iter().find(same)?;
                 boot::open_protocol_exclusive(h).ok()
             });
-            let Some(again) = again else { return fail("the boot file system is gone after connecting the drives") };
+            let Some(again) = again else { return fail(&stops::UNREADABLE, "the boot file system is gone after connecting the drives") };
             fs = FileSystem::new(again);
         }
         if let Ok(d) = fs.read(cstr16!("\\anathema\\xcpu.txt")) {
@@ -2149,16 +2220,14 @@ mod uefi_app {
             let ecx = core::arch::x86_64::__cpuid(1).ecx;
             let missing = anathema_xboot::missing_cpu_features(&needed, ecx);
             if !missing.is_empty() {
-                println!("this system was built for a processor with: {}", needed.trim());
-                println!("this processor lacks: {}", missing.join(" "));
-                println!("build it again with the Anathema installer on this PC.");
-                return fail("this system needs processor features this PC does not have");
+                let detail = alloc::format!("this system needs processor features this PC does not have. It was built for a processor with: {}. This one lacks: {}", needed.trim(), missing.join(" "));
+                return fail(&stops::PROCESSOR, &detail);
             }
         }
         checkpoint!("reading kernel");
         let kernel_file: Vec<u8> = match fs.read(cstr16!("\\anathema\\xkernel")) {
             Ok(d) => d,
-            Err(_) => return fail("cannot read \\anathema\\xkernel"),
+            Err(_) => return fail(&stops::UNREADABLE, "cannot read \\anathema\\xkernel"),
         };
         let mut try_note = String::new();
         let kc_try = take_try(&mut fs, cstr16!("\\anathema\\xkc-try.bin"), cstr16!("\\anathema\\xkc-tried.bin"), &mut try_note);
@@ -2274,21 +2343,24 @@ mod uefi_app {
         }
         // tsc speed in units of the 100 MHz bus, measured against the firmware timer: the kernel's tsc_init
         // reads it from MSR_PLATFORM_INFO, which qemu leaves at zero and amd cpus don't have
-        let t_tsc0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let (pm0, t_tsc0) = (acpi_pm_timer(), unsafe { core::arch::x86_64::_rdtsc() });
         boot::stall(core::time::Duration::from_micros(100_000));
-        let t_tsc1 = unsafe { core::arch::x86_64::_rdtsc() };
+        let (pm1, t_tsc1) = (acpi_pm_timer(), unsafe { core::arch::x86_64::_rdtsc() });
+        // some firmware stalls for too long (0.2 % on a Lenovo 83JN), and macOS's clock would be slow by as much
+        let tsc_100ms = tsc_100ms_by_pm_timer(t_tsc1 - t_tsc0, pm0, pm1).unwrap_or(t_tsc1 - t_tsc0);
+        println!("tsc: {} ticks in 100 ms, {} in the firmware's", tsc_100ms, t_tsc1 - t_tsc0);
         let tsc_ratio: u32 = if want_tsc_patch || want_amd_patch || true {
-            let r = tsc_ratio_from_delta(t_tsc1 - t_tsc0);
-            println!("tsc: about {} MHz, ratio {}", (t_tsc1 - t_tsc0) / 100_000, r);
+            let r = tsc_ratio_from_delta(tsc_100ms);
+            println!("tsc: about {} MHz, ratio {}", tsc_100ms / 100_000, r);
             r
         } else {
             0
         };
         // the kernel converts every apic timer deadline with FSBFrequency; amd krackan's apic timer runs at about
         // 24 MHz, so with 100 MHz each timer fired about four times late
-        let (fsb_hz, tsc_ratio) = match unsafe { lapic_timer_hz((t_tsc1 - t_tsc0) * 10) } {
+        let (fsb_hz, tsc_ratio) = match unsafe { lapic_timer_hz(tsc_100ms * 10) } {
             Some(hz) if tsc_ratio != 0 => {
-                let (bus, r) = bus_for_lapic((t_tsc1 - t_tsc0) * 10, hz);
+                let (bus, r) = bus_for_lapic(tsc_100ms * 10, hz);
                 println!("apic timer: {} kHz, passed as FSBFrequency {} Hz with tsc ratio {}", hz / 1000, bus, r);
                 (bus, r)
             }
@@ -2358,6 +2430,8 @@ mod uefi_app {
         }
         print!("{}", kext_note);
         let xkc = parse_xkc_header(&kext_blob);
+        // misaligned sse accesses of programs (ssealign.rs): only if the collection has the kext that carries them out
+        let sse_cave = anathema_xboot::ssealign::find_handler(&kext_blob).and_then(anathema_xboot::ssealign::cave);
         checkpoint!("kext collection: {} bytes; header recognized: {}", kext_blob.len(), xkc.is_some());
         let have_kext = xkc.is_some();
         let cp_blob: Vec<u8> = fs.read(cstr16!("\\anathema\\xcp.bin")).unwrap_or_default();
@@ -2368,7 +2442,7 @@ mod uefi_app {
         // starts, before anything asks
         let amfi_why = match amfi_pairing(&kext_blob, have_kext) {
             Ok(why) => why,
-            Err(why) => return fail(why),
+            Err(why) => return fail(&stops::MISMATCH, why),
         };
         println!("amfi interface: {}", amfi_why);
         com1("anathema-xboot: amfi interface: ");
@@ -2378,7 +2452,7 @@ mod uefi_app {
         let amfi_trace = args.split_whitespace().any(|a| a == "anx_amfi_trace=1");
         let kern = match parse_kernel(&kernel_file) {
             Ok(k) => k,
-            Err(e) => return fail(e),
+            Err(e) => return fail(&stops::DAMAGED, e),
         };
         println!(
             "kernel: {} segments, entry {:#x}, image end {:#x}",
@@ -2510,7 +2584,7 @@ mod uefi_app {
                 }
                 let cp_pa = tramp_pa + t.len() as u64;
                 t.extend(checkpoint_tramp(cp_pa, pa, &code[..len], (i + 1) as u8, LOG_AREA_PA));
-                if HDR_TRAMPS + (tramps.len() + t.len()) as u64 > LOG_HDR_LEN {
+                if HDR_TRAMPS + (tramps.len() + t.len()) as u64 > HDR_TSC {
                     cp_status[i] = "no room left for its trampoline";
                     continue;
                 }
@@ -2536,7 +2610,7 @@ mod uefi_app {
             let tramp_pa = LOG_AREA_PA + HDR_TRAMPS + tramps.len() as u64;
             let t = call.and_then(|c| after_call_tramp(tramp_pa, pa, &c, (idx + 1) as u8, LOG_AREA_PA));
             match t {
-                Some(t) if idx < MAX_CHECKPOINTS && HDR_TRAMPS + (tramps.len() + t.len()) as u64 <= LOG_HDR_LEN => {
+                Some(t) if idx < MAX_CHECKPOINTS && HDR_TRAMPS + (tramps.len() + t.len()) as u64 <= HDR_TSC => {
                     tramps.extend(t);
                     cp_sites.push((idx, pa, call.unwrap().to_vec(), checkpoint_site(pa, 5, tramp_pa)));
                     extra_names.push(alloc::format!("after the call at kernel pa {:#x}", pa));
@@ -2556,6 +2630,7 @@ mod uefi_app {
         // R tokens: a 5-byte jmp at the function into a reset routine in the log area, so short functions keep their
         // neighbours intact (a longer inline stub once overwrote panic-path code after the 16-byte PEHaltRestart)
         let mut r_sites: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut tsc_sites: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
         for (j, &(pa, _)) in stops.iter().filter(|s| s.1 == b'R').enumerate() {
             let tramp_pa = LOG_AREA_PA + HDR_TRAMPS + tramps.len() as u64;
             // halt_all_cpus(boolean_t reboot): note a shutdown (reboot = 0) before the reset, the next start powers off
@@ -2565,12 +2640,40 @@ mod uefi_app {
                 Vec::new()
             };
             t.extend(reset_tramp(tramp_pa + t.len() as u64, (j + 1) as u8, LOG_AREA_PA));
-            if HDR_TRAMPS + (tramps.len() + t.len()) as u64 > LOG_HDR_LEN {
+            if HDR_TRAMPS + (tramps.len() + t.len()) as u64 > HDR_TSC {
                 println!("stop: no room for reset hook {}", j + 1);
                 continue;
             }
             tramps.extend(t);
             r_sites.push((pa, checkpoint_site(pa, 5, tramp_pa)));
+        }
+        // processors whose time stamp counters differ: hooks in the kernel's own start of each (tsc.rs). anxtsc=0 leaves
+        // them out.
+        let mut tsc_note = prev.as_ref().map(|p| tsc::describe(&p.tsc)).unwrap_or_default();
+        if args.split_whitespace().any(|a| a == "anxtsc=0") {
+            tsc_note.push_str("tsc: no hooks (anxtsc=0)\n");
+        } else {
+            let len = tramps.len().next_multiple_of(64);
+            let pa = LOG_AREA_PA + HDR_TRAMPS + len as u64;
+            let at: Vec<Option<(u64, &[u8])>> = find_symbols(&kernel_file, &tsc::SITES)
+                .into_iter()
+                .map(|va| va.and_then(|v| v.checked_sub(KBASE)).and_then(|pa| Some((pa, file_bytes(pa, 16)?))))
+                .collect();
+            let boot_apic = core::arch::x86_64::__cpuid(1).ebx >> 24;
+            let made = match at[..] {
+                [Some(a), Some(b)] => tsc::build(pa, [a, b], (t_tsc1 - t_tsc0) * 20, boot_apic, KBASE + LOG_AREA_PA + HDR_TSC),
+                _ => None,
+            };
+            match made {
+                Some((code, sites)) if HDR_TRAMPS + (len + code.len()) as u64 <= HDR_TSC => {
+                    tramps.resize(len, 0xcc);
+                    tramps.extend(code);
+                    for ((pa, first), site) in at.iter().flatten().zip(sites) {
+                        tsc_sites.push((*pa, first[..site.len()].to_vec(), site));
+                    }
+                }
+                _ => tsc_note.push_str("tsc: no hooks (symbol, first instructions or room)\n"),
+            }
         }
         let probe = |stage: u8| {
             if stage == stop_stage {
@@ -2771,13 +2874,13 @@ mod uefi_app {
         let src_lo = kernel_file.as_ptr() as u64;
         let src_hi = src_lo + kernel_file.len() as u64;
         if src_lo < ksize_end && src_hi > kaddr {
-            return fail("the kernel file buffer overlaps the load area");
+            return fail(&stops::NO_ROOM, "the kernel file buffer overlaps the load area");
         }
         if have_kext {
             let k_lo = kext_blob.as_ptr() as u64;
             let k_hi = k_lo + kext_blob.len() as u64;
             if k_lo < ksize_end && k_hi > kaddr {
-                return fail("the kext buffer overlaps the load area");
+                return fail(&stops::NO_ROOM, "the kext buffer overlaps the load area");
             }
         }
 
@@ -2832,7 +2935,7 @@ mod uefi_app {
             7,
         ) {
             Ok(p) => p.as_ptr(),
-            Err(_) => return fail("cannot allocate page tables"),
+            Err(_) => return fail(&stops::NO_ROOM, "cannot allocate page tables"),
         };
         let tables = table_ptr as u64;
         unsafe {
@@ -2847,12 +2950,12 @@ mod uefi_app {
                     TRAMP = pg.as_ptr();
                     core::ptr::copy_nonoverlapping(start as *const u8, TRAMP, end - start);
                 }
-                Err(_) => return fail("no low page for the handoff code"),
+                Err(_) => return fail(&stops::NO_ROOM, "no low page for the handoff code"),
             }
             println!("image code at {:#x}, handoff code at {:#x}", start, TRAMP as usize);
         }
         if tables < ksize_end {
-            return fail("page tables landed inside the load area");
+            return fail(&stops::NO_ROOM, "page tables landed inside the load area");
         }
         unsafe {
             write_identity_tables_and_gdt(core::slice::from_raw_parts_mut(table_ptr, 7 * 4096), tables);
@@ -3088,7 +3191,7 @@ mod uefi_app {
         // the last moment with the firmware's usb drivers: they lose the controllers in the handoff below
         if twin_choice != twin::Choice::Off {
             checkpoint!("looking for copies of the drive");
-            let checked = check_copies(&mut fs, twin_choice, (t_tsc1 - t_tsc0) / 100_000, update);
+            let checked = check_copies(&mut fs, twin_choice, tsc_100ms / 100_000, update);
             print!("{}", checked);
             com1(&checked);
             copies_note.push_str(&checked);
@@ -3184,6 +3287,16 @@ mod uefi_app {
             }
             Err(_) => {}
         }
+        if !tsc_sites.is_empty() {
+            tsc_note.push_str(if log_area {
+                "tsc: each processor compares its counter as the kernel starts it; the next start logs what they found\n"
+            } else {
+                "tsc: no hooks (no log area)\n"
+            });
+        }
+        print!("{}", tsc_note);
+        com1(&tsc_note);
+        hw.push_str(&tsc_note);
         hw.push_str(&acpi_note);
         hw.push_str(&fwcfg_note);
         hw.push('\n');
@@ -3308,6 +3421,19 @@ mod uefi_app {
             if !mark_blob.is_empty() {
                 install_markers(&mark_blob);
             }
+            match &sse_cave {
+                Some(cave) => {
+                    use anathema_xboot::ssealign::{install, SSE_CAVE_PA, USER_TRAP_BYTES, USER_TRAP_PA};
+                    let site = core::slice::from_raw_parts_mut(USER_TRAP_PA as *mut u8, USER_TRAP_BYTES.len());
+                    let room = core::slice::from_raw_parts_mut(SSE_CAVE_PA as *mut u8, cave.len());
+                    com1(if install(site, room, cave) {
+                        "anathema-xboot: user_trap hooked for misaligned sse accesses of programs (anssealign=0 refuses them)\n"
+                    } else {
+                        "anathema-xboot: user_trap hook skipped (bytes differ)\n"
+                    });
+                }
+                None => com1("anathema-xboot: no misaligned sse handler in the kext collection, user_trap not hooked\n"),
+            }
             for pt in &topo_patches {
                 let dst = core::slice::from_raw_parts_mut((pt.va - KBASE) as *mut u8, pt.expect.len());
                 match apply_dyn_patch_in_buf(dst, pt.va, pt) {
@@ -3406,7 +3532,7 @@ mod uefi_app {
                 core::ptr::copy_nonoverlapping(LOG_AREA_MAGIC.as_ptr(), LOG_AREA_PA as *mut u8, 8);
                 // never (u64::MAX) unless armed: the trampoline only compares
                 let deadline = match watchdog_secs {
-                    Some(secs) => core::arch::x86_64::_rdtsc() + secs * (t_tsc1 - t_tsc0) * 10,
+                    Some(secs) => core::arch::x86_64::_rdtsc() + secs * tsc_100ms * 10,
                     None => u64::MAX,
                 };
                 core::ptr::write_volatile((LOG_AREA_PA + HDR_WATCHDOG_DEADLINE) as *mut u64, deadline);
@@ -3446,6 +3572,18 @@ mod uefi_app {
                         mem.copy_from_slice(site);
                         core::ptr::write_volatile((LOG_AREA_PA + HDR_HOOKED + *i as u64) as *mut u8, 1);
                     }
+                }
+                // both or neither: a processor that asks needs one that answers
+                let same = |(pa, orig, _): &(u64, Vec<u8>, Vec<u8>)| core::slice::from_raw_parts(*pa as *const u8, orig.len()) == &orig[..];
+                if tsc_sites.iter().all(same) {
+                    for (pa, _, site) in tsc_sites.iter() {
+                        core::ptr::copy_nonoverlapping(site.as_ptr(), *pa as *mut u8, site.len());
+                    }
+                    if !tsc_sites.is_empty() {
+                        core::ptr::copy_nonoverlapping(tsc::MAGIC.as_ptr(), (LOG_AREA_PA + HDR_TSC) as *mut u8, tsc::MAGIC.len());
+                    }
+                } else {
+                    com1("anathema-xboot: tsc hooks skipped (bytes differ)\n");
                 }
                 for (pa, site) in r_sites.iter() {
                     core::ptr::copy_nonoverlapping(site.as_ptr(), *pa as *mut u8, site.len());
