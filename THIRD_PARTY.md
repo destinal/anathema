@@ -437,7 +437,7 @@ fetches at that tag and checks against its SHA-256. The bundle carries both lice
 
 ## NVK, Mesa's Vulkan driver for NVIDIA GPUs (tools/m27/kext/NVClean/tools/nvk)
 
-`build.sh` there fetches Mesa at commit 41b693e0d018 (https://mesa3d.org) and builds `libvulkan_nouveau.dylib` with our three
+`build.sh` there fetches Mesa at commit 41b693e0d018 (https://mesa3d.org) and builds `libvulkan_nouveau.dylib` with our four
 patches (`patches/`, MIT, to MIT files). No source of Mesa is in this repository except as context lines of the patches. An
 installer's bundle that ships NVClean carries the result as `anathema-nvk-macos-x86_64.tar.gz`. What the library was compiled
 from, by the compilers' own record of the files they read (`package.py licences` repeats it at every build and stops at a
