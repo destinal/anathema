@@ -358,12 +358,12 @@ final class CompanionModel {
                                                 todo: "Nothing was installed.", details: "running build \(info.macOSBuild)"))
                 return
             }
+            // fetched now, not when the update was offered: it may have been withdrawn since
+            try await clearance(checker, for: u.version).write(into: staged.dir)
             if staged.manifest.whole {
                 try await prepareWhole(services, staged: staged.dir, version: u.version)
                 return
             }
-            // fetched now, not when the update was offered: it may have been withdrawn since
-            try await clearance(checker, for: u.version).write(into: staged.dir)
             install = .installing(step: nil, progress: 0)
             let (_, at) = try services.channel.write(HelperRequest(action: .apply, staged: staged.dir.path))
             let end = try await services.channel.wait(for: .apply, since: at) { [self] s in await helperProgress(s, action: .apply) }

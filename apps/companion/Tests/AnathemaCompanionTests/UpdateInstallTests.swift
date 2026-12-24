@@ -423,6 +423,10 @@ final class WholeUpdateTests: XCTestCase {
         await r.model.installUpdate()
         XCTAssertEqual(r.model.install, .ready(version: "0.2.0"))
         XCTAssertEqual(actions(r), ["prepare"])
+        // the helper prepares nothing without the list of withdrawn updates
+        let request = try JSONSerialization.jsonObject(with: Data(contentsOf: r.requestFiles()[0])) as? [String: Any]
+        let handed = try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(request?["staged"] as? String))
+        XCTAssertTrue(handed.contains("revoked.json") && handed.contains("revoked.json.sig"), "\(handed)")
         XCTAssertFalse(r.release.hits.all.contains("xkc.bin"))
         XCTAssertFalse(r.model.restartFailed)
         await r.model.finishWhole()
