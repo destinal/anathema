@@ -642,9 +642,12 @@ pchgpio_intr(const struct pchgpio_regs *r, const struct pchgpio_device *d,
  * ordinary. But a source we can't see (a pad of a group that isn't in the
  * tables, a line of the wrong polarity) would hold it for ever: after this
  * many in one second without a pin of ours between them, 1 is returned once
- * and the caller gives the line up. The touchpad is polled then.
+ * and the caller gives the line up. The touchpad is polled then. A storm
+ * goes on as fast as the routine can run, which reads a dozen slow registers:
+ * 6000 a second in a VM, so 20000 was never reached. ACPI events and the
+ * like stay far below this.
  */
-#define PCHGPIO_STORM	20000
+#define PCHGPIO_STORM	1000
 
 struct pchgpio_storm {
 	uint64_t	second;

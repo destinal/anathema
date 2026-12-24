@@ -197,13 +197,14 @@ static void checkConf() {
 
 static void checkStorm() {
     struct pchgpio_storm s = {};
-    // somebody else's interrupts on the shared line, 1000 a second for a minute: nothing
-    for (int i = 0; i < 60000; i++) assert(!pchgpio_storm(&s, 0, i / 1000));
+    // somebody else's interrupts on the shared line, 500 a second for a minute: nothing
+    for (int i = 0; i < 30000; i++) assert(!pchgpio_storm(&s, 0, i / 500));
     // a storm with our pin in between: the pin's own mask deals with it
     for (int i = 0; i < 100000; i++) assert(!pchgpio_storm(&s, i % 100 == 0, 100));
+    // nothing of ours, 6000 a second as measured in a VM: given up within the first second, once
     int given = 0, after = 0;
-    for (int i = 0; i < 100000; i++) { if (pchgpio_storm(&s, 0, 200)) given++, after = i; }
-    assert(given == 1 && after < PCHGPIO_STORM);
+    for (int i = 0; i < 60000; i++) { if (pchgpio_storm(&s, 0, 200 + i / 6000)) given++, after = i; }
+    assert(given == 1 && after < 6000);
 }
 
 int main() {
