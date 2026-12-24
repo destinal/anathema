@@ -314,18 +314,22 @@ fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&st
             &own
         }
     };
-    let ents_bytes = match ents {
+    let ident = ident
+        .or_else(|| like.and_then(|l| l.ident.clone()))
+        .unwrap_or_else(|| fallback.to_string());
+    let mut ents_bytes = match ents {
         Some(f) => Some(std::fs::read(f).map_err(|e| format!("{f}: {e}"))?),
         None => like.and_then(|l| l.ents_xml.as_ref()).filter(|x| x.len() > 8).map(|x| x[8..].to_vec()),
     };
+    if let Some(less) = ents_bytes.as_deref().map(|e| codesign::without_left_out(&ident, e)).transpose()?.flatten() {
+        eprintln!("m27aot: {ident}: signed without an entitlement our build leaves out (codesign.rs, LEFT_OUT)");
+        ents_bytes = Some(less);
+    }
     // the input's DER blob is reused when its XML blob is the very file given
     let der = match (like, &ents_bytes) {
         (Some(l), Some(e)) if l.ents_xml.as_deref().map(|x| &x[8..]) == Some(&e[..]) => l.ents_der.as_deref(),
         _ => None,
     };
-    let ident = ident
-        .or_else(|| like.and_then(|l| l.ident.clone()))
-        .unwrap_or_else(|| fallback.to_string());
     let reqs = if keep_reqs { orig.reqs.as_deref() } else { None };
     if keep_reqs && !orig.other_req_types.is_empty() {
         // Apple's 27.3 binaries carry only a DR; a change in Apple's signing should show in the build log
@@ -850,6 +854,10 @@ fn real_main() -> Result<(), String> {
         p.resolved.len(),
         p.tiny.len()
     );
+    let lost = p.unresolved_tables();
+    if !lost.is_empty() {
+        eprintln!("m27aot: warning: {} jump tables are not followed (first {:x?}): the program stops there", lost.len(), &lost[..lost.len().min(6)]);
+    }
 
     // Which entries get a jump to their translation, and where code takes the address of one that cannot.
     let patch: Vec<(u64, u64)> = p
@@ -1340,7 +1348,17 @@ fn real_main() -> Result<(), String> {
         cs.args(["-i", id]);
     }
     if let Some(e) = &ents {
-        cs.args(["--entitlements", e]);
+        let xml = std::fs::read(e).map_err(|x| format!("{e}: {x}"))?;
+        match codesign::without_left_out(ident.as_deref().unwrap_or_default(), &xml)? {
+            Some(less) => {
+                let f = work.join("less.ents");
+                std::fs::write(&f, less).map_err(|x| format!("{}: {x}", f.display()))?;
+                cs.arg("--entitlements").arg(f);
+            }
+            None => {
+                cs.args(["--entitlements", e]);
+            }
+        }
     }
     cs.arg(&output);
     run(&mut cs)?;
