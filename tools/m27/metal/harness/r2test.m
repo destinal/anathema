@@ -2059,18 +2059,24 @@ static void boundsCases(void)
 	NSError *e = nil;
 	id<MTLLibrary> l = [dev newLibraryWithSource:kBoundsSource options:[MTLCompileOptions new] error:&e];
 	if (!l) { result("bounds", NO, @"library: %@", e.localizedDescription); return; }
-	// the bound buffer ends in the middle of its fourth vector; the other one lies behind it, whole vectors away
+	// the bound buffer ends in the middle of its fourth vector; the other one lies behind it, whole vectors away. Drivers
+	// hand out addresses upwards, downwards or from pools: any two of these that lie so will do
 	enum { LEN = 56, NV = 32 };
-	id<MTLBuffer> bound = [dev newBufferWithLength:LEN options:0], out = [dev newBufferWithLength:16 options:0], other = nil;
-	NSMutableArray *all = [NSMutableArray array];
+	id<MTLBuffer> bound = nil, out = [dev newBufferWithLength:16 options:0], other = nil;
+	NSMutableArray *shorts = [NSMutableArray array], *longs = [NSMutableArray array];
 	int64_t away = 0;
 	for (int i = 0; i < NV; i++) {
-		id<MTLBuffer> b = [dev newBufferWithLength:256 options:0];
-		int64_t d = (int64_t)(b.gpuAddress - bound.gpuAddress);
-		[all addObject:b];
-		if (d >= 64 && d % 128 == 0 && d / 16 < INT32_MAX && (!other || d < away)) { other = b; away = d; }
+		[shorts addObject:[dev newBufferWithLength:LEN options:0]];
+		[longs addObject:[dev newBufferWithLength:256 options:0]];
 	}
-	if (!other) { result("bounds", NO, @"no buffer behind the bound one"); return; }
+	for (id<MTLBuffer> x in shorts)
+		for (id<MTLBuffer> b in longs) {
+			int64_t d = (int64_t)(b.gpuAddress - x.gpuAddress);
+			if (d >= 64 && d % 128 == 0 && d / 16 < INT32_MAX && (!other || d < away)) { bound = x; other = b; away = d; }
+		}
+	if (!other) { result("bounds", NO, @"no buffer behind another one (%llx %llx)", ((id<MTLBuffer>)shorts[0]).gpuAddress, ((id<MTLBuffer>)longs[0]).gpuAddress); return; }
+	[shorts removeObject:bound];
+	NSArray *all = [shorts arrayByAddingObjectsFromArray:longs]; // nobody may touch these
 	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
 	td.usage = MTLTextureUsageRenderTarget;
 	id<MTLTexture> t = [dev newTextureWithDescriptor:td];

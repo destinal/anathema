@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # merge.py AIRDIR AIR2SPV: mergeCalls (air2spv/shrink.cpp) takes one copy of a large function where that is smaller, and
 # only there: sizes of fixtures/msl/shrink.metal's kernels with it and without (--copy-calls). And the same shader is
-# the same code every time: caches and shipped lists are found by it
+# the same code every time: caches and shipped lists are found by it (merge_two
+# came out steady before that was fixed too: larger shaders, with calls inside calls, show it more easily)
 import os, subprocess, sys, tempfile
 
 airdir, air2spv = sys.argv[1:3]
