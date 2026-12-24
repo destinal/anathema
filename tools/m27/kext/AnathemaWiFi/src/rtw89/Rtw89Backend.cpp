@@ -18,7 +18,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
 /* RootDomain.h uses these three, and 27's public headers define them nowhere */
-typedef uint32_t IOPMDriverAssertionType;
+typedef uint64_t IOPMDriverAssertionType;
 typedef uint32_t IOPMDriverAssertionLevel;
 typedef uint64_t IOPMDriverAssertionID;
 #include <IOKit/pwr_mgt/RootDomain.h>
