@@ -178,7 +178,8 @@ static void amsdu(void)
 	b[13] = 7; CHECK(!anx_amsdu_check(b, n, own)); b[13] = 61;               /* no room for the LLC header */
 	n = sub(b, own, 2304, 0x0800, 0); CHECK(anx_amsdu_check(b, n, own) == 1); n = sub(b, own, 2305, 0x0800, 0); CHECK(!anx_amsdu_check(b, n, own));
 	n = sub(b, other, 60, 0x0800, 1); CHECK(!anx_amsdu_check(b, n, own));
-	n = sub(b, own, 60, 0x888e, 1); CHECK(!anx_amsdu_check(b, n, own));
+	n = sub(b, own, 60, 0x888e, 1); CHECK(anx_amsdu_check(b, n, own) == 1);  /* access points do that when they change a key */
+	n = sub(b, all, 60, 0x888e, 1); CHECK(!anx_amsdu_check(b, n, own));
 	n = sub(b, own, 60, 0x0800, 1); b[16] = 4; CHECK(!anx_amsdu_check(b, n, own));
 	/* somebody's ordinary IPv4 packet with the A-MSDU bit put on it: "SA" 08 00 45 00 .., "length" = the IP header's id, 60; then a subframe for us */
 	uint8_t ip[] = { 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0x45, 0, 0, 200, 0, 60 };

@@ -255,6 +255,7 @@ struct iwl_cmd_header_wide {
 #define CT_KILL_NOTIFICATION            0xfe    /* PHY_OPS_GROUP */
 #define CHANNEL_SWITCH_START_NOTIF      0xff    /* MAC_CONF_GROUP */
 #define IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW 74
+#define IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT 63    /* RX_BAID_ALLOCATION_CONFIG_CMD */
 /* fw/api/nvm-reg.h (GPL-2.0 OR BSD-3-Clause) */
 #define MCC_SOURCE_OLD_FW               0
 #define MCC_SOURCE_GET_CURRENT          0x10

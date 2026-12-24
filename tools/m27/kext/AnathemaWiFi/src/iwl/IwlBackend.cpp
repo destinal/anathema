@@ -1702,7 +1702,8 @@ void IwlBackend::handleBaAction(const uint8_t *body, uint32_t len)
 {
 	anx_ba q;
 	int kind = anx_ba_parse(&q, body, len);
-	if (kind == ANX_ADDBA_REQ && (q.tid || !q.immediate || !htOn || !rxBa.hold)) {
+	const bool can = fw.capa[IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT / 32] & (1u << (IWL_UCODE_TLV_CAPA_BAID_ML_SUPPORT % 32));   /* an older firmware wants another command */
+	if (kind == ANX_ADDBA_REQ && (q.tid || !q.immediate || !htOn || !rxBa.hold || !can)) {
 		sendBaAnswer(q, ANX_BA_DECLINED);       /* it has to be told something, else it waits and asks again */
 		return;
 	}
@@ -1956,7 +1957,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status, int
 			handlePacketUp(d - 14, d - 8, d, n, (fc & 0x4000) != 0);
 		return;
 	}
-	if (part >= 0 && ((!later && anx_amsdu_forged_sa(f + 16)) || (len >= hl + 8 && f[hl + 6] == 0x88 && f[hl + 7] == 0x8e))) {
+	if (part >= 0 && !later && anx_amsdu_forged_sa(f + 16)) {
 		stats.rxDropped++;                      /* the rest of it is dropped as well: rxParts.ok is 0 */
 		stats.dropPieces++;
 		rxParts.ok = 0;

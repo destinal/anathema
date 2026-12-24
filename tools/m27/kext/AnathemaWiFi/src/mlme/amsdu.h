@@ -44,8 +44,8 @@ static inline int anx_amsdu_check(const uint8_t *p, uint32_t n, const uint8_t ow
 		const uint8_t *da = d - 14;
 		if (!(da[0] & 1) && memcmp(da, own, 6))        /* so not the attack's AA AA 03 00 00 00 either */
 			return 0;
-		if (memcmp(d, anx_llc_snap, 6) || (d[6] == 0x88 && d[7] == 0x8e))
-			return 0;               /* no Ethernet packet, or a key message, which is never sent this way */
+		if (memcmp(d, anx_llc_snap, 6) || ((da[0] & 1) && d[6] == 0x88 && d[7] == 0x8e))
+			return 0;               /* no Ethernet packet, or a key message that is not for us alone */
 		k++;
 	}
 	return r < 0 ? 0 : k;

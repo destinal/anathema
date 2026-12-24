@@ -421,7 +421,9 @@ bool AnxWiFiController::evPush(uint8_t kind, int32_t a, uint32_t b, const void *
 		return false;
 	IOLockLock(evLock);
 	uint32_t next = (ringHead + 1) % kEvSlots;
-	if (next == ringTail) {
+	/* packets come by the hundred now and TCP sends them again; a link that went down is said only once: the last places are kept for that */
+	uint32_t room = (ringTail - ringHead - 1 + kEvSlots) % kEvSlots;
+	if (room <= (kind == kEvqRx ? kEvSlots / 8 : 0)) {
 		ringDropped++;
 		IOLockUnlock(evLock);
 		return false;
@@ -669,6 +671,8 @@ void AnxWiFiController::postJoinFailure(uint16_t status, int linkDownReason)
 void AnxWiFiController::onLink(uint32_t state, int reason)
 {
 	ALOG("backend link state %u reason %d (phase %d)", state, reason, phase);
+	if (ringDropped)
+		ALOG("%u received packets or messages found no place in the queue so far", ringDropped);
 	if (!iface)
 		return;
 	if (state == kLinkKeying || (state == kLinkUp && !sent211 && phase == kJoining)) {
