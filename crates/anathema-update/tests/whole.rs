@@ -449,3 +449,89 @@ fn an_update_that_does_not_fit_changes_nothing() {
     assert_eq!(pc.apply(ALL), Some(Outcome::Failed));
     assert!((0..N).all(|i| fs::read(pc.at(i)).unwrap() == p(i, 0)));
 }
+
+/// A kit whose program is `script` (in the place of `anathema-core`), with what it needs beside it.
+fn kit(script: &str) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    let mut put = |name: String, mode: u32, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(mode);
+        h.set_size(data.len() as u64);
+        b.append_data(&mut h, name, data).unwrap();
+    };
+    put("bin/anathema-core".into(), 0o755, format!("#!/bin/sh\n{script}").as_bytes());
+    (0..N).for_each(|i| put(format!("made/p{i}"), 0o644, &p(i, 1)));
+    put("made/xkc.bin".into(), 0o644, &collection(12, &hashes(&[0, 1])));
+    b.into_inner().unwrap()
+}
+
+/// arguments: prepare --kit K --parts P --out O --keep D ...
+const MAKES: &str = r#"[ "$1 $2 $4 $6 $8" = "prepare --kit --parts --out --keep" ] || exit 9
+echo '{"event":"prepare","phase":"fetch","done":1000000000,"total":4000000000}'
+mkdir -p "$7/usr/bin" "$9/boot"; cp "$3"/made/p* "$7/usr/bin/"; cp "$3/made/xkc.bin" "$9/boot/"; echo run >> "$9/runs""#;
+
+#[test]
+fn the_mac_makes_the_new_files_itself() {
+    let pc = Pc::new();
+    fs::remove_dir_all(pc.laid("")).unwrap();
+    let folder = Paths::new(pc.env.root()).whole_system().join(V);
+    let before = snapshot(&pc.mem);
+    let hand = |script: &str| {
+        let parts = (0..N).map(|i| json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, 0))], "new": sha_hex(&p(i, 1))})).collect::<Vec<_>>();
+        pc.stage(V, vec![
+            UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
+            UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
+            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts})).unwrap() },
+            UpFile { name: "kit.tar", target: "system:kit.tar", component: "system", data: kit(script) },
+            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: collection(12, &hashes(&[0, 1])) },
+        ]);
+        // the update can't bring it: Apple's kexts are in it
+        fs::remove_file(pc.env.staged("up").join("xkc.bin")).unwrap();
+    };
+    let dir = pc.env.staged("up");
+    let prepare = || pc.helper("one", ALL, |u| u.prepare(dir.to_str().unwrap())).0.unwrap();
+    let status = || -> serde_json::Value { serde_json::from_slice(&fs::read(Paths::new(pc.env.root()).status()).unwrap()).unwrap() };
+
+    // stopped, with everything it started
+    hand("echo $$ > \"$9/pid\"; sleep 600 & wait");
+    let requests = Paths::new(pc.env.root()).requests();
+    fs::create_dir_all(&requests).unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            while !fs::read_to_string(folder.join("keep/pid")).is_ok_and(|p| p.ends_with('\n')) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            fs::write(requests.join("stop.json"), r#"{"action":"stop-prepare"}"#).unwrap();
+        });
+        assert_eq!(prepare(), Outcome::Nothing);
+        h.join().unwrap();
+    });
+    assert_eq!(status()["step"], "stopped");
+    let pid: i32 = fs::read_to_string(folder.join("keep/pid")).unwrap().trim().parse().unwrap();
+    // SAFETY: only asks whether the group is still there
+    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1, "something still runs");
+
+    // it can't: said in its own words
+    hand(r#"echo '{"event":"error","text":"This update needs 9 GB of free space, and there are 3 GB"}'; exit 1"#);
+    assert_eq!(prepare(), Outcome::Failed);
+    assert_eq!(status()["message"], "This update needs 9 GB of free space, and there are 3 GB. Your system is unchanged.");
+    assert_eq!(pc.apply(ALL), Some(Outcome::Failed), "nothing was prepared");
+
+    hand(MAKES);
+    assert_eq!(prepare(), Outcome::Done, "{}", status());
+    assert_eq!(status()["action"], "prepare");
+    pc.is(false, "prepared");
+    assert!(snapshot(&pc.mem) == before, "the boot partition is as it was");
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", status());
+
+    // now the folder has the old files, which nothing may touch
+    assert_eq!(prepare(), Outcome::Failed);
+    assert_eq!(pc.starts(), 0);
+    assert_eq!(prepare(), Outcome::Failed);
+    assert_eq!(fs::read_to_string(folder.join("keep/runs")).unwrap(), "run\n");
+    pc.is(true, "installed");
+    assert_eq!(pc.stage_now(), Some(Stage::Confirmed));
+    assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    pc.starts();
+    pc.is(false, "undone");
+}
