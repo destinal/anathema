@@ -123,6 +123,7 @@
 #define	RL_FLAG_WOL_MANLINK	0x00200000
 #define	RL_FLAG_WAIT_TXPOLL	0x00400000
 #define	RL_FLAG_WOLRXENB	0x00800000
+#define	RL_FLAG_FIFOSETUP	0x01000000	/* 8168G and later: re_fifo_setup */
 
 #define	RL_IMTYPE_NONE		0
 #define	RL_IMTYPE_SIM		1	/* simulated */
