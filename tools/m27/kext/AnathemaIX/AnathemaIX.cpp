@@ -887,8 +887,10 @@ void AnathemaIX::tick(IOTimerEventSource *src) {
     updateLinkStatus();
     txeof();
     rxeof();
-    /* a transmitter that pause frames hold back is no reason for a reset */
-    if (txWatch.stalled(txProd != txCons, txCons, !linkUp || (IXGBE_READ_REG(&hw, IXGBE_TFCS) & IXGBE_TFCS_TXOFF))) {
+    /* What the chip itself has sent (TDH), not what it reported: only some frames ask for a report, so after a quiet moment
+     * the ring holds frames that left long ago. A transmitter that pause frames hold back is no reason for a reset. */
+    uint32_t sent = IXGBE_READ_REG(&hw, IXGBE_TDH(0));
+    if (txWatch.stalled(sent != txProd, sent, !linkUp || (IXGBE_READ_REG(&hw, IXGBE_TFCS) & IXGBE_TFCS_TXOFF))) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons,
             IXGBE_READ_REG(&hw, IXGBE_TDH(0)), IXGBE_READ_REG(&hw, IXGBE_TDT(0)));
         if (stats) stats->outputErrors++;
