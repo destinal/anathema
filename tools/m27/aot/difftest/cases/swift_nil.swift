@@ -37,15 +37,27 @@ func sequences() async {
     for await i in ints { print("int", i) }
 }
 
-func boxes() {
-    var it = AnyIterator(same([NSNumber(value: 1), nil]).makeIterator())
+@inline(never) @_semantics("optimize.sil.specialize.generic.never")
+func each<S: Sequence>(_ s: S) -> Int where S.Element == NSNumber? {
     var n = 0
-    while let o = it.next() { n += o == nil ? 100 : 1 }
+    for o in s { n += o == nil ? 100 : 1; if n > 1000 { return -1 } }
+    return n
+}
+
+func boxes() {
+    // the iterator is libswiftCore's own code
+    print("repeated", each(repeatElement(same(NSNumber(value: 1) as NSNumber?), count: 3)), each(repeatElement(same(nil), count: 2)))
+    let it = same(AnyIterator(repeatElement(same(NSNumber(value: 1) as NSNumber?), count: 3).makeIterator()))
+    var n = 0
+    while let o = it.next() { n += o == nil ? 100 : 1; if n > 1000 { break } }
     print("any iterator", n)
-    n = 0
-    for o in AnySequence(same([NSNumber(value: 1), nil, nil])) { n += o == nil ? 100 : 1 }
-    print("any sequence", n)
-    _ = it.next()
+    // the iterator is the program's
+    print("program's", each(sequence(state: 0) { (i: inout Int) -> NSNumber?? in i += 1; return i > 3 ? .none : .some(i == 2 ? nil : 5) }))
+    print("program's own", each(Own()), each(AnySequence(same(Own()))))
+}
+struct Own: Sequence, IteratorProtocol {
+    var i = 0
+    mutating func next() -> NSNumber?? { i += 1; return i > 3 ? .none : .some(i == 2 ? nil : 5) }
 }
 
 @main struct Main {
