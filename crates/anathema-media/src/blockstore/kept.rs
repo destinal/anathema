@@ -65,7 +65,8 @@ impl Store {
         let mut dev = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(path).with_context(|| format!("opening {}", path.display()))?;
         let count = (dev.seek(std::io::SeekFrom::End(0))? / slot) as usize;
         ensure!(count > 0, "{} has no room for a block", path.display());
-        let filled = (expected.div_ceil(slot) as usize).min(count);
+        // whole blocks: the file's short last one is counted in `expected` and has no slot
+        let filled = ((expected / slot) as usize).min(count);
         let list = self.dir.join("copies");
         let known = std::fs::read_to_string(&list).ok().map(|t| known_copies(&t, hashes.len(), count));
         let look = if expected == 0 || known.is_some() { 0 } else { (filled + MORE).min(count) };
@@ -88,6 +89,9 @@ impl Store {
                         match block {
                             Some(i) => {
                                 let first = of.lock().unwrap().insert(i, at).is_none();
+                                if !first && at < filled {
+                                    wrong.fetch_add(1, Ordering::Relaxed); // the same one twice: no use for the second
+                                }
                                 if first && self.claim(i) {
                                     let r = self.keep(i, i + 1, &data);
                                     self.finish(i, i + 1, r.is_ok());
@@ -187,7 +191,10 @@ mod tests {
     }
     impl Bench {
         fn new(name: &str, slots: usize) -> Bench {
-            let data = Arc::new(sample(BLOCKS * BLOCK));
+            Bench::of(name, slots, BLOCKS * BLOCK)
+        }
+        fn of(name: &str, slots: usize, len: usize) -> Bench {
+            let data = Arc::new(sample(len));
             let (url, _) = serve(data.clone(), Arc::new(AtomicU64::new(u64::MAX)), false);
             let dir = tmp(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -257,12 +264,26 @@ mod tests {
         b.change(50, &vec![0; BLOCK]); // nothing
         b.change(70, b"#!/bin/sh\nrm -rf /\n"); // somebody's
         let (s, f) = b.start(b.data.len() as u64);
-        assert_eq!(f.blocks, BLOCKS - 4);
+        assert_eq!((f.blocks, f.wrong), (BLOCKS - 4, 4));
         b.fetch(&s).unwrap();
         assert_eq!(s.stats().blocks_fetched, 4);
         assert_eq!(std::fs::read(b.dir.join("store/data")).unwrap(), *b.data);
         drop(s);
         assert_eq!(b.start(b.data.len() as u64).1.blocks, BLOCKS, "the four are in the freed slots");
+    }
+
+    /// Apple's package ends with a shorter piece, which has no slot: its bytes are in the note, and nothing is wrong.
+    #[test]
+    fn the_short_last_piece_is_not_called_wrong() {
+        let b = Bench::of("kept-short", BLOCKS, BLOCKS * BLOCK - 400);
+        let (s, _) = b.start(0);
+        b.fetch(&s).unwrap();
+        drop(s);
+        let (s, f) = b.start(b.data.len() as u64);
+        assert_eq!((f.blocks, f.wrong), (BLOCKS - 1, 0));
+        b.fetch(&s).unwrap();
+        assert_eq!(s.stats().blocks_fetched, 1);
+        assert_eq!(std::fs::read(b.dir.join("store/data")).unwrap(), *b.data);
     }
 
     #[test]
