@@ -41,6 +41,7 @@ func sequences() async {
     print("pairs", each(AnySequence(same([NSNumber(value: 1), nil]))), count(repeatElement(same(Pair(a: 1.5, b: [2], c: "y")), count: 4)))
     let deep = AsyncStream<Deep<NSNumber?>> { c in c.yield(Deep(o: .some(nil), a: 3, n: 1)); c.yield(Deep(o: nil, a: nil, n: 2)); c.finish() }
     for await d in deep { print("deep", d.n, d.a ?? -1, d.o == nil) }
+    await cold()
     let ints = AsyncStream<Int> { c in c.yield(1); c.finish() }
     for await i in ints { print("int", i) }
 }
@@ -67,6 +68,26 @@ struct Pair<T: Sendable>: Sendable { let a: T, b: [Int], c: String? }
 @inline(never) @_semantics("optimize.sil.specialize.generic.never")
 func count<S: Sequence>(_ s: S) -> Int where S.Element == Pair<Double> { var n = 0; for p in s { n += p.b[0] }; return n }
 struct Deep<T: Sendable>: Sendable { let o: NSNumber??, a: T, n: Int }
+// The first call for a type looks its layout up. For the fields of the program's own types that runs the program's metadata
+// functions, translated code, while the arguments of the call are already in the registers. Nothing may have copied a value
+// of the type before (that looks it up too), so these sequences are empty.
+struct Inner1: Sendable { let v: Int, s: String }
+struct Inner2: Sendable { let v: Int, s: String }
+struct Inner3: Sendable { let v: Int, s: String }
+struct Outer1: Sendable { let i: Inner1, k: NSNumber? }
+struct Outer2: Sendable { let i: Inner2, k: NSNumber? }
+struct Outer3: Sendable { let i: Inner3, k: NSNumber? }
+@inline(never) func cold() async {
+    let guardWords = same([1, 2, 3, 4])
+    var n = 0
+    for await o in same(AsyncStream<Outer1?> { $0.finish() }) { n += o == nil ? 1 : 2 }
+    print("cold stream", n)
+    for await o in same(Empty<Outer2?, Never>()).values { n += o == nil ? 1 : 2 }
+    print("cold publisher", n)
+    print("cold sequence", ended(repeatElement(same(nil as Outer3?), count: same(0))), guardWords)
+}
+@inline(never) @_semantics("optimize.sil.specialize.generic.never")
+func ended<S: Sequence>(_ s: S) -> Int where S.Element == Outer3? { var n = 0; for o in s { n += o == nil ? 1 : 2 }; return n }
 struct Own: Sequence, IteratorProtocol {
     var i = 0
     mutating func next() -> NSNumber?? { i += 1; return i > 3 ? .none : .some(i == 2 ? nil : 5) }
