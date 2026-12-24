@@ -67,6 +67,7 @@ public:
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
     void systemWillShutdown(IOOptionBits specifier) override {
         anaNetShutdown(this, workLoop, specifier);
+        if (pci && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
         IOEthernetController::systemWillShutdown(specifier);
     }
     UInt32 outputPacket(mbuf_t m, void *param) override;
@@ -107,6 +108,8 @@ private:
     uint32_t mtaRegs;
     uint16_t advertise, advertise1000;
     volatile uint32_t pendingCause;
+    /* the I219 may need transfers until its reset is done: on from start() to stop() or shutdown, see AnathemaEM */
+    bool keepsMaster() const { return hw.mac == kMacSPT || hw.mac == kMacCNP; }
     bool enabled, promisc, allMulti, msi, asleep;
     bool linkUp;
     AnaTxWatch txWatch;
@@ -352,7 +355,7 @@ void AnathemaGbE::startHardware() {
 
     initRings();
     hw.programRings(txRing.pa, rxRing.pa);
-    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
+    if (!keepsMaster()) anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
 
     enabled = true;
     writeFilters();
@@ -366,7 +369,7 @@ void AnathemaGbE::stopHardware() {
     enabled = false;
     hw.disableInterrupts();
     hw.resetMac();
-    anaPCIQuiet(pci);
+    if (!keepsMaster()) anaPCIQuiet(pci);
     if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_DRV_LOAD);
     linkUp = false;
 }
@@ -546,7 +549,8 @@ bool AnathemaGbE::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+    if (keepsMaster()) pci->setBusMasterEnable(true);
+    else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -693,6 +697,7 @@ IOReturn AnathemaGbE::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaGbE::setPowerState(unsigned long state, IOService *) {
     if (state && pci && asleep) {
         pci->setMemoryEnable(true);
+        if (keepsMaster()) pci->setBusMasterEnable(true);
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");

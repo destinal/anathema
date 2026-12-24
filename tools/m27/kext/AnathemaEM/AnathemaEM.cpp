@@ -180,6 +180,7 @@ public:
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
     void systemWillShutdown(IOOptionBits specifier) override {
         anaNetShutdown(this, workLoop, specifier);
+        if (pci && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
         IOEthernetController::systemWillShutdown(specifier);
     }
     bool asleep;
@@ -227,7 +228,6 @@ private:
     uint8_t rxAsm[kBufSize];   /* a frame spread over several descriptors, gathered (que->rx.fmp) */
     uint32_t rxAsmLen;
     AnaTxWatch txWatch;      /* in place of ifp->if_timer */
-    bool ringsOurs;          /* the chip holds our ring addresses, not a previous owner's */
 
     uint8_t enaddr[ETHER_ADDR_LEN];   /* sc_ac.ac_enaddr: the address in use, maybe set by the user */
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
@@ -252,6 +252,12 @@ private:
     void flushTxRing();
     void flushRxRing();
     void flushDescRings();
+    /*
+     * The I219 (Sunrise Point and later) must be able to transfer until its reset is done: rings that aren't empty then
+     * hang the MAC until a PCI reset. So it keeps bus mastering from start() on, as OpenBSD does, and loses it only in
+     * stop(), at shutdown and at restart. The price: a receive ring the previous system left on writes until our reset.
+     */
+    bool keepsMaster() const { return sc.hw.mac_type >= em_pch_spt; }
     int hardwareInit();
     void initTransmitUnit();
     void initReceiveUnit();
@@ -404,35 +410,10 @@ void AnathemaEM::flushDescRings() {
     uint32_t tdlen = EM_READ_REG(hw, E1000_TDLEN(0));
     uint16_t hangState = pci->configRead16(PCICFG_DESC_RING_STATUS);
     if (!(hangState & FLUSH_DESC_REQUIRED) || !tdlen) return;
-    LOG("flushing the descriptor rings before the reset%s", ringsOurs ? "" : " (they are a previous owner's)");
-    /*
-     * The one place where a chip of ours has to transfer before its reset. If the rings are the firmware's or another
-     * system's, the memory behind them is somebody else's by now: empty ours in their place.
-     */
-    if (!ringsOurs) {
-        EM_WRITE_REG(hw, E1000_RCTL, EM_READ_REG(hw, E1000_RCTL) & ~E1000_RCTL_EN);
-        EM_WRITE_REG(hw, E1000_TCTL, EM_READ_REG(hw, E1000_TCTL) & ~E1000_TCTL_EN);
-        E1000_WRITE_FLUSH(hw);
-        IOSleep(10);
-        bzero(rxRing.va, kNumRx * sizeof(struct em_rx_desc));
-        txProd = txCons = 0;
-        EM_WRITE_REG(hw, E1000_TDBAL(0), (uint32_t)txRing.pa);
-        EM_WRITE_REG(hw, E1000_TDBAH(0), (uint32_t)(txRing.pa >> 32));
-        EM_WRITE_REG(hw, E1000_TDLEN(0), kNumTx * sizeof(struct em_tx_desc));
-        EM_WRITE_REG(hw, E1000_TDH(0), 0);
-        EM_WRITE_REG(hw, E1000_TDT(0), 0);
-        EM_WRITE_REG(hw, E1000_RDBAL(0), (uint32_t)rxRing.pa);
-        EM_WRITE_REG(hw, E1000_RDBAH(0), (uint32_t)(rxRing.pa >> 32));
-        EM_WRITE_REG(hw, E1000_RDLEN(0), kNumRx * sizeof(struct em_rx_desc));
-        EM_WRITE_REG(hw, E1000_RDH(0), 0);
-        EM_WRITE_REG(hw, E1000_RDT(0), 0);
-        ringsOurs = true;
-    }
-    anaPCIMaster(pci, true);
+    LOG("flushing the descriptor rings before the reset");
     flushTxRing();
     hangState = pci->configRead16(PCICFG_DESC_RING_STATUS);
     if (hangState & FLUSH_DESC_REQUIRED) flushRxRing();
-    anaPCIQuiet(pci);
 }
 
 /* em_hardware_init: global reset, NVM check, flow control watermarks, shared-code init, link check */
@@ -743,8 +724,7 @@ void AnathemaEM::hwInit() {
     iff();
     em_clear_hw_cntrs(hw);
 
-    ringsOurs = true;
-    anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
+    if (!keepsMaster()) anaPCIMaster(pci, true);   /* the chip was reset and holds our ring addresses */
 
     /* clears any pending interrupt, then raises a link event so the link is looked at once */
     E1000_READ_REG(hw, ICR);
@@ -766,8 +746,7 @@ void AnathemaEM::hwStop() {
     disableIntr();
     if (sc.hw.mac_type >= em_pch_spt) flushDescRings();
     em_reset_hw(&sc.hw);
-    ringsOurs = false;
-    anaPCIQuiet(pci);
+    if (!keepsMaster()) anaPCIQuiet(pci);
     if (linkActive) {
         linkActive = false;
         linkSpeed = linkDuplex = 0;
@@ -1211,7 +1190,6 @@ bool AnathemaEM::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1227,6 +1205,8 @@ bool AnathemaEM::start(IOService *provider) {
     hw->subsystem_vendor_id = pci->configRead16(kIOPCIConfigSubSystemVendorID);
     hw->subsystem_id = pci->configRead16(kIOPCIConfigSubSystemID);
     if (em_set_mac_type(hw)) { LOG("unknown MAC type"); goto fail; }
+    if (keepsMaster()) pci->setBusMasterEnable(true);
+    else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     if (hw->mac_type == em_pchlan) hw->revision_id = dev & 0x0f;
     switch (hw->mac_type) {
     case em_82540: case em_82574: case em_82576: case em_i350: case em_i210:
@@ -1460,6 +1440,7 @@ IOReturn AnathemaEM::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
     if (state && asleep) {
         pci->setMemoryEnable(true);
+        if (keepsMaster()) pci->setBusMasterEnable(true);
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");

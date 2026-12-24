@@ -24,9 +24,11 @@ struct Chip {
 	uint32_t bell; uint32_t bellSize;    // the write that tells it about new frames
 	uint32_t rst; uint32_t rstMask;      // the write that resets it
 	uint32_t pause; uint32_t pauseMask;  // reads as "the other side told us to wait"
+	bool keeps;                          // must be able to transfer until its reset is done: bus mastering on from start() to stop() or shutdown
 };
 static const Chip chips[] = {
 	{"e1000", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
+	{"i219", 0x8086, {{0x3800, 0x3804}, {0x2800, 0x2804}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4, true},
 	{"igb", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
 	{"igc", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 29, 8, 1u << 4},
 	{"ix", 0x8086, {{0x6000, 0x6004}, {0x1000, 0x1004}}, 0x6018, 4, 0, 1u << 26 | 1u << 3, 0xce00, 1},
@@ -70,6 +72,7 @@ static void ccfgw(unsigned off, uint32_t v, int size) { qt("outl 0xcf8 0x%x", 0x
 static bool master() { return ccfg(4, 2) & 4; }
 static bool ours(uint64_t pa) { auto i = live.upper_bound(pa); return i != live.begin() && pa < std::prev(i)->first + std::prev(i)->second; }
 static void rule(const char *when) {   // the one rule: may transfer only with our own addresses in
+	if (chip->keeps) return;
 	for (auto &r : chip->ring) if (r.lo) {
 		uint64_t a = mrd(barPA + r.lo, 4) | mrd(barPA + r.hi, 4) << 32;
 		check(ours(a), "bus mastering on (%s) while the ring at %#x points to %#llx, not our memory", when, r.lo, (unsigned long long)a);
@@ -219,8 +222,8 @@ static bool up1() { nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32
 	bool ok = drv->start(nub); check(ok, "start()"); if (!ok) { drv->release(); drv = NULL; return false; }
 	drv->registerWithPolicyMaker(drv); IOEthernetAddress a; drv->getHardwareAddress(&a); memcpy(mac, a.bytes, 6); return true; }
 static void enable() { check(drv->enable(nif) == kIOReturnSuccess, "enable()"); if (drv->fq) drv->fq->running = true; }
-static void quiet(const char *what) { check(!master(), "%s: bus mastering off", what); }
-static void down() { drv->stop(nub); quiet("after stop()"); drv->release(); drv = NULL; check(live.empty(), "stop() gave all memory back (%zu left)", live.size()); live.clear(); }
+static void quiet(const char *what, bool last = false) { if (last || !chip->keeps) check(!master(), "%s: bus mastering off", what); }
+static void down() { drv->stop(nub); quiet("after stop()", true); drv->release(); drv = NULL; check(live.empty(), "stop() gave all memory back (%zu left)", live.size()); live.clear(); }
 
 int main(int argc, char **argv) {
 	for (auto &c : chips) if (!strcmp(c.name, argv[1])) chip = &c;
@@ -252,10 +255,10 @@ int main(int argc, char **argv) {
 	if (on("cable")) { qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":false}"); go(2500); check(!(drv->link & kIONetworkLinkActive), "a pulled cable is seen"); unsigned r = resets; keepQueueing(12000); check(resets - r <= 1, "no resets without a cable (%u)", resets - r);
 		qmpDo("\"set_link\",\"arguments\":{\"name\":\"n0\",\"up\":true}"); linkWait(12000); go(3000); drv->fq->flush(); traffic("cable in again"); }
 	if (on("busy")) { unsigned r = resets; for (int k = 0; k < 4; k++) { for (int i = 0; i < 20; i++) queueFrame(serial++); go(8000, false, false); sources(false, true); go(20); } check(resets == r, "a host too busy to collect sent frames resets nothing (%u)", resets - r); drv->fq->flush(); traffic("after the load"); }
-	if (on("restart")) { drv->systemWillShutdown(kIOMessageSystemWillRestart); quiet("told to restart"); drv->systemWillShutdown(kIOMessageSystemWillRestart); live.clear(); memset(ram + heapBase, POISON, heap - heapBase);
+	if (on("restart")) { drv->systemWillShutdown(kIOMessageSystemWillRestart); quiet("told to restart", true); drv->systemWillShutdown(kIOMessageSystemWillRestart); live.clear(); memset(ram + heapBase, POISON, heap - heapBase);
 		for (int i = 0; i < 8; i++) inject(900000 + i); go(100, false, false); usleep(20000); foreign("after the restart");
 		if (!up1()) return 1; enable(); traffic("the next system"); }
-	if (on("previous-owner")) {   // whoever had the card before us never stopped it, and its memory is somebody else's now
+	if (on("previous-owner") && !chip->keeps) {   // whoever had the card before us never stopped it, and its memory is somebody else's now
 		drv->disable(nif); enable(); linkWait(12000); go(1500); live.clear(); memset(ram + heapBase, POISON, heap - heapBase); drv = NULL; waiting.clear();
 		uint32_t c = ccfg(4, 2); ccfgw(4, c & ~4u, 2); busOn = 0; for (int i = 0; i < 4; i++) { inject(910000 + i); usleep(3000); }
 		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
