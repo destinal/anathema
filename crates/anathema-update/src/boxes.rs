@@ -30,13 +30,23 @@ const WITH: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Data of Apple's own programs that a real Mac has in the box only, by the box's id, seen by comparing a used 0.1.2 with
 /// macOS 27.3 on a Mac. The names are the same on both sides.
-const APPLE: [(&str, &str); 6] = [
+const APPLE: [(&str, &str); 14] = [
     ("com.apple.Stickies", "Library/Stickies"),
     ("com.apple.Safari", "Library/Safari/SafariTabs.db"),
     ("com.apple.Safari", "Library/Safari/WebExtensions"),
     ("com.apple.Safari", "Library/Safari/MagicExtensions"),
     ("com.apple.Safari", "Library/Safari/AppExtensions"),
+    // 0.1.2's Books put its library among the person's documents
+    ("com.apple.iBooksX", "Documents/BKLibrary"),
+    ("com.apple.iBooksX", "Documents/AEAnnotation"),
+    ("com.apple.iBooksX", "Documents/BCCloudData-iBooks"),
+    ("com.apple.iBooksX", "Documents/BCCloudKit-iBooks"),
+    ("com.apple.iBooksX", "Documents/BCRecentlyOpenedBooksDB"),
+    ("com.apple.iBooksX", "Library/Application Support/Books"),
+    ("com.apple.BKAgentService", "Documents/iBooks"),
+    // the people mail was written to, and Screen Time's record
     ("com.apple.corerecents.recentsd", "Library/Recents"),
+    ("com.apple.UsageTrackingAgent", "Library/Application Support/UsageTrackingAgent"),
 ];
 
 /// An app that lives in a box.

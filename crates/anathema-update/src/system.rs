@@ -610,7 +610,8 @@ impl System<'_> {
         }
     }
 
-    fn boxes_in(&self, version: &str, first: bool) {
+    /// For [`System::settle`] and for tests in macOS.
+    pub fn boxes_in(&self, version: &str, first: bool) {
         self.each_home(version, &|m, apps, uid| {
             let at = self.paths.boxes(uid);
             let mut done: BTreeSet<String> = fs::read(&at).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -620,7 +621,7 @@ impl System<'_> {
         });
     }
 
-    fn boxes_out(&self, version: &str) -> bool {
+    pub fn boxes_out(&self, version: &str) -> bool {
         let whole = std::cell::Cell::new(true);
         self.each_home(version, &|m, apps, uid| match m.move_out(apps) {
             Ok(true) => {

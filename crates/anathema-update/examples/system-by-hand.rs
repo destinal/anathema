@@ -1,9 +1,9 @@
 //! For tests in macOS only, never shipped: one step of the system update at a time (tools/m27/test uses it in a VM).
-//! usage: system-by-hand ready LIST.json VERSION | begin | exchange | confirm | undo | settle new|old | record new|old | stage
+//! usage: system-by-hand ready LIST.json VERSION | begin | exchange | confirm | undo | settle new|old | record new|old | stage | boxes-in first|again | boxes-out VERSION
 //! ROOT: another root than /; SESSION: this start's id; SLOW_MS: wait before each change, so that a power cut can hit any of them.
 
 use anathema_update::state::Paths;
-use anathema_update::system::{BootFiles, Parts, System};
+use anathema_update::system::{AppSide, BootFiles, Parts, System};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -22,6 +22,7 @@ fn main() {
         before_write: &pause,
         forget_items: &|_, _| (),
         login_list: &|| (),
+        apps: AppSide { boxed: &anathema_update::boxes::in_use, folders: &anathema_update::boxes::folders, running: &anathema_update::boxes::running },
     };
     let t = Instant::now();
     let r = match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -37,6 +38,13 @@ fn main() {
             let v = s.stage()?.ok_or("no update")?.0;
             write_install(&s.paths, &if way == "new" { install_after_apply(&i, &v, &[]) } else { install_after_rollback(&i)? })
         }),
+        // apps' data alone, without an update around it
+        ["boxes-in", how] => {
+            println!("containers in use: {}", anathema_update::boxes::in_use());
+            s.boxes_in(&var("VERSION").unwrap_or("0.1.3".into()), how == "first");
+            Ok(())
+        }
+        ["boxes-out", version] => s.boxes_out(version).then_some(()).ok_or("not all of it".into()),
         ["stage"] => Ok(()),
         _ => Err("see the top of the source for the usage".into()),
     };
