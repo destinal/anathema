@@ -77,6 +77,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-24
 
+- **The login window of public Wi-Fi (hotel, café).** `CaptiveUserAgent`, the part that opens it in the user's session, was arm64 only and on no list, so macOS noticed such a network and showed nothing. It is translated now. In QEMU (emulated AX201, a network that sends every page to a login page, 26C62): without it no window, with it "Join" opens with the login page. Not tried on a real network.
 - **SECURITY: this relaxes a check.** m27aot changes two instructions of `mds` before it translates it (`tools/m27/aot/src/progfix.rs`): one of the five path prefixes under which mds opens index files itself, one that does not exist here, becomes `/.Spotlight-V100/`. Everything else on the volume of `/` is still refused. Until now mds could not write the index configuration of our one writable root volume, so it started a new index at every boot. Lenovo 83JN (Ryzen AI 7 350), 26C62, mds started again in a running system: 16 stores (1.4 GB) before, 1 (202 MB) after, and 2 s of CPU time instead of about 14 minutes. In QEMU the store survived three boots. Existing installs need the new `mds` and a trust list that has it. `mdfind` still finds next to nothing, with the old and the new one.
 
 ### 2026-12-23

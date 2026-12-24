@@ -531,6 +531,7 @@ System/Library/CoreServices/ManagedClient.app/Contents/PlugIns/FileVault2.profil
 System/Library/CoreServices/EscrowSecurityAlert.app/Contents/MacOS/EscrowSecurityAlert
 System/Library/CoreServices/Menu Extras/AirPort.menu/Contents/MacOS/AirPort
 System/Library/CoreServices/Captive Network Assistant.app/Contents/MacOS/Captive Network Assistant
+System/Library/UserEventPlugins/CaptiveUserAgent.plugin/Contents/MacOS/CaptiveUserAgent
 System/Library/PrivateFrameworks/ConfigurationProfiles.framework/XPCServices/FirewallService.xpc/Contents/MacOS/FirewallService
 System/Applications/Books.app/Contents/PlugIns/BooksEngagementExtension.appex/Contents/MacOS/BooksEngagementExtension
 System/Library/PrivateFrameworks/ConfigurationProfiles.framework/XPCServices/FileVaultEscrowService.xpc/Contents/MacOS/FileVaultEscrowService
