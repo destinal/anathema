@@ -1,114 +1,249 @@
-//! The update of the whole system through the helper's own starts, as launchd makes them: boot files, system files and
-//! login keychain must end on one version, whenever the power goes and whoever takes the update back.
+//! The update of the whole system as a Mac goes through it: the app's request, then loader and helper at every start.
+//! Boot files, system files and login keychain must end on one version, wherever the power goes and whoever takes the
+//! update back. And at no start may the loader meet a pair of files that does not start: a new loader with an old
+//! collection, or a collection whose list lacks a program that is on the disk.
 #![cfg(unix)]
 mod common;
 use anathema_update::state::Paths;
-use anathema_update::system::{Part, Parts, Stage, System};
+use anathema_update::system::{Stage, System};
 use anathema_update::updater::{Outcome, Updater};
-use anathema_xboot::update::Outcome as Loader;
+use anathema_xboot::update::{Esp, Outcome as Loader};
 use common::image::{start, Image};
+use common::power::*;
 use common::*;
+use serde_json::json;
 use std::cell::Cell;
 use std::fs;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
 
-const N: usize = 6;
+const N: usize = 4;
 const V: &str = "0.2.0";
 const KC: &str = "Users/ada/Library/Keychains/login.keychain-db";
+const ALL: isize = isize::MAX;
+
+fn p(i: usize, build: u8) -> Vec<u8> {
+    program(&format!("com.apple.p{i}"), build, "anchor apple")
+}
+fn hashes(builds: &[u8]) -> Vec<[u8; 20]> {
+    builds.iter().flat_map(|b| (0..N).map(|i| cdhash(&p(i, *b)))).collect()
+}
 
 struct Pc {
     env: Env,
     mem: Mem,
-    boot: Vec<u8>,
+    started: Cell<usize>,
 }
 
 impl Pc {
-    /// The new boot files are in place, the new system files prepared; not restarted yet.
+    /// 0.1.0, whose collection knows no list, with the new system files prepared and the update handed over.
     fn new() -> Pc {
+        let pc = Pc::with_list(&hashes(&[0, 1]));
+        fs::write(pc.env.root().join(KC), "kc old").unwrap();
+        pc
+    }
+    fn with_list(list: &[[u8; 20]]) -> Pc {
         let env = Env::new();
         for d in ["usr/bin", "Users/ada/Library/Keychains"] {
             fs::create_dir_all(env.root().join(d)).unwrap();
         }
-        let root = env.root().canonicalize().unwrap();
-        let laid = Paths::new(&root).whole_system().join(V).join("files/usr/bin");
-        fs::create_dir_all(&laid).unwrap();
-        let mut files = Vec::new();
+        let mut files = standard_files();
+        files.push(("anathema/xcp3.bin", vec![33; 900]));
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        let pc = Pc { env, mem: make_fat(fatfs::FatType::Fat16, 16, &refs), started: Cell::new(0) };
+        fs::create_dir_all(pc.laid("")).unwrap();
         for i in 0..N {
-            fs::write(root.join(format!("usr/bin/p{i}")), "old").unwrap();
-            fs::write(laid.join(format!("p{i}")), "new").unwrap();
-            files.push(Part { path: format!("/usr/bin/p{i}"), old: vec![sha_hex(b"old")], new: Some(sha_hex(b"new")), mode: 0 });
+            fs::write(pc.at(i), p(i, 0)).unwrap();
         }
-        fs::write(root.join(KC), "kc old").unwrap();
-        let mem = standard_image();
-        let pc = Pc { env, boot: snapshot(&mem)["anathema/xkc.bin"].clone(), mem };
-        pc.system("one", None, |s| s.ready(&Parts { format: 1, version: V.into(), files }).unwrap());
-        let (up, dir) = (standard_update(), pc.env.staged("up"));
-        write_update(&dir, &manifest_json(V, Some("0.1.0"), &up), &up);
-        assert_eq!(pc.helper("one", None, |u| u.apply(dir.to_str().unwrap())).0, Some(Outcome::Done));
+        pc.hand_over(list);
         pc
     }
-    fn system<T>(&self, session: &str, cut: Option<usize>, f: impl FnOnce(&System) -> T) -> (Option<T>, usize) {
-        let n = Cell::new(0);
-        let s = System { paths: Paths::new(self.env.root()), session: session.into(), first_uid: 501, before_write: &|| step(&n, cut) };
-        (catch_unwind(AssertUnwindSafe(|| f(&s))).ok(), n.get())
+    fn hand_over(&self, list: &[[u8; 20]]) {
+        let mut parts = Vec::new();
+        for i in 0..N {
+            fs::write(self.laid(&format!("p{i}")), p(i, 1)).unwrap();
+            parts.push(json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, 0))], "new": sha_hex(&p(i, 1))}));
+        }
+        let parts = serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts})).unwrap();
+        self.stage(V, vec![
+            UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
+            UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
+            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: parts },
+            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: collection(12, list) },
+        ]);
     }
-    /// One run of the helper; `cut`: the power goes before that change to the volume. Its result, changes, restarts.
-    fn helper<T>(&self, session: &str, cut: Option<usize>, f: impl FnOnce(&Updater) -> T) -> (Option<T>, usize, usize) {
-        let (n, restarts, op) = (Cell::new(0), Cell::new(0), Opener::new(self.mem.clone()));
-        let (count, again) = (|| step(&n, cut), || restarts.set(restarts.get() + 1));
-        let mut u = Updater::new(self.env.root(), key().verifying_key(), &op);
-        (u.session, u.before_write, u.restart) = (session.into(), &count, &again);
-        (catch_unwind(AssertUnwindSafe(|| f(&u))).ok(), n.get(), restarts.get())
+    fn stage(&self, version: &str, up: Vec<UpFile>) {
+        write_update(&self.env.staged("up"), &manifest_json(version, Some("0.1.0"), &up), &up);
     }
-    /// Loader and helper at every start until nobody restarts any more. How often that was.
+    fn at(&self, i: usize) -> PathBuf {
+        self.env.root().join(format!("usr/bin/p{i}"))
+    }
+    fn laid(&self, f: &str) -> PathBuf {
+        Paths::new(self.env.root()).whole_system().join(V).join("files/usr/bin").join(f)
+    }
+    /// One run of the helper with so many writes of power, to whichever disk. None: cut off. And how often it restarted.
+    fn helper<T>(&self, session: &str, power: isize, f: impl FnOnce(&Updater) -> T) -> (Option<T>, usize) {
+        let (pw, restarts) = (Power::new(power), Cell::new(0));
+        let (disk, step, again) = (Disk(self.mem.clone(), &pw), || pw.write(), || restarts.set(restarts.get() + 1));
+        let mut u = Updater::new(self.env.root(), key().verifying_key(), &disk);
+        (u.session, u.before_write, u.restart) = (session.into(), &step, &again);
+        (catch_unwind(AssertUnwindSafe(|| f(&u))).ok(), restarts.get())
+    }
+    fn apply(&self, power: isize) -> Option<Outcome> {
+        let dir = self.env.staged("up");
+        self.helper("one", power, |u| u.apply(dir.to_str().unwrap())).0
+    }
+    fn stage_now(&self) -> Option<Stage> {
+        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| () };
+        s.stage().unwrap().map(|x| x.1)
+    }
+    /// The loader, with what it is about to start looked at. False: it went back and resets.
+    fn loader(&self) -> bool {
+        let mut esp = Image(self.mem.clone());
+        let loader = esp.read("EFI/BOOT/BOOTX64.EFI").unwrap() == fake_loader(11, 4000);
+        if start(&mut esp) == Loader::RolledBack {
+            return false;
+        }
+        let kc = esp.read("anathema/xkc.bin").unwrap();
+        let listing = kc != standard_files()[1].1;
+        assert!(listing || !loader && esp.read("anathema/xcp3.bin").unwrap() == [33; 900], "a new loader or new policies with the old collection");
+        if listing {
+            assert!((0..N).all(|i| listed(&kc).contains(&cdhash(&fs::read(self.at(i)).unwrap()))), "a program is not on the list");
+        }
+        true
+    }
+    /// Loader and helper until nobody restarts any more. How many restarts the helper asked for.
     fn starts(&self) -> usize {
-        for i in 0..6 {
-            start(&mut Image(self.mem.clone()));
-            if self.helper(&format!("start {i}"), None, |u| u.process_queue()).2 == 0 {
+        for i in 0..8 {
+            while !self.loader() {}
+            self.started.set(self.started.get() + 1);
+            if self.helper(&format!("start {}", self.started.get()), ALL, |u| u.process_queue()).1 == 0 {
                 return i;
             }
         }
         panic!("restarts for ever");
     }
     fn is(&self, new: bool, at: &str) {
-        let all: Vec<bool> = (0..N).map(|i| fs::read(self.env.root().join(format!("usr/bin/p{i}"))).unwrap() == b"new").collect();
+        let all: Vec<bool> = (0..N).map(|i| fs::read(self.at(i)).unwrap() == p(i, 1)).collect();
         assert_eq!(all, [new; N], "{at}: system files");
-        assert_eq!(snapshot(&self.mem)["anathema/xkc.bin"] != self.boot, new, "{at}: boot files");
+        let on = snapshot(&self.mem);
+        let boot = [on["efi/boot/bootx64.efi"] == fake_loader(11, 4000), on["anathema/xkc.bin"] != standard_files()[1].1, on["anathema/xcp3.bin"] == [34; 900]];
+        assert_eq!(boot, [new; 3], "{at}: boot files");
         assert_eq!(self.env.install()["system"], if new { V } else { "0.1.0" }, "{at}: record");
-        assert!(!snapshot(&self.mem).contains_key("anathema/update-pending"), "{at}: still pending");
+        assert!(!on.contains_key("anathema/update-pending"), "{at}: still pending");
+        if self.stage_now().is_some_and(|s| s != Stage::Ready) {
+            assert_eq!(self.stage_now(), Some(if new { Stage::Confirmed } else { Stage::Old }), "{at}");
+        }
     }
     fn keychain(&self) -> String {
         fs::read_to_string(self.env.root().join(KC)).unwrap()
     }
 }
 
-fn step(n: &Cell<usize>, cut: Option<usize>) {
-    if Some(n.get()) == cut {
-        resume_unwind(Box::new("cut"));
-    }
-    n.set(n.get() + 1);
+/// `f` for each of 0..all, on every processor: each has a Mac of its own.
+fn each(all: isize, f: impl Fn(isize) + Sync) {
+    let next = AtomicIsize::new(0);
+    let some = || while let Some(n) = Some(next.fetch_add(1, SeqCst)).filter(|n| *n < all) { f(n) };
+    std::thread::scope(|s| (0..std::thread::available_parallelism().map_or(1, |n| n.get())).for_each(|_| drop(s.spawn(some))));
+}
+
+/// Writes to both disks in a run of `f` that gets through.
+fn writes(pc: &Pc, f: impl FnOnce(&Updater)) -> isize {
+    let pw = Power::new(ALL);
+    let (disk, step) = (Disk(pc.mem.clone(), &pw), || pw.write());
+    let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
+    (u.session, u.before_write) = ("count".into(), &step);
+    f(&u);
+    ALL - pw.left.load(SeqCst)
 }
 
 #[test]
-fn a_cut_exchange_is_finished_at_the_next_start_and_only_then_confirmed() {
-    let all = Pc::new().system("one", None, |s| s.exchange().unwrap()).1;
-    assert!(all > N, "{all}");
-    // the first change is the copy of a keychain: before the journal says so, nothing has begun
-    for n in 2..all {
+fn an_update_without_a_cut_takes_one_restart() {
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", pc.env.status());
+    assert_eq!(pc.stage_now(), Some(Stage::New));
+    // launchd may start the helper again before the restart
+    assert_eq!(pc.helper("one", ALL, |u| u.process_queue()).1, 0);
+    assert_eq!(pc.stage_now(), Some(Stage::New));
+    assert_eq!(pc.starts(), 0);
+    pc.is(true, "updated");
+    assert_eq!(pc.keychain(), "kc old");
+}
+
+#[test]
+fn a_cut_at_every_write_of_the_whole_update() {
+    let pc = Pc::new();
+    let all = writes(&pc, |u| assert_eq!(u.apply(pc.env.staged("up").to_str().unwrap()), Outcome::Done));
+    let [old, new, finished] = [0; 3].map(AtomicUsize::new);
+    each(all, |n| {
         let pc = Pc::new();
-        assert!(pc.system("one", Some(n), |s| s.exchange()).0.is_none());
-        // launchd may start the helper again before the restart
-        assert_eq!(pc.helper("one", None, |u| u.process_queue()).2, 0);
-        assert_eq!(pc.starts(), 1, "cut {n}: one more restart, no more");
-        pc.is(true, &format!("cut {n}"));
-        assert_eq!(pc.system("x", None, |s| s.stage()).0.unwrap().unwrap().unwrap().1, Stage::Confirmed);
-    }
+        assert_eq!(pc.apply(n), None, "cut {n} of {all}");
+        // what the drive holds by then says which way it goes
+        let moved = fs::read(pc.at(0)).unwrap() == p(0, 1);
+        let restarts = pc.starts();
+        assert!(restarts <= 1, "cut {n}: {restarts} restarts");
+        let is_new = pc.env.install()["system"] == V;
+        assert!(is_new || !moved, "cut {n}: the exchange had begun and was given up");
+        pc.is(is_new, &format!("cut {n} of {all}"));
+        assert_eq!(pc.keychain(), "kc old", "cut {n}");
+        if is_new {
+            new.fetch_add(1, SeqCst);
+            finished.fetch_add(restarts, SeqCst);
+        } else {
+            old.fetch_add(1, SeqCst);
+            // the person tries again
+            if n % 16 == 0 {
+                assert_eq!(pc.helper("again", ALL, |u| u.apply(pc.env.staged("up").to_str().unwrap())).0, Some(Outcome::Done), "after cut {n}: {}", pc.env.status());
+                assert_eq!(pc.starts(), 0);
+                pc.is(true, &format!("second try after cut {n}"));
+            }
+        }
+    });
+    let [old, new, finished] = [old, new, finished].map(|x| x.into_inner());
+    println!("{all} cuts: {old} old, {new} new, {finished} of them with one more restart");
+    assert!(old > 100 && new > N && finished >= N, "{old} {new} {finished}");
+}
+
+/// The boot partition takes no more writes from the n-th on, or not that one.
+#[test]
+fn a_boot_partition_that_fails_leaves_the_old_system() {
+    let count = Opener::new(Pc::new().mem);
+    let run = |pc: &Pc, op: &Opener| {
+        let mut u = Updater::new(pc.env.root(), key().verifying_key(), op);
+        u.session = "one".into();
+        u.apply(pc.env.staged("up").to_str().unwrap())
+    };
+    let pc = Pc::new();
+    assert_eq!(run(&pc, &Opener { mem: pc.mem.clone(), writes: count.writes.clone(), ..Opener::new(pc.mem.clone()) }), Outcome::Done);
+    let all = count.writes.load(SeqCst);
+    let failed = AtomicUsize::new(0);
+    each(all as isize, |n| {
+        let n = n as usize;
+        for for_good in [false, true] {
+            let pc = Pc::new();
+            let (at, from) = if for_good { (None, Some(n)) } else { (Some(n), None) };
+            let op = Opener { fail_at: at, fail_from: from, ..Opener::new(pc.mem.clone()) };
+            let o = run(&pc, &op);
+            let at = format!("write {n} of {all} fails, for good {for_good}");
+            if o == Outcome::Failed && !for_good {
+                assert!((0..N).all(|i| fs::read(pc.at(i)).unwrap() == p(i, 0)), "{at}");
+            }
+            pc.starts();
+            let new = pc.env.install()["system"] == V;
+            pc.is(new, &at);
+            assert!(!(new && o == Outcome::Failed && !for_good), "{at}: said to have failed, and is there");
+            failed.fetch_add((o == Outcome::Failed) as usize, SeqCst);
+        }
+    });
+    let failed = failed.into_inner();
+    assert!(failed > 50, "{failed}");
 }
 
 #[test]
 fn when_the_loader_goes_back_the_system_follows() {
     let pc = Pc::new();
-    pc.system("one", None, |s| s.exchange().unwrap());
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
     // a login that nobody confirmed has already changed the keychain
     fs::write(pc.env.root().join(KC), "kc new").unwrap();
     for n in 1..=3 {
@@ -121,33 +256,196 @@ fn when_the_loader_goes_back_the_system_follows() {
 }
 
 #[test]
-fn a_cut_at_every_change_of_the_undo() {
+fn a_cut_at_every_write_of_the_undo() {
     let prepare = || {
         let pc = Pc::new();
-        pc.system("one", None, |s| s.exchange().unwrap());
+        assert_eq!(pc.apply(ALL), Some(Outcome::Done));
         assert_eq!(pc.starts(), 0);
         pc.is(true, "updated");
         fs::write(pc.env.root().join(KC), "kc new").unwrap();
         pc
     };
-    let (r, all, _) = prepare().helper("two", None, |u| u.rollback());
-    assert_eq!(r, Some(Outcome::Done));
-    assert!(all > N, "{all}");
-    for n in (1..all).map(Some).chain([None]) {
+    let all = writes(&prepare(), |u| assert_eq!(u.rollback(), Outcome::Done));
+    assert!(all > 100, "{all}");
+    each(all + 1, |n| {
+        let n = if n == all { ALL } else { n };
         let pc = prepare();
-        assert_eq!(pc.helper("two", n, |u| u.rollback()).0.is_none(), n.is_some());
+        assert_eq!(pc.helper("undo", n, |u| u.rollback()).0.is_none(), n != ALL);
         pc.starts();
-        pc.is(false, &format!("cut {n:?}"));
-        assert_eq!(pc.keychain(), "kc old", "cut {n:?}");
-    }
+        if pc.env.install()["system"] == V {
+            // cut before anything was written down: as if nobody had asked
+            assert!(n < 12, "cut {n}: the undo was forgotten");
+            pc.is(true, &format!("cut {n}"));
+            return;
+        }
+        pc.is(false, &format!("cut {n} of {all}"));
+        assert_eq!(pc.keychain(), "kc old", "cut {n}");
+    });
+}
+
+/// Undone before the restart: nobody has used the new system, so what the keychain holds is the old system's.
+#[test]
+fn an_undo_before_the_restart_leaves_the_keychain_alone() {
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    fs::write(pc.env.root().join(KC), "kc old, one login more").unwrap();
+    assert_eq!(pc.helper("one", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    assert_eq!(pc.starts(), 0);
+    pc.is(false, "undone at once");
+    assert_eq!(pc.keychain(), "kc old, one login more");
 }
 
 #[test]
 fn when_a_file_cannot_be_replaced_the_boot_files_go_back_too() {
+    let other = |pc: &Pc| {
+        fs::remove_file(pc.at(N - 1)).unwrap();
+        fs::write(pc.at(N - 1), p(N - 1, 0)).unwrap();
+    };
+    let half = |pc: &Pc| fs::read(pc.at(1)).unwrap() == p(1, 1);
+    // seen while installing
     let pc = Pc::new();
-    assert!(pc.system("one", Some(5), |s| s.exchange()).0.is_none());
-    fs::remove_file(pc.env.root().join("usr/bin/p5")).unwrap();
-    fs::write(pc.env.root().join("usr/bin/p5"), "old").unwrap();
+    let done = Cell::new(false);
+    let (pw, dir) = (Power::new(ALL), pc.env.staged("up"));
+    let disk = Disk(pc.mem.clone(), &pw);
+    let step = || {
+        if !done.get() && half(&pc) {
+            done.set(true);
+            other(&pc);
+        }
+    };
+    let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
+    (u.session, u.before_write) = ("one".into(), &step);
+    assert_eq!(u.apply(dir.to_str().unwrap()), Outcome::Failed);
+    assert!(done.get());
+    assert!(pc.env.status()["message"].as_str().unwrap().contains("the previous version was restored"), "{}", pc.env.status());
+    pc.is(false, "given up while installing");
+    assert_eq!(pc.starts(), 0);
+    pc.is(false, "and after the next start");
+    // seen at the start after a cut in the middle of the exchange
+    let pc = Pc::new();
+    let all = writes(&pc, |u| assert_eq!(u.apply(pc.env.staged("up").to_str().unwrap()), Outcome::Done));
+    let cut = |n: isize| {
+        let pc = Pc::new();
+        assert_eq!(pc.apply(n), None);
+        pc
+    };
+    let pc = (0..all).rev().map(cut).find(|pc| half(pc) && fs::read(pc.at(N - 1)).unwrap() == p(N - 1, 0)).unwrap();
+    other(&pc);
     pc.starts();
-    pc.is(false, "after the failure");
+    pc.is(false, "given up at the start after a cut");
+}
+
+#[test]
+fn only_a_steady_login_window_confirms() {
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    let run = |n: usize, ok: bool| {
+        let (disk_power, asked) = (Power::new(ALL), Cell::new(0));
+        let (disk, steady) = (Disk(pc.mem.clone(), &disk_power), || {
+            asked.set(asked.get() + 1);
+            ok
+        });
+        let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
+        (u.session, u.steady) = (format!("s{n}"), &steady);
+        u.process_queue();
+        asked.get()
+    };
+    for n in 0..3 {
+        assert!(pc.loader(), "start {n}");
+        assert_eq!(run(n, false), 1);
+        assert_eq!(pc.stage_now(), Some(Stage::New));
+    }
+    assert!(!pc.loader(), "the fourth start is the old version's");
+    pc.starts();
+    pc.is(false, "never a login window");
+    // and with one, once
+    let pc2 = Pc::new();
+    assert_eq!(pc2.apply(ALL), Some(Outcome::Done));
+    assert_eq!(pc2.starts(), 0);
+    pc2.is(true, "a login window");
+}
+
+#[test]
+fn what_a_steady_login_window_is() {
+    use anathema_update::whole::{login_window, steady};
+    let ps = "  1 /sbin/launchd\n 88 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n 90 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow\n";
+    assert_eq!(login_window(ps).as_deref(), Some("88 90"));
+    assert_eq!(login_window("1 /sbin/launchd\n88 /x/WindowServer\n"), None);
+    let time = Cell::new(0);
+    let nap = |d: std::time::Duration| time.set(time.get() + d.as_secs());
+    let when = |f: &dyn Fn(u64) -> Option<String>| {
+        time.set(0);
+        steady(&|| f(time.get()), &nap).then(|| time.get())
+    };
+    assert_eq!(when(&|t| (t >= 40).then(|| "88 90".into())), Some(160));
+    // it crashes once after a minute
+    assert_eq!(when(&|t| Some(if t < 60 { "88 90" } else { "99 90" }.into())), Some(180));
+    // and over and over
+    assert_eq!(when(&|t| Some(format!("{} 90", t / 60))), None);
+    assert_eq!(when(&|_| None), None);
+}
+
+/// 0.3.0 changes only boot files and stands on the system files of 0.2.0: those stay, also when 0.3.0 is undone.
+#[test]
+fn a_later_update_of_the_boot_files_keeps_the_system() {
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    assert_eq!(pc.starts(), 0);
+    pc.stage("0.3.0", vec![UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: collection(13, &[]) }]);
+    assert_eq!(pc.helper("later", ALL, |u| u.apply(pc.env.staged("up").to_str().unwrap())).0, Some(Outcome::Done), "{}", pc.env.status());
+    let new = |at: &str| assert!((0..N).all(|i| fs::read(pc.at(i)).unwrap() == p(i, 1)), "{at}: the system files went back");
+    assert_eq!(pc.starts(), 0);
+    new("0.3.0");
+    assert_eq!(pc.env.install()["system"], "0.3.0");
+    assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    assert_eq!(pc.starts(), 0);
+    new("0.3.0 undone");
+    pc.is(true, "0.3.0 undone");
+}
+
+/// An update that was undone stays in the journal. The next one, of whatever kind, must not be taken for it.
+#[test]
+fn after_an_undo_a_later_update_is_left_alone() {
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    assert_eq!(pc.starts(), 0);
+    assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    pc.starts();
+    pc.is(false, "undone");
+    pc.stage("0.3.0", vec![UpFile { name: "xargs.txt", target: "esp:anathema/xargs.txt", component: "boot-args", data: b"-v\n".to_vec() }]);
+    assert_eq!(pc.helper("later", ALL, |u| u.apply(pc.env.staged("up").to_str().unwrap())).0, Some(Outcome::Done), "{}", pc.env.status());
+    assert_eq!(pc.starts(), 0);
+    assert_eq!(pc.env.install()["system"], "0.3.0");
+}
+
+/// Each of these would end in a Mac that does not start. Nothing is written, on neither disk.
+#[test]
+fn an_update_that_does_not_fit_changes_nothing() {
+    let refused = |what: &str, pc: &Pc, says: &str| {
+        let before = snapshot(&pc.mem);
+        assert_eq!(pc.apply(ALL), Some(Outcome::Failed), "{what}");
+        let m = pc.env.status()["message"].as_str().unwrap().to_string();
+        assert!(m.contains(says) && m.contains("Nothing was changed"), "{what}: {m}");
+        assert_eq!(snapshot(&pc.mem), before, "{what}");
+        assert_eq!(pc.starts(), 0, "{what}");
+        pc.is(false, what);
+    };
+    refused("the list lacks the old programs", &Pc::with_list(&hashes(&[1])), "/usr/bin/p0 is not on the list");
+    refused("the list lacks the new programs", &Pc::with_list(&hashes(&[0])), "/usr/bin/p0 is not on the list");
+    refused("no list", &Pc::with_list(&[]), "no whole list");
+    let pc = Pc::new();
+    fs::remove_file(pc.laid("p2")).unwrap();
+    refused("a file is not prepared", &pc, "/usr/bin/p2: not prepared");
+    let pc = Pc::new();
+    fs::write(pc.at(1), p(1, 7)).unwrap();
+    refused("a program of another version", &pc, "/usr/bin/p1 is not on the list");
+    // the collection the loader would go back to has a list without the new programs
+    let pc = Pc::new();
+    let mut files = standard_files();
+    files[1].1 = collection(2, &hashes(&[0]));
+    files.push(("anathema/xcp3.bin", vec![33; 900]));
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+    let pc = Pc { mem: make_fat(fatfs::FatType::Fat16, 16, &refs), ..pc };
+    assert_eq!(pc.apply(ALL), Some(Outcome::Failed));
+    assert!((0..N).all(|i| fs::read(pc.at(i)).unwrap() == p(i, 0)));
 }

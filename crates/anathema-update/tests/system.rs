@@ -121,7 +121,7 @@ fn every_cut(prepare: &dyn Fn(&Mac), f: &dyn Fn(&System), check: &dyn Fn(&Mac, &
 fn exchange_confirm_and_undo() {
     let m = Mac::new();
     m.ready();
-    m.run("a", None, |s| s.exchange()).0.unwrap().unwrap();
+    m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().unwrap();
     assert_eq!(m.version("after"), "new");
     assert_eq!(fs::metadata(m.root().join("usr/bin/p0")).unwrap().mode() & 0o777, 0o755);
     starts(&m, BootFiles::New);
@@ -139,7 +139,7 @@ fn exchange_confirm_and_undo() {
 
 #[test]
 fn a_cut_at_every_change_of_the_exchange() {
-    every_cut(&|m| m.ready(), &|s| s.exchange().unwrap(), &|m, at| {
+    every_cut(&|m| m.ready(), &|s| s.begin().and_then(|_| s.exchange()).unwrap(), &|m, at| {
         let began = m.stage() != Stage::Ready;
         starts(m, BootFiles::New);
         assert_eq!(m.version(at), if began { "new" } else { "old" });
@@ -149,7 +149,7 @@ fn a_cut_at_every_change_of_the_exchange() {
 
 #[test]
 fn a_cut_and_then_the_loader_goes_back() {
-    every_cut(&|m| m.ready(), &|s| s.exchange().unwrap(), &|m, at| {
+    every_cut(&|m| m.ready(), &|s| s.begin().and_then(|_| s.exchange()).unwrap(), &|m, at| {
         starts(m, BootFiles::Old);
         assert_eq!((m.version(at), m.keychain().as_str()), ("old", "kc old"), "{at}");
     });
@@ -159,7 +159,7 @@ fn a_cut_and_then_the_loader_goes_back() {
 fn a_cut_at_every_change_of_the_way_back() {
     let prepare = |m: &Mac| {
         m.ready();
-        m.run("a", None, |s| s.exchange()).0.unwrap().unwrap();
+        m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().unwrap();
         fs::write(m.root().join(KC), "kc new").unwrap();
     };
     every_cut(&prepare, &|s| drop(s.settle(BootFiles::Old).unwrap()), &|m, at| {
@@ -177,7 +177,7 @@ fn any_part_of_the_exchanges_may_be_lost() {
             m.ready();
             let mut left = 0;
             // cut before the journal says that all are in place
-            m.run("a", Some(2 + N + 2), |s| s.exchange());
+            m.run("a", Some(2 + N + 2), |s| s.begin().and_then(|_| s.exchange()));
             assert_eq!(m.stage(), Stage::Exchanging);
             assert_eq!(m.version("before"), "new");
             let laid = Paths::new(m.root()).whole_system().join("0.1.3/files/usr/bin");
@@ -201,7 +201,7 @@ fn a_wrong_file_stops_it_before_anything_changes() {
         change(&mut m);
         let e = m.run("a", None, |s| s.ready(&m.parts)).0.unwrap().unwrap_err();
         assert!(e.contains(word), "{e}");
-        assert!(m.run("a", None, |s| s.exchange()).0.unwrap().is_err());
+        assert!(m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().is_err());
         assert_eq!(fs::read_to_string(m.root().join("usr/bin/p0")).unwrap().get(..3), Some("old"));
     };
     let laid = |m: &Mac| Paths::new(m.root()).whole_system().join("0.1.3/files/usr/bin/p3");
@@ -242,7 +242,7 @@ fn a_keychain_that_is_a_link_or_has_a_second_name_is_not_copied() {
         fs::write(&secret, "somebody else's").unwrap();
         fs::remove_file(&kc).unwrap();
         if second { fs::hard_link(&secret, &kc).unwrap() } else { symlink(&secret, &kc).unwrap() }
-        assert!(m.run("a", None, |s| s.exchange()).0.unwrap().is_err());
+        assert!(m.run("a", None, |s| s.begin().and_then(|_| s.exchange())).0.unwrap().is_err());
         assert_eq!(m.version("refused"), "old");
     }
 }

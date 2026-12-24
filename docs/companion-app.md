@@ -49,6 +49,18 @@ From the installation of an update to the start after the next one, the list hol
 
 An update is refused, with the program's name, if a program would lose its place on the list or its keychain items: another signing identifier or designated requirement, a second copy that is not replaced, or a program that is not on the list.
 
+### The whole system
+
+An update from 0.1.2 replaces over a thousand files, among them the shared cache (`parts.json`, `system-update.sh --system`; [system.rs](../crates/anathema-update/src/system.rs), [whole.rs](../crates/anathema-update/src/whole.rs)). It holds no Apple files: it names each file with the hashes it may have before and the one it has after, and the Mac makes the new ones first. The helper of 0.1.2 doesn't know this kind, so the app's own update comes before it.
+
+1. The new files lie beside the old ones. Every old and new file is read and compared with the list. The update's collection must list the old and the new programs, or nothing is changed.
+2. The login keychains are copied, and a journal says that the update has begun. This comes before the first change to the boot partition.
+3. The boot files change places, then the system files, one step each. The Mac restarts.
+4. At every start the helper brings the system files to the side the boot files are on: all new, or all old. A power cut costs one more restart.
+5. The update counts as good when the login window has stayed for two minutes. Until then the loader counts the starts, and after three it goes back; the system files follow.
+
+Going back puts the login keychain from before the update back too, because the earlier system can't open the newer one. The newer one stays beside it as `login-from-<version>.keychain-db`.
+
 ### Rollback
 
 - Before the swap nothing has changed, so a failure there leaves the system exactly as it was.

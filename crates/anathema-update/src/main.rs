@@ -71,6 +71,14 @@ fn main() {
     };
     let mut u = Updater::new(root, anathema_update::embedded_key(), &*opener);
     u.restart = &restart;
+    let steady = move || {
+        let look = || {
+            let out = std::process::Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().ok()?;
+            anathema_update::whole::login_window(&String::from_utf8_lossy(&out.stdout))
+        };
+        !real || anathema_update::whole::steady(&look, &std::thread::sleep)
+    };
+    u.steady = &steady;
     let outcomes = u.process_queue();
     if outcomes.contains(&Outcome::Failed) {
         std::process::exit(1);

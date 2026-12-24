@@ -86,6 +86,9 @@ struct Home {
 struct Journal {
     version: String,
     stage: Stage,
+    /// the start in which the update was installed: until the next one nobody has used the new system
+    #[serde(default)]
+    begun_in: String,
     /// the start in which the files went back: the person may still be logged in to the new system
     #[serde(default)]
     back_in: String,
@@ -250,16 +253,27 @@ impl System<'_> {
         Ok(self.journal()?.map(|j| (j.version, j.stage)))
     }
 
+    /// Whether the update in the journal was begun since this start.
+    pub fn begun_here(&self) -> Result<bool, String> {
+        Ok(!self.session.is_empty() && self.journal()?.is_some_and(|j| j.begun_in == self.session))
+    }
+
     /// The last look before the exchange, while nothing has changed yet: every prepared file has the hash the signed
     /// list names, every file on the Mac is one the list knows. The first that isn't stops the update by name.
     pub fn ready(&self, parts: &Parts) -> Result<(), String> {
+        self.ready_saying(parts, &|_| ())
+    }
+
+    /// `say`: how much is done, 0 to 1. It reads all of both systems, which takes minutes.
+    pub fn ready_saying(&self, parts: &Parts, say: &dyn Fn(f64)) -> Result<(), String> {
         if let Some(j) = self.journal()?.filter(|j| !matches!(j.stage, Stage::Ready | Stage::Confirmed | Stage::Old)) {
             return Err(format!("the update to {} is not finished", j.version));
         }
         let dir = self.prepared(&parts.version);
         let root = fs::canonicalize(self.paths.system("/")).map_err(fe)?;
         let mut files = Vec::new();
-        for p in &parts.files {
+        for (i, p) in parts.files.iter().enumerate() {
+            say(i as f64 / parts.files.len() as f64);
             let (at, new) = (self.paths.system(&p.path), dir.join(&p.path[1..]));
             let why = |w: &str| format!("{}: {w}", p.path);
             // a folder on the way that is a link would lead somewhere the list does not name
@@ -299,17 +313,23 @@ impl System<'_> {
             }
             files.push(Entry { path: p.path.clone(), old: old.map_or(0, |m| m.ino()), new: laid.map_or(0, |m| m.ino()) });
         }
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, back_in: String::new(), files, homes: Vec::new() })
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), files, homes: Vec::new() })
     }
 
-    /// The new files take their places. Goes on after a power cut; when it can't, everything goes back.
+    /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
+    /// brings the system files to the side the boot files are on, whatever happens until then.
+    pub fn begin(&self) -> Result<(), String> {
+        let mut j = self.journal()?.filter(|j| j.stage == Stage::Ready).ok_or("no update is ready")?;
+        j.homes = self.keep_keychains(&j.version)?;
+        j.begun_in = self.session.clone();
+        j.stage = Stage::Exchanging;
+        self.save(&j)
+    }
+
+    /// The new files take their places, after [`System::begin`]. Goes on after a power cut; when it can't, everything
+    /// goes back.
     pub fn exchange(&self) -> Result<(), String> {
         let mut j = self.journal()?.ok_or("no update is ready")?;
-        if j.stage == Stage::Ready {
-            j.homes = self.keep_keychains(&j.version)?;
-            j.stage = Stage::Exchanging;
-            self.save(&j)?;
-        }
         if j.stage != Stage::Exchanging {
             return Err("no update is ready".into());
         }
@@ -366,6 +386,10 @@ impl System<'_> {
 
     fn go_back(&self, j: &mut Journal) -> Result<(), String> {
         j.stage = Stage::GoingBack;
+        if !self.session.is_empty() && j.begun_in == self.session {
+            // the new system never ran: the keychains are as the old one left them, with what was saved since the copy
+            j.homes.clear();
+        }
         self.save(j)?;
         self.move_all(j, false)?;
         j.stage = Stage::Old;

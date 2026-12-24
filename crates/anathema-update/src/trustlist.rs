@@ -29,6 +29,11 @@ fn slot(image: &[u8]) -> Result<Option<(usize, usize, usize)>, String> {
     Ok(Some((head + 8, room, len)))
 }
 
+/// Whether the collection `image` looks at a list at all: those up to 0.1.2 don't.
+pub fn slot_there(image: &[u8]) -> Result<bool, String> {
+    Ok(slot(image)?.is_some())
+}
+
 /// A list as AnathemaAMFI reads it: header, sorted entries, SHA-256 of the rest.
 fn valid(list: &[u8]) -> bool {
     let word = |o: usize| u32::from_le_bytes(list[o..o + 4].try_into().unwrap()) as usize;

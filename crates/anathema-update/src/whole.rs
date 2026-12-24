@@ -1,12 +1,41 @@
 //! The update of the whole system (`system`) and the boot files belong together. This is what the helper does about it
 //! at every start, before the update is confirmed and before anybody logs in: both new, or both old.
 
+use crate::manifest::at_least;
 use crate::state::read_install;
-use crate::system::{BootFiles, Settled, Stage, System};
+use crate::system::{BootFiles, Parts, Settled, Stage, System};
+use crate::{macho, trustlist};
 use crate::updater::{exists, fe, open_fs, Outcome, Updater, PENDING, ROLLED_BACK};
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
+use std::time::Duration;
+
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+const STEADY: u32 = 120 / 5;
+const GIVE_UP: u32 = 900 / 5;
+
+/// `look`: which processes show the login window, None while one is missing. True once they stayed the same for two
+/// minutes, false after a quarter of an hour without that.
+pub fn steady(look: &dyn Fn() -> Option<String>, nap: &dyn Fn(Duration)) -> bool {
+    let (mut last, mut same) = (None, 0);
+    for _ in 0..GIVE_UP {
+        let now = look();
+        same = if now.is_some() && now == last { same + 1 } else { 0 };
+        if same == STEADY {
+            return true;
+        }
+        last = now;
+        nap(LOOK_EVERY);
+    }
+    false
+}
+
+/// The process ids of WindowServer and loginwindow, out of `ps -axo pid=,comm=`.
+pub fn login_window(ps: &str) -> Option<String> {
+    let of = |name: &str| ps.lines().find(|l| l.ends_with(name)).and_then(|l| l.split_whitespace().next());
+    Some(format!("{} {}", of("/WindowServer")?, of("/loginwindow")?))
+}
 
 impl Updater<'_> {
     fn system(&self) -> System<'_> {
@@ -38,7 +67,50 @@ impl Updater<'_> {
         if applied["version"] == version && !applied["undoing"].is_null() {
             return Ok(BootFiles::Old);
         }
-        Ok(if read_install(&self.paths)?["system"] == version { BootFiles::New } else { BootFiles::Old })
+        // a later update of the boot files alone stands on this one's system files
+        let has = read_install(&self.paths)?["system"].as_str().unwrap_or("").to_string();
+        Ok(if at_least(&has, version)? { BootFiles::New } else { BootFiles::Old })
+    }
+
+    /// The update's collection is the one macOS starts with after a cut anywhere in the exchange, so it has to list the
+    /// old and the new programs. And the installed one is what the loader goes back to, with the new programs in place.
+    pub(crate) fn system_listed(&self, parts: &Parts, installed: &[u8], new: &[u8]) -> Result<(), String> {
+        let new = trustlist::read(new).ok_or("its kext collection has no whole list of system programs")?;
+        let installed = match trustlist::slot_there(installed)? {
+            // up to 0.1.2: every program may run
+            false => None,
+            true => Some(trustlist::read(installed).ok_or("this Mac's list of system programs is damaged")?),
+        };
+        if installed.iter().flat_map(|l| l.entries.keys()).any(|h| !new.has(h)) {
+            return Err("its list of system programs lacks some of this Mac's".into());
+        }
+        let dir = self.system().prepared(&parts.version);
+        for p in &parts.files {
+            for (file, lists) in [(self.paths.system(&p.path), [Some(&new), None]), (dir.join(&p.path[1..]), [Some(&new), installed.as_ref()])] {
+                let Some(s) = fs::File::open(&file).ok().and_then(|mut f| macho::read(&mut f, false)) else { continue };
+                if lists.into_iter().flatten().any(|l| !s.hashes.iter().any(|(h, _)| l.has(h))) {
+                    return Err(format!("{} is not on the list of system programs", p.path));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks at every file once more, then writes down that the exchange begins.
+    pub(crate) fn system_begins(&self, parts: &Parts) -> Result<(), String> {
+        let (s, said) = (self.system(), std::cell::Cell::new(0));
+        s.ready_saying(parts, &|done| {
+            // the app takes silence for a helper that hangs
+            if (done * 100.0) as u32 > said.get() {
+                said.set((done * 100.0) as u32);
+                self.set("working", "apply", &parts.version, "copy", 0.1 + 0.2 * done, "Checking the new system files.");
+            }
+        })?;
+        s.begin()
+    }
+
+    pub(crate) fn system_moves(&self) -> Result<(), String> {
+        self.system().exchange()
     }
 
     /// True: restart now.
@@ -50,6 +122,10 @@ impl Updater<'_> {
                 return Ok(false); // installed in this session: the restart is still to come
             }
         }
+        if s.begun_here()? {
+            // the helper ended before it touched the boot files, and so before any system file: no need to restart
+            return self.system_undone(&version).map(|_| false);
+        }
         // the boot files first: an update cut short among them goes back, an undo goes on
         self.mend();
         self.finish_cut()?;
@@ -60,7 +136,7 @@ impl Updater<'_> {
         if s.settle(boot)? == Settled::Restart {
             return Ok(true);
         }
-        if boot == BootFiles::New && s.stage()?.is_some_and(|x| x.1 == Stage::Old) {
+        if boot == BootFiles::New && read_install(&self.paths)?["system"] == version.as_str() && s.stage()?.is_some_and(|x| x.1 == Stage::Old) {
             // the system's files could not all be replaced and went back
             self.log(&format!("system update {version}: its files went back, now the boot files"));
             return match self.rollback() {
@@ -80,8 +156,16 @@ impl Updater<'_> {
         }
     }
 
+    /// A start on new system files that nobody confirmed yet: reaching the helper is not enough, the login window has to.
+    pub(crate) fn system_on_trial(&self) -> bool {
+        let s = self.system();
+        matches!(s.stage(), Ok(Some((_, Stage::New)))) && !s.begun_here().unwrap_or(false)
+    }
+
     pub(crate) fn confirm_system(&self) {
-        if let Err(e) = self.system().confirm() {
+        let s = self.system();
+        // the helper can run again in the start that installed the update
+        if let Err(e) = s.begun_here().and_then(|here| if here { Ok(()) } else { s.confirm() }) {
             self.log(&format!("system update: {e}"));
         }
     }

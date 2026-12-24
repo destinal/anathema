@@ -240,6 +240,22 @@ fn boot_files_are_only_for_installs_that_can_start_them() {
         assert!(min_from(&[], "0.2.0", target).unwrap_err().contains("no install could take"));
     }
     assert_eq!(min_from(&[], "0.2.0", "esp:anathema/xargs.txt:boot-args"), Ok(None));
+
+    // with the whole system the list of system programs comes along, for installs that have none
+    let list = p("list.json");
+    std::fs::write(&list, r#"{"format":1,"version":"0.2.1","files":[{"path":"/bin/x","old":[],"new":"00"}]}"#).unwrap();
+    let system = ["--system", list.to_str().unwrap(), "--macos-version", "27.3", "--macos-build", "26C62"];
+    let kc = "esp:anathema/xkc.bin:kexts";
+    assert_eq!(min_from(&system, "0.2.1", kc), Ok(Some("0.1.2".into())));
+    assert_eq!(std::fs::read(p("out/parts.json")).unwrap(), std::fs::read(&list).unwrap());
+    fn with<'a>(a: &[&'a str], more: &[&'a str]) -> Vec<&'a str> {
+        [a, more].concat()
+    }
+    assert!(min_from(&with(&system, &["--min-from", "0.1.1"]), "0.2.1", kc).unwrap_err().contains("needs 0.1.2 or newer"));
+    assert!(min_from(&with(&system, &["--programs", "a", "b"]), "0.2.1", kc).is_err());
+    assert!(min_from(&system, "0.2.2", kc).unwrap_err().contains("not a list for version 0.2.2"));
+    assert!(min_from(&system[..2], "0.2.1", kc).unwrap_err().contains("--macos-build"));
+    assert!(min_from(&system, "0.2.1", "esp:anathema/xkernel:kernel").unwrap_err().contains("needs a kext collection"));
 }
 
 #[cfg(unix)]

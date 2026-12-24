@@ -365,3 +365,18 @@ fn macos_build_is_shape_checked_and_only_for_system_updates() {
         rejects(v);
     }
 }
+
+#[test]
+fn the_list_of_a_whole_system_has_one_place() {
+    let sha = "0".repeat(64);
+    let file = |name: &str, target: &str, component: &str| format!(r#"{{"name":"{name}","target":"{target}","sha256":"{sha}","size":3,"component":"{component}"}}"#);
+    let with = |kind: &str, files: &[String]| parse(format!(r#"{{"format":1,{kind}"version":"0.2.0","files":[{}]}}"#, files.join(",")).as_bytes());
+    let (kc, list) = (file("xkc.bin", "esp:anathema/xkc.bin", "kexts"), file("parts.json", "system:parts.json", "system"));
+    assert!(with("", &[kc.clone(), list.clone()]).is_ok());
+    assert!(with("", &[list.clone()]).unwrap_err().contains("needs a kext collection"));
+    assert!(with("", &[kc.clone(), list.clone(), file("programs.tar", "programs:programs.tar", "programs")]).unwrap_err().contains("not both"));
+    assert!(with("", &[kc.clone(), file("other.json", "system:parts.json", "system")]).is_err());
+    assert!(with("", &[kc.clone(), file("parts.json", "system:parts.json", "other")]).is_err());
+    assert!(with("", &[kc.clone(), file("parts.json", "system:other.json", "system")]).is_err());
+    assert!(with(r#""kind":"app","#, &[list]).is_err());
+}

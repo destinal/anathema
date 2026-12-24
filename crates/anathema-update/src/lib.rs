@@ -22,7 +22,7 @@ pub mod system;
 pub mod trustlist;
 pub mod updater;
 #[cfg(unix)]
-mod whole;
+pub mod whole;
 
 #[cfg(target_os = "macos")]
 pub mod mac;

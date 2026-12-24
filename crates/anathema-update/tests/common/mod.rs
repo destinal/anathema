@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 pub mod image;
+pub mod power;
 
 use anathema_update::blockdev::{Aligned, Dev};
 use anathema_update::esp::EspOpener;

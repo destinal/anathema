@@ -7,6 +7,7 @@ use crate::esp::EspOpener;
 use crate::manifest::{self, Manifest};
 use crate::revoked::Channel;
 use crate::state::*;
+use crate::system::Parts;
 use crate::trustlist;
 use anathema_xboot::update::{is_ours, knows_two_places, spare_stays, started_from, LOADER, OWN_LOADER};
 use ed25519_dalek::VerifyingKey;
@@ -54,6 +55,8 @@ pub struct Updater<'a> {
     pub before_write: &'a dyn Fn(),
     /// restarts the Mac: files under running programs have changed
     pub restart: &'a dyn Fn(),
+    /// waits for the login window and then two minutes in which it stays; false: it didn't (whole.rs)
+    pub steady: &'a dyn Fn() -> bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -314,7 +317,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {} }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -405,9 +408,11 @@ impl<'a> Updater<'a> {
 
     fn apply_files(&self, m: &Manifest, staged: &Path, wd: &Path, install: &Value, installed: &str) -> Result<String, String> {
         let n = m.files.len() as f64;
+        // with the whole system to look at, that is what takes the time (`system_begins`)
+        let share = if m.files.iter().any(|f| f.target == manifest::PARTS_TARGET) { 0.05 } else { 0.25 };
         // 1. copy out of the user's folder into the root-only work dir, hashing as we go
         for (i, f) in m.files.iter().enumerate() {
-            self.set("working", "apply", &m.version, "copy", 0.05 + 0.25 * i as f64 / n, "Copying the update files.");
+            self.set("working", "apply", &m.version, "copy", 0.05 + share * i as f64 / n, "Copying the update files.");
             let (sha, size) = copy_in(staged, &f.name, &wd.join(&f.name), f.size)?;
             if size != f.size || sha != f.sha256 {
                 return Err(format!("{} does not match the signed manifest.", f.name));
@@ -423,8 +428,8 @@ impl<'a> Updater<'a> {
         // one target per file, two for a loader that goes to both places. `from` is each one's file.
         let (mut targets, mut from, mut loaders) = (Vec::<Target>::new(), Vec::new(), Vec::new());
         for (i, f) in m.files.iter().enumerate() {
-            if f.target == manifest::PROGRAMS_TARGET {
-                continue; // for the volume, once this update has started (programs.rs)
+            if !manifest::for_esp(&f.target) {
+                continue; // for the volume (programs.rs, system.rs)
             }
             let path = manifest::esp_path(&f.target)?;
             let places = if path == LOADER {
@@ -450,10 +455,15 @@ impl<'a> Updater<'a> {
         let (targets, from): (Vec<Target>, Vec<usize>) = both.into_iter().unzip();
         let programs = m.files.iter().find(|f| f.target == manifest::PROGRAMS_TARGET).map(|f| wd.join(&f.name));
         let mut plan = None;
+        let parts = match m.files.iter().find(|f| f.target == manifest::PARTS_TARGET) {
+            Some(f) => Some(Parts::parse(&fs::read(wd.join(&f.name)).map_err(fe)?, &m.version)?),
+            None => None,
+        };
+        let mut listed = false;
         // this install's list of system programs is inside the installed xkc.bin: an update's has none
         let mut want: Vec<String> = m.files.iter().map(|f| f.sha256.clone()).collect();
         for (i, f) in m.files.iter().enumerate() {
-            if f.target == manifest::PROGRAMS_TARGET {
+            if !manifest::for_esp(&f.target) {
                 continue;
             }
             let path = manifest::esp_path(&f.target)?;
@@ -464,6 +474,16 @@ impl<'a> Updater<'a> {
             fs.root_dir().open_file(path).map_err(fe)?.read_to_end(&mut old).map_err(fe)?;
             let staged_kc = wd.join(&f.name);
             let mut new = fs::read(&staged_kc).map_err(fe)?;
+            if let Some(p) = &parts {
+                // made with a list of the old and the new system, which this Mac's list has no part in
+                self.set("working", "apply", &m.version, "copy", 0.1, "Checking the programs of this Mac.");
+                self.system_listed(p, &old, &new).map_err(|e| {
+                    self.log(&format!("system update: {e}"));
+                    format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
+                })?;
+                listed = true;
+                continue;
+            }
             match trustlist::carry(&old, &mut new) {
                 Ok(trustlist::Carried::List(n)) => {
                     self.set("working", "apply", &m.version, "copy", 0.3, "Checking the programs of this Mac.");
@@ -485,7 +505,7 @@ impl<'a> Updater<'a> {
                 }
             }
         }
-        if programs.is_some() && plan.is_none() {
+        if programs.is_some() && plan.is_none() || parts.is_some() && !listed {
             return Err("This update cannot keep this Mac's list of system programs. Nothing was changed.".into());
         }
         let total: u64 = from.iter().map(|&i| m.files[i].size).sum();
@@ -497,6 +517,13 @@ impl<'a> Updater<'a> {
 
         if let Some(p) = &plan {
             self.begin(p)?;
+        }
+        if let Some(p) = &parts {
+            // from here on a cut anywhere is brought to an end by the next start: all new if the boot files are, else all old
+            self.system_begins(p).map_err(|e| {
+                self.log(&format!("system update: {e}"));
+                format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
+            })?;
         }
         let old_applied = fs::read(self.paths.applied()).ok();
         let record = install_after_apply(install, &m.version, &m.files.iter().map(|f| (f.component.clone(), m.version.clone())).collect::<Vec<_>>());
@@ -531,8 +558,14 @@ impl<'a> Updater<'a> {
                 if let Err(e) = self.settle_programs() {
                     self.log(&format!("programs: {e}"));
                 }
+                // no system file has moved yet. Not said: the next start finds the old boot files and does the same
+                if let Err(e) = self.system_undone(&m.version) {
+                    self.log(&format!("system update: {e}"));
+                }
             }
             match old_applied {
+                // the next start goes on with it: without the record it would take the new boot files for installed ones
+                _ if swap_started && restored.is_err() => {}
                 Some(b) => {
                     let _ = write_atomic(&self.paths.applied(), &b, 0o644);
                 }
@@ -551,6 +584,16 @@ impl<'a> Updater<'a> {
         }
 
         write_install(&self.paths, &record)?;
+        if parts.is_some() {
+            self.set("working", "apply", &m.version, "swap", 0.95, "Switching to the new version.");
+            if let Err(e) = self.system_moves() {
+                self.log(&format!("system update: {e}"));
+                return Err(match self.rollback() {
+                    Outcome::Failed => "Could not install the update. Restart your Mac to go back to the previous version.".into(),
+                    _ => "Could not install the update, so the previous version was restored.".into(),
+                });
+            }
+        }
         Ok(format!("Update {} is installed. Restart to use it.", m.version))
     }
 
@@ -611,7 +654,7 @@ impl<'a> Updater<'a> {
         // cut short is undone too; `end` marks a complete file.
         let mut text = format!("version={}\nprevious={}\ntries=0\nsession={}\n", m.version, installed, self.session);
         // `target=` names are the manifest's, which every loader knows; `loader=` says where the loader really went
-        for f in m.files.iter().filter(|f| f.target != manifest::PROGRAMS_TARGET) {
+        for f in m.files.iter().filter(|f| manifest::for_esp(&f.target)) {
             text.push_str(&format!("target={}\n", manifest::esp_path(&f.target)?));
         }
         for p in loaders {
@@ -1058,6 +1101,11 @@ impl<'a> Updater<'a> {
             // not confirmed while its files are not in order: the loader goes on counting and takes it back
             if settled.is_err() {
                 return vec![Outcome::Failed];
+            }
+            if self.system_on_trial() && !(self.steady)() {
+                // the loader goes on counting, and goes back when this happens at every start
+                self.log("system update: no steady login window in this start, not confirmed");
+                return vec![Outcome::Nothing];
             }
             let o = self.confirm();
             if o != Outcome::Failed {

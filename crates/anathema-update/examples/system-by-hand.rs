@@ -1,5 +1,5 @@
 //! For tests in macOS only, never shipped: one step of the system update at a time (tools/m27/test uses it in a VM).
-//! usage: system-by-hand ready LIST.json VERSION | exchange | confirm | undo | settle new|old | record new|old | stage
+//! usage: system-by-hand ready LIST.json VERSION | begin | exchange | confirm | undo | settle new|old | record new|old | stage
 //! ROOT: another root than /; SESSION: this start's id; SLOW_MS: wait before each change, so that a power cut can hit any of them.
 
 use anathema_update::state::Paths;
@@ -24,7 +24,8 @@ fn main() {
     let t = Instant::now();
     let r = match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["ready", list, version] => std::fs::read(list).map_err(|e| e.to_string()).and_then(|b| s.ready(&Parts::parse(&b, version)?)),
-        ["exchange"] => s.exchange(),
+        ["exchange"] => s.begin().and_then(|_| s.exchange()),
+        ["begin"] => s.begin(),
         ["confirm"] => s.confirm(),
         ["undo"] => s.undo(),
         ["settle", boot @ ("new" | "old")] => s.settle(if boot == "new" { BootFiles::New } else { BootFiles::Old }).map(|x| println!("settled {x:?}")),

@@ -15,6 +15,10 @@
 # tree of the version before. Refused when one of them would lose its place on the list of system programs or its keychain
 # items on an installed system (another signing identifier or designated requirement, or a second copy left out). Needs
 # cargo, or a built pack-programs in PACK_PROGRAMS, and a kext collection among the files.
+# --system LIST makes it an update of the whole system: LIST names every file that differs, with the hashes it may have
+# before and the one it has after (crates/anathema-update/src/system.rs). The files themselves are not in the update: each
+# Mac makes them. The kext collection has to come with a list of the old and the new system programs, so installs without
+# one can take it too, and --min-from may go down to 0.1.2. Needs --macos-build. Not together with --programs.
 # target is esp:EFI/BOOT/BOOTX64.EFI or esp:anathema/<name>; component is
 # loader|kernel|kexts|boot-args|other (default other). The key is an Ed25519 private key in PEM.
 set -euo pipefail
@@ -27,6 +31,7 @@ macos_version=""
 macos_build=""
 programs_new=""
 programs_old=""
+system_list=""
 args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -35,6 +40,7 @@ while [ $# -gt 0 ]; do
         --macos-version) [ $# -ge 2 ] || die "--macos-version needs a version"; macos_version=$2; shift 2 ;;
         --macos-build) [ $# -ge 2 ] || die "--macos-build needs a build"; macos_build=$2; shift 2 ;;
         --programs) [ $# -ge 3 ] || die "--programs needs two folders"; programs_new=$2; programs_old=$3; shift 3 ;;
+        --system) [ $# -ge 2 ] || die "--system needs a list"; system_list=$2; shift 2 ;;
         --*) die "unknown option $1" ;;
         *) args+=("$1"); shift ;;
     esac
@@ -113,6 +119,24 @@ if [ -n "$programs_new" ]; then
     "${pack[@]}" "$programs_new" "$programs_old" "$out/programs.tar" || die "these programs cannot go into an update"
     names+=(programs.tar)
     printf '%s\t%s\t%s\t%s\t%s\n' programs.tar programs:programs.tar "$(sha "$out/programs.tar")" "$(wc -c < "$out/programs.tar" | tr -d ' ')" programs >> "$rows"
+fi
+
+if [ -n "$system_list" ]; then
+    [ -f "$system_list" ] || die "no list $system_list"
+    [ -z "$programs_new" ] || die "--system already replaces programs, so --programs cannot go with it"
+    [ -n "$macos_build" ] || die "--system needs --macos-version and --macos-build: the files are for one build"
+    for n in ${names[@]+"${names[@]}"}; do [ "$n" != parts.json ] || die "two files are named parts.json"; done
+    [ "${#specs[@]}" -lt 32 ] || die "at most 32 files"
+    cut -f2 "$rows" | grep -qix 'esp:anathema/xkc.bin' || die "--system needs a kext collection for esp:anathema/xkc.bin: the list of system programs is in it"
+    python3 -I - "$system_list" "$version" <<'PY' || die "$system_list is not a list for version $version"
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+sys.exit(not (m["format"] == 1 and m["version"] == sys.argv[2] and m["files"]))
+PY
+    cp "$system_list" "$out/parts.json"
+    names+=(parts.json)
+    printf '%s\t%s\t%s\t%s\t%s\n' parts.json system:parts.json "$(sha "$out/parts.json")" "$(wc -c < "$out/parts.json" | tr -d ' ')" system >> "$rows"
+    BOOT_FROM=0.1.2
 fi
 
 if [ -n "$boot_files" ]; then
