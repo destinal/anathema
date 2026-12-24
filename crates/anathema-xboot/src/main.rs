@@ -2272,7 +2272,22 @@ mod uefi_app {
         if !try_note.is_empty() {
             println!("{}", try_note.trim_end());
         }
-        let (trial_args, trial_kc) = (args_try.is_some(), kc_try.is_some());
+        // drivers somebody added: a collection of their own beside xkc.bin (added.rs). A test boot's file goes before them
+        let mut added = None;
+        if kc_try.is_none() {
+            let mut note = String::new();
+            with_volume(|v| {
+                added = anathema_xboot::added::choose(v, trustlist::can_replace, &mut note);
+                added.is_some()
+            });
+            if !note.is_empty() {
+                print!("{}", note);
+                com1(&note);
+                try_note.push_str(&note);
+            }
+        }
+        let added_trial = added.as_ref().is_some_and(|a| a.kind == anathema_xboot::added::Kind::Trial);
+        let (trial_args, trial_kc) = (args_try.is_some(), kc_try.is_some() || added_trial);
         let test_boot = trial_args || trial_kc;
         checkpoint!("kernel read: {} bytes; trial args: {}; trial kexts: {}", kernel_file.len(), trial_args, trial_kc);
         let args: String = match args_try.map(Ok).unwrap_or_else(|| fs.read(cstr16!("\\anathema\\xargs.txt"))) {
@@ -2307,6 +2322,7 @@ mod uefi_app {
         let (args, fwcfg_note) = fwcfg::with_scanout_arg(&args, &fwcfg_probe);
         println!("{}", fwcfg_note);
         let args = anathema_xboot::update::with_started_arg(&args, started_from());
+        let args = anathema_xboot::added::with_arg(&args, added.as_ref());
         // a graphics card that the firmware put above 4 GiB and that has no room below: macOS may leave it there
         let mut pci64_note = String::from("pci64: no MCFG, not checked");
         let mut too_large_card = false;
@@ -2407,11 +2423,12 @@ mod uefi_app {
         let kc_name = uefi::CString16::try_from(option_env!("XBOOT_KC_FILE").unwrap_or("\\anathema\\xkc.bin"))
             .unwrap_or_else(|_| uefi::CString16::try_from("\\anathema\\xkc.bin").unwrap());
         let kc_path: &uefi::CStr16 = &kc_name;
-        let mut kext_blob: Vec<u8> = kc_try.or_else(|| fs.read(kc_path).ok()).unwrap_or_default();
+        let added_used = added.is_some();
+        let mut kext_blob: Vec<u8> = kc_try.or(added.map(|a| a.data)).or_else(|| fs.read(kc_path).ok()).unwrap_or_default();
         // an install's own list of system programs, whole: without it macOS would hang at the login window
         let without_list = args.split_whitespace().any(|a| a == trustlist::NO_LIST_ARG);
         let mut trust_list = trustlist::check(&kext_blob, without_list);
-        if trust_list.is_err() && !trial_kc {
+        if trust_list.is_err() && !trial_kc && !added_used {
             // one more read, should only the first have gone wrong
             if let Ok(again) = fs.read(kc_path) {
                 let second = trustlist::check(&again, without_list);

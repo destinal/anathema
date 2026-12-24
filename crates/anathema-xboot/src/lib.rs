@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod acpi;
+pub mod added;
 pub mod boot_data;
 pub mod builtin;
 pub mod dt;
