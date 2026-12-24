@@ -348,10 +348,13 @@ void AnathemaRGE::tick(IOTimerEventSource *src) {
     rge_tick(&sc);
     /* OpenBSD's if_timer: the stack counts it down once a second and calls rge_watchdog at zero */
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        LOG("watchdog timeout");
+        LOG("watchdog timeout: nothing sent for %d s, tx prod %d cons %d, isr %08x imr %08x cmd %02x: chip reset", RGE_TX_TIMEOUT,
+            sc.rge_txq_prodidx, sc.rge_txq_considx, RGE_READ_4(&sc, RGE_ISR), RGE_READ_4(&sc, RGE_IMR), RGE_READ_1(&sc, RGE_CMD));
         watchdogs++;
         if (stats) stats->outputErrors++;
         rge_init(&sc);
+        txUnkicked = 0;
+        txDone();   /* the ring is empty now, and no interrupt will tell a stalled queue */
     }
     updateLink();
     updateStats();
@@ -682,7 +685,6 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     int used = rge_encap(&sc, idx, (int)len);
     framesOut++;
     sc.rge_txq_prodidx = (idx + used) % RGE_TX_CNT;
-    sc.sc_timer = 5;
     if (++txUnkicked >= RGE_TX_KICK) {
         txUnkicked = 0;
         rge_txstart(&sc);

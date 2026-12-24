@@ -173,6 +173,9 @@ static inline uint64_t rge_rx_slot_pa(const struct rge_softc *sc, int i) {
 }
 
 /* rge.cpp */
+/* seconds a queued frame may stand still before the chip is reset */
+#define RGE_TX_TIMEOUT	5
+
 int	rge_known(uint32_t hwrev);
 int	rge_power_up(uint32_t (*rd)(void *, int), void (*wr)(void *, int, uint32_t), void *ctx, int pm);
 int	rge_lost_intr(struct rge_softc *, struct rge_lostintr *);

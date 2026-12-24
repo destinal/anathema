@@ -2087,7 +2087,7 @@ int
 rge_txeof(struct rge_softc *sc)
 {
 	int cons, prod, idx;
-	int free = 0;
+	int free = 0, progress;
 
 	prod = sc->rge_txq_prodidx;
 	cons = sc->rge_txq_considx;
@@ -2115,12 +2115,26 @@ rge_txeof(struct rge_softc *sc)
 	if (free == 0)
 		return (0);
 
+	progress = idx != cons;
 	sc->rge_txq_considx = idx;
+	/*
+	 * The watchdog counts from the last frame that left. OpenBSD sets if_timer for every frame it queues, so a chip that
+	 * stopped sending was not noticed as long as something was queued every few seconds.
+	 */
 	if (free == 1)
 		sc->sc_timer = 0;
-	else
+	else {
+		if (progress)
+			sc->sc_timer = RGE_TX_TIMEOUT;
 		rge_txstart(sc);	/* frames left: ring again (rge(4)'s ifq_serialize), a doorbell can get lost while the chip finishes */
-	sc->sc_txdone(sc->sc_ctx);
+	}
+	/*
+	 * Only when a slot came free: outputPacket looks here too when the ring is full, and a wake-up without room makes the
+	 * output queue try again at once, on the work loop, which then never lets go of its gate: with a chip that stood still
+	 * the watchdog's timer never ran again.
+	 */
+	if (progress)
+		sc->sc_txdone(sc->sc_ctx);
 	return (1);
 }
 
@@ -2167,6 +2181,9 @@ rge_encap(struct rge_softc *sc, int idx, int len)
 		memset(buf + len, 0, padlen);
 		len += padlen;
 	}
+
+	if (sc->sc_timer == 0)
+		sc->sc_timer = RGE_TX_TIMEOUT;
 
 	cmdsts = RGE_TDCMDSTS_SOF | RGE_TDCMDSTS_EOF | len;
 	if (idx == RGE_TX_CNT - 1)
@@ -2239,6 +2256,7 @@ rge_intr(struct rge_softc *sc)
 
 		if (status & RGE_ISR_SYSTEM_ERR) {
 			rge_init(sc);
+			sc->sc_txdone(sc->sc_ctx);	/* an output queue that waited for the old ring goes on */
 			return (1);
 		}
 		claimed = 1;
