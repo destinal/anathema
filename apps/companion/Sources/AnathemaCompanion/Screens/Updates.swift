@@ -19,8 +19,8 @@ struct UpdatesView: View {
                 if model.install == .idle { check } else { installing }
                 // the offer may be gone (not checked, or withdrawn) while a build is still wanted
                 if model.buildOffer == nil && model.wantedBuild != nil { WantedBuild() }
-                if model.canUndo && !model.install.busy { undo }
-                if model.appChecker != nil { appSection }
+                if model.canUndo && !model.needsAdmin && !model.install.busy { undo }
+                if model.appChecker != nil && !model.appLeads { appSection }
                 if model.driversEnabled && model.driversChecker != nil { DriversSection() }
                 Toggle(isOn: $model.autoCheck) {
                     Text("Check for updates automatically").font(AppFonts.sys(15, bold: true)).foregroundStyle(Theme.ink)
@@ -65,7 +65,10 @@ struct UpdatesView: View {
             if let notes = model.manifest.flatMap({ $0.notes.isEmpty ? nil : $0.notes }) ?? u.notes {
                 Text(notes).voice(19, color: Theme.ink2).fixedSize(horizontal: false, vertical: true)
             }
-            if model.services != nil && u.assets != nil {
+            if model.needsAdmin {
+                adminOnly
+                SysButton(title: "Check now") { Task { await model.checkForUpdates(manual: true) } }
+            } else if model.services != nil && u.assets != nil {
                 Text("Your Mac needs to restart to finish. The previous version is kept, so you can undo it.")
                     .voice(18, color: Theme.ink2).fixedSize(horizontal: false, vertical: true)
                 HStack {
@@ -78,6 +81,11 @@ struct UpdatesView: View {
                     SysButton(title: "Check now") { Task { await model.checkForUpdates(manual: true) } }
                 }
             }
+        case .upToDate where model.appLeads:
+            Text("A new version of the Anathema app is ready.").voice(23).accessibilityAddTraits(.isHeader)
+            appState
+            Text("The rest of Anathema is up to date.").voice(18, color: Theme.ink2)
+            SysButton(title: "Check now") { Task { await model.checkForUpdates(manual: true) } }
         case .upToDate:
             Text("You are up to date.").voice(23).accessibilityAddTraits(.isHeader)
             if let line = upToDateLine { Text(line).voice(19, color: Theme.ink2).fixedSize(horizontal: false, vertical: true) }
@@ -92,6 +100,11 @@ struct UpdatesView: View {
             Text(model.autoCheck ? "Not checked yet." : "Automatic checks are off.").voice(23).accessibilityAddTraits(.isHeader)
             SysButton(title: "Check now", isDefault: true) { Task { await model.checkForUpdates(manual: true) } }
         }
+    }
+
+    private var adminOnly: some View {
+        Text("Only an administrator of this Mac can install it. Ask them to log in and open Updates in Anathema.")
+            .sysText(14, bold: true).fixedSize(horizontal: false, vertical: true)
     }
 
     private func versionLine(_ u: AvailableUpdate) -> String {
@@ -164,14 +177,16 @@ struct UpdatesView: View {
     @ViewBuilder private var appCheck: some View {
         switch model.appStatus {
         case .available(let u):
-            Text("A new version of the app is available: \(u.version).").voice(19)
+            Text(model.appLeads ? "Version \(u.version). You have \(model.appVersion)." : "A new version of the app is available: \(u.version).").voice(19)
             if let notes = u.notes {
                 Text(notes).voice(18, color: Theme.ink2).fixedSize(horizontal: false, vertical: true)
             }
-            if model.services != nil {
+            if model.needsAdmin {
+                adminOnly
+            } else if model.services != nil {
                 Text("The app closes and opens again when it is done. Your Mac does not need to restart.")
                     .voice(18, color: Theme.ink2).fixedSize(horizontal: false, vertical: true)
-                SysButton(title: "Update the app") { Task { await model.installAppUpdate() } }
+                SysButton(title: "Update the app", isDefault: model.appLeads) { Task { await model.installAppUpdate() } }
             }
         case .upToDate:
             Text("The app is up to date. This is version \(model.appVersion).").voice(18, color: Theme.ink2)

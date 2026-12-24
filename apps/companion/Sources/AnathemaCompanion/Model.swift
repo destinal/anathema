@@ -418,6 +418,8 @@ final class CompanionModel {
         switch error {
         case let e as RevocationError:
             return UpdateFailure(message: e.plain, todo: "Nothing was installed.", details: e.technical, retry: retry)
+        case StageError.full(let needs):
+            return .full(needs: needs, details: StageError.full(needs: needs).technical, retry: retry)
         case let e as StageError:
             return UpdateFailure(message: e.plain, todo: "Nothing was installed. Try again later.", details: e.technical, retry: retry)
         case HelperError.timedOut:
