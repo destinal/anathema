@@ -1683,6 +1683,8 @@ rge_init(struct rge_softc *sc)
 		rge_write_mac_ocp(sc, 0xe0c0, 0x4400);
 	else if (RGE_TYPE_R25D(sc))
 		rge_write_mac_ocp(sc, 0xe0c0, 0x4403);
+	else if (RGE_TYPE_R26(sc))
+		rge_write_mac_ocp(sc, 0xe0c0, 0x4400);	/* as Realtek's driver; OpenBSD writes 0x4000 */
 	else
 		rge_write_mac_ocp(sc, 0xe0c0, 0x4000);
 
@@ -1744,6 +1746,8 @@ rge_init(struct rge_softc *sc)
 	}
 
 	RGE_MAC_SETBIT(sc, 0xc0ac, 0x1f80);
+	if (sc->rge_type == MAC_R25)
+		RGE_MAC_CLRBIT(sc, 0xc0ac, 0x0080);	/* Realtek's driver keeps this one off on the first RTL8125 */
 
 	rge_write_mac_ocp(sc, 0xe098, 0xc302);
 

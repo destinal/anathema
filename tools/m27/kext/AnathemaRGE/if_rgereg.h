@@ -535,7 +535,8 @@ enum rge_mac_type {
 #define RGE_MIN_FRAMELEN	(ETHER_MIN_LEN - ETHER_CRC_LEN)
 #define RGE_MIN_PATCHLEN	47	/* Vendor magic */
 
-#define RGE_TXCFG_CONFIG	0x03000700
+/* 0x80: Realtek's own FreeBSD driver sets it on every RTL8125 and RTL8126, OpenBSD does not */
+#define RGE_TXCFG_CONFIG	0x03000780
 #define RGE_RXCFG_CONFIG	0x41000400
 #define RGE_RXCFG_CONFIG_8125B	0x41000c00
 #define RGE_RXCFG_CONFIG_8125D	0x41200c00

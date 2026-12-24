@@ -379,6 +379,9 @@ From OpenBSD src, each file with its ISC header and `$OpenBSD$` revision kept:
 - `tools/m27/kext/AnathemaRGE/rge_r26.cpp`: the MAC microcode loader and the RTL8126-only functions of `sys/dev/pci/if_rge.c`
   1.53 (ISC, Kevin Lo).
 
+Three register values in `rge.cpp` and `if_rgereg.h` (`RGE_TXCFG_CONFIG` bit 7, MAC registers 0xc0ac and 0xe0c0) follow `if_re.c` of Realtek's own
+FreeBSD driver 1.102 (BSD 4-clause, Bill Paul; see the RTL8111/8168 section above for the notice).
+
 `AnathemaRGE.cpp`, `fetch_firmware.py`, `info.c`, `kmod_glue.c`, `build.sh`, `Info.plist` and `tests/` are Anathema's own.
 
 Realtek's RTL8125 MAC and PHY microcode is not in this repository. `fetch_firmware.py` downloads OpenBSD's

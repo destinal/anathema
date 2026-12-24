@@ -154,7 +154,12 @@ int main() {
 		R[RGE_INT_CFG0] |= RGE_INT_CFG0_EN;	/* another system left one interrupt per MSI-X vector on */
 		sram[0x801e] = 0x0123;						/* an older microcode, left by the firmware */
 		phy[(0xa400 + 2 * 2) >> 1] = 0x001c; phy[(0xa400 + 3 * 2) >> 1] = 0xc849;
+		mac[0][0xc0ac >> 1] = c.rev == 0x60900000 ? 0xffff : 0;
 		CHECK(rge_init(&sc) == 0);
+		/* what Realtek's FreeBSD driver 1.102 leaves in these for this version */
+		CHECK((R[RGE_TXCFG] | R[RGE_TXCFG + 1] << 8) == 0x0780);
+		CHECK((mac[0][0xc0ac >> 1] & 0x1f80) == (c.rev == 0x60900000 ? 0x1f00 : 0x1f80));
+		CHECK(mac[0][0xe0c0 >> 1] == (c.rev == 0x68800000 || c.rev == 0x68900000 ? 0x4403 : 0x4400));
 		CHECK(sc.rge_rcodefound == 0x0123);
 		CHECK(!sc.rge_rcodewant || sc.rge_rcodenow == sc.rge_rcodewant);	/* the load took */
 		CHECK(sc.rge_rcodewant || sc.rge_type == MAC_R25BP);
