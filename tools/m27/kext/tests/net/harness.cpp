@@ -30,7 +30,7 @@ static const Chip chips[] = {
 	{"igb", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 26, 8, 1u << 4},
 	{"igc", 0x8086, {{0xe000, 0xe004}, {0xc000, 0xc004}}, 0x3818, 4, 0, 1u << 29, 8, 1u << 4},
 	{"ix", 0x8086, {{0x6000, 0x6004}, {0x1000, 0x1004}}, 0x6018, 4, 0, 1u << 26 | 1u << 3, 0xce00, 1},
-	{"aq", 0x1d6a, {{0x7c00, 0x7c04}, {0x5b00, 0x5b04}}, 0x7c10, 4, 0, 1u << 15, 0, 0},
+	{"aq", 0x1d6a, {{0x7c00, 0x7c04}, {0x5b00, 0x5b04}}, 0x7c10, 4, 0x7c08, 1u << 31, 0, 0},   // the ring switched on again: its reset differs per firmware
 	{"bge", 0x14e4, {{0x3c3c, 0x3c38}, {0x2454, 0x2450}}, 0x304, 4, 0x6804, 1, 0x46c, 1},
 	{"msk", 0x11ab, {{0x6d8, 0x6dc}, {0x458, 0x45c}}, 0x6e4, 2, 4, 1, 0, 0},
 	{"alc", 0x1969, {{0x1580, 0x1544}, {0x1550, 0x1540}, {0x1568, 0x1540}}, 0x15f2, 2, 0x1400, 1, 0, 0},
@@ -239,6 +239,7 @@ int main(int argc, char **argv) {
 	T("enable"); enable(); T("run"); traffic("first traffic");
 	if (trace) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
 	if (on("down-up")) { drv->disable(nif); quiet("after disable()"); drv->disable(nif); quiet("after a second disable()"); enable(); traffic("after down, down, up"); }
+	if (on("idle")) { unsigned r = resets; for (unsigned n : {1, 7, 33, 45, 90}) { traffic("a few frames", n); go(8000); } check(resets == r, "a quiet link is no fault (%u resets)", resets - r); }
 	if (on("sleep")) { bool pm = drv->registerWithPolicyMaker(drv) == kIOReturnSuccess; check(pm, "the driver takes part in sleep");
 		if (pm) { drv->disable(nif); drv->setPowerState(0, drv); } quiet("asleep"); uint32_t c = ccfg(4, 2); qmpDo("\"system_reset\""); usleep(100000); setupDevice(c);
 		if (pm) { drv->setPowerState(1, drv); enable(); } traffic("after waking"); }
