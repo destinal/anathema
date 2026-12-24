@@ -176,6 +176,7 @@ struct rl_softc {
 	int			sc_promisc;	/* IFF_PROMISC */
 	int			sc_allmulti;	/* IFF_ALLMULTI */
 	int			sc_timer;	/* if_timer, the TX watchdog */
+	uint32_t		sc_resets;	/* chip resets because something went wrong */
 	uint32_t		sc_mcast_cnt;
 	uint8_t			sc_mcast[RE_MAX_MCAST][ETHER_ADDR_LEN];
 
@@ -233,6 +234,9 @@ struct rl_softc {
 	void			(*sc_oerror)(void *ctx, int collisions);
 };
 
+/* seconds a queued frame may stand still before the chip is reset */
+#define RE_TX_TIMEOUT	5
+
 /* re.cpp */
 int	re_attach(struct rl_softc *);
 void	re_reset(struct rl_softc *);
@@ -240,6 +244,7 @@ int	re_init(struct rl_softc *);
 void	re_stop(struct rl_softc *);
 void	re_iff(struct rl_softc *);
 int	re_intr(struct rl_softc *);
+int	re_unserved(struct rl_softc *);
 int	re_rxeof(struct rl_softc *);
 int	re_txeof(struct rl_softc *);
 int	re_encap(struct rl_softc *, unsigned int, int, int);

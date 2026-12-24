@@ -104,7 +104,20 @@ private:
     void interrupt(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
     void kickTx(IOInterruptEventSource *src, int count);
+
+    /* the net under the interrupts and the chip */
+    uint32_t irqSeen, irqLast, irqLost, irqLossy, pollTicks;
+    uint32_t framesIn, framesInLast, framesOut, rxStuckTicks, stateTicks;
+    uint16_t missed, missedLast;
+    bool irqRecheck;
+    void serve();
+    bool lostInterrupt(bool confirm);
+    void resetChip(const char *why);
+    void publishState();
 };
+
+/* Each lost interrupt counts kLossyCost, each quiet second takes one back; at kLossyMax the chip is also polled */
+enum { kLossyCost = 16, kLossyMax = 64, kPollMS = 10, kRxStuckTicks = 3 };
 
 enum { kTxKickEvery = 32 };
 
@@ -208,8 +221,10 @@ void AnathemaRE::updateLink() {
 
 /* the chip's tally counters (DTCCR dump), for the Ethernet-specific statistics */
 void AnathemaRE::updateStats() {
-    if (!etherStats || re_stats_read(&sc) != 0) return;
+    if (re_stats_read(&sc) != 0) return;
     const struct re_stats *t = sc.rl_stats;
+    missed = OSSwapLittleToHostInt16(t->re_miss_pkt);
+    if (!etherStats) return;
     etherStats->dot3StatsEntry.alignmentErrors = OSSwapLittleToHostInt16(t->re_fae);
     etherStats->dot3StatsEntry.singleCollisionFrames = OSSwapLittleToHostInt32(t->re_tx_1col);
     etherStats->dot3StatsEntry.multipleCollisionFrames = OSSwapLittleToHostInt32(t->re_tx_mcol);
@@ -237,8 +252,14 @@ bool AnathemaRE::interruptFilter(IOFilterInterruptEventSource *) {
 
 void AnathemaRE::interrupt(IOInterruptEventSource *, int) {
     if (!enabled) return;
+    irqSeen++;
+    serve();
+}
+
+void AnathemaRE::serve() {
     queued = inBytes = inErrors = 0;
     re_intr(&sc);
+    framesIn += queued;
     if (queued) netif->flushInputQueue();
     if (stats) { stats->inputPackets += queued; stats->inputErrors += inErrors; }
     /* IONetworkingFamily on 27 leaves the BSD input counters at 0 (netstat -I showed no Ipkts), so feed them here;
@@ -246,21 +267,87 @@ void AnathemaRE::interrupt(IOInterruptEventSource *, int) {
     if (queued || inErrors) ifnet_stat_increment_in(netif->getIfnet(), queued, inBytes, inErrors);
 }
 
+/* Did the chip finish something without an interrupt arriving? One lost message used to stop receiving for good, while
+ * frames still went out, so nothing else noticed. An interrupt that is only on its way is not lost: the first look asks
+ * for a second one kPollMS later. */
+bool AnathemaRE::lostInterrupt(bool confirm) {
+    bool quiet = irqSeen == irqLast;
+    irqLast = irqSeen;
+    if (!quiet || !re_unserved(&sc)) {
+        irqRecheck = false;
+        return false;
+    }
+    if (confirm && !irqRecheck) {
+        irqRecheck = true;
+        return false;
+    }
+    irqRecheck = false;
+    return true;
+}
+
+/* A chip that stands still: one line with what it says of itself, then start it anew, and the output queue too */
+void AnathemaRE::resetChip(const char *why) {
+    unsigned int c = sc.rl_txq_considx;
+    LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
+        "imr %04x cmd %02x poll %02x txcfg %08x rxcfg %08x timer %08x/%08x phy %02x", why, sc.rl_txq_prodidx, c,
+        OSSwapLittleToHostInt32(sc.rl_tx_list[sc.rl_txq_descidx[c]].rl_cmdstat), txUnkicked, kickPending ? " (pending)" : "",
+        sc.rl_rx_considx, OSSwapLittleToHostInt32(sc.rl_rx_list[sc.rl_rx_considx].rl_cmdstat), CSR_READ_2(&sc, RL_ISR),
+        CSR_READ_2(&sc, RL_IMR), CSR_READ_1(&sc, RL_COMMAND), CSR_READ_1(&sc, sc.rl_txstart), CSR_READ_4(&sc, RL_TXCFG),
+        CSR_READ_4(&sc, RL_RXCFG), CSR_READ_4(&sc, RL_TIMERCNT), CSR_READ_4(&sc, RL_TIMERINT_8169),
+        CSR_READ_1(&sc, RL_GMEDIASTAT));
+    sc.sc_resets++;
+    if (stats) stats->outputErrors++;
+    re_init(&sc);
+    txUnkicked = 0;
+    rxStuckTicks = 0;
+    updateLink();   /* the link is being negotiated again: say so, even if it is back before the next tick */
+    txDone();       /* the ring is empty now, and no interrupt will tell a stalled queue */
+}
+
+/* one line for reports, when the boot's log is gone: ioreg -rc AnathemaRE -d 1 */
+void AnathemaRE::publishState() {
+    char s[200];
+    snprintf(s, sizeof s, "in %u, out %u, missed by the chip %u, resets %u, interrupts %u, lost %u, polling %s", framesIn,
+        framesOut, missed, sc.sc_resets, irqSeen, irqLost, irqLossy >= kLossyMax ? "yes" : "no");
+    setProperty("AnathemaRE state", s);
+}
+
 void AnathemaRE::tick(IOTimerEventSource *src) {
     if (!enabled) return;
+    bool polling = irqLossy >= kLossyMax;
+    if (lostInterrupt(!polling)) {
+        if (!polling) {
+            LOG("lost interrupt %u, isr %04x imr %04x timer %08x/%08x: served by the clock", irqLost + 1,
+                CSR_READ_2(&sc, RL_ISR), CSR_READ_2(&sc, RL_IMR), CSR_READ_4(&sc, RL_TIMERCNT), CSR_READ_4(&sc, RL_TIMERINT_8169));
+            irqLossy += kLossyCost;
+            if (irqLossy >= kLossyMax)
+                LOG("interrupts keep getting lost, looking at the chip every %d ms from now on (please report this board)", kPollMS);
+        }
+        irqLost++;
+        serve();
+    } else if (irqRecheck) {
+        src->setTimeoutMS(kPollMS);
+        return;
+    } else if (irqLossy && !polling) {
+        irqLossy--;
+    }
+    if (polling && ++pollTicks % (1000 / kPollMS)) {
+        src->setTimeoutMS(kPollMS);
+        return;
+    }
     re_tick(&sc);
     /* OpenBSD's if_timer: the stack counts it down once a second and calls re_watchdog at zero */
-    if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        unsigned int c = sc.rl_txq_considx;
-        LOG("watchdog timeout: tx prod %u cons %u (cmdstat %08x), %u frames since the doorbell%s, isr %04x imr %04x",
-            sc.rl_txq_prodidx, c, OSSwapLittleToHostInt32(sc.rl_tx_list[sc.rl_txq_descidx[c]].rl_cmdstat), txUnkicked,
-            kickPending ? " (pending)" : "", CSR_READ_2(&sc, RL_ISR), CSR_READ_2(&sc, RL_IMR));
-        if (stats) stats->outputErrors++;
-        re_init(&sc);
-    }
+    if (sc.sc_timer > 0 && --sc.sc_timer == 0) resetChip("nothing sent for 5 s");
     updateLink();
     updateStats();
-    src->setTimeoutMS(1000);
+    /* the receiver has no timer in re(4): it stands still when the chip counts frames it had no place for, second after
+     * second, and hands us none although the ring has room (lostInterrupt() has looked) */
+    rxStuckTicks = linkUp && missed != missedLast && framesIn == framesInLast ? rxStuckTicks + 1 : 0;
+    missedLast = missed;
+    framesInLast = framesIn;
+    if (rxStuckTicks >= kRxStuckTicks) resetChip("nothing received, only missed frames");
+    if (++stateTicks % 5 == 0) publishState();
+    src->setTimeoutMS(irqLossy >= kLossyMax ? kPollMS : 1000);
 }
 
 /* ---- IOKit glue */
@@ -477,7 +564,7 @@ UInt32 AnathemaRE::outputPacket(mbuf_t m, void *) {
 
     int used = re_encap(&sc, idx, (int)len, 0);
     sc.rl_txq_prodidx = (idx + used) % sc.rl_tx_desc_cnt;
-    sc.sc_timer = 5;
+    framesOut++;
     /*
      * The output queue gives no sign of where a run of frames ends, so the doorbell (TxPoll) is rung by a work-loop
      * event that runs once the caller lets go of the work loop, for all frames queued until then; every doorbell is
@@ -501,7 +588,11 @@ IOReturn AnathemaRE::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaRE::setHardwareAddress(const IOEthernetAddress *addr) {
     memcpy(sc.sc_enaddr, addr->bytes, ETHER_ADDR_LEN);
-    if (enabled) re_init(&sc);   /* re_init writes IDR0-5 with the config registers unlocked */
+    if (enabled) {
+        re_init(&sc);   /* writes IDR0-5 with the config registers unlocked */
+        updateLink();
+        txDone();       /* the old ring's frames are gone, and with them the interrupt a stalled queue waits for */
+    }
     return kIOReturnSuccess;
 }
 

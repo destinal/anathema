@@ -912,7 +912,7 @@ re_txeof(struct rl_softc *sc)
 	uint32_t	txstat;
 	unsigned int	prod, cons;
 	unsigned int	idx;
-	int		free = 0;
+	int		free = 0, progress = 0;
 
 	prod = sc->rl_txq_prodidx;
 	cons = sc->rl_txq_considx;
@@ -933,7 +933,7 @@ re_txeof(struct rl_softc *sc)
 			sc->sc_oerror(sc->sc_ctx, 0);
 
 		cons = RL_NEXT_TX_DESC(sc, idx);
-		free = 1;
+		free = progress = 1;
 	}
 
 	if (free == 0)
@@ -950,8 +950,17 @@ re_txeof(struct rl_softc *sc)
 	 */
 	if (free == 2)
 		re_txstart(sc);
-	else
+
+	/*
+	 * The watchdog counts from the last frame that left, not from the last
+	 * one queued: OpenBSD sets if_timer for every frame and stops it here,
+	 * so a dead chip was never noticed as long as something was queued
+	 * every few seconds.
+	 */
+	if (cons == prod)
 		sc->sc_timer = 0;
+	else if (progress)
+		sc->sc_timer = RE_TX_TIMEOUT;
 	/* OpenBSD: ifq_restart when the queue was marked active-full */
 	sc->sc_txdone(sc->sc_ctx);
 
@@ -1003,7 +1012,12 @@ re_intr(struct rl_softc *sc)
 		}
 
 		if (status & RL_ISR_SYSTEM_ERR) {
+			sc->sc_resets++;
+			RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
+			    status, CSR_READ_1(sc, RL_COMMAND), CSR_READ_4(sc, RL_TXCFG));
 			re_init(sc);
+			/* an output queue that waited for the old ring goes on */
+			sc->sc_txdone(sc->sc_ctx);
 			claimed = 1;
 		}
 	}
@@ -1039,6 +1053,30 @@ re_intr(struct rl_softc *sc)
 	CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
 
 	return (claimed);
+}
+
+/*
+ * Is there work that no interrupt told us about?  Either the chip has a cause
+ * up that it should have sent a message for, or it is done with descriptors we
+ * have not looked at (the moderation timer never expired).  One lost message is
+ * enough to stop receiving for good: the cause stays pending, and the chip only
+ * sends the next one after IMR was written.
+ */
+int
+re_unserved(struct rl_softc *sc)
+{
+	uint16_t status = CSR_READ_2(sc, RL_ISR);
+
+	if (!sc->sc_running || status == 0xffff)
+		return (0);
+	if (status & sc->rl_intrs)
+		return (1);
+	if (!(letoh32(sc->rl_rx_list[sc->rl_rx_considx].rl_cmdstat) &
+	    RL_RDESC_STAT_OWN))
+		return (1);
+	return (sc->rl_txq_considx != sc->rl_txq_prodidx &&
+	    !(letoh32(sc->rl_tx_list[sc->rl_txq_descidx[
+	    sc->rl_txq_considx]].rl_cmdstat) & RL_TDESC_CMD_OWN));
 }
 
 /*
@@ -1160,6 +1198,8 @@ re_encap(struct rl_softc *sc, unsigned int idx, int len, int csum)
 	/* update info of TX queue and descriptors */
 	sc->rl_txq_descidx[idx] = lastidx;
 	sc->rl_txq_used[idx] = 1;
+	if (sc->sc_timer == 0)
+		sc->sc_timer = RE_TX_TIMEOUT;
 
 	return (nsegs);
 }
@@ -1291,10 +1331,13 @@ re_init(struct rl_softc *sc)
 	__sync_synchronize();
 
 	/*
-	 * Enable interrupts.
+	 * Enable interrupts.  Old causes are cleared first: OpenBSD does it
+	 * after re_setup_intr, and wipes out the timer's only cause when that
+	 * took longer than the timer; the next one comes when the counter has
+	 * wrapped, 34 s later.
 	 */
-	re_setup_intr(sc, 1, sc->rl_imtype);
 	CSR_WRITE_2(sc, RL_ISR, sc->rl_intrs);
+	re_setup_intr(sc, 1, sc->rl_imtype);
 
 	/* Start RX/TX process. */
 	CSR_WRITE_4(sc, RL_MISSEDPKT, 0);
