@@ -650,6 +650,24 @@ pub fn patch_xhci_intx(kext_blob: &mut [u8]) -> usize {
     hits.len().max(index_sites.len()).max(2)
 }
 
+/// Leaves `CoreAnalyticsHub` closed when its site matches exactly once in `xkc.bin`; returns the hit count. analyticsd is
+/// off here, so nobody fetches the kernel's events: open, the hub queues them, looks for a client every 500 ms for good and
+/// logs each try, which takes over the kernel log. Closed, it turns events away.
+pub fn patch_analytics_hub(kext_blob: &mut [u8]) -> usize {
+    // end of CoreAnalyticsHub::start in the 27.3 KDK (26C60): movb $1, 0x140(%rbx); leaq (string), %rdi
+    const SIG: [u8; 10] = [0xc6, 0x83, 0x40, 0x01, 0x00, 0x00, 0x01, 0x48, 0x8d, 0x3d];
+    let hits: Vec<usize> = kext_blob
+        .windows(SIG.len())
+        .enumerate()
+        .filter(|(_, w)| *w == SIG)
+        .map(|(i, _)| i)
+        .collect();
+    if hits.len() == 1 {
+        kext_blob[hits[0] + 6] = 0;
+    }
+    hits.len()
+}
+
 /// Patches `tsc_init`'s `mov rcx, [rip + ...]` to `mov ecx, tsc_ratio; nop; nop`.
 pub fn patch_tsc_ratio_site(site: &mut [u8], tsc_ratio: u32) -> bool {
     if site.len() < 7 || site[0..3] != [0x48, 0x8b, 0x0d] {

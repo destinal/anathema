@@ -188,6 +188,10 @@ pub struct App {
     entered: f64,
     /// where the window's body ends on the screen: a screen that fills the body (the license) sizes itself by it
     pub(crate) body_bottom: f32,
+    /// how much of the page was out of sight last frame, above and below, and how tall the part in sight is
+    scroll_room: (f32, f32, f32),
+    /// what the keys asked the page to scroll by, not yet done
+    scroll_by: f32,
     pub last_widgets: Vec<w::WidgetInfo>,
 
     // welcome
@@ -267,6 +271,8 @@ impl App {
             release_armed: false,
             entered: -1.0,
             body_bottom: 0.0,
+            scroll_room: (0.0, 0.0, 0.0),
+            scroll_by: 0.0,
             last_widgets: vec![],
             kb_filter: String::new(),
             kb_test: String::new(),
@@ -604,6 +610,7 @@ impl App {
                 self.input_now = true;
             }
         }
+        self.scroll_by_keys(raw);
         // a click is a press and, a frame or more later, a release: the release inherits what held at the press
         let quiet = self.armed(raw.time.unwrap_or(0.0)) && !self.input_now;
         for e in &raw.events {
@@ -615,6 +622,43 @@ impl App {
             }
         }
         self.input_now |= raw.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. } | egui::Event::Text(_) | egui::Event::MouseWheel { .. }));
+    }
+
+    /// A page with more below it scrolls by Page Up, Page Down and the arrows up and down: a PC here may have no
+    /// mouse. A key that scrolls is taken out, so that it does not move between the buttons as well. At the end of the
+    /// page it does that again. The arrows are left alone while something is typed, and on the licence, whose text box
+    /// they read.
+    fn scroll_by_keys(&mut self, raw: &mut egui::RawInput) {
+        if self.dialog != Dialog::None {
+            return;
+        }
+        let (above, below, seen) = self.scroll_room;
+        let arrows = !matches!(self.prev_focus_kind, Some("field") | Some("password")) && self.screen != Screen::Licence;
+        let by = &mut self.scroll_by;
+        raw.events.retain(|e| {
+            let egui::Event::Key { key, pressed: true, .. } = e else { return true };
+            let step = match key {
+                Key::ArrowDown if arrows => 60.0,
+                Key::ArrowUp if arrows => -60.0,
+                Key::PageDown => (seen - 40.0).max(60.0),
+                Key::PageUp => -(seen - 40.0).max(60.0),
+                _ => return true,
+            };
+            let room = if step > 0.0 { below } else { above };
+            if room <= 2.0 {
+                return true;
+            }
+            *by += step;
+            false
+        });
+    }
+
+    /// How far the page is scrolled, and how much of it is still below (tests).
+    pub fn scroll_offset(&self) -> f32 {
+        self.scroll_room.0
+    }
+    pub fn more_below(&self) -> f32 {
+        self.scroll_room.1
     }
 
     /// May a destructive button be pressed now? Only after two seconds in which nothing was pressed: a cat on
@@ -683,12 +727,17 @@ impl App {
             let out = egui::ScrollArea::vertical().id_salt(("body", self.screen, format!("{:?}", self.net_view).len())).auto_shrink([false, false]).show(&mut bui, |ui| {
                 ui.set_width(body.width() - S12);
                 ui.spacing_mut().item_spacing.y = S12;
+                let by = std::mem::take(&mut self.scroll_by);
+                if by != 0.0 {
+                    ui.scroll_with_delta(vec2(0.0, -by));
+                }
                 ui.add_space(S20);
                 self.body(ui);
                 ui.add_space(S20);
             });
             // more below: say so with the fade over the bottom edge (section 3), the one gradient in the system
             let more = out.content_size.y - out.inner_rect.height() - out.state.offset.y;
+            self.scroll_room = (out.state.offset.y, more, out.inner_rect.height());
             if more > 2.0 {
                 let r = Rect::from_min_max(pos2(inner.min.x, foot.min.y - 24.0), pos2(inner.max.x - 14.0, foot.min.y));
                 let mut m = egui::Mesh::default();
