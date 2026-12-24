@@ -314,7 +314,7 @@ struct sk_if_softc {
 
 	/* the bits of struct ifnet msk(4) uses */
 	int			if_flags;
-	int			if_timer;	/* watchdog, seconds */
+	void			(*sk_busmaster)(void *ctx, int on);	/* PCI bus mastering: on only while the chip has our addresses */
 	int			sk_mcast_cnt;	/* 0 with IFF_ALLMULTI */
 	u_int8_t		sk_mcast[MSK_MAX_MCAST][ETHER_ADDR_LEN];
 
@@ -326,7 +326,6 @@ struct sk_if_softc {
 	int			 sk_rx_count;	/* frames handed up by the last msk_intr */
 };
 
-#define MSK_TX_TIMEOUT	5
 
 /* msk.cpp */
 int	mskc_attach(struct sk_softc *);

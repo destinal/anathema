@@ -15,6 +15,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -70,6 +71,7 @@ public:
 
     /* called from the msk(4) port through struct sk_if_softc */
     void input(const uint8_t *data, int len);
+    void busMaster(bool on) { anaPCIMaster(pci, on); }
     void txDone();
     void inputError() { if (stats) stats->inputErrors++; ierrors++; }
 
@@ -92,6 +94,7 @@ private:
     uint32_t queued, queuedBytes, ierrors;
     bool enabled;
     bool linkUp;
+    AnaTxWatch txWatch;
     enum msk_media linkMedia;
     int linkFdx;
     char modelName[48];
@@ -125,6 +128,7 @@ static const struct { uint16_t vendor, device; bool nomsi; } kDevices[] = {
 /* ---- callbacks from the port */
 
 static void mskInput(void *ctx, const uint8_t *data, int len) { ((AnathemaMSK *)ctx)->input(data, len); }
+static void mskBusMaster(void *ctx, int on) { ((AnathemaMSK *)ctx)->busMaster(on != 0); }
 static void mskTxDone(void *ctx) { ((AnathemaMSK *)ctx)->txDone(); }
 static void mskInputError(void *ctx) { ((AnathemaMSK *)ctx)->inputError(); }
 
@@ -218,8 +222,8 @@ void AnathemaMSK::tick(IOTimerEventSource *src) {
     if (!enabled) return;
     msk_tick(&sc_if);
     msk_fill_rx_tick(&sc_if);
-    /* OpenBSD's if_timer: the stack counts it down once a second and calls msk_watchdog at zero */
-    if (sc_if.if_timer > 0 && --sc_if.if_timer == 0) {
+    /* in place of OpenBSD's if_timer */
+    if (txWatch.stalled(sc_if.sk_cdata.sk_tx_prod != sc_if.sk_cdata.sk_tx_cons, sc_if.sk_cdata.sk_tx_cons, !linkUp)) {
         if (stats) stats->outputErrors++;
         msk_watchdog(&sc_if);
     }
@@ -251,7 +255,7 @@ bool AnathemaMSK::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     /* msk(4): the control/status registers in the memory BAR at 0x10 (SK_PCI_LOMEM) */
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
@@ -264,6 +268,7 @@ bool AnathemaMSK::start(IOService *provider) {
     sc_if.sk_ctx = this;
     sc_if.sk_input = mskInput;
     sc_if.sk_txdone = mskTxDone;
+    sc_if.sk_busmaster = mskBusMaster;
     sc_if.sk_ierror = mskInputError;
 
     if (!allocDma(ring, sizeof(struct msk_ring_data)) ||
@@ -457,7 +462,6 @@ IOReturn AnathemaMSK::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaMSK::setPowerState(unsigned long state, IOService *) {
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        pci->setBusMasterEnable(true);
         mskc_reset(&sc);
         msk_reset(&sc_if);
         msk_led_on(&sc);
