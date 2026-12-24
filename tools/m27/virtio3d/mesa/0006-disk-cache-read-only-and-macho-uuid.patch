@@ -1,0 +1,119 @@
+util: a disk cache that is only read (MESA_DISK_CACHE_READ_ONLY), and LC_UUID as the library's identity on macOS
+
+With MESA_DISK_CACHE_SINGLE_FILE a program can now use a cache that another account has filled and that it may not
+write: the files are opened for reading, nothing is created and nothing is put. Anathema's icon agent reads machine
+code of llvmpipe's that only root can write. The key took the library's modification time where there is no build id;
+two builds of the driver in packages with fixed times would have shared their code.
+
+Copyright 2026 Anathema contributors
+SPDX-License-Identifier: MIT (the same licence as the Mesa files it changes)
+
+diff --color -ruN a/src/util/disk_cache.c b/src/util/disk_cache.c
+--- a/src/util/disk_cache.c	2026-12-23 18:34:45.166140316 -0700
++++ b/src/util/disk_cache.c	2026-12-23 18:34:45.234465592 -0700
+@@ -123,8 +123,14 @@
+    if (!disk_cache_enabled())
+       goto path_fail;
+ 
++   /* A single file that somebody else fills: nothing is created, written or
++    * locked, and without the queue disk_cache_put() does nothing.
++    */
++   const bool read_only = cache_type == DISK_CACHE_SINGLE_FILE &&
++      debug_get_bool_option("MESA_DISK_CACHE_READ_ONLY", false);
++
+    const char *path =
+-      disk_cache_generate_cache_dir(local, gpu_name, driver_id, cache_dir_name, cache_type, true);
++      disk_cache_generate_cache_dir(local, gpu_name, driver_id, cache_dir_name, cache_type, !read_only);
+    if (!path)
+       goto path_fail;
+ 
+@@ -155,6 +161,11 @@
+    cache->stats.enabled = debug_get_bool_option("MESA_SHADER_CACHE_SHOW_STATS",
+                                                 false);
+ 
++   if (read_only) {
++      cache->path_init_failed = false;
++      goto path_fail;
++   }
++
+    if (!disk_cache_mmap_cache_index(local, cache))
+       goto path_fail;
+ 
+@@ -346,6 +357,8 @@
+          mesa_cache_db_multipart_close(&cache->cache_db);
+ 
+       disk_cache_destroy_mmap(cache);
++   } else if (cache && cache->type == DISK_CACHE_SINGLE_FILE) {
++      foz_destroy(&cache->foz_db);
+    }
+ 
+    ralloc_free(cache);
+diff --color -ruN a/src/util/disk_cache.h b/src/util/disk_cache.h
+--- a/src/util/disk_cache.h	2026-12-23 18:34:45.173140201 -0700
++++ b/src/util/disk_cache.h	2026-12-23 18:34:45.237503653 -0700
+@@ -79,6 +79,33 @@
+ 
+ struct disk_cache;
+ 
++#ifdef __APPLE__
++#include <mach-o/loader.h>
++/* The library's own identity, as the build id is on Linux: the modification time
++ * says nothing about which library it is once packages set it.
++ */
++static inline bool
++disk_cache_get_function_uuid(void *ptr, blake3_hasher *ctx)
++{
++   Dl_info info;
++   if (!dladdr(ptr, &info) || !info.dli_fbase)
++      return false;
++   const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
++   if (mh->magic != MH_MAGIC_64)
++      return false;
++   const char *p = (const char *)(mh + 1);
++   for (uint32_t i = 0; i < mh->ncmds; i++) {
++      const struct load_command *lc = (const struct load_command *)p;
++      if (lc->cmd == LC_UUID) {
++         _mesa_blake3_update(ctx, ((const struct uuid_command *)lc)->uuid, 16);
++         return true;
++      }
++      p += lc->cmdsize;
++   }
++   return false;
++}
++#endif
++
+ #ifdef HAVE_DLADDR
+ static inline bool
+ disk_cache_get_function_timestamp(void *ptr, uint32_t* timestamp)
+@@ -114,6 +141,11 @@
+       _mesa_blake3_update(ctx, build_id_data(note), build_id_length(note));
+    } else
+ #endif
++#ifdef __APPLE__
++   if (disk_cache_get_function_uuid(ptr, ctx)) {
++      return true;
++   } else
++#endif
+    if (disk_cache_get_function_timestamp(ptr, &timestamp)) {
+       _mesa_blake3_update(ctx, &timestamp, sizeof(timestamp));
+    } else
+diff --color -ruN a/src/util/fossilize_db.c b/src/util/fossilize_db.c
+--- a/src/util/fossilize_db.c	2026-12-23 18:34:45.185628763 -0700
++++ b/src/util/fossilize_db.c	2026-12-23 18:34:45.230829769 -0700
+@@ -513,12 +513,14 @@
+     * create them.
+     */
+    if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false)) {
++      const char *mode =
++         debug_get_bool_option("MESA_DISK_CACHE_READ_ONLY", false) ? "rb" : "a+b";
+       if (!create_foz_db_filenames(cache_path, "foz_cache",
+                                    &filename, &idx_filename))
+          goto fail;
+ 
+-      foz_db->file[0] = fopen(filename, "a+b");
+-      foz_db->db_idx = fopen(idx_filename, "a+b");
++      foz_db->file[0] = fopen(filename, mode);
++      foz_db->db_idx = fopen(idx_filename, mode);
+ 
+       free(filename);
+       free(idx_filename);
