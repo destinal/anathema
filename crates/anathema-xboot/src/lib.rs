@@ -10,6 +10,7 @@ pub mod fwcfg;
 pub mod fwvars;
 pub mod hwdump;
 pub mod macho;
+pub mod once;
 pub mod patches;
 pub mod report;
 pub mod s3;

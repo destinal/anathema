@@ -8,6 +8,10 @@ license = "MIT"
 name = "anathema_xboot"
 path = "src/lib.rs"
 
+[features]
+# a test loader for one start: src/once.rs
+once = []
+
 [dependencies]
 crc32fast = { version = "1", default-features = false }
 

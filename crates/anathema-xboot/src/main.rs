@@ -1697,7 +1697,15 @@ mod uefi_app {
         }
     }
 
+    #[cfg(feature = "once")]
+    const ONCE_BUILD: &str = env!("ANATHEMA_TEST_BUILD");
+
     fn fail(msg: &str) -> Status {
+        #[cfg(feature = "once")]
+        {
+            log_panic(&alloc::format!("anathema-xboot: {}\n", msg));
+            once_vars::forget();
+        }
         println!("anathema-xboot: {}", msg);
         com1("anathema-xboot: ");
         com1(msg);
@@ -1802,9 +1810,103 @@ mod uefi_app {
         anathema_xboot::update::check(&mut Volume(root), note)
     }
 
+    /// Network, display and drive controllers as they are right now.
+    #[cfg(feature = "once")]
+    fn devices(when: &str) -> String {
+        let mut out = alloc::format!("devices {}:\n", when);
+        if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
+            for b in first..=last {
+                for (d, f) in (0..32u8).flat_map(|d| (0..8u8).map(move |f| (d, f))) {
+                    let at = xhci::cfg_addr(ecam, first, b, d, f) as *const u32;
+                    // mmio: whole words only, and nothing from where no device answers
+                    let first_word = unsafe { core::ptr::read_volatile(at) };
+                    if first_word == u32::MAX {
+                        continue;
+                    }
+                    let cfg: Vec<u8> = (0..3).flat_map(|i| unsafe { core::ptr::read_volatile(at.add(i)) }.to_le_bytes()).collect();
+                    anathema_xboot::once::device_line(&mut out, b, d, f, &cfg);
+                }
+            }
+        }
+        out
+    }
+
+    /// Every screen (or card) the firmware offers a picture on, and its picture mode.
+    #[cfg(feature = "once")]
+    fn screens() -> String {
+        use uefi::proto::console::gop::GraphicsOutput;
+        let mut out = String::from("screens the firmware offers:\n");
+        for h in boot::find_handles::<GraphicsOutput>().unwrap_or_default() {
+            let Some(mut gop) = protocol::<GraphicsOutput>(h) else { continue };
+            let info = gop.current_mode_info();
+            let ((w, hgt), stride, format) = (info.resolution(), info.stride(), info.pixel_format());
+            let blt_only = format == uefi::proto::console::gop::PixelFormat::BltOnly;
+            let base = if blt_only { 0 } else { gop.frame_buffer().as_mut_ptr() as u64 };
+            let path: String = path_bytes(h).iter().map(|b| alloc::format!("{:02x}", b)).collect();
+            let _ = writeln!(out, "  {}x{} stride {} {:?} at {:#x}, path {}", w, hgt, stride, format, base, if path.is_empty() { "none (all screens together)" } else { &path });
+        }
+        out
+    }
+
+    #[cfg(feature = "once")]
+    mod once_vars {
+        use super::*;
+        use uefi::runtime::{self, VariableAttributes, VariableVendor};
+        const OURS: VariableVendor = VariableVendor(uefi::guid!("a9a7be3a-6a2c-4f6e-9a5a-3c1d0b7e2f11"));
+        const GLOBAL: VariableVendor = VariableVendor::GLOBAL_VARIABLE;
+        const MARK: &uefi::CStr16 = cstr16!("AnathemaTest");
+
+        fn read(name: &uefi::CStr16, vendor: &VariableVendor) -> Option<Vec<u8>> {
+            runtime::get_variable_boxed(name, vendor).ok().map(|(v, _)| v.to_vec())
+        }
+
+        /// Did the start before this one ask to come back here? The mark is gone afterwards, and so is a request the
+        /// firmware has followed but kept, or this PC would start us for ever.
+        pub fn came_back() -> bool {
+            let back = read(MARK, &OURS).is_some();
+            let _ = runtime::delete_variable(MARK, &OURS);
+            if read(cstr16!("BootNext"), &GLOBAL).is_some_and(|n| Some(n) == read(cstr16!("BootCurrent"), &GLOBAL)) {
+                let _ = runtime::delete_variable(cstr16!("BootNext"), &GLOBAL);
+            }
+            back
+        }
+
+        /// Asks for one more start of this file, only through an entry that names this file.
+        pub fn ask_again() -> &'static str {
+            let Some(own) = protocol::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle()).and_then(|i| {
+                let nodes: Vec<u8> = i.file_path()?.node_iter()
+                    .flat_map(|n| unsafe { core::slice::from_raw_parts(n as *const _ as *const u8, n.length() as usize) }.to_vec())
+                    .collect();
+                anathema_xboot::once::file_of(&nodes)
+            }) else { return "no: the firmware does not say which file this is" };
+            let Some(current) = read(cstr16!("BootCurrent"), &GLOBAL).filter(|c| c.len() == 2) else { return "no: the firmware does not say which entry started this" };
+            let name = alloc::format!("Boot{:04X}", u16::from_le_bytes([current[0], current[1]]));
+            let Ok(name) = uefi::CString16::try_from(name.as_str()) else { return "no" };
+            if !read(&name, &GLOBAL).is_some_and(|o| anathema_xboot::once::starts(&o, &own)) {
+                return "no: another entry started this file";
+            }
+            let keep = VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
+            if runtime::set_variable(MARK, &OURS, keep, &[1]).is_err() {
+                return "no: the firmware keeps no note";
+            }
+            if runtime::set_variable(cstr16!("BootNext"), &GLOBAL, keep, &current).is_err() {
+                let _ = runtime::delete_variable(MARK, &OURS);
+                return "no: the firmware does not take the request";
+            }
+            "yes"
+        }
+
+        pub fn forget() {
+            let _ = came_back();
+            let _ = runtime::delete_variable(cstr16!("BootNext"), &GLOBAL);
+        }
+    }
+
     pub(super) fn run() -> Status {
         let _ = boot::set_watchdog_timer(0, 0x10000, None);
         com1_init();
+        #[cfg(feature = "once")]
+        let once_back = once_vars::came_back();
         println!("anathema-xboot: native x86_64 macOS kernel loader");
         let mut prev_trail = String::new();
         unsafe {
@@ -1839,7 +1941,12 @@ mod uefi_app {
             cstr16!("\\anathema\\early1.log"),
             cstr16!("\\anathema\\early2.log"),
         ];
-        let mut early = if fs.try_exists(cstr16!("\\anathema\\xbootlog")).unwrap_or(false) {
+        #[cfg(feature = "once")]
+        let (once_journal, once_log) = (
+            anathema_xboot::once::newest(paths.map(|path| fs.read(path).unwrap_or_default()).each_ref().map(Vec::as_slice)).to_vec(),
+            fs.read(cstr16!("\\anathema\\boot.log")).unwrap_or_default(),
+        );
+        let mut early = if cfg!(feature = "once") || fs.try_exists(cstr16!("\\anathema\\xbootlog")).unwrap_or(false) {
             let files = paths.map(|path| fs.read(path).unwrap_or_default());
             Some(anathema_xboot::early::Journal::new(files.each_ref().map(Vec::as_slice)))
         } else {
@@ -1854,6 +1961,15 @@ mod uefi_app {
                 }
             };
         }
+        #[cfg(feature = "once")]
+        let mut once_note = {
+            // asked for before anything can go wrong; the second start only writes the report
+            let again = if once_back { "this is the second start" } else { once_vars::ask_again() };
+            checkpoint!("test loader {}; comes back once more: {}", ONCE_BUILD, again);
+            let mut note = alloc::format!("test loader {}; comes back once more: {}\n", ONCE_BUILD, again);
+            let _ = write!(note, "started with {} bytes of options\n{}{}", protocol::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle()).and_then(|i| i.load_options_as_bytes().map(|b| b.len())).unwrap_or(0), devices("at the loader's start"), screens());
+            note
+        };
         checkpoint!("ESP open; previous trail: {}; previous kernel log: {} bytes", prev_trail, prev_log.len());
         let note: &[u8] = b"no kernel log from a previous run found in RAM\n";
         let _ = fs.write(
@@ -2081,13 +2197,14 @@ mod uefi_app {
             .unwrap_or_else(|_| uefi::CString16::try_from("\\anathema\\xkc.bin").unwrap());
         let kc_path: &uefi::CStr16 = &kc_name;
         let mut kext_blob: Vec<u8> = kc_try.or_else(|| fs.read(kc_path).ok()).unwrap_or_default();
+        let mut kext_note = String::new();
         if want_amd_patch {
             // iopcifamily probeBusGated: never turn on pcie 10-bit tags, amd_vanilla needs this on b550/x570
             let hits = patch_pci_10bit_tags(&mut kext_blob);
             if hits == 1 {
-                println!("amd: pci 10-bit tags disabled");
+                kext_note.push_str("amd: pci 10-bit tags disabled\n");
             } else {
-                println!("amd: pci 10-bit tag site found {} times, not patched", hits);
+                let _ = writeln!(kext_note, "amd: pci 10-bit tag site found {} times, not patched", hits);
             }
         }
         // xhcis with a single interrupt vector only signal interrupter 0, where apple's driver expects transfer
@@ -2096,21 +2213,22 @@ mod uefi_app {
         if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
             for (b, d, f, cfg) in unsafe { xhci::functions(ecam, first, last) } {
                 let n = xhci::msi_vectors(cfg);
-                println!("xhci {:02x}:{:02x}.{}: {} msi vector(s)", b, d, f, n);
+                let _ = writeln!(kext_note, "xhci {:02x}:{:02x}.{}: {} msi vector(s)", b, d, f, n);
                 vectors.push(n);
             }
         }
         if vectors.contains(&1) && !xhci::intx_wanted(&vectors) {
-            println!("xhci: another xhci has more msi vectors, AppleUSBXHCIPCI keeps msi");
+            kext_note.push_str("xhci: another xhci has more msi vectors, AppleUSBXHCIPCI keeps msi\n");
         }
         if xhci::intx_wanted(&vectors) {
             let hits = patch_xhci_intx(&mut kext_blob);
             if hits == 1 {
-                println!("xhci: single msi vector, AppleUSBXHCIPCI takes intx");
+                kext_note.push_str("xhci: single msi vector, AppleUSBXHCIPCI takes intx\n");
             } else {
-                println!("xhci: single msi vector, but the AppleUSBXHCIPCI sites matched {} times, not patched", hits);
+                let _ = writeln!(kext_note, "xhci: single msi vector, but the AppleUSBXHCIPCI sites matched {} times, not patched: usb will take seconds per transfer", hits);
             }
         }
+        print!("{}", kext_note);
         let xkc = parse_xkc_header(&kext_blob);
         checkpoint!("kext collection: {} bytes; header recognized: {}", kext_blob.len(), xkc.is_some());
         let have_kext = xkc.is_some();
@@ -2207,7 +2325,7 @@ mod uefi_app {
         }
         // report mode: reset hooks on the panic exits (ids 1.., before any xstop R tokens) and checkpoints on the boot
         // path, both found by symbol name; everything is prepared here because nothing may allocate after exit
-        let report_mode = fs.read(cstr16!("\\anathema\\xreport")).is_ok();
+        let report_mode = cfg!(feature = "once") || fs.read(cstr16!("\\anathema\\xreport")).is_ok();
         let file_bytes = |pa: u64, n: usize| -> Option<&[u8]> {
             let s = kern.segs.iter().find(|s| pa >= s.pa && pa + n as u64 <= s.pa + s.fsize.min(s.vmsize))?;
             let o = (s.off + pa - s.pa) as usize;
@@ -2797,8 +2915,14 @@ mod uefi_app {
                 hw.push_str("  every page is mapped writable\n");
             }
         }
+        hw.push_str(&kext_note);
         hw.push_str(&sleep_note);
         hw.push_str(&s3_note);
+        #[cfg(feature = "once")]
+        {
+            once_note.push_str(&devices("before the usb handoff"));
+            hw.push_str(&once_note);
+        }
         if let Ok(mm) = boot::memory_map(MemoryType::LOADER_DATA) {
             hw.push_str(&alloc::format!("memory map entries: {}\n", mm.entries().count()));
             for e in mm.entries() {
@@ -2820,6 +2944,20 @@ mod uefi_app {
                 Ok(()) => println!("report about the previous run: \\anathema\\report.txt ({} bytes)", report.len()),
                 Err(e) => println!("could not save \\anathema\\report.txt: {:?}", e),
             }
+        }
+        #[cfg(feature = "once")]
+        if once_back {
+            let run = prev.as_ref().map(|p| build_report(p, &cp_status, &extra_names, &reset_names));
+            let text = anathema_xboot::once::report(ONCE_BUILD, true, &once_journal, &once_log, run.as_deref(), &sanitize(&String::from_utf8_lossy(&prev_log)));
+            let ok = fs.write(cstr16!("\\anathema\\test-report.txt"), text.as_bytes()).is_ok();
+            println!("{}", if ok { "The test report is saved. This PC restarts as usual now." } else { "The test report could not be saved. This PC restarts as usual now." });
+            // the log in memory has been read: the next start must not take it for its own
+            unsafe {
+                core::ptr::write_volatile(LOG_AREA_PA as *mut u64, 0);
+                asm!("wbinvd", options(nostack));
+            }
+            boot::stall(core::time::Duration::from_secs(4));
+            uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
         }
         // the last moment with the firmware's usb drivers: they lose the controllers in the handoff below
         if twin_choice != twin::Choice::Off {
