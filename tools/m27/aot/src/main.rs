@@ -28,6 +28,9 @@ mod clif;
 mod glue;
 mod csig_db;
 mod swiftdoors;
+mod swift_demangle;
+mod swift_sig;
+mod swift_types_db;
 mod swiftpk_db;
 mod swiftxi;
 mod cfg;
@@ -116,7 +119,8 @@ fn resolve_inc_dir(rt_objs_dir: Option<&Path>, baked: &Path) -> Result<PathBuf, 
     ))
 }
 
-            if (f == "aot_cxx.cpp" && !need_cxx) || (f == "aot_spatial.s" && !need_spatial) || (matches!(f, "aot_swlayout.c" | "aot_swhook.c") && !need_layouts) {
+// aot_swhook.c first: it defines what aot_rt.c only has weakly, and the first definition counts (Obj::merge)
+const RT_FILES: [&str; 8] = ["aot_swhook.c", "aot_rt.c", "aot_abi.c", "aot_eh.c", "aot_x86.s", "aot_cxx.cpp", "aot_swlayout.c", "aot_spatial.s"];
 
 /// The compiler command for one source file. `portable_inc` is the compiler's own header
 /// directory when no SDK may be used (the generated code only needs stdint.h and stddef.h).
@@ -527,6 +531,35 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
         println!("imports called with packed stack arguments: {}", l.len());
         return Ok(());
     }
+    if what == "--dump-swift-calls" {
+        // calls of Swift imports with arguments past the registers (swift_sig.rs): what the bridge does with them.
+        // name: the mangled name says it all; calls: the call sites settle it; word: passed as before, layout unknown
+        let m = macho::Macho::parse(data)?;
+        let p = cfg::Program::build(&m);
+        for (n, c) in callsites::swift_calls(&m, &p) {
+            let mut st: Vec<_> = c.stores.iter().map(|s| (s.off, s.size)).collect();
+            st.sort();
+            let b = n.trim_start_matches('_');
+            let table = swiftpk_db::SWIFT_PK.binary_search_by(|e| e.0.cmp(b)).is_ok();
+            let (how, l) = match (&c.by_name, &c.all) {
+                (swift_sig::Answer::Packed(_), swift_sig::Answer::Packed(l)) => ("name", format!("{l:?}")),
+                (_, swift_sig::Answer::Packed(l)) => ("calls", format!("{l:?}")),
+                (_, swift_sig::Answer::Open(u)) => ("word", format!("{u:?}")),
+                _ => ("plain", String::new()),
+            };
+            // what the table read from the callee, if the answer here isn't the same
+            let table = match (table, &c.all) {
+                (true, swift_sig::Answer::Packed(l)) => {
+                    let e = swiftpk_db::SWIFT_PK.iter().find(|e| e.0 == b).unwrap();
+                    if e.1.iter().all(|x| l.contains(x)) { "+table" } else { "!table" }
+                }
+                (true, _) => "+table",
+                _ => "",
+            };
+            println!("{how}{}\t{b}\t{}\t{:#x}\t{l}\t{st:?}", table, c.calls, c.first);
+        }
+        return Ok(());
+    }
     if what == "--dump-boundary-calls" {
         // calls of imports without a typed bridge whose arguments look like more than the register mapping carries
         // (callsites::Boundary): one line per import, the calls, the first one's address and what it shows
@@ -732,7 +765,7 @@ fn real_main() -> Result<(), String> {
                 build_rt_dir = Some(args[i + 1].clone());
                 i += 1
             }
-            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-async" | "--dump-stack-args" | "--dump-packed-calls" | "--dump-blocks" | "--dump-boundary-calls" | "--dump-fp-calls" | "--dump-variadic-sends" => {
+            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-async" | "--dump-stack-args" | "--dump-packed-calls" | "--dump-blocks" | "--dump-boundary-calls" | "--dump-swift-calls" | "--dump-fp-calls" | "--dump-variadic-sends" => {
                 dump = Some((args[i].clone(), args[i + 1].clone()));
                 i += 1
             }
@@ -848,6 +881,14 @@ fn real_main() -> Result<(), String> {
     }
     let p = cfg::Program::build(&m);
     tm.mark("cfg");
+    let mut open = 0;
+    for (n, c) in callsites::swift_calls(&m, &p) {
+        bridge::note_swift(&n, &c.all);
+        open += matches!(c.all, swift_sig::Answer::Open(_)) as usize;
+    }
+    if open > 0 {
+        eprintln!("m27aot: {open} Swift imports may take stack arguments of unknown layout, copied word by word (--dump-swift-calls lists them)");
+    }
     if p.go {
         eprintln!(
             "m27aot: a Go program: {} pcs can be resumed (calls and their return sites: saved pcs, goroutine switches), GODEBUG=asyncpreemptoff=1 unless set",
@@ -914,7 +955,12 @@ fn real_main() -> Result<(), String> {
     // Lift.
     let mut lf = lift::Lifter::new(&m, &p);
     lf.hints = callsites::scan(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some());
-    lf.wide = callsites::wide_calls(&p, bridge::STACK_WORDS, &|i| bridge::may_be_wide(&m.imports[i].name));
+    lf.wide = callsites::wide_calls(&p, bridge::STACK_WORDS, &|i| bridge::may_be_wide(&m.imports[i].name), &|i| swift_sig::stack_words(&m.imports[i].name).1);
+    let cut = callsites::cut_calls(&p, &|i, a| bridge::words_given(i.map(|i| m.imports[i].name.as_str()), lf.wide.get(&a).copied()), &|i| swift_sig::stack_words(&m.imports[i].name));
+    for (a, i, n, g) in &cut {
+        let to = i.map_or("a function pointer", |i| m.imports[i].name.as_str());
+        eprintln!("m27aot: warning: the call at {a:#x} to {to} has {n} words of stack arguments, but an x86_64 callee gets {g}");
+    }
     // M27AOT_SRET_LOG=1: which rule gave each call its struct-return hint
     if std::env::var_os("M27AOT_SRET_LOG").is_some() {
         for (a, i, why) in callsites::sret_reasons(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some()) {
