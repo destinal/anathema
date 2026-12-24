@@ -20,6 +20,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -80,6 +81,7 @@ public:
 
     /* called from the bge(4) port through struct bge_softc */
     void input(const uint8_t *data, int len, int csum);
+    void busMaster(bool on) { anaPCIMaster(pci, on); }
     void txDone();
     void updateLink();
 
@@ -102,6 +104,8 @@ private:
     uint32_t queued, queuedBytes, lastErrors;
     bool enabled;
     bool linkUp;
+    AnaTxWatch txWatch;
+    bool paused();
     int linkMedia, linkFdx;
 
     bool allocDma(DmaBlock &b, size_t bytes);
@@ -120,6 +124,7 @@ static const uint16_t kDevices[] = { 0x16b0, 0x1682, 0x16b4, 0x1686, 0x16b1, 0x1
 /* ---- callbacks from the port */
 
 static void bgeInput(void *ctx, const uint8_t *data, int len, int csum) { ((AnathemaBGE *)ctx)->input(data, len, csum); }
+static void bgeBusMaster(void *ctx, int on) { ((AnathemaBGE *)ctx)->busMaster(on != 0); }
 static void bgeTxDone(void *ctx) { ((AnathemaBGE *)ctx)->txDone(); }
 static void bgeLinkChg(void *ctx) { ((AnathemaBGE *)ctx)->updateLink(); }
 
@@ -231,14 +236,21 @@ void AnathemaBGE::interrupt(IOInterruptEventSource *, int) {
     if (queued || errs) ifnet_stat_increment_in(netif->getIfnet(), queued, queuedBytes, errs);
 }
 
+/* does the other side hold our transmitter with pause frames right now? */
+bool AnathemaBGE::paused() {
+    struct bge_softc *s = &sc;
+    return (CSR_READ_4(s, BGE_RX_MODE) & BGE_RXMODE_FLOWCTL_ENABLE) && (CSR_READ_4(s, BGE_RX_STS) & BGE_RXSTAT_REMOTE_XOFFED);
+}
+
 void AnathemaBGE::tick(IOTimerEventSource *src) {
     if (!enabled) return;
     uint32_t coll = sc.sc_collisions;
     bge_tick(&sc);
     if (stats) stats->collisions += sc.sc_collisions - coll;
-    /* OpenBSD's if_timer: the stack counts it down once a second and calls bge_watchdog at zero */
-    if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        LOG("watchdog timeout -- resetting");
+    /* in place of OpenBSD's if_timer; a transmitter that pause frames hold back is no reason for a reset */
+    if (txWatch.stalled(sc.bge_txcnt != 0, sc.bge_tx_saved_considx, !linkUp || paused())) {
+        LOG("watchdog: nothing sent for %d s, tail %u head %u, %d frames: chip reset", ANA_TX_TIMEOUT, sc.bge_tx_prodidx,
+            sc.bge_tx_saved_considx, sc.bge_txcnt);
         if (stats) stats->outputErrors++;
         bge_init(&sc);
     }
@@ -270,7 +282,7 @@ bool AnathemaBGE::start(IOService *provider) {
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
     pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-    pci->setBusMasterEnable(true);
+    anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map the register BAR"); goto fail; }
@@ -282,6 +294,7 @@ bool AnathemaBGE::start(IOService *provider) {
     sc.sc_ctx = this;
     sc.sc_input = bgeInput;
     sc.sc_txdone = bgeTxDone;
+    sc.sc_busmaster = bgeBusMaster;
     sc.sc_linkchg = bgeLinkChg;
 
     if (!allocDma(stdRing, BGE_STD_RX_RING_CNT * sizeof(struct bge_rx_bd)) ||
@@ -497,7 +510,6 @@ IOReturn AnathemaBGE::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaBGE::setPowerState(unsigned long state, IOService *) {
     if (state && asleep) {
         pci->setMemoryEnable(true);
-        pci->setBusMasterEnable(true);
         LOG("awake");
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
