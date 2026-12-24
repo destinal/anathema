@@ -463,7 +463,7 @@ fn the_release_script_checks_the_same_and_its_update_goes_in() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/system-update.sh");
     let run = |new: &str, out: &str| {
         std::process::Command::new("bash").arg(&script).env("PACK_PROGRAMS", env!("CARGO_BIN_EXE_pack-programs"))
-            .arg("--programs").arg(d.join(new)).arg(m.env.root()).arg("0.3.0").arg(d.join(out)).arg(d.join("key.pem"))
+            .args(["--private", "--programs"]).arg(d.join(new)).arg(m.env.root()).arg("0.3.0").arg(d.join(out)).arg(d.join("key.pem"))
             .arg(format!("{}=esp:anathema/xkc.bin:kexts", d.join("xkc.bin").display()))
             .arg(format!("{}=esp:EFI/BOOT/BOOTX64.EFI:loader", d.join("BOOTX64.EFI").display())).output().unwrap()
     };
