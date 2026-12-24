@@ -692,7 +692,11 @@ public struct InstallInfo: Decodable, Equatable, Sendable {
     public struct Previous: Decodable, Equatable, Sendable {
         public var system: String
         public var components: [String: String]
-        public init(system: String, components: [String: String] = [:]) { self.system = system; self.components = components }
+        /// Going back puts the login keychain from before the update back too. Only an update of the whole system does that.
+        public var keychain: Bool?
+        public init(system: String, components: [String: String] = [:], keychain: Bool? = nil) {
+            self.system = system; self.components = components; self.keychain = keychain
+        }
     }
 
     public var system: String

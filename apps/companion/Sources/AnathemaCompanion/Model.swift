@@ -324,6 +324,13 @@ final class CompanionModel {
 
     var canUndo: Bool { info.install?.previous != nil && services != nil && !busy }
 
+    /// What the person has to know before going back.
+    var undoWarning: String {
+        let first = "Save your work first: your Mac restarts by itself when this is done. Your files are not touched."
+        guard info.install?.previous?.keychain == true else { return first }
+        return first + "\n\nPasswords saved since the update will be missing afterwards, because the earlier version can't read them. "
+            + "They are not deleted: your Mac keeps them in a separate file. Write down any new ones you need."
+    }
     var undoVersion: String? { info.install?.previous.map { InstallInfo.shown($0.system) } }
 
     /// Downloads, verifies and installs the available update through the root helper.

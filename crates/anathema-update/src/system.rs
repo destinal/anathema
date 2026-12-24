@@ -10,6 +10,7 @@
 //!   the exchange and put back on the way back; what was saved since then stays beside it in a file of its own.
 
 use crate::home;
+use crate::layer::{Layer, JOB};
 use crate::programs::{path_ok, sync_dir};
 use crate::state::{log_line, write_atomic, Paths};
 use crate::updater::{fe, private_dir};
@@ -36,6 +37,9 @@ pub struct Parts {
     pub format: u32,
     pub version: String,
     pub files: Vec<Part>,
+    /// the Metal layer of the update's kext collection, when this Mac may not have it yet
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<Layer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -129,18 +133,24 @@ impl Parts {
         let mut seen = std::collections::BTreeSet::new();
         for f in &p.files {
             // APFS ignores case
-            if !path_ok(&f.path) || !seen.insert(f.path.to_lowercase()) {
+            if !path_ok(&f.path) && f.path != JOB || !seen.insert(f.path.to_lowercase()) {
                 return Err(format!("{} is not the place of a system file, or there twice", f.path));
             }
             if !f.old.iter().chain(&f.new).all(hash) || (f.old.is_empty() && f.new.is_none()) || f.mode & !0o755 != 0 {
                 return Err(format!("{}: bad entry", f.path));
             }
         }
+        if let Some(l) = &p.layer {
+            l.check()?;
+            if !p.files.iter().any(|f| f.path == JOB && f.new.is_some()) {
+                return Err(format!("the Metal layer comes without {JOB}"));
+            }
+        }
         Ok(p)
     }
 }
 
-fn sha256(mut f: impl Read) -> io::Result<String> {
+pub(crate) fn sha256(mut f: impl Read) -> io::Result<String> {
     let (mut h, mut b) = (Sha256::new(), vec![0u8; 1 << 20]);
     loop {
         match f.read(&mut b)? {
@@ -174,7 +184,7 @@ fn swap_at(dir: &File, a: &CStr, b: &CStr) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-fn swap(a: &Path, b: &Path) -> Result<(), String> {
+pub(crate) fn swap(a: &Path, b: &Path) -> Result<(), String> {
     let c = |p: &Path| home::cstr(p.to_str().unwrap_or_default());
     let root = File::open("/").map_err(fe)?;
     let (x, y) = (std::path::absolute(a).map_err(fe)?, std::path::absolute(b).map_err(fe)?);
@@ -258,6 +268,11 @@ impl System<'_> {
         Ok(!self.session.is_empty() && self.journal()?.is_some_and(|j| j.begun_in == self.session))
     }
 
+    /// Whether this start's kexts can be another version's than the ones on the boot partition.
+    pub(crate) fn touched_here(&self) -> Result<bool, String> {
+        Ok(!self.session.is_empty() && self.journal()?.is_some_and(|j| j.begun_in == self.session || j.back_in == self.session))
+    }
+
     /// The last look before the exchange, while nothing has changed yet: every prepared file has the hash the signed
     /// list names, every file on the Mac is one the list knows. The first that isn't stops the update by name.
     pub fn ready(&self, parts: &Parts) -> Result<(), String> {
@@ -303,6 +318,10 @@ impl System<'_> {
                     chown(&new, Some(o.uid()), Some(o.gid())).map_err(fe)?;
                     fs::set_permissions(&new, o.permissions()).map_err(fe)?;
                 } else {
+                    // launchd takes nothing from a file that is somebody else's
+                    // SAFETY: no arguments
+                    let me = unsafe { libc::geteuid() };
+                    chown(&new, Some(me), (me == 0).then_some(0)).map_err(fe)?;
                     fs::set_permissions(&new, fs::Permissions::from_mode(p.mode)).map_err(fe)?;
                 }
                 f.sync_all().map_err(fe)?;

@@ -44,7 +44,7 @@ struct UpdatesView: View {
             Button("Undo update") { Task { await model.undoLastUpdate() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Save your work first: your Mac restarts by itself when this is done. Your files are not touched.")
+            Text(model.undoWarning)
         }
     }
 

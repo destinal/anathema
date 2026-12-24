@@ -106,6 +106,10 @@ impl Updater<'_> {
                 self.set("working", "apply", &parts.version, "copy", 0.1 + 0.2 * done, "Checking the new system files.");
             }
         })?;
+        if let Some(l) = &parts.layer {
+            self.set("working", "apply", &parts.version, "copy", 0.3, "Copying the graphics drivers.");
+            s.place_layer(l, &self.whole_folder(&parts.version).join("kit/layer"))?;
+        }
         s.begin()
     }
 

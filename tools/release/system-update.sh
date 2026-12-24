@@ -90,6 +90,7 @@ rows="$tmp/files.tsv"
 : > "$rows"
 names=()
 linked=
+kc=/dev/null
 # the first system version whose installs have the list (anathema-rootapply SYSTEM_VERSION, docs/companion-app.md)
 BOOT_FROM=0.2.0
 boot_files=
@@ -118,6 +119,7 @@ for spec in "${specs[@]}"; do
     if [ -n "$kit" ] && [ "$(printf %s "$rest" | tr A-Z a-z)" = esp:anathema/xkc.bin ]; then
         rm -f "$out/$name"   # of an earlier run: nobody may upload it
         linked=$name
+        kc=$path
     else
         cp "$path" "$out/$name"
     fi
@@ -163,10 +165,12 @@ if [ -n "$kit" ]; then
     for n in "${names[@]}"; do [ "$n" != kit.tar ] || die "two files are named kit.tar"; done
     [ "${#specs[@]}" -lt 31 ] || die "at most 32 files"
     # every file of the list has to have a way to be made, or an installed system finds out after an hour of work
-    python3 -I - "$kit" "$system_list" "$tmp/prepare.json" <<'PY' || die "$kit cannot make the files of $system_list"
-import json, os, re, sys, tarfile
+    python3 -I - "$kit" "$system_list" "$tmp/prepare.json" "$kc" <<'PY' || die "$kit cannot make the files of $system_list"
+import hashlib, json, os, re, sys, tarfile
 def no(why): print("system-update.sh:", why, file=sys.stderr); sys.exit(1)
-kit, listed, dest = sys.argv[1:]
+kit, listed, dest, collection = sys.argv[1:]
+listed = json.load(open(listed, encoding="utf-8"))
+sums = {}
 have = {}
 with tarfile.open(kit, "r:") as t:
     for e in t:
@@ -178,6 +182,7 @@ with tarfile.open(kit, "r:") as t:
         # who built it, where: nothing for other people
         m = re.search(rb"/(?:home|Users)/(?!Shared/)[A-Za-z0-9._-]+/", data)
         if m: no(f"{n} in the kit names a home folder: {m.group().decode()}")
+        if n.startswith("layer/"): sums[n[5:]] = hashlib.sha256(data).hexdigest()
         have[n] = data if n in ("recipe.json", "files.txt") else b""
 for n in ("bin/anathema-core", "bin/m27aot", "recipe.json", "files.txt", "trustcache.bin"):
     if n not in have: no(f"no {n} in the kit")
@@ -191,10 +196,15 @@ for line in rows[start + 1:]:
     f = line.split("\t", 3)
     size[f[3]] = int(f[1])
 missing = []
-for f in json.load(open(listed, encoding="utf-8"))["files"]:
+for f in listed["files"]:
     p = f["path"]
     if f.get("new") and not (p[1:] in r["translate"] or p in r["patch"] or p in r["copy"] or "files" + p in have): missing.append(p)
 if missing: no(f"nothing in the kit makes {', '.join(missing[:5])}" + (f" and {len(missing) - 5} more" if len(missing) > 5 else ""))
+# AnathemaAccel draws in software when the folders with its own mark are missing (crates/anathema-update/src/layer.rs)
+layer = listed.get("layer") or {"mark": None, "files": []}
+marks = {m.decode() for m in re.findall(rb"/Library/Anathema/Vulkan-([0-9a-f]{16})", open(collection, "rb").read())}
+if marks != {layer["mark"]} - {None}: no(f"the kext collection wants the Metal layer {' '.join(sorted(marks)) or 'none'}, the update brings {layer['mark'] or 'none'}")
+if sums != {f["path"]: f["sha256"] for f in layer["files"] if f.get("sha256")}: no("the files in layer/ of the kit are not those of the list")
 unknown = [p for p in r["translate"] if p not in size]
 if unknown: no(f"files.txt of the kit does not know {unknown[0]}")
 download = sum(size[p] for p in r["translate"])

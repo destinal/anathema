@@ -317,6 +317,25 @@ fn a_kit_goes_out_without_the_kext_collection() {
         manifest::parse(&b).unwrap();
         Ok(serde_json::from_slice(&b).unwrap())
     };
+    // the Metal layer belongs to the collection
+    let mark = "0123456789abcdef";
+    let lib = format!("/Library/Anathema/Vulkan-{mark}/lib/x.dylib");
+    std::fs::write(p("xkc.bin"), format!("kexts /Library/Anathema/Vulkan-{mark}/lib")).unwrap();
+    kit(&|_| ());
+    assert!(run(true).unwrap_err().contains("wants the Metal layer 0123456789abcdef, the update brings none"));
+    let with: serde_json::Value = serde_json::from_str(list).unwrap();
+    let with = |sha: String| {
+        let mut l = with.clone();
+        l["layer"] = serde_json::json!({"mark": mark, "files": [{"path": lib, "sha256": sha, "mode": 0o755}]});
+        std::fs::write(p("parts.json"), l.to_string()).unwrap();
+    };
+    with(sha_hex(b"driver"));
+    assert!(run(true).unwrap_err().contains("are not those of the list"));
+    kit(&|f| drop(f.insert("layer/Library/Anathema/Vulkan-0123456789abcdef/lib/x.dylib", b"driver".to_vec())));
+    run(true).unwrap();
+    std::fs::write(p("xkc.bin"), b"apple's kexts").unwrap();
+    assert!(run(true).unwrap_err().contains("wants the Metal layer none"));
+    std::fs::write(p("parts.json"), list).unwrap();
     // left there by a run without a kit
     std::fs::create_dir_all(p("out")).unwrap();
     std::fs::write(p("out/xkc.bin"), b"apple's kexts").unwrap();

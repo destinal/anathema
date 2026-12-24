@@ -482,6 +482,10 @@ impl<'a> Updater<'a> {
             fs.root_dir().open_file(path).map_err(fe)?.read_to_end(&mut old).map_err(fe)?;
             let staged_kc = wd.join(&f.name);
             let mut new = fs::read(&staged_kc).map_err(fe)?;
+            self.layer_fits(parts.as_ref().and_then(|p| p.layer.as_ref()), &new).map_err(|e| {
+                self.log(&format!("Metal layer: {e}"));
+                format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
+            })?;
             if let Some(p) = &parts {
                 // made with a list of the old and the new system, which this Mac's list has no part in
                 self.set("working", "apply", &m.version, "copy", 0.1, "Checking the programs of this Mac.");
@@ -534,7 +538,11 @@ impl<'a> Updater<'a> {
             })?;
         }
         let old_applied = fs::read(self.paths.applied()).ok();
-        let record = install_after_apply(install, &m.version, &m.files.iter().map(|f| (f.component.clone(), m.version.clone())).collect::<Vec<_>>());
+        let mut record = install_after_apply(install, &m.version, &m.files.iter().map(|f| (f.component.clone(), m.version.clone())).collect::<Vec<_>>());
+        if parts.is_some() {
+            // going back takes the login keychain with it: the app says so before it asks for that
+            record["previous"]["keychain"] = json!(true);
+        }
         let mut swap_started = false;
         let r = self.write_new(&fs, m, &want, wd, &targets, &from, &loaders, installed, &record, &mut swap_started);
         let r = match r {
@@ -1118,6 +1126,9 @@ impl<'a> Updater<'a> {
             let o = self.confirm();
             if o != Outcome::Failed {
                 self.confirm_system();
+                if let Err(e) = self.tidy_layers() {
+                    self.log(&format!("Metal layer: {e}"));
+                }
             }
             return vec![o];
         }

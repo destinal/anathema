@@ -63,7 +63,11 @@ This Mac makes the new files itself ([prepare.rs](../crates/anathema-update/src/
 4. At every start the helper brings the system files to the side the boot files are on: all new, or all old. A power cut costs one more restart.
 5. The update counts as good when the login window has stayed for two minutes. Until then the loader counts the starts, and after three it goes back; the system files follow.
 
-Going back puts the login keychain from before the update back too, because the earlier system can't open the newer one. The newer one stays beside it as `login-from-<version>.keychain-db`.
+Going back puts the login keychain from before the update back too, because the earlier system can't open the newer one. The newer one stays beside it as `login-from-<version>.keychain-db`. The question before going back says so when `previous.keychain` in `install.json` is true.
+
+`parts.json` can also bring the Metal layer (`layer`: its mark, and path, hash and mode of each file; the files are in the kit's `layer/`). Its folders have the mark of the `AnathemaAccel` they belong to in their names:
+`/Library/Anathema/Vulkan-MARK`, `Metal-MARK`, `Shaders-MARK` and `/System/Library/Extensions/AnathemaMetal-MARK.bundle`. They are written under temporary names, checked and renamed before the boot files change, so old and new ones lie side by side and going back needs no change to them.
+A mark's folders are deleted at a later start, once no file in the boot partition's `anathema` folder names it. An update whose collection names a mark that is neither in the update nor on the Mac is refused. The shader job's launchd file is an ordinary entry of `files`.
 
 ### Rollback
 

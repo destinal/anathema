@@ -13,8 +13,10 @@ use common::power::*;
 use common::*;
 use serde_json::json;
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
 
@@ -28,6 +30,47 @@ fn p(i: usize, build: u8) -> Vec<u8> {
 }
 fn hashes(builds: &[u8]) -> Vec<[u8; 20]> {
     builds.iter().flat_map(|b| (0..N).map(|i| cdhash(&p(i, *b)))).collect()
+}
+
+/// The Metal layer's marks: of the version before, and of the update.
+const OLD: &str = "0123456789abcdef";
+const NEW: &str = "fedcba9876543210";
+const JOB: &str = "Library/LaunchDaemons/net.summyt.anathema.metalshaders.plist";
+
+fn with_mark(mut kc: Vec<u8>, mark: &str) -> Vec<u8> {
+    kc.extend(format!("\0/Library/Anathema/Vulkan-{mark}/lib\0").bytes());
+    kc
+}
+fn old_kc() -> Vec<u8> {
+    with_mark(standard_files()[1].1.clone(), OLD)
+}
+fn new_kc(list: &[[u8; 20]]) -> Vec<u8> {
+    with_mark(collection(12, list), NEW)
+}
+/// path, what is in it, mode; the last two are links, one to the other
+fn layer(mark: &str) -> Vec<(String, Vec<u8>, u32)> {
+    let (v, m, b) = (format!("/Library/Anathema/Vulkan-{mark}/lib"), format!("/Library/Anathema/Metal-{mark}"), format!("/System/Library/Extensions/AnathemaMetal-{mark}.bundle/Contents"));
+    [(format!("{v}/libvulkan_virtio.dylib"), 0o755), (format!("{v}/libvulkan_lvp.dylib"), 0o755), (format!("{m}/metalshaders"), 0o755), (format!("{m}/pipelines.txt"), 0o644), (format!("{b}/MacOS/AnathemaMetalGate"), 0o755), (format!("{b}/Frameworks/libanametal.dylib"), 0o755)]
+        .into_iter()
+        .map(|(p, mode)| (p.clone(), p.into_bytes(), mode))
+        .chain([(format!("{v}/libvulkan.1.dylib"), b"libvulkan_lvp.dylib".to_vec(), 0), (format!("{v}/libvulkan.dylib"), b"libvulkan.1.dylib".to_vec(), 0)])
+        .collect()
+}
+fn layer_json(mark: &str) -> serde_json::Value {
+    let files: Vec<_> = layer(mark).into_iter().map(|(p, d, mode)| if mode == 0 { json!({"path": p, "link": String::from_utf8(d).unwrap()}) } else { json!({"path": p, "sha256": sha_hex(&d), "mode": mode}) }).collect();
+    json!({"mark": mark, "files": files})
+}
+fn put_layer(root: &std::path::Path, mark: &str, links: bool) {
+    for (p, d, mode) in layer(mark).into_iter().filter(|x| links || x.2 != 0) {
+        let at = root.join(&p[1..]);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        if mode == 0 {
+            std::os::unix::fs::symlink(String::from_utf8(d).unwrap(), &at).unwrap();
+        } else {
+            fs::write(&at, d).unwrap();
+            fs::set_permissions(&at, fs::Permissions::from_mode(if links { mode } else { 0o600 })).unwrap();
+        }
+    }
 }
 
 struct Pc {
@@ -50,6 +93,11 @@ impl Pc {
         }
         let mut files = standard_files();
         files.push(("anathema/xcp3.bin", vec![33; 900]));
+        files[1].1 = old_kc();
+        fs::create_dir_all(env.root().join("Library/LaunchDaemons")).unwrap();
+        fs::write(env.root().join(JOB), OLD).unwrap();
+        put_layer(&env.root(), OLD, true);
+        fs::create_dir_all(env.root().join(format!("Library/Anathema/Shaders-{OLD}/card"))).unwrap();
         let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
         let pc = Pc { env, mem: make_fat(fatfs::FatType::Fat16, 16, &refs), started: Cell::new(0) };
         fs::create_dir_all(pc.laid("")).unwrap();
@@ -65,12 +113,17 @@ impl Pc {
             fs::write(self.laid(&format!("p{i}")), p(i, 1)).unwrap();
             parts.push(json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, 0))], "new": sha_hex(&p(i, 1))}));
         }
-        let parts = serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts})).unwrap();
+        let job = Paths::new(self.env.root()).whole_system().join(V).join("files").join(JOB);
+        fs::create_dir_all(job.parent().unwrap()).unwrap();
+        fs::write(job, NEW).unwrap();
+        parts.push(json!({"path": format!("/{JOB}"), "old": [sha_hex(OLD.as_bytes())], "new": sha_hex(NEW.as_bytes())}));
+        put_layer(&Paths::new(self.env.root()).whole_system().join(V).join("kit/layer"), NEW, false);
+        let parts = serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW)})).unwrap();
         self.stage(V, vec![
             UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
             UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
             UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: parts },
-            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: collection(12, list) },
+            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(list) },
         ]);
     }
     fn stage(&self, version: &str, up: Vec<UpFile>) {
@@ -106,12 +159,53 @@ impl Pc {
             return false;
         }
         let kc = esp.read("anathema/xkc.bin").unwrap();
-        let listing = kc != standard_files()[1].1;
+        let listing = kc != old_kc();
         assert!(listing || !loader && esp.read("anathema/xcp3.bin").unwrap() == [33; 900], "a new loader or new policies with the old collection");
         if listing {
             assert!((0..N).all(|i| listed(&kc).contains(&cdhash(&fs::read(self.at(i)).unwrap()))), "a program is not on the list");
         }
+        self.layers_of(&[kc]);
         true
+    }
+    /// Every mark in these collections has its folders, whole.
+    fn layers_of(&self, kcs: &[Vec<u8>]) -> BTreeSet<String> {
+        let mut marks = BTreeSet::new();
+        kcs.iter().for_each(|b| anathema_update::layer::marks_in(b, &mut marks));
+        for m in &marks {
+            for (p, d, mode) in layer(m) {
+                let at = self.env.root().join(&p[1..]);
+                if mode == 0 {
+                    assert_eq!(fs::read_link(&at).unwrap().to_str().unwrap().as_bytes(), d);
+                } else {
+                    assert_eq!(fs::read(&at).unwrap(), d, "{p}");
+                    assert_eq!(fs::metadata(&at).unwrap().permissions().mode() & 0o7777, mode, "{p}");
+                }
+            }
+            assert!(self.env.root().join(format!("Library/Anathema/Shaders-{m}")).is_dir());
+        }
+        marks
+    }
+    /// The marks of the folders on the disk; "." for what is left under a temporary name.
+    fn marks_here(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for d in ["Library/Anathema", "System/Library/Extensions"] {
+            for n in fs::read_dir(self.env.root().join(d)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()) {
+                if n.starts_with('.') {
+                    out.insert(".".into());
+                } else if let Some((_, m)) = n.split_once('-').filter(|x| ["Vulkan", "Metal", "Shaders", "AnathemaMetal"].contains(&x.0)) {
+                    out.insert(m.trim_end_matches(".bundle").into());
+                }
+            }
+        }
+        out
+    }
+    /// After the last restart: the layers of all collections on the boot partition, and no other.
+    fn only_needed_layers(&self) {
+        let on: Vec<Vec<u8>> = snapshot(&self.mem).into_iter().filter(|(p, _)| p.starts_with("anathema/")).map(|x| x.1).collect();
+        let named = self.layers_of(&on);
+        if self.stage_now().is_some() {
+            assert_eq!(self.marks_here(), named);
+        }
     }
     /// Loader and helper until nobody restarts any more. How many restarts the helper asked for.
     fn starts(&self) -> usize {
@@ -119,6 +213,7 @@ impl Pc {
             while !self.loader() {}
             self.started.set(self.started.get() + 1);
             if self.helper(&format!("start {}", self.started.get()), ALL, |u| u.process_queue()).1 == 0 {
+                self.only_needed_layers();
                 return i;
             }
         }
@@ -128,7 +223,7 @@ impl Pc {
         let all: Vec<bool> = (0..N).map(|i| fs::read(self.at(i)).unwrap() == p(i, 1)).collect();
         assert_eq!(all, [new; N], "{at}: system files");
         let on = snapshot(&self.mem);
-        let boot = [on["efi/boot/bootx64.efi"] == fake_loader(11, 4000), on["anathema/xkc.bin"] != standard_files()[1].1, on["anathema/xcp3.bin"] == [34; 900]];
+        let boot = [on["efi/boot/bootx64.efi"] == fake_loader(11, 4000), on["anathema/xkc.bin"] != old_kc(), on["anathema/xcp3.bin"] == [34; 900]];
         assert_eq!(boot, [new; 3], "{at}: boot files");
         assert_eq!(self.env.install()["system"], if new { V } else { "0.1.0" }, "{at}: record");
         assert!(!on.contains_key("anathema/update-pending"), "{at}: still pending");
@@ -169,6 +264,10 @@ fn an_update_without_a_cut_takes_one_restart() {
     assert_eq!(pc.starts(), 0);
     pc.is(true, "updated");
     assert_eq!(pc.keychain(), "kc old");
+    // what the app's question before an undo goes by
+    assert_eq!(pc.env.install()["previous"]["keychain"], true);
+    assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    assert!(pc.env.install()["previous"].is_null());
 }
 
 #[test]
@@ -433,6 +532,13 @@ fn an_update_that_does_not_fit_changes_nothing() {
     refused("the list lacks the old programs", &Pc::with_list(&hashes(&[1])), "/usr/bin/p0 is not on the list");
     refused("the list lacks the new programs", &Pc::with_list(&hashes(&[0])), "/usr/bin/p0 is not on the list");
     refused("no list", &Pc::with_list(&[]), "no whole list");
+    let folder = |pc: &Pc| Paths::new(pc.env.root()).whole_system().join(V).join("kit/layer");
+    let pc = Pc::new();
+    fs::write(folder(&pc).join(format!("Library/Anathema/Vulkan-{NEW}/lib/libvulkan_lvp.dylib")), "other").unwrap();
+    refused("a driver is another one", &pc, "libvulkan_lvp.dylib is not as it should be");
+    let pc = Pc::new();
+    fs::set_permissions(pc.env.root().join("Library/Anathema"), fs::Permissions::from_mode(0o775)).unwrap();
+    refused("others can write where the drivers go", &pc, "can be changed by others than root");
     let pc = Pc::new();
     fs::remove_file(pc.laid("p2")).unwrap();
     refused("a file is not prepared", &pc, "/usr/bin/p2: not prepared");
@@ -461,14 +567,16 @@ fn kit(script: &str) -> Vec<u8> {
     };
     put("bin/anathema-core".into(), 0o755, format!("#!/bin/sh\n{script}").as_bytes());
     (0..N).for_each(|i| put(format!("made/p{i}"), 0o644, &p(i, 1)));
-    put("made/xkc.bin".into(), 0o644, &collection(12, &hashes(&[0, 1])));
+    put("made/xkc.bin".into(), 0o644, &new_kc(&hashes(&[0, 1])));
+    layer(NEW).into_iter().filter(|x| x.2 != 0).for_each(|(p, d, _)| put(format!("layer{p}"), 0o644, &d));
+    put("made/job".into(), 0o644, NEW.as_bytes());
     b.into_inner().unwrap()
 }
 
 /// arguments: prepare --kit K --parts P --out O --keep D ...
 const MAKES: &str = r#"[ "$1 $2 $4 $6 $8" = "prepare --kit --parts --out --keep" ] || exit 9
 echo '{"event":"prepare","phase":"fetch","done":1000000000,"total":4000000000}'
-mkdir -p "$7/usr/bin" "$9/boot"; cp "$3"/made/p* "$7/usr/bin/"; cp "$3/made/xkc.bin" "$9/boot/"; echo run >> "$9/runs""#;
+mkdir -p "$7/usr/bin" "$9/boot"; cp "$3"/made/p* "$7/usr/bin/"; mkdir -p "$7/Library/LaunchDaemons"; cp "$3/made/job" "$7/Library/LaunchDaemons/net.summyt.anathema.metalshaders.plist"; cp "$3/made/xkc.bin" "$9/boot/"; echo run >> "$9/runs""#;
 
 #[test]
 fn the_mac_makes_the_new_files_itself() {
@@ -477,13 +585,13 @@ fn the_mac_makes_the_new_files_itself() {
     let folder = Paths::new(pc.env.root()).whole_system().join(V);
     let before = snapshot(&pc.mem);
     let hand = |script: &str| {
-        let parts = (0..N).map(|i| json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, 0))], "new": sha_hex(&p(i, 1))})).collect::<Vec<_>>();
+        let parts = (0..N).map(|i| json!({"path": format!("/usr/bin/p{i}"), "old": [sha_hex(&p(i, 0))], "new": sha_hex(&p(i, 1))})).chain([json!({"path": format!("/{JOB}"), "old": [sha_hex(OLD.as_bytes())], "new": sha_hex(NEW.as_bytes())})]).collect::<Vec<_>>();
         pc.stage(V, vec![
             UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
             UpFile { name: "xcp3.bin", target: "esp:anathema/xcp3.bin", component: "other", data: vec![34; 900] },
-            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts})).unwrap() },
+            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&json!({"format": 1, "version": V, "files": parts, "layer": layer_json(NEW)})).unwrap() },
             UpFile { name: "kit.tar", target: "system:kit.tar", component: "system", data: kit(script) },
-            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: collection(12, &hashes(&[0, 1])) },
+            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: new_kc(&hashes(&[0, 1])) },
         ]);
         // the update can't bring it: Apple's kexts are in it
         fs::remove_file(pc.env.staged("up").join("xkc.bin")).unwrap();
@@ -534,4 +642,48 @@ fn the_mac_makes_the_new_files_itself() {
     assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
     pc.starts();
     pc.is(false, "undone");
+}
+
+/// A folder with the new mark that is there already is not trusted, and one goes when no collection has its mark.
+#[test]
+fn folders_of_the_metal_layer_come_whole_and_go_when_nothing_names_them() {
+    let pc = Pc::new();
+    let lib = pc.env.root().join(format!("Library/Anathema/Vulkan-{NEW}/lib"));
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("libvulkan_evil.dylib"), "not ours").unwrap();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", pc.env.status());
+    assert!(!lib.join("libvulkan_evil.dylib").exists());
+    assert_eq!(pc.starts(), 0);
+    assert_eq!(pc.marks_here(), [OLD, NEW].map(String::from).into(), "the way back needs the old one");
+    // the shader job has worked meanwhile; undone, its folder goes too, and the old one's is as it was
+    fs::write(pc.env.root().join(format!("Library/Anathema/Shaders-{NEW}/x")), "x").unwrap();
+    assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    assert_eq!(pc.helper("undo", ALL, |u| u.process_queue()).1, 0);
+    assert!(pc.marks_here().contains(NEW), "still in use until the restart");
+    pc.starts();
+    pc.is(false, "undone");
+    assert_eq!(pc.marks_here(), [OLD].map(String::from).into());
+    assert!(pc.env.root().join(format!("Library/Anathema/Shaders-{OLD}/card")).is_dir());
+}
+
+/// An update whose kexts would find no Metal layer is refused; so is one whose layer is another build's.
+#[test]
+fn collection_and_metal_layer_belong_together() {
+    for (what, layer, kc, says) in [
+        ("no layer", None, new_kc(&hashes(&[0, 1])), "is missing"),
+        ("another layer", Some(NEW), with_mark(collection(12, &hashes(&[0, 1])), OLD), "does not belong"),
+    ] {
+        let pc = Pc::new();
+        let mut list: serde_json::Value = serde_json::from_slice(&fs::read(pc.env.staged("up").join("parts.json")).unwrap()).unwrap();
+        list["layer"] = layer.map_or(json!(null), layer_json);
+        pc.stage(V, vec![
+            UpFile { name: "BOOTX64.EFI", target: "esp:EFI/BOOT/BOOTX64.EFI", component: "loader", data: fake_loader(11, 4000) },
+            UpFile { name: "parts.json", target: "system:parts.json", component: "system", data: serde_json::to_vec(&list).unwrap() },
+            UpFile { name: "xkc.bin", target: "esp:anathema/xkc.bin", component: "kexts", data: kc },
+        ]);
+        assert_eq!(pc.apply(ALL), Some(Outcome::Failed), "{what}");
+        let m = pc.env.status()["message"].as_str().unwrap().to_string();
+        assert!(m.contains(says) && m.contains("Nothing was changed"), "{what}: {m}");
+        assert_eq!(pc.marks_here(), [OLD].map(String::from).into(), "{what}");
+    }
 }

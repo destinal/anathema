@@ -319,6 +319,15 @@ final class InstallFlowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(r.clock.sleeps, 3)
     }
 
+    func testTheUndoQuestionNamesThePasswordsOnlyWhenTheyGoBack() async throws {
+        let small = await rig(install: InstallInfo(system: "0.2.0", previous: .init(system: "0.1.0")))
+        XCTAssertFalse(small.model.undoWarning.contains("Passwords"))
+        let record = Data(#"{"format":1,"system":"0.1.3","components":{},"previous":{"system":"0.1.2","components":{},"keychain":true}}"#.utf8)
+        let whole = await rig(install: try JSONDecoder().decode(InstallInfo.self, from: record))
+        XCTAssertTrue(whole.model.undoWarning.contains("Passwords saved since the update will be missing afterwards"))
+        XCTAssertTrue(whole.model.undoWarning.contains("not deleted"))
+    }
+
     func testUndoSendsARollbackRequestAndShowsTheSameProgress() async throws {
         let withPrevious = InstallInfo(system: "0.2.0", previous: .init(system: "0.1.0"))
         let r = await rig(install: withPrevious)

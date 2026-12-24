@@ -12,6 +12,8 @@ pub mod drivers;
 pub mod esp;
 #[cfg(unix)]
 pub mod home;
+#[cfg(unix)]
+pub mod layer;
 pub mod macho;
 pub mod manifest;
 #[cfg(unix)]
