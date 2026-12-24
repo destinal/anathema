@@ -16,6 +16,7 @@ static int failures, done;
 
 /* the chip's extended registers behind ERIDR and ERIAR, and its reset: they answer while the driver waits */
 static uint32_t E[0x800 / 4];
+static bool quiet;	/* reset, and no right to transfer given since */
 static uint32_t &reg32(int r) { return *(uint32_t *)(R + r); }
 void IODelay(unsigned) {
 	uint32_t a = reg32(RL_ERIAR);
@@ -25,12 +26,22 @@ void IODelay(unsigned) {
 		reg32(RL_ERIAR) = (a & 0xfff) | (~a & RL_ERIAR_FLAG);
 	}
 	reg32(RL_PHYAR) ^= RL_PHYAR_BUSY;
-	R[RL_COMMAND] &= ~RL_CMD_RESET;
+	if (R[RL_COMMAND] & RL_CMD_RESET) { R[RL_COMMAND] = 0; quiet = true; }
 }
 static void input(void *, const uint8_t *, int, int) {}
 static void txdone(void *) { done++; }
 static void ierror(void *) {}
 static void oerror(void *, int) {}
+
+/* the chip may only transfer by itself between "reset, our ring addresses in" and the reset after the stop */
+static int master, turnedOn, turnedOff;
+static void busmaster(void *, int on) {
+	CHECK(quiet && R[RL_COMMAND] == 0);
+	if (on) { quiet = false; uint32_t a[4]; memcpy(a, R + RL_TXLIST_ADDR_LO, 8); memcpy(a + 2, R + RL_RXLIST_ADDR_LO, 8);
+		CHECK(a[0] == (uint32_t)sc.rl_tx_list_pa && a[1] == sc.rl_tx_list_pa >> 32 && a[2] == (uint32_t)sc.rl_rx_list_pa && a[3] == sc.rl_rx_list_pa >> 32); turnedOn++; }
+	else turnedOff++;
+	master = on;
+}
 
 static void fresh() {
 	memset(R, 0, sizeof R); memset(tx, 0, sizeof tx); memset(rx, 0, sizeof rx); memset(&sc, 0, sizeof sc);
@@ -38,7 +49,7 @@ static void fresh() {
 	sc.rl_tx_list = tx; sc.rl_rx_list = rx; sc.rl_tx_buf = txbuf; sc.rl_rx_buf = rxbuf;
 	sc.rl_tx_desc_cnt = RE_TX_DESC_CNT; sc.rl_rx_desc_cnt = RE_RX_DESC_CNT; sc.rl_tx_ndescs = 2; sc.rl_txstart = RL_GTXSTART;
 	sc.rl_intrs = RL_INTRS_TIMER; sc.sc_running = 1;
-	sc.sc_input = input; sc.sc_txdone = txdone; sc.sc_ierror = ierror; sc.sc_oerror = oerror;
+	sc.sc_input = input; sc.sc_txdone = txdone; sc.sc_busmaster = busmaster; sc.sc_ierror = ierror; sc.sc_oerror = oerror;
 	for (auto &d : rx) d.rl_cmdstat = RL_RDESC_CMD_OWN;
 	done = 0;
 }
@@ -56,7 +67,8 @@ static void start(uint32_t rev, uint16_t product) {
 	reg32(RL_ERIAR) = 0; *(uint16_t *)(R + RL_ISR) = 0; reg32(RL_PHYAR) = 0;
 	sc.rl_regs = R; sc.sc_name = "test"; sc.sc_product = product; sc.rl_flags = RL_FLAG_PCIE | RL_FLAG_MSI;
 	sc.rl_tx_list = tx; sc.rl_rx_list = rx; sc.rl_tx_buf = txbuf; sc.rl_rx_buf = rxbuf; sc.rl_stats = &st;
-	sc.sc_input = input; sc.sc_txdone = txdone; sc.sc_ierror = ierror; sc.sc_oerror = oerror;
+	sc.sc_input = input; sc.sc_txdone = txdone; sc.sc_busmaster = busmaster; sc.sc_ierror = ierror; sc.sc_oerror = oerror;
+	sc.rl_tx_list_pa = 0x111111000ull; sc.rl_rx_list_pa = 0x222222000ull;
 	reg32(RL_TXCFG) = rev | 0x000fffff;
 	re_attach(&sc);
 	re_init(&sc);
@@ -165,6 +177,14 @@ int main() {
 	CHECK(!re_unserved(&sc));
 	*(uint16_t *)(R + RL_ISR) = 0xffff;		/* the card is gone */
 	CHECK(!re_unserved(&sc));
+
+	/* the previous owner's ring addresses are still in the chip */
+	fresh(); memset(R + RL_TXLIST_ADDR_LO, 0x66, 8); memset(R + RL_RXLIST_ADDR_LO, 0x66, 8);
+	sc.rl_tx_list_pa = 0x111111000ull; sc.rl_rx_list_pa = 0x222222000ull; turnedOn = turnedOff = 0;
+	re_init(&sc);
+	CHECK(turnedOn == 1 && master && (R[RL_COMMAND] & (RL_CMD_TX_ENB | RL_CMD_RX_ENB)));
+	re_stop(&sc);
+	CHECK(turnedOff == 2 && !master && quiet && R[RL_COMMAND] == 0);
 
 	printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures != 0;
