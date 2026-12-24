@@ -64,6 +64,8 @@ def main():
     a.add_argument("--trace", type=Path); a.add_argument("--build", action="store_true", help="compile only"); a.add_argument("--mutate", action="store_true"); a.add_argument("-s", default="", help="scenarios, comma separated"); a.add_argument("-j", type=int, default=3); a.add_argument("models", nargs="*"); o = a.parse_args()
     known = subprocess.run([o.q, "-L", "/usr/share/qemu", "-device", "help"], capture_output=True, text=True).stdout
     models = [m for m in o.models or MODELS if f'"{m.split("-")[0]}"' in known or print(f"{m}: this QEMU has no such model, skipped")]
+    old = {d for d, _, _ in MODELS.values() if "pci_quiet.h" not in (o.t / f"Anathema{d}/Anathema{d}.cpp").read_text()}
+    if not o.models and old: print("not converted to shared/pci_quiet.h, skipped:", *sorted(old)); models = [m for m in models if MODELS[m][0] not in old]
     jobs = [(m, None, ()) for m in models]
     if o.mutate:
         import mutants
