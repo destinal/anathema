@@ -7,9 +7,10 @@
 #
 # --macos-version and --macos-build (together, for example 27.3 and 26C62) say which macOS build the files are for.
 # Machines on another build are not given them as an ordinary update.
-# --min-from is 0.2.0 when it is left out and a loader, kernel or kext collection is among the files, and no less is
-# taken then: installs before 0.2.0 have no list of system programs for the new collection, and the loader would not
-# start it. 0.2.0 also covers the loader's place: systems before 0.1.1 have an update helper that writes
+# --min-from is 0.1.3 when it is left out and a loader, kernel or kext collection is among the files, and no less is
+# taken then: installs before 0.1.3 have no list of system programs for the new collection, and the loader would not
+# start it. The same goes for every update without a collection from 0.1.3 on: an older install would call itself 0.1.3
+# after it and still have no list. 0.1.3 also covers the loader's place: systems before 0.1.1 have an update helper that writes
 # EFI/BOOT/BOOTX64.EFI, which brings back the file an installation beside another system keeps away from that path.
 # --programs NEW OLD adds system programs to replace: NEW is a tree with just those (NEW/usr/libexec/x), OLD the system
 # tree of the version before. Refused when one of them would lose its place on the list of system programs or its keychain
@@ -117,8 +118,9 @@ boot_specs=()
 linked=
 kc_file=
 kc=/dev/null
-# the first system version whose installs have the list (anathema-rootapply SYSTEM_VERSION, docs/companion-app.md)
-BOOT_FROM=0.2.0
+# the first system version whose installs have the list (docs/companion-app.md)
+BOOT_FROM=$(sed -n 's/^pub const FIRST_WITH_LIST: &str = "\(.*\)";$/\1/p' "$(dirname "$0")/../../crates/anathema-rootapply/src/lib.rs")
+[ -n "$BOOT_FROM" ] || die "no FIRST_WITH_LIST in crates/anathema-rootapply/src/lib.rs"
 boot_files=
 at_least() { # at_least A B: is version A B or newer?
     local a b i
@@ -196,6 +198,7 @@ PY
     cp "$system_list" "$out/parts.json"
     names+=(parts.json)
     printf '%s\t%s\t%s\t%s\t%s\n' parts.json system:parts.json "$(sha "$out/parts.json")" "$(wc -c < "$out/parts.json" | tr -d ' ')" system >> "$rows"
+    # the only way below the floor: the new list and the old programs come along, and both were in one started installation
     BOOT_FROM=0.1.2
 fi
 
@@ -210,9 +213,9 @@ if [ -n "$kit" ]; then
     printf '%s\t%s\t%s\t%s\t%s\n' kit.tar system:kit.tar "$(sha "$out/kit.tar")" "$(wc -c < "$out/kit.tar" | tr -d ' ')" system >> "$rows"
 fi
 
-if [ -n "$boot_files" ]; then
+if [ -n "$boot_files" ] || at_least "$version" "$BOOT_FROM"; then
     min_from=${min_from:-$BOOT_FROM}
-    at_least "$min_from" "$BOOT_FROM" || die "--min-from $min_from: a new loader, kernel or kext collection needs $BOOT_FROM or newer"
+    at_least "$min_from" "$BOOT_FROM" || die "--min-from $min_from: a loader, kernel or kext collection, and any update from $BOOT_FROM on, needs $BOOT_FROM or newer"
     at_least "$min_from" "$version" && die "no install could take version $version: these files need $min_from or newer, and an update must be newer than what is installed"
 fi
 
