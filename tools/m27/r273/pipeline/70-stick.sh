@@ -170,13 +170,13 @@ case ${M27_WIFI:-0} in
   *) die "M27_WIFI must be native or intel, not '$M27_WIFI'" ;;
 esac
 # A laptop's own keyboard and touchpad, in by default (M27_INPUT=0 leaves them out): PS/2 (kext/AnathemaPS2) and HID over
-# I2C (kext/AnathemaI2CHID), with the AMD GPIO controller of AMD laptops (kext/AnathemaAMDGPIO). They look for their
+# I2C (kext/AnathemaI2CHID), with the GPIO controller of AMD and Intel laptops (kext/AnathemaAMDGPIO, kext/AnathemaIntelGPIO). They look for their
 # devices in ACPI and touch nothing without them. M27_LAPTOP=1 (experimental, off by default) adds ACPI battery, AC, lid,
 # backlight and embedded controller (kext/AnathemaPlatform), and boot-arg anacpi_events=1, which gives it the firmware's
 # ACPI events (Notify()); without it it polls. It also adds AMD's hardware P-states (kext/AnathemaCPPC, boot-arg
 # anxcppc=0 turns it off).
 LAPTOP_ARGS= INPUT_KEXTS=
-[ "${M27_INPUT:-1}" != 1 ] || INPUT_KEXTS="AnathemaPS2 AnathemaI2CHID AnathemaAMDGPIO"
+[ "${M27_INPUT:-1}" != 1 ] || INPUT_KEXTS="AnathemaPS2 AnathemaI2CHID AnathemaAMDGPIO AnathemaIntelGPIO"
 if [ "${M27_LAPTOP:-0}" = 1 ]; then INPUT_KEXTS="$INPUT_KEXTS AnathemaPlatform AnathemaCPPC" LAPTOP_ARGS=" anacpi_events=1"; fi
 if [ -n "$INPUT_KEXTS" ]; then
   cp -R "$M27T/kext/shared" "$S/"

@@ -398,15 +398,15 @@ case ${M27_WIFI:-} in
 esac
 
 # A laptop's own keyboard and touchpad, in by default where kexts are built from source (M27_INPUT=0 leaves them out):
-# PS/2 (kext/AnathemaPS2) and HID over I2C (kext/AnathemaI2CHID), with the AMD GPIO controller a touchpad's interrupt
-# comes through on AMD laptops (kext/AnathemaAMDGPIO). They look for their devices in ACPI and touch nothing without them.
+# PS/2 (kext/AnathemaPS2) and HID over I2C (kext/AnathemaI2CHID), with the GPIO controller a touchpad's interrupt
+# comes through (kext/AnathemaAMDGPIO, kext/AnathemaIntelGPIO). They look for their devices in ACPI and touch nothing without them.
 # M27_LAPTOP=1 (experimental, off by default; as in 70-stick.sh) adds ACPI battery, AC, lid, backlight and embedded
 # controller (kext/AnathemaPlatform), and boot-arg anacpi_events=1, which gives it the firmware's ACPI events (Notify());
 # without it it polls. It also adds AMD's hardware P-states (kext/AnathemaCPPC, boot-arg anxcppc=0 turns it off).
 LAPTOP_ROOTS=; LAPTOP_ARGS=
 if [ -n "$KEXT_BUILD" ] && [ "${M27_INPUT:-1}" = 1 ]; then
-  for k in AnathemaPS2 AnathemaI2CHID AnathemaAMDGPIO; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
-  LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.i2chid net.summyt.anathema.amdgpio"
+  for k in AnathemaPS2 AnathemaI2CHID AnathemaAMDGPIO AnathemaIntelGPIO; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
+  LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.i2chid net.summyt.anathema.amdgpio net.summyt.anathema.intelgpio"
 fi
 if [ "${M27_LAPTOP:-0}" = 1 ]; then
   [ -n "$KEXT_BUILD" ] || die "M27_LAPTOP=1 builds its drivers from source: on Linux that needs M27_KEXT_LINUX=1 (and tools/m27/kext/fetch_kernel_headers.py)"

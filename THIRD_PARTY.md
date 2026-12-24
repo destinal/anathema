@@ -264,6 +264,18 @@ ISC: Permission to use, copy, modify, and distribute this software for any purpo
 granted, provided that the above copyright notice and this permission notice appear in all copies. (The full text,
 with its disclaimer, is in `amdgpio.cpp`.)
 
+## OpenBSD pchgpio (Intel GPIO controllers)
+
+`tools/m27/kext/AnathemaIntelGPIO/pchgpio.cpp` and `pchgpio.h` are a port of OpenBSD's `sys/dev/acpi/pchgpio.c`
+(rev 1.19, 2025/08/21, ISC; Copyright (c) 2020 Mark Kettenis, (c) 2020 James Hastings) to IOKit, with the file's
+header kept (the ISC text above; in full, with its disclaimer, in both files). The changes are listed at the top of each.
+
+- The pin ranges of Ice Lake are facts from NetBSD's `sys/dev/ic/igpioreg.h` (BSD-2-Clause; Copyright (c) 2021 Emmanuel
+  Dreyfus), and the meaning of the pad ownership registers from the GPIO register headers of Slim Bootloader
+  (BSD-2-Clause-Patent; Intel Corporation). No code was copied from either.
+- `firmware_tables.h`, used by the host test only: numbers extracted from the public ACPI dumps of
+  <https://github.com/linuxhw/ACPI> (CC-BY-4.0, Linux Hardware Project).
+
 ## OpenBSD igc(4) (AnathemaIGC, Intel I225/I226 Ethernet)
 
 From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (see

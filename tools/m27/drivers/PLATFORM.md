@@ -140,7 +140,7 @@ Each looks into ACPI first and touches no port, pin or register on a PC without 
   comes from the firmware's `SSCN` and `FMCN` where it has them, and the bus runs in standard mode when a device's
   `_CRS` asks for 100 kHz or less (as OpenBSD's `dwiic_acpi` and Linux do). A device with an I/O APIC interrupt in
   `_CRS` is interrupt driven. One with a GPIO interrupt (`GpioInt`) is interrupt driven when a driver has taken its GPIO
-  controller (`AnathemaAMDGPIO`), else polled. A PCI controller's ACPI node is found by its `_ADR` below the PCI root:
+  controller (`AnathemaAMDGPIO`, `AnathemaIntelGPIO`), else polled. A PCI controller's ACPI node is found by its `_ADR` below the PCI root:
   our platform driver publishes no `acpi-path`. Precision touchpads stay in mouse mode. Two faults that Knaphixis found on
   a real HP with Raptor Lake are handled: the node may lack the property `_ADR` where the tables have it as a method (then
   it is evaluated; in QEMU the property was there with a method too, so that one is not reproduced), and the PCI function may come out of the firmware in D3, where `enablePCIPowerManagement` does not
@@ -151,18 +151,24 @@ Each looks into ACPI first and touches no port, pin or register on a PC without 
   `IOInterruptSpecifiers`, then uses an `IOInterruptEventSource` as with any interrupt. AMD desktops have the controller
   too: until a client asks for a pin, the driver leaves the pins and the controller's interrupt alone. Pins cannot be read
   or driven yet: nothing needs it.
+- `AnathemaIntelGPIO`: OpenBSD's `pchgpio(4)`, used the same way, for the GPIO controllers of Intel's PCHs from Skylake to
+  Meteor Lake (`INT344B`, `INT345D`, `INT3451`, `INT34BB`, `INT3450`, `INT3455`, `INT34C3`, `INT34C5`, `INT34C6`, `INTC1055`,
+  `INTC1056`, `INTC1057`, `INTC1085`, `INTC1083`, `INTC105E`). Which register belongs to a pin differs with every generation: the
+  host test holds the tables against those in the ACPI of real laptops (`firmware_tables.h`), and an id without such a
+  proof is left out (Jasper Lake, Lakefield, Meteor Lake-S): polled. It takes a pin only when a client names it and the
+  firmware left it to the host as an input in GPIO mode, and nothing at all when the registers don't look like its
+  table; the state in `ioreg` says why a pin was refused.
 - Interrupts are not trusted (`shared/input_watch.h`). PS/2 and I2C HID also read their device by the clock now and then
   (every 250 ms until the interrupt has brought data, once a second after that). If that finds data three times with no
   interrupt between, or 200 interrupts in a row find nothing, the device is polled every 8 ms from then on, and the log says
   why. IRQ 1's trigger is wrong in the tables of several laptops. `AnathemaACPIPlatform` takes it from the MADT's
   override when there is one, also when that says edge and active high, else from `_CRS`, as Linux does.
-- What was found is in the registry, also when a driver did not start: `ioreg -l -w0 | grep -E 'Anathema(PS2|I2CHID|AMDGPIO)
+- What was found is in the registry, also when a driver did not start: `ioreg -l -w0 | grep -E 'Anathema(PS2|I2CHID|AMDGPIO|IntelGPIO)
   state'` (ids, interrupt, HID descriptor read or not, polled or interrupt, counts). `dmesg` has usually lost those lines.
 - Both set `HIDDefaultBehavior` on their HID devices: 27's `IOHIDEventDriver` matches that property, and without it
   reports arrive and nothing happens.
 
-Gaps: Intel's GPIO controllers (`INT344B`, `INT34BB`, `INT34C5` and others) have no driver, so an Intel laptop
-whose touchpad has a `GpioInt` instead of an I/O APIC interrupt is polled. Synaptics and ELAN SMBus modes are not supported. Trackpoints behind PS/2 arrive as part of the mouse stream.
+Gaps: Synaptics and ELAN SMBus modes are not supported. Trackpoints behind PS/2 arrive as part of the mouse stream.
 
 ### Battery, AC, lid
 
@@ -248,7 +254,7 @@ the firmware's PEP `_DSM` and every device in D3.
 
 ## Building
 
-Keyboard and touchpad (`AnathemaPS2`, `AnathemaI2CHID`, `AnathemaAMDGPIO`) are in by default where step 70 builds kexts
+Keyboard and touchpad (`AnathemaPS2`, `AnathemaI2CHID`, `AnathemaAMDGPIO`, `AnathemaIntelGPIO`) are in by default where step 70 builds kexts
 from source; `M27_INPUT=0` leaves them out. `M27_LAPTOP=1` with `70-stick.sh` or `70-stick-portable.sh` adds
 `AnathemaPlatform`, `AnathemaCPPC` and `anacpi_events=1`. Off by default.
 
@@ -258,6 +264,7 @@ Host tests:
     cd tools/m27/kext/AnathemaPlatform && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
     cd tools/m27/kext/AnathemaI2CHID   && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
     cd tools/m27/kext/AnathemaAMDGPIO  && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
+    cd tools/m27/kext/AnathemaIntelGPIO && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
     cd tools/m27/kext/AnathemaCPPC     && clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
     ANATHEMA_KERNEL=<KDK>/System/Library/Kernels/kernel cargo test -p anathema-xboot
 
