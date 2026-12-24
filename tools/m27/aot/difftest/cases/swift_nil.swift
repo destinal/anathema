@@ -33,6 +33,14 @@ func sequences() async {
     for await o in strings { print("string", o ?? "nil") }
     let datas = AsyncStream<Data?> { c in c.yield(Data([1])); c.yield(nil); c.finish() }
     for await d in datas { print("data", d.map { $0.count } ?? -1) }
+    // types of the program: asking their witnesses runs translated code just before the call
+    let pairs = AsyncStream<Pair<String>?> { c in c.yield(Pair(a: "x", b: [1], c: nil)); c.yield(nil); c.finish() }
+    for await p in pairs { print("pair", p.map { $0.a + "\($0.b)" } ?? "nil") }
+    let plain = AsyncStream<Pair<NSNumber>> { c in c.yield(Pair(a: 6, b: [], c: "z")); c.finish() }
+    for await p in plain { print("plain pair", p.a, p.c ?? "nil") }
+    print("pairs", each(AnySequence(same([NSNumber(value: 1), nil]))), count(repeatElement(same(Pair(a: 1.5, b: [2], c: "y")), count: 4)))
+    let deep = AsyncStream<Deep<NSNumber?>> { c in c.yield(Deep(o: .some(nil), a: 3, n: 1)); c.yield(Deep(o: nil, a: nil, n: 2)); c.finish() }
+    for await d in deep { print("deep", d.n, d.a ?? -1, d.o == nil) }
     let ints = AsyncStream<Int> { c in c.yield(1); c.finish() }
     for await i in ints { print("int", i) }
 }
@@ -55,6 +63,10 @@ func boxes() {
     print("program's", each(sequence(state: 0) { (i: inout Int) -> NSNumber?? in i += 1; return i > 3 ? .none : .some(i == 2 ? nil : 5) }))
     print("program's own", each(Own()), each(AnySequence(same(Own()))))
 }
+struct Pair<T: Sendable>: Sendable { let a: T, b: [Int], c: String? }
+@inline(never) @_semantics("optimize.sil.specialize.generic.never")
+func count<S: Sequence>(_ s: S) -> Int where S.Element == Pair<Double> { var n = 0; for p in s { n += p.b[0] }; return n }
+struct Deep<T: Sendable>: Sendable { let o: NSNumber??, a: T, n: Int }
 struct Own: Sequence, IteratorProtocol {
     var i = 0
     mutating func next() -> NSNumber?? { i += 1; return i > 3 ? .none : .some(i == 2 ? nil : 5) }

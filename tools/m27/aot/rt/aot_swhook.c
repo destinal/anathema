@@ -466,24 +466,34 @@ __attribute__((naked)) static void next_back(void) {
             "callq " AOT_CSYM(aot_next_back_c) "\n popq %r14\n popq %r13\n popq %rbp\n jmpq *%rax");
 }
 
-static void next_call(cpu_t *c, u64 target, u32 how) {
-    static u64 same[256]; // the type and `how` of calls that need nothing, as in `nothing`
+// The metadata of the Optional that the call with these registers returns, or NULL if there is nothing to convert.
+static const void *next_type(cpu_t *c, u32 how) {
+    typedef struct known { const struct known *next; u64 key; const void *opt; } known;
+    static const known *cache[256]; // lists: what was found stays true, so nothing leaves them
     static md_resp (*optional)(size_t, const void *);
-    if (!started()) { aot_call_generic(c, target); return; }
     int kind = how >> 4 & 7, reg = how >> 8 & 7;
-    const void *md = kind == NX_BOX ? *(const void *const *)c->x[20] : (const void *)c->x[reg], *el, *opt;
-    u64 key = (u64)md ^ (u64)how << 48, *s = &same[((u64)md >> 4 ^ how) & 255];
-    if (__atomic_load_n(s, __ATOMIC_RELAXED) == key) { aot_call_generic(c, target); return; }
+    const void *md = kind == NX_BOX ? *(const void *const *)c->x[20] : (const void *)c->x[reg];
+    u64 key = (u64)md ^ (u64)how << 48;
+    const known **at = &cache[((u64)md >> 4 ^ how) & 255];
+    for (const known *k = __atomic_load_n(at, __ATOMIC_ACQUIRE); k; k = k->next) if (k->key == key) return k->opt;
+    // Making metadata can run code of the program, which takes these registers for its own: the arguments are in them.
+    cpu_t regs = *c;
     if (!optional) *(void **)&optional = dlsym(RTLD_DEFAULT, "$sSqMa");
-    el = optional ? element_of(kind, md, (const void *)c->x[reg + 1]) : NULL;
-    opt = el ? optional(0, el).md : NULL;
+    const void *el = optional ? element_of(kind, md, (const void *)c->x[reg + 1]) : NULL, *opt = el ? optional(0, el).md : NULL;
     const swl_type *t = opt ? swl_type_of(&env, opt) : NULL;
-    if (!t || swl_is_same(t) || swl_reason(t)) {
-        if (t && swl_reason(t)) refused(opt, swl_reason(t));
-        __atomic_store_n(s, key, __ATOMIC_RELAXED);
-        aot_call_generic(c, target);
-        return;
-    }
+    if (t && swl_reason(t)) refused(opt, swl_reason(t));
+    if (!t || swl_is_same(t) || swl_reason(t)) opt = NULL;
+    *c = regs;
+    known *n = malloc(sizeof *n);
+    if (!n) abort();
+    *n = (known){__atomic_load_n(at, __ATOMIC_ACQUIRE), key, opt};
+    while (!__atomic_compare_exchange_n(at, &n->next, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    return opt;
+}
+
+static void next_call(cpu_t *c, u64 target, u32 how) {
+    const void *opt = started() ? next_type(c, how) : NULL;
+    if (!opt) { aot_call_generic(c, target); return; }
     if (!(how & NX_ASYNC)) {
         void *out = (void *)c->x[8];
         aot_call_generic(c, target);
