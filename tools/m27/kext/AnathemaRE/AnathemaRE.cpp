@@ -433,15 +433,19 @@ bool AnathemaRE::start(IOService *provider) {
         UInt8 pcie = 0;
         if (!pci->findPCICapability(kIOPCICapabilityIDPCIExpress, &pcie)) pcie = 0;
         re_pci_setup(&sc, msiIndex >= 0, pcie, cfgRead16, cfgWrite16, pci);
+        /*
+         * The chip's first reset comes BEFORE its interrupt: macOS 27.3 switches bus mastering on by itself while a driver
+         * registers a message interrupt, and a chip that still has the last owner's ring addresses reads and writes there.
+         */
+        re_attach(&sc);
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRE::interrupt),
             OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaRE::interruptFilter),
             provider, msiIndex >= 0 ? msiIndex : 0);
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
-
-    re_attach(&sc);
     irq->enable();
+    busMaster(false);                   /* macOS switched it on for the interrupt; ours comes with re_init */
 
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaRE::tick));
@@ -502,7 +506,10 @@ void AnathemaRE::stop(IOService *provider) {
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
-    if (pci) pci->close(this);
+    if (pci) {
+        pci->setBusMasterEnable(false); /* also when start() failed between the interrupt and its own "off" */
+        pci->close(this);
+    }
     super::stop(provider);
 }
 

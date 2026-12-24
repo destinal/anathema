@@ -413,6 +413,19 @@ re_reset(struct rl_softc *sc)
 }
 
 /*
+ * Load the addresses of the RX and TX lists into the chip.
+ */
+static void
+re_load_rings(struct rl_softc *sc)
+{
+	CSR_WRITE_4(sc, RL_RXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_rx_list_pa));
+	CSR_WRITE_4(sc, RL_RXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_rx_list_pa));
+
+	CSR_WRITE_4(sc, RL_TXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_tx_list_pa));
+	CSR_WRITE_4(sc, RL_TXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_tx_list_pa));
+}
+
+/*
  * Attach the interface: identify the chip and set its flags, reset it, read
  * the station address and wake the PHY. The DMA memory, the interrupt and the
  * network interface are the IOKit side's (AnathemaRE.cpp); it calls this with
@@ -575,8 +588,12 @@ re_attach(struct rl_softc *sc)
 		sc->rl_cfg5 = RL_CFG5;
 	}
 
-	/* Reset the adapter. */
+	/*
+	 * Reset the adapter, then our (empty) rings in place of whatever addresses the last owner left: from here on it does
+	 * no harm if somebody else lets the chip transfer (macOS does while the interrupt is registered).
+	 */
 	re_reset(sc);
+	re_load_rings(sc);
 
 	sc->rl_tx_time = 5;		/* 125us */
 	sc->rl_rx_time = 2;		/* 50us */
@@ -1291,14 +1308,7 @@ re_init(struct rl_softc *sc)
 	re_rx_list_init(sc);
 	re_tx_list_init(sc);
 
-	/*
-	 * Load the addresses of the RX and TX lists into the chip.
-	 */
-	CSR_WRITE_4(sc, RL_RXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_rx_list_pa));
-	CSR_WRITE_4(sc, RL_RXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_rx_list_pa));
-
-	CSR_WRITE_4(sc, RL_TXLIST_ADDR_HI, RL_ADDR_HI(sc->rl_tx_list_pa));
-	CSR_WRITE_4(sc, RL_TXLIST_ADDR_LO, RL_ADDR_LO(sc->rl_tx_list_pa));
+	re_load_rings(sc);
 
 	/*
 	 * Not before: until here the chip may still hold the ring addresses of whoever had it last (the firmware's network
