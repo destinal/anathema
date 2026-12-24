@@ -376,25 +376,12 @@ pub fn try_once(a: &crate::Args) -> Result<()> {
         return Ok(());
     }
     let out = PathBuf::from(a.need("out")?);
-    let ctx = Ctx {
-        cache: a.path("cache").unwrap_or_else(crate::default_cache),
-        out: out.clone(),
-        assets: crate::build::assets_dir(a)?,
-        jobs: 1,
-        store: anathema_media::m27::Store::Tree,
-        image_from_entries: false,
-        clang: None,
-        aot_backend: String::new(),
-        aot_glue: String::new(),
-        test_vm: false,
-        gpu: false,
-    };
     fs::create_dir_all(&out)?;
     let held = out.join(crate::build::TRUST_CACHE);
     ensure!(!held.exists(), "{} exists already: use an empty folder for --out", held.display());
     fs::write(&held, list)?;
     let work = out.join("collection-work");
-    let made = build(&ctx, &work);
+    let made = link_from(&a.path("cache").unwrap_or_else(crate::default_cache), &crate::build::assets_dir(a)?, &out, &work);
     fs::remove_file(&held)?;
     let new = made.and_then(|()| read(&work.join("xkc.bin")));
     let ok = new.and_then(|new| fits(&old, &new));
@@ -406,6 +393,24 @@ pub fn try_once(a: &crate::Args) -> Result<()> {
     ok?;
     ev::emit(serde_json::json!({"event": "collection", "path": file.display().to_string(), "sha256": hash::sha256(&fs::read(&file)?)}));
     Ok(())
+}
+
+/// [`build`] on the machine itself: `list` is the folder with the list of system programs.
+pub(crate) fn link_from(cache: &Path, assets: &Path, list: &Path, work: &Path) -> Result<()> {
+    let ctx = Ctx {
+        cache: cache.into(),
+        out: list.into(),
+        assets: assets.into(),
+        jobs: 1,
+        store: anathema_media::m27::Store::Tree,
+        image_from_entries: false,
+        clang: None,
+        aot_backend: String::new(),
+        aot_glue: String::new(),
+        test_vm: false,
+        gpu: false,
+    };
+    build(&ctx, work)
 }
 
 /// The installed system runs with the kexts of its own collection: without its sandbox kext, for one, launchd restarts the

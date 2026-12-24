@@ -20,6 +20,9 @@ pub const PROGRAMS_TARGET: &str = "programs:programs.tar";
 /// The signed list of the system files an update of the whole system exchanges (system.rs). This Mac has made them before.
 pub const PARTS: &str = "parts.json";
 pub const PARTS_TARGET: &str = "system:parts.json";
+/// What this Mac makes the new system files and the kext collection with (prepare.rs).
+pub const KIT: &str = "kit.tar";
+pub const KIT_TARGET: &str = "system:kit.tar";
 /// Where a drivers update puts its files on the ESP. The installer links them from there.
 pub const DRIVERS_DIR: &str = "anathema/drivers";
 
@@ -58,6 +61,12 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos: Option<MacOs>,
     pub files: Vec<FileEntry>,
+}
+
+impl Manifest {
+    pub fn has(&self, target: &str) -> bool {
+        self.files.iter().any(|f| f.target == target)
+    }
 }
 
 pub fn parse_key(b64: &str) -> Result<VerifyingKey, String> {
@@ -165,7 +174,7 @@ fn check_macos(m: &MacOs) -> bool {
 
 /// Whether a system update's file goes to the boot partition, not to the volume.
 pub fn for_esp(target: &str) -> bool {
-    target != PROGRAMS_TARGET && target != PARTS_TARGET
+    ![PROGRAMS_TARGET, PARTS_TARGET, KIT_TARGET].contains(&target)
 }
 
 /// Returns the path on the ESP (without the `esp:` prefix) for an allowed target.
@@ -274,6 +283,15 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
                 return Err("an update brings single programs or the whole system, not both".into());
             }
             PARTS_TARGET
+        } else if !app && f.target == KIT_TARGET {
+            if f.name != KIT || f.component != "system" || !m.has(PARTS_TARGET) {
+                return Err(format!("{KIT} goes with {PARTS}"));
+            }
+            // linked on the Mac, where it always has this name
+            if !m.files.iter().any(|f| f.target.eq_ignore_ascii_case("esp:anathema/xkc.bin") && f.name == "xkc.bin") {
+                return Err("the kext collection of an update with a kit is xkc.bin".into());
+            }
+            KIT_TARGET
         } else if !app {
             esp_path(&f.target)?
         } else if f.name == APP_TAR && f.target == APP_TARGET && f.component == "app" {

@@ -14,6 +14,8 @@ pub mod esp;
 pub mod home;
 pub mod macho;
 pub mod manifest;
+#[cfg(unix)]
+pub mod prepare;
 pub mod programs;
 pub mod revoked;
 pub mod state;

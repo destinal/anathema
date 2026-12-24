@@ -379,9 +379,21 @@ impl<'a> Updater<'a> {
             return Err("The update location is not valid.".into());
         }
         self.settle_programs()?;
+        let (m, incoming, install) = self.system_manifest(staged, version)?;
+        let installed = install["system"].as_str().unwrap().to_string();
+        let work = self.paths.work();
+        let wd = work.join(&m.version);
+        let _ = fs::remove_dir_all(&wd);
+        fs::rename(&incoming, &wd).map_err(fe)?;
+        let result = self.apply_files(&m, staged, &wd, &install, &installed);
+        let _ = fs::remove_dir_all(&wd);
+        result
+    }
+
+    /// The manifest of a system update that this Mac may install now, the folder it was copied to, and what is installed.
+    pub(crate) fn system_manifest(&self, staged: &Path, version: &mut String) -> Result<(Manifest, PathBuf, Value), String> {
         let install = read_install(&self.paths)?;
         let installed = install["system"].as_str().unwrap().to_string();
-
         let (m, incoming) = self.signed_manifest(staged)?;
         *version = m.version.clone();
         if m.kind.is_some() {
@@ -396,14 +408,7 @@ impl<'a> Updater<'a> {
             ));
         }
         self.check_revoked(staged, &incoming, Channel::System, &m.version)?;
-
-        let work = self.paths.work();
-        let wd = work.join(&m.version);
-        let _ = fs::remove_dir_all(&wd);
-        fs::rename(&incoming, &wd).map_err(fe)?;
-        let result = self.apply_files(&m, staged, &wd, &install, &installed);
-        let _ = fs::remove_dir_all(&wd);
-        result
+        Ok((m, incoming, install))
     }
 
     fn apply_files(&self, m: &Manifest, staged: &Path, wd: &Path, install: &Value, installed: &str) -> Result<String, String> {
@@ -413,7 +418,10 @@ impl<'a> Updater<'a> {
         // 1. copy out of the user's folder into the root-only work dir, hashing as we go
         for (i, f) in m.files.iter().enumerate() {
             self.set("working", "apply", &m.version, "copy", 0.05 + share * i as f64 / n, "Copying the update files.");
-            let (sha, size) = copy_in(staged, &f.name, &wd.join(&f.name), f.size)?;
+            if f.target == manifest::KIT_TARGET {
+                continue; // has done its work (prepare.rs)
+            }
+            let (sha, size) = copy_in(&self.source_of(m, f, staged), &f.name, &wd.join(&f.name), f.size)?;
             if size != f.size || sha != f.sha256 {
                 return Err(format!("{} does not match the signed manifest.", f.name));
             }
@@ -1123,6 +1131,12 @@ impl<'a> Updater<'a> {
                     Some(s) => self.apply(s),
                     None => self.reject(),
                 },
+                Some("prepare") => match v.as_ref().unwrap()["staged"].as_str() {
+                    Some(s) => self.prepare(s),
+                    None => self.reject(),
+                },
+                // it ended before the request came
+                Some("stop-prepare") => Outcome::Nothing,
                 Some("apply-app") => match v.as_ref().unwrap()["staged"].as_str() {
                     Some(s) => self.apply_app(s),
                     None => self.reject(),

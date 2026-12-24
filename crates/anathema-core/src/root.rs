@@ -463,23 +463,15 @@ pub fn translate(a: &crate::Args) -> Result<()> {
     }
     queue.sort();
     let all: HashSet<String> = queue.iter().map(|q| q.0.clone()).collect();
-    let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None };
     // a few at a time when nothing is kept: all of them are 4 GB
     let batch = if a.flag("discard") { 64 } else { queue.len().max(1) };
     let mut bad = 0;
+    let tools = Tools { m27aot: tool, rt, libraries: a.path("libraries").unwrap_or_else(|| system.clone()), system };
     for part in queue.chunks(batch) {
-        fs::create_dir_all(&out)?;
-        let failed = translate_all(&tool, &rt, how, part, jobs, &out);
+        let failed = translate_part(&tools, part, &all, jobs, &out)?;
         let done: Vec<&String> = part.iter().map(|q| &q.0).filter(|r| !failed.contains(*r)).collect();
-        fs::write(out.join("list.tsv"), done.iter().map(|r| format!("{r}\t{}.x86\n", flat(r))).collect::<String>())?;
-        // the caches and folders check_inputs names
-        let cache = crate::importcheck::cache_files(&system.join("System/Library/dyld"));
-        ensure!(cache.iter().any(|c| c.0 == "dyld_shared_cache_x86_64"), "{} has no shared cache", system.display());
-        let layer = crate::importcheck::Layer::Dir(a.path("libraries").unwrap_or_else(|| system.clone()));
-        let inp = crate::importcheck::Inputs { caches: vec![cache], layers: vec![layer], aot_paths: all.clone(), m27aot: tool.clone() };
-        crate::importcheck::run(&out, &inp)?;
         for rel in &done {
-            let p = out.join(format!("{}.x86", flat(rel)));
+            let p = out.join(finished(rel));
             let b = fs::read(&p)?;
             println!("{:x} {} {rel}", Sha256::digest(&b), b.len());
             if a.flag("discard") {
@@ -493,6 +485,37 @@ pub fn translate(a: &crate::Args) -> Result<()> {
     }
     ensure!(bad == 0, "{bad} programs could not be translated");
     Ok(())
+}
+
+/// What translating on the machine itself takes: the translator and its runtime, the system whose shared cache has the
+/// Intel libraries, and where the rest of them is.
+pub(crate) struct Tools {
+    pub m27aot: PathBuf,
+    pub rt: PathBuf,
+    pub system: PathBuf,
+    pub libraries: PathBuf,
+}
+
+/// The name [`translate_part`] gives a finished program.
+pub(crate) fn finished(rel: &str) -> String {
+    format!("{}.x86", flat(rel))
+}
+
+/// The installer's translation step for `part`, into `out`; returns those that failed. `all`: every program of the system
+/// that is translated.
+pub(crate) fn translate_part(t: &Tools, part: &[(String, Loc)], all: &HashSet<String>, jobs: usize, out: &Path) -> Result<HashSet<String>> {
+    fs::create_dir_all(out)?;
+    let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None };
+    let failed = translate_all(&t.m27aot, &t.rt, how, part, jobs, out);
+    let done = part.iter().map(|q| &q.0).filter(|r| !failed.contains(*r));
+    fs::write(out.join("list.tsv"), done.map(|r| format!("{r}\t{}\n", finished(r))).collect::<String>())?;
+    // the caches and folders check_inputs names
+    let cache = crate::importcheck::cache_files(&t.system.join("System/Library/dyld"));
+    ensure!(cache.iter().any(|c| c.0 == "dyld_shared_cache_x86_64"), "{} has no shared cache", t.system.display());
+    let layer = crate::importcheck::Layer::Dir(t.libraries.clone());
+    let inp = crate::importcheck::Inputs { caches: vec![cache], layers: vec![layer], aot_paths: all.clone(), m27aot: t.m27aot.clone() };
+    crate::importcheck::run(out, &inp)?;
+    Ok(failed)
 }
 
 /// m27aot for every program of QUEUE, a few at a time; returns those that failed.
@@ -728,6 +751,16 @@ impl Early {
 const AOT_MEM_EACH: u64 = 1536 << 20;
 
 /// Free memory as the kernel counts it (MemAvailable), when it says.
+#[cfg(target_os = "macos")]
+pub(crate) fn mem_available() -> Option<u64> {
+    let (mut n, mut len) = (0u64, 8usize);
+    // SAFETY: a NUL terminated name, and 8 bytes for a 64 bit number
+    let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut n as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+    // macOS keeps next to nothing free and gives back what it only cached: all but what it and the person's apps need
+    (r == 0).then(|| n.saturating_sub(3 << 30))
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn mem_available() -> Option<u64> {
     let m = fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = m.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;

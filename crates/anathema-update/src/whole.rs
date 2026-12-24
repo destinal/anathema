@@ -38,7 +38,7 @@ pub fn login_window(ps: &str) -> Option<String> {
 }
 
 impl Updater<'_> {
-    fn system(&self) -> System<'_> {
+    pub(crate) fn system(&self) -> System<'_> {
         System { paths: self.paths.clone(), session: self.session.clone(), first_uid: crate::home::FIRST_UID, before_write: self.before_write }
     }
 

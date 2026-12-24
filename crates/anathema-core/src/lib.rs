@@ -19,6 +19,8 @@ mod kc;
 mod media;
 mod media_manifest;
 mod payload;
+#[cfg(unix)]
+mod prepare;
 mod report;
 mod root;
 mod rt;
@@ -149,6 +151,9 @@ fn run(argv: &[String]) -> Result<i32> {
         "compare-direct" => compare::run(&a)?,
         // development: do two machines translate the same programs to the same bytes (root.rs)
         "translate" => root::translate(&a)?,
+        // the update helper (anathema-update): the files of an update of the whole system
+        #[cfg(unix)]
+        "prepare" => prepare::run(&a)?,
         _ => bail!("{USAGE}"),
     }
     Ok(0)
