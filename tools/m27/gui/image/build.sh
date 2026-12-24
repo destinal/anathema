@@ -96,6 +96,8 @@ else
 	exit 1
 fi
 [ ! -d "$stage/bundle/LICENSES" ] || cp -a "$stage/bundle/LICENSES" "$stage/ours/opt/anathema/"
+# this checkout's programs, the installer too; a bundle can carry an older list
+install -D -m 644 "$repo/THIRD_PARTY_CRATES.txt" "$stage/ours/opt/anathema/LICENSES/THIRD_PARTY_CRATES.txt"
 install -m 755 "$work/target-aot/$t/release/m27aot" "$assets/m27aot"
 if [ -n "$libcxx" ]; then export M27AOT_LIBCXX_INC=$libcxx; fi
 "$work/target-aot/release/m27aot" --build-rt "$assets/rt" --sdkfree
@@ -132,6 +134,12 @@ python3 "$here/board/firmware.py" --modules "$out/target/lib/modules" --kernel-b
 	--ubuntu-list "$here/board/ubuntu/firmware-files.txt" --target "$out/target" \
 	--base "$stage/ours" --wifi "$stage/pack" --extra "$work/dl/fwextra" --report "$dist/firmware-report.json" --check
 
+say "the firmware pack"
+rm -f "$dist/wifi.sqfs"
+SOURCE_DATE_EPOCH=0 nice -n 15 mksquashfs "$stage/pack" "$dist/wifi.sqfs" -noappend -no-progress -all-root -comp xz -b 1M -processors "$jobs" > /dev/null
+# the start-up reads it off the stick and checks it (board/overlay/etc/anathema/rc)
+sha256sum "$dist/wifi.sqfs" | cut -d' ' -f1 > "$stage/ours/etc/anathema/pack.sha256"
+
 say "the initramfs"
 # the image knows itself by this id; the stick carries the same one, and that is how the boot medium is found
 id=$( (cat "$out/images/rootfs.cpio"; find "$stage/ours" -type f | sort | xargs cat) | sha256sum | cut -c1-16)
@@ -140,12 +148,13 @@ echo "$id" > "$stage/ours/etc/anathema/image-id"
 cat "$out/images/rootfs.cpio" "$stage/ours.cpio" | nice -n 15 zstd -19 -T"$jobs" -q -f -o "$dist/initramfs.img"
 cp "$out/images/bzImage" "$dist/vmlinuz"
 
-say "the firmware pack"
-rm -f "$dist/wifi.sqfs"
-nice -n 15 mksquashfs "$stage/pack" "$dist/wifi.sqfs" -noappend -no-progress -all-root -comp xz -b 1M -processors "$jobs" > /dev/null
-
 say "the EFI program"
 (cd "$repo/tools/m27/gui/stub" && CARGO_TARGET_DIR=$work/target-stub nice -n 15 cargo build -j"$jobs" --release --target x86_64-unknown-uefi)
+# (as in chooser/README.md: the same source gives the same file, so the one that ships can be compared with the one tested)
+(cd "$repo/tools/m27/gui/chooser" && RUSTFLAGS="-Clink-arg=/Brepro -Clink-arg=/DEBUG:NONE --remap-path-prefix=$repo=/anathema --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup" \
+	CARGO_TARGET_DIR=$work/target-menu nice -n 15 cargo build -j"$jobs" --release --locked --target x86_64-unknown-uefi)
+# the start menu the installer puts on the boot partition beside another system
+install -D -m 644 "$work/target-menu/x86_64-unknown-uefi/release/anathema-start-menu.efi" "$stage/ours/usr/share/anathema/start-menu.efi"
 base_cmdline="quiet loglevel=3 vt.global_cursor_default=0 console=tty0 $cmdline"
 python3 "$here/mkefi.py" --stub "$work/target-stub/x86_64-unknown-uefi/release/anathema-stub.efi" --kernel "$dist/vmlinuz" \
 	--initrd "$dist/initramfs.img" --cmdline "$base_cmdline" --out "$dist/anathema-installer.efi"

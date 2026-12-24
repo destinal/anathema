@@ -31,7 +31,8 @@ refuses USB, hot-plug, read-only, partitioned, mounted or signature-bearing targ
 A disk containing an empty GPT still counts as partitioned. Do not use a disk with data to keep.
 
 Choose the device name, review the terms, type `AGREE` if you accept them and set the password
-for the `anathema` account. The final erase prompt includes the device name and the end of its
+for the `anathema` account. Then type the time zone macOS should use, a city such as Berlin or
+Chicago. The final erase prompt includes the device name and the end of its
 serial number. Entering anything else cancels. The installer checks the drive again before writing.
 
 After confirmation it creates a 200 MiB EFI partition, the system partition and temporary
@@ -45,7 +46,9 @@ The extra space stays unallocated. The installed macOS volume itself is unencryp
 
 Leave power and networking connected. An interruption after confirmation may leave a partially
 prepared disk. The temporary encryption key is disposable. There is no resume after shutdown.
-The installer will refuse the partially partitioned disk on retry. Successful readback does
+Menus **4** and **6** refuse the partially partitioned disk on retry. Menu **9** clears it: it takes only a drive
+that holds exactly our three unfinished partitions, and asks for `START OVER <name> <serial tail>`. A drive left by the
+0.1.0 text installer has no partition names, so it isn't recognised there. Successful readback does
 not establish that macOS can boot on a given PC. During QEMU shutdown Debian reported that the
 read-only live medium was still busy after the temporary build volume was detached, then powered off.
 
