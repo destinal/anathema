@@ -229,6 +229,10 @@ typedef struct xframe {
 void aot_xcall(xframe *f);
 void aot_call_generic(cpu_t *c, u64 target);
 int aot_is_entry(u64 target);
+/* aot_abi.c: before a call to a native async function: fn(arg, registers) when it goes back to its continuation, before
+ * that runs. The registers: the results in rdi, rsi, rdx, rcx, r8, r9, then rax, then r13, the error of a throwing one. */
+enum { AOT_BACK_ERROR = 7 };
+void aot_when_back(cpu_t *c, void (*fn)(void *arg, u64 *regs), void *arg);
 int aot_typed_stub_call(cpu_t *c, u64 target);
 int aot_find_fn(u64 addr, void (**fn)(cpu_t *, u32), u32 *entry);
 

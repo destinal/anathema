@@ -25,12 +25,14 @@ pub struct XiCall {
     pub res: u8,
     /// a `Data?` among the arguments, among the results
     pub data: (bool, bool),
+    /// an async function: the results come to its continuation
+    pub later: bool,
 }
 
 impl XiCall {
     /// The `how` argument of aot_call_swiftxi.
     pub fn how(self) -> u32 {
-        self.args as u32 | (self.res as u32) << 8 | (self.data.0 as u32) << 13 | (self.data.1 as u32) << 14
+        self.args as u32 | (self.res as u32) << 8 | (self.data.0 as u32) << 13 | (self.data.1 as u32) << 14 | (self.later as u32) << 15
     }
 }
 
@@ -319,7 +321,7 @@ pub fn xi_call(name: &str) -> Option<XiCall> {
     let s = name.strip_prefix('_').unwrap_or(name);
     // the runtime gives every generic class libswiftCore's own witness table (rt aot_call_swiftxi, bit 12)
     if matches!(s, "swift_allocateGenericClassMetadata" | "swift_allocateGenericClassMetadataWithLayoutString") {
-        return Some(XiCall { args: 0, res: 0x10, data: (false, false) });
+        return Some(XiCall { args: 0, res: 0x10, data: (false, false), later: false });
     }
     let s = s.strip_prefix("$s")?;
     // the entity's own suffix: a function (maybe throwing), an allocating init, a getter or setter (maybe static).
@@ -416,8 +418,7 @@ fn read(s: &[u8], what: char) -> Option<XiCall> {
         'f' | 'a' => {
             let params = list(p.stack.pop()?)?;
             let result = list(p.stack.pop()?)?;
-            // an async function's results come to its continuation, not back to the call
-            (params, if what == 'a' { vec![] } else { result })
+            (params, result)
         }
         'g' => (vec![], list(p.stack.pop()?)?),
         _ => (list(p.stack.pop()?)?, vec![]),
@@ -425,7 +426,7 @@ fn read(s: &[u8], what: char) -> Option<XiCall> {
     // more than four result words come back in memory
     let res_mask = if words(&res).is_some_and(|w| w <= 4) { mask(&res, 4) } else { 0 };
     let data = |t: &[Ty]| t.iter().any(|t| t.data && t.used >= 1);
-    Some(XiCall { args: mask(&args, 8), res: res_mask, data: (data(&args), data(&res)) })
+    Some(XiCall { args: mask(&args, 8), res: res_mask, data: (data(&args), data(&res)), later: what == 'a' })
 }
 
 #[cfg(test)]
@@ -433,7 +434,7 @@ mod tests {
     use super::{xi_call, XiCall};
 
     fn x(args: u8, res: u8) -> Option<XiCall> {
-        Some(XiCall { args, res, data: (false, false) })
+        Some(XiCall { args, res, data: (false, false), later: false })
     }
 
     // The names and register layouts are from swiftc 6.4.4's IR for these declarations (both targets agree on the
@@ -487,7 +488,7 @@ mod tests {
 
     #[test]
     fn optional_data() {
-        let d = |args, res| Some(XiCall { args: 0, res: 0, data: (args, res) });
+        let d = |args, res| Some(XiCall { args: 0, res: 0, data: (args, res), later: false });
         // Capsule.serializedData(_: CRContext, version: CRCodableVersion, allowedAppFormats: [Int16]?, fileSignature: Data?)
         // throws -> Data: `0D0` is the word Data, AJ is Data?, and nobody knows the size of a CRCodableVersion
         let n = "_$s9Coherence7CapsuleV14serializedData_7version17allowedAppFormats13fileSignature10Foundation0D0VAA9CRContextC_AA16CRCodableVersionOSays5Int16VGSgAJSgtKF";
@@ -502,8 +503,8 @@ mod tests {
         // NSFileHandle.read(upToCount: Int) throws -> Data?; and a Data that is always there
         assert_eq!(xi_call("_$sSo12NSFileHandleC10FoundationE4read9upToCountAC4DataVSgSi_tKF"), d(false, true));
         assert_eq!(xi_call("_$s1T1fyy10Foundation4DataVF"), None);
-        // f(_: Data?) async throws -> Data?: the result doesn't come back to the call
-        assert_eq!(xi_call("_$s1T1fy10Foundation4DataVSgAFYaKF"), d(true, false));
+        // f(_: Data?) async throws -> Data?
+        assert_eq!(xi_call("_$s1T1fy10Foundation4DataVSgAFYaKF"), Some(XiCall { args: 0, res: 0, data: (true, true), later: true }));
     }
 
     #[test]
