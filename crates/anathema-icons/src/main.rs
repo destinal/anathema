@@ -10,8 +10,8 @@ fn main() {
         #[cfg(target_os = "macos")]
         ["hand-over", to] => anathema_icons::job::hand_over(std::path::Path::new(to)),
         #[cfg(target_os = "macos")]
-        ["receive", before] => anathema_icons::job::receive(before),
-        _ => Err("usage: anathema-icons run | hand-over DIR | receive SUM | check FILE".into()),
+        ["receive"] => anathema_icons::job::receive(),
+        _ => Err("usage: anathema-icons run | hand-over DIR | receive | check FILE".into()),
     };
     if let Err(e) = r as Result<(), Box<dyn std::error::Error>> {
         eprintln!("anathema-icons: {e}");

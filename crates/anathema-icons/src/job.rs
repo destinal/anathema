@@ -12,6 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 /// Root's own folder: `shared.index`, `list.tsv`, `info` (the service's note of language and system build), `stamp`,
@@ -114,6 +115,13 @@ fn bundles(what: What) -> Vec<Bundle> {
     }
 }
 
+struct OnDrop<F: Fn()>(F);
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
 fn say(s: impl std::fmt::Display) {
     println!("anathema-icons: {s}");
 }
@@ -152,8 +160,9 @@ fn stamp() -> String {
     format!("{REV} {build} {language}\n")
 }
 
-/// Draws one pass; false when it stopped because somebody logged in.
-fn draw(what: What, sizes: &[(i32, i32)], stop: &(dyn Fn() -> bool + Sync)) -> bool {
+/// Draws one pass; false when it stopped because somebody logged in. Calls `meanwhile` every few seconds: a login can come
+/// at any time, and then every icon the account already has counts.
+fn draw(what: What, sizes: &[(i32, i32)], stop: &(dyn Fn() -> bool + Sync), meanwhile: impl Fn()) -> bool {
     let names: Vec<(CString, i32)> = match what {
         What::Folders => FOLDERS.iter().map(|t| (CString::new(*t).unwrap(), 1)).collect(),
         What::Symbols => SYMBOLS.iter().map(|t| (CString::new(format!("com.apple.graphic-icon.{t}")).unwrap(), 1)).chain([(c"com.apple.application-icon.siri".into(), 1)]).collect(),
@@ -162,9 +171,11 @@ fn draw(what: What, sizes: &[(i32, i32)], stop: &(dyn Fn() -> bool + Sync)) -> b
     let work: Vec<_> = sizes.iter().flat_map(|s| names.iter().map(move |n| (n, s))).collect();
     let (next, stopped) = (AtomicUsize::new(0), AtomicBool::new(false));
     let threads = thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+    let left = AtomicUsize::new(threads);
     thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
+        let run = || {
+            let _end = OnDrop(|| drop(left.fetch_sub(1, Relaxed)));
+            loop {
                 let Some(((name, is_type), (points, scale))) = work.get(next.fetch_add(1, Relaxed)) else { break };
                 if stopped.load(Relaxed) || stop() {
                     stopped.store(true, Relaxed);
@@ -172,7 +183,18 @@ fn draw(what: What, sizes: &[(i32, i32)], stop: &(dyn Fn() -> bool + Sync)) -> b
                 }
                 // SAFETY: a C string and numbers; AppKit's drawing into an own bitmap is allowed on any thread
                 unsafe { icons_draw(name.as_ptr(), *is_type, *points, *scale) };
-            });
+            }
+        };
+        for _ in 0..threads {
+            s.spawn(run);
+        }
+        let mut t = Instant::now();
+        while left.load(Relaxed) > 0 {
+            thread::sleep(Duration::from_millis(100));
+            if t.elapsed() >= Duration::from_secs(3) && !stopped.load(Relaxed) {
+                meanwhile();
+                t = Instant::now();
+            }
         }
     });
     !stopped.load(Relaxed)
@@ -212,8 +234,7 @@ fn sha(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Gives every account that has no index of its own the shared one, with the names of this disk. An index an account has
-/// used stays as it is, unless it's from another system build.
+/// Gives every account the shared entries, with the names of this disk.
 fn place_all() -> Result<(), Box<dyn std::error::Error>> {
     let shared = index::read(&fs::read(home("shared.index"))?)?;
     let shared: Vec<_> = shared.into_iter().filter(|e| fs::metadata(picture(&e.picture())).is_ok_and(|m| m.len() > 0)).collect();
@@ -238,40 +259,37 @@ fn place_all() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         // as the account itself: root never writes into a folder that belongs to somebody else
-        let mut child = Command::new(std::env::current_exe()?).args(["receive", if before.is_empty() { "-" } else { &before }]).uid(uid).gid(gid).current_dir("/").env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let mut child = Command::new(std::env::current_exe()?).arg("receive").uid(uid).gid(gid).current_dir("/").env_clear().stdin(Stdio::piped()).spawn()?;
         let mut to = child.stdin.take().ok_or("no pipe")?;
         to.write_all(&(info.len() as u32).to_le_bytes()).and_then(|_| to.write_all(&info)).and_then(|_| to.write_all(&file))?;
         drop(to);
-        let out = child.wait_with_output()?;
-        let answer = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        say(format!("account {uid}: {} ({} entries)", if out.status.success() { &answer } else { "failed" }, entries.len()));
-        if out.status.success() && answer == "placed" {
+        if child.wait()?.success() {
             put(&note, sum.as_bytes(), 0o600)?;
+        } else {
+            say(format!("account {uid} could not take the icons"));
         }
     }
     Ok(())
 }
 
-/// Runs as the account: takes the index from root if there is none, if there is the one it got before and never used, or if
-/// there is one of another system build.
-pub fn receive(before: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Runs as the account: adds the entries from root to the account's own index. What the account has stays in front. An index
+/// of another system build or language, or a broken one, is replaced: macOS itself would go on finding old pictures after a
+/// system update, and throw the index away after a change of language.
+pub fn receive() -> Result<(), Box<dyn std::error::Error>> {
     let mut all = Vec::new();
     io::stdin().take(64 << 20).read_to_end(&mut all)?;
     let n = u32::from_le_bytes(all.get(..4).ok_or("nothing")?.try_into()?) as usize;
     let (info, file) = all[4..].split_at_checked(n).ok_or("cut")?;
-    index::read(file)?;
+    let ours = index::read(file)?;
     let to = cache_folder()?;
-    if let Ok(old) = fs::read(to.join(INDEX)) {
-        let same_system = fs::read(to.join(INFO)).is_ok_and(|i| i == info);
-        if same_system && sha(&old) != before {
-            println!("kept");
-            return Ok(());
-        }
+    let mut entries = Vec::new();
+    if fs::read(to.join(INFO)).is_ok_and(|i| i == info) {
+        entries = fs::read(to.join(INDEX)).ok().and_then(|b| index::read(&b).ok()).unwrap_or_default();
     }
+    entries.extend(ours);
     let _ = fs::DirBuilder::new().mode(0o711).create(&to);
-    put(&to.join(INDEX), file, 0o600)?;
+    put(&to.join(INDEX), &index::write(&entries), 0o600)?;
     put(&to.join(INFO), info, 0o644)?;
-    println!("placed");
     Ok(())
 }
 
@@ -296,8 +314,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if stop() {
             return Ok(());
         }
-        let t = std::time::Instant::now();
-        let whole = draw(*what, sizes, &stop);
+        let t = Instant::now();
+        let whole = draw(*what, sizes, &stop, || {
+            // the service writes its index while we read it: a try that fails is simply followed by the next
+            if publish().is_ok() {
+                let _ = place_all();
+            }
+        });
         let have = publish()?;
         say(format!("pass {} of {}: {:.0} s, {have} pictures, {}", n + 1, PASSES.len(), t.elapsed().as_secs_f32(), if whole { "done" } else { "stopped at a login" }));
         if whole {
