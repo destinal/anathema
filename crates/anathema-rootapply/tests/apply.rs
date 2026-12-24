@@ -103,7 +103,7 @@ fn applies_like_apply_sh() {
     put(&tree, "System/Library/dyld/dyld_shared_cache_x86_64", b"stock cache");
     put(&tree, "System/Library/dyld/dyld_shared_cache_x86_64.03", b"stock cache");
     fs::create_dir_all(tree.join("Library")).unwrap();
-    let off = ["PerfPowerServices", "centaurid", "corerepaird", "iomfb_bics_daemon", "iomfb_fdr_loader", "appleh13camerad", "peakpowermanagerd"];
+    let off = ["PerfPowerServices", "centaurid", "corerepaird", "iomfb_bics_daemon", "iomfb_fdr_loader", "appleh13camerad", "peakpowermanagerd", "endpointsecurity.endpointsecurityd", "security.xprotectd"];
     for j in off.iter().chain(&["ReportCrash.Root", "osanalytics.osanalyticshelper"]) {
         put(&tree, &format!("{ld}/com.apple.{j}.plist"), &bin(&dict(vec![("Label", Value::String(j.to_string()))])));
     }

@@ -1608,3 +1608,32 @@ fn the_list_is_walked_with_the_arrow_keys() {
     st.settle();
     assert!(st.widget("Region: United States").is_some());
 }
+
+/// A PC without a mouse: the part of a page that is under "More below" is reached with the keyboard, by the arrows and
+/// by Page Down, and back again.
+#[test]
+fn a_page_with_more_below_scrolls_with_the_keyboard() {
+    for key in [Key::ArrowDown, Key::PageDown] {
+        let mut st = Stage::new("speed=900,rebar,laptop", 640, 480).expect("scenario");
+        st.app.backend.send(Cmd::NetAuto);
+        st.settle();
+        st.wait("the hardware check", |s| s.hw.done).unwrap();
+        for screen in [Screen::ThisPc, Screen::Done] {
+            st.app.go(screen);
+            st.settle();
+            assert_eq!(st.app.scroll_offset(), 0.0);
+            assert!(st.app.more_below() > 48.0, "{screen:?} has more below at 640x480");
+            for _ in 0..80 {
+                st.key(key, 0.5);
+            }
+            st.settle();
+            assert!(st.app.more_below() <= 2.0, "{screen:?} {key:?}: {} left", st.app.more_below());
+            let back = if key == Key::ArrowDown { Key::ArrowUp } else { Key::PageUp };
+            for _ in 0..80 {
+                st.key(back, 0.5);
+            }
+            st.settle();
+            assert!(st.app.scroll_offset() <= 2.0, "{screen:?} {back:?}: at {}", st.app.scroll_offset());
+        }
+    }
+}
