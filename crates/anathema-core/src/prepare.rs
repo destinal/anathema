@@ -20,10 +20,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const GB: u64 = 1 << 30;
-/// macOS and the person go on using the disk meanwhile
-const RESERVE: u64 = 2 * GB;
-/// what the Kernel Debug Kit's part and the work on the collection take
-const LINKING: u64 = 3 * GB / 2;
 /// The biggest programs come first and take minutes, the small ones seconds: a stop costs one batch.
 const BATCH: usize = 64;
 
@@ -31,6 +27,11 @@ struct Recipe {
     source: String,
     /// path on the volume (without the first /) and size of the finished program
     translate: BTreeMap<String, u64>,
+    /// a translated program the installer keeps under another name (both without the first /)
+    place: BTreeMap<String, String>,
+    /// bytes free beside Apple's files and the finished ones: work on the collection, and what macOS and the person write
+    /// meanwhile. The release script counts the same number into what the app says before it starts.
+    spare: u64,
     /// a file of this Mac with other bytes in some places
     patch: BTreeMap<String, Vec<(u64, Vec<u8>)>>,
     /// a file of this Mac under another name
@@ -51,12 +52,27 @@ impl Recipe {
             let one = |x: &Value| Some((x["at"].as_u64()?, unhex(x["new"].as_str()?)?));
             patch.insert(p.clone(), l.as_array().and_then(|l| l.iter().map(one).collect::<Option<Vec<_>>>()).with_context(|| format!("the patches of {p}"))?);
         }
+        let names = |v: &Value| v.as_object().and_then(|m| m.iter().map(|(k, n)| Some((k.clone(), n.as_str()?.to_string()))).collect::<Option<BTreeMap<_, _>>>());
+        let place = if v["place"].is_null() { BTreeMap::new() } else { names(&v["place"]).context("place in recipe.json")? };
         Ok(Recipe {
+            place,
+            spare: v["spare"].as_u64().context("recipe.json has no spare")?,
             source: v["source"].as_str().context("recipe.json has no source")?.to_string(),
             translate: map("translate")?.iter().map(|(k, n)| Some((k.clone(), n.as_u64()?))).collect::<Option<_>>().context("translate in recipe.json")?,
             patch,
-            copy: map("copy")?.iter().map(|(k, n)| Some((k.clone(), n.as_str()?.to_string()))).collect::<Option<_>>().context("copy in recipe.json")?,
+            copy: names(&v["copy"]).context("copy in recipe.json")?,
         })
+    }
+
+    /// Where the translation of Apple's program `p` belongs.
+    fn place_of<'a>(&'a self, p: &'a str) -> &'a str {
+        self.place.get(p).map_or(p, |q| q)
+    }
+
+    /// The programs, by Apple's name for them, whose translation is among `todo` (paths with the first /).
+    fn programs(&self, todo: &[&str]) -> Vec<&str> {
+        let todo: HashSet<&str> = todo.iter().map(|p| p.trim_start_matches('/')).collect();
+        self.translate.keys().map(String::as_str).filter(|p| todo.contains(self.place_of(p))).collect()
     }
 }
 
@@ -202,12 +218,12 @@ pub fn run(a: &crate::Args) -> Result<()> {
             todo.push(p.as_str());
         }
     }
-    let programs: Vec<&str> = todo.iter().map(|p| p.trim_start_matches('/')).filter(|p| recipe.translate.contains_key(*p)).collect();
+    let programs = recipe.programs(&todo);
     let fetch: u64 = programs.iter().filter(|p| !keep.join("originals").join(p).is_file()).map(|p| index.files.get(*p).map_or(0, |f| f.size)).sum();
     let made: u64 = programs.iter().map(|p| recipe.translate[*p]).sum();
     let boot = keep.join("boot/xkc.bin");
     let link = hash_of(&boot)?.as_deref() != Some(collection);
-    enough_room(&out, fetch + made + if link { LINKING } else { 0 } + RESERVE)?;
+    enough_room(&out, fetch + made + recipe.spare)?;
 
     originals(&source, &index, &programs, &keep.join("originals"))?;
 
@@ -240,17 +256,19 @@ pub fn run(a: &crate::Args) -> Result<()> {
             if failed.contains(*p) {
                 return crate::fail("wrong-file", format!("/{p} could not be prepared correctly"), "nothing on this Mac was changed");
             }
-            let to = out.join(p);
+            let at = format!("/{}", recipe.place_of(p));
+            let to = under(&out, &at);
             let tmp = part_of(&to)?;
             fs::rename(work.join(crate::root::finished(p)), &tmp)?;
-            finish(&tmp, &to, &list[&format!("/{p}")], &format!("/{p}"))?;
+            finish(&tmp, &to, &list[&at], &at)?;
         }
         done += bytes;
     }
     let _ = fs::remove_dir_all(&work);
     say("translate", total, total);
 
-    for p in todo.iter().filter(|p| !recipe.translate.contains_key(p.trim_start_matches('/'))) {
+    let translated: HashSet<&str> = programs.iter().map(|p| recipe.place_of(p)).collect();
+    for p in todo.iter().filter(|p| !translated.contains(p.trim_start_matches('/'))) {
         let to = under(&out, p);
         let part = part_of(&to)?;
         if let Some(l) = recipe.patch.get(*p) {
@@ -286,4 +304,29 @@ pub fn run(a: &crate::Args) -> Result<()> {
     say("link", 1, 1);
     std::io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECIPE: &str = r#"{"format":1,"source":"https://x.apple.com/a.pkg","spare":7,"translate":{"usr/libexec/ff":5,"usr/bin/x":6},
+        "place":{"usr/libexec/ff":"usr/libexec/ff.real"},"patch":{},"copy":{}}"#;
+
+    /// The installer keeps two of Apple's programs under names of its own: they are made here too, not handed out by us.
+    #[test]
+    fn a_renamed_program_is_made_under_apples_name() {
+        let r = Recipe::parse(RECIPE.as_bytes()).unwrap();
+        assert_eq!(r.programs(&["/usr/bin/x", "/usr/libexec/ff.real"]), ["usr/bin/x", "usr/libexec/ff"]);
+        assert_eq!((r.place_of("usr/libexec/ff"), r.place_of("usr/bin/x")), ("usr/libexec/ff.real", "usr/bin/x"));
+        // our own script has Apple's name
+        assert!(r.programs(&["/usr/libexec/ff"]).is_empty());
+    }
+
+    #[test]
+    fn a_recipe_says_how_much_room_it_takes() {
+        assert_eq!(Recipe::parse(RECIPE.as_bytes()).unwrap().spare, 7);
+        assert!(Recipe::parse(RECIPE.replace(r#""spare":7,"#, "").as_bytes()).is_err());
+        assert!(Recipe::parse(RECIPE.replace(r#""usr/libexec/ff.real""#, "1").as_bytes()).is_err());
+    }
 }

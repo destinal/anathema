@@ -637,6 +637,15 @@ mod tests {
     }
 
     /// A fresh installation has a spare kext collection, and the loader takes it when the first one is damaged
+    /// A driver that joins the collection has to be able to come with an update, too.
+    #[test]
+    fn a_kit_may_hold_every_kext_of_the_collection() {
+        let list = include_str!("../../../tools/release/kit-files.txt");
+        for (k, _) in OPTIONAL_KEXTS {
+            assert!(list.contains(&format!("\nassets/{k}/Contents/MacOS/")), "{k} is missing in tools/release/kit-files.txt");
+        }
+    }
+
     #[test]
     fn the_loader_uses_the_spare_collection_of_a_fresh_install() {
         use anathema_xboot::update::{undo_damaged, Outcome};

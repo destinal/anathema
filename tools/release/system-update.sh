@@ -23,6 +23,11 @@
 # The collection holds Apple's kexts, so with a kit only its hash is in the update: it is named among the files as always,
 # but it is not copied to <out-dir> and must not be uploaded. The manifest then says how much comes from Apple and how
 # much room it takes, so that the app can tell before anything is downloaded.
+# Nothing of Apple's may be in a release. The kit is held against tools/release/kit-files.txt, the list of all it may hold,
+# and --sums FILE has the hash of each file we built, written where it was built (check-kit.py); a file that is not on the
+# list, or has another hash, stops the release. The other files need a line in FILE too, under their own name.
+# --private takes the files that hold Apple's code as they are (a kext collection without a kit, a kernel, --programs).
+# That is for tests on our own machines: the result must not be uploaded, and says so.
 # target is esp:EFI/BOOT/BOOTX64.EFI or esp:anathema/<name>; component is
 # loader|kernel|kexts|boot-args|other (default other). The key is an Ed25519 private key in PEM.
 set -euo pipefail
@@ -37,6 +42,9 @@ programs_new=""
 programs_old=""
 system_list=""
 kit=""
+sums=""
+private=""
+others=()
 args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -46,6 +54,8 @@ while [ $# -gt 0 ]; do
         --macos-build) [ $# -ge 2 ] || die "--macos-build needs a build"; macos_build=$2; shift 2 ;;
         --programs) [ $# -ge 3 ] || die "--programs needs two folders"; programs_new=$2; programs_old=$3; shift 3 ;;
         --system) [ $# -ge 2 ] || die "--system needs a list"; system_list=$2; shift 2 ;;
+        --sums) [ $# -ge 2 ] || die "--sums needs a file"; sums=$2; shift 2 ;;
+        --private) private=1; shift ;;
         --kit) [ $# -ge 2 ] || die "--kit needs a file"; kit=$2; shift 2 ;;
         --*) die "unknown option $1" ;;
         *) args+=("$1"); shift ;;
@@ -68,6 +78,13 @@ fi
 [ ${#specs[@]} -le 32 ] || die "at most 32 files"
 [ -z "$kit" ] || [ -n "$system_list" ] || die "--kit goes with --system"
 [ -z "$kit" ] || [ -f "$kit" ] || die "no kit $kit"
+[ -z "$kit" ] || [ -f "$sums" ] || die "--kit needs --sums, the hashes written where our files were built"
+here=$(cd "$(dirname "$0")" && pwd)
+# Apple's code never goes into a release, translated or not: a Mac can be given only what makes it
+if [ -z "$private" ]; then
+    [ -z "$programs_new" ] || die "--programs packs Apple's programs: only with --private, for a machine of ours"
+    [ -z "$system_list" ] || [ -n "$kit" ] || die "--system without --kit hands out Apple's kexts: only with --private, for a machine of ours"
+fi
 
 # raw Ed25519 signing needs OpenSSL 3 or newer (LibreSSL, the macOS default, cannot do it)
 ver=$(openssl version)
@@ -116,6 +133,15 @@ for spec in "${specs[@]}"; do
     for n in ${names[@]+"${names[@]}"}; do [ "$n" != "$name" ] || die "two files are named $name"; done
     names+=("$name")
     case $(printf %s "$rest" | tr A-Z a-z) in esp:efi/boot/bootx64.efi|esp:anathema/xkc.bin|esp:anathema/xkernel) boot_files=1 ;; esac
+    case $(printf %s "$rest" | tr A-Z a-z) in
+        esp:anathema/xkc.bin) [ -n "$private$kit" ] || die "$path holds Apple's kexts: with --kit each Mac links it, with --private it is for a machine of ours" ;;
+        esp:anathema/xkernel) [ -n "$private" ] || die "$path is Apple's kernel: only with --private, for a machine of ours" ;;
+        *) others+=("$path")
+            # whatever it is called: our files for the boot partition are EFI programs, texts and data, Apple's are Mach-O
+            case $(od -An -tx1 -N4 "$path" | tr -d ' \n') in
+                cffaedfe|cefaedfe|cafebabe|cafebabf|feedfacf) [ -n "$private" ] || die "$path is a Mach-O file, and none of ours goes to $rest" ;;
+            esac ;;
+    esac
     if [ -n "$kit" ] && [ "$(printf %s "$rest" | tr A-Z a-z)" = esp:anathema/xkc.bin ]; then
         rm -f "$out/$name"   # of an earlier run: nobody may upload it
         linked=$name
@@ -164,52 +190,9 @@ fi
 if [ -n "$kit" ]; then
     for n in "${names[@]}"; do [ "$n" != kit.tar ] || die "two files are named kit.tar"; done
     [ "${#specs[@]}" -lt 31 ] || die "at most 32 files"
-    # every file of the list has to have a way to be made, or an installed system finds out after an hour of work
-    python3 -I - "$kit" "$system_list" "$tmp/prepare.json" "$kc" <<'PY' || die "$kit cannot make the files of $system_list"
-import hashlib, json, os, re, sys, tarfile
-def no(why): print("system-update.sh:", why, file=sys.stderr); sys.exit(1)
-kit, listed, dest, collection = sys.argv[1:]
-listed = json.load(open(listed, encoding="utf-8"))
-sums = {}
-have = {}
-with tarfile.open(kit, "r:") as t:
-    for e in t:
-        n = os.path.normpath(e.name)
-        if e.isdir(): continue
-        if not e.isfile() or n.startswith(("/", "..")): no(f"{e.name} in the kit is neither a file nor a folder below it")
-        data = t.extractfile(e).read()
-        if n.endswith("xkc.bin"): no(f"{n} in the kit: a kext collection holds Apple's kexts")
-        # who built it, where: nothing for other people
-        m = re.search(rb"/(?:home|Users)/(?!Shared/)[A-Za-z0-9._-]+/", data)
-        if m: no(f"{n} in the kit names a home folder: {m.group().decode()}")
-        if n.startswith("layer/"): sums[n[5:]] = hashlib.sha256(data).hexdigest()
-        have[n] = data if n in ("recipe.json", "files.txt") else b""
-for n in ("bin/anathema-core", "bin/m27aot", "recipe.json", "files.txt", "trustcache.bin"):
-    if n not in have: no(f"no {n} in the kit")
-r = json.loads(have["recipe.json"])
-if not re.match(r"https?://[a-z0-9.-]+\.apple\.com/", r["source"]): no(f"the kit fetches from {r['source']}, not from Apple")
-size = {}
-rows = have["files.txt"].decode().splitlines()
-start = next((i for i, l in enumerate(rows) if l.startswith("files ")), None)
-if start is None: no("files.txt of the kit is not a file index")
-for line in rows[start + 1:]:
-    f = line.split("\t", 3)
-    size[f[3]] = int(f[1])
-missing = []
-for f in listed["files"]:
-    p = f["path"]
-    if f.get("new") and not (p[1:] in r["translate"] or p in r["patch"] or p in r["copy"] or "files" + p in have): missing.append(p)
-if missing: no(f"nothing in the kit makes {', '.join(missing[:5])}" + (f" and {len(missing) - 5} more" if len(missing) > 5 else ""))
-# AnathemaAccel draws in software when the folders with its own mark are missing (crates/anathema-update/src/layer.rs)
-layer = listed.get("layer") or {"mark": None, "files": []}
-marks = {m.decode() for m in re.findall(rb"/Library/Anathema/Vulkan-([0-9a-f]{16})", open(collection, "rb").read())}
-if marks != {layer["mark"]} - {None}: no(f"the kext collection wants the Metal layer {' '.join(sorted(marks)) or 'none'}, the update brings {layer['mark'] or 'none'}")
-if sums != {f["path"]: f["sha256"] for f in layer["files"] if f.get("sha256")}: no("the files in layer/ of the kit are not those of the list")
-unknown = [p for p in r["translate"] if p not in size]
-if unknown: no(f"files.txt of the kit does not know {unknown[0]}")
-download = sum(size[p] for p in r["translate"])
-json.dump({"download": download, "room": download + sum(r["translate"].values()) + r["spare"]}, open(dest, "w"))
-PY
+    # only our own work goes out, and every file of the list has to have a way to be made, or an installed system finds
+    # out after an hour of work
+    python3 -I "$here/check-kit.py" "$kit" "$system_list" "$kc" "$sums" "$tmp/prepare.json" ${others[@]+"${others[@]}"} || die "$kit cannot go out with $system_list"
     cp "$kit" "$out/kit.tar"
     names+=(kit.tar)
     printf '%s\t%s\t%s\t%s\t%s\n' kit.tar system:kit.tar "$(sha "$out/kit.tar")" "$(wc -c < "$out/kit.tar" | tr -d ' ')" system >> "$rows"
@@ -257,4 +240,11 @@ echo "system-update-v$version assets in $out (signature verified):"
 { echo manifest.json; echo manifest.json.sig; for n in "${names[@]}"; do [ "$n" = "$linked" ] || echo "$n"; done; } | while read -r f; do
     printf '  %s (%s bytes)\n' "$f" "$(wc -c < "$out/$f" | tr -d ' ')"
 done
+# what an earlier run left would be uploaded with the rest
+for f in "$out"/* "$out"/.[!.]*; do
+    [ -e "$f" ] || continue
+    n=${f##*/}
+    case " manifest.json manifest.json.sig ${names[*]} " in *" $n "*) [ "$n" != "$linked" ] || die "$f holds Apple's kexts" ;; *) die "$f is not part of this release: take it away" ;; esac
+done
+[ -z "$private" ] || echo "  PRIVATE: may hold Apple's code, never upload it"
 [ -z "$linked" ] || echo "  $linked is not there: every Mac links it, only its hash is in the manifest"

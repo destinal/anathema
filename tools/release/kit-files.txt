@@ -1,0 +1,86 @@
+# What the kit of an update of the whole system may hold (check-kit.py, called by system-update.sh --kit). A file that is
+# not here stops the release: Apple's programs, translated or not, are made on each Mac and never handed out.
+#
+#   path in the kit <TAB> where it comes from
+#
+# {MARK} is the mark of the update's Metal layer. A path that ends in / stands for the plain texts below it, nothing else.
+#   repo FILE     the same bytes as FILE in this checkout
+#   built FOLDER  made from FOLDER: its hash has to be in the list the build wrote (--sums)
+#   data KIND     facts written for this update; check-kit.py knows what each kind looks like inside
+bin/anathema-core	built crates/anathema-core
+bin/m27aot	built tools/m27/aot
+rt/aot.h	repo tools/m27/aot/rt/aot.h
+rt/aot_abi.c.o	built tools/m27/aot/rt
+rt/aot_cxx.cpp.o	built tools/m27/aot/rt
+rt/aot_eh.c.o	built tools/m27/aot/rt
+rt/aot_rt.c.o	built tools/m27/aot/rt
+rt/aot_spatial.s.o	built tools/m27/aot/rt
+rt/aot_x86.s.o	built tools/m27/aot/rt
+rt/rt.manifest	built tools/m27/aot/rt
+rt/rt.stamp	built tools/m27/aot/rt
+recipe.json	data recipe
+files.txt	data index
+trustcache.bin	data programs
+files/usr/local/sbin/anathema-bootfix	repo tools/m27/r273/pipeline/guest/anathema-bootfix.sh
+files/Library/LaunchDaemons/net.summyt.anathema.metalshaders.plist	built tools/m27/metal
+assets/AnathemaAccel.kext/Contents/Info.plist	built tools/m27/kext/AnathemaAccel
+assets/AnathemaAccel.kext/Contents/MacOS/AnathemaAccel	built tools/m27/kext/AnathemaAccel
+assets/AnathemaACPIPlatform.kext/Contents/Info.plist	built tools/m27/kext/AnathemaACPIPlatform
+assets/AnathemaACPIPlatform.kext/Contents/MacOS/AnathemaACPIPlatform	built tools/m27/kext/AnathemaACPIPlatform
+assets/AnathemaALC.kext/Contents/Info.plist	built tools/m27/kext/AnathemaALC
+assets/AnathemaALC.kext/Contents/MacOS/AnathemaALC	built tools/m27/kext/AnathemaALC
+assets/AnathemaAMDGPIO.kext/Contents/Info.plist	built tools/m27/kext/AnathemaAMDGPIO
+assets/AnathemaAMDGPIO.kext/Contents/MacOS/AnathemaAMDGPIO	built tools/m27/kext/AnathemaAMDGPIO
+assets/AnathemaAMFI.kext/Contents/Info.plist	built tools/m27/kext/AnathemaAMFI
+assets/AnathemaAMFI.kext/Contents/MacOS/AnathemaAMFI	built tools/m27/kext/AnathemaAMFI
+assets/AnathemaAQ.kext/Contents/Info.plist	built tools/m27/kext/AnathemaAQ
+assets/AnathemaAQ.kext/Contents/MacOS/AnathemaAQ	built tools/m27/kext/AnathemaAQ
+assets/AnathemaBGE.kext/Contents/Info.plist	built tools/m27/kext/AnathemaBGE
+assets/AnathemaBGE.kext/Contents/MacOS/AnathemaBGE	built tools/m27/kext/AnathemaBGE
+assets/AnathemaEM.kext/Contents/Info.plist	built tools/m27/kext/AnathemaEM
+assets/AnathemaEM.kext/Contents/MacOS/AnathemaEM	built tools/m27/kext/AnathemaEM
+assets/AnathemaFB.kext/Contents/Info.plist	built tools/m27/kext/AnathemaFB
+assets/AnathemaFB.kext/Contents/MacOS/AnathemaFB	built tools/m27/kext/AnathemaFB
+assets/AnathemaGbE.kext/Contents/Info.plist	built tools/m27/kext/AnathemaGbE
+assets/AnathemaGbE.kext/Contents/MacOS/AnathemaGbE	built tools/m27/kext/AnathemaGbE
+assets/AnathemaHDA.kext/Contents/Info.plist	built tools/m27/kext/AnathemaHDA
+assets/AnathemaHDA.kext/Contents/MacOS/AnathemaHDA	built tools/m27/kext/AnathemaHDA
+assets/AnathemaI2CHID.kext/Contents/Info.plist	built tools/m27/kext/AnathemaI2CHID
+assets/AnathemaI2CHID.kext/Contents/MacOS/AnathemaI2CHID	built tools/m27/kext/AnathemaI2CHID
+assets/AnathemaIGC.kext/Contents/Info.plist	built tools/m27/kext/AnathemaIGC
+assets/AnathemaIGC.kext/Contents/MacOS/AnathemaIGC	built tools/m27/kext/AnathemaIGC
+assets/AnathemaIX.kext/Contents/Info.plist	built tools/m27/kext/AnathemaIX
+assets/AnathemaIX.kext/Contents/MacOS/AnathemaIX	built tools/m27/kext/AnathemaIX
+assets/AnathemaMSK.kext/Contents/Info.plist	built tools/m27/kext/AnathemaMSK
+assets/AnathemaMSK.kext/Contents/MacOS/AnathemaMSK	built tools/m27/kext/AnathemaMSK
+assets/AnathemaPS2.kext/Contents/Info.plist	built tools/m27/kext/AnathemaPS2
+assets/AnathemaPS2.kext/Contents/MacOS/AnathemaPS2	built tools/m27/kext/AnathemaPS2
+assets/AnathemaRE.kext/Contents/Info.plist	built tools/m27/kext/AnathemaRE
+assets/AnathemaRE.kext/Contents/MacOS/AnathemaRE	built tools/m27/kext/AnathemaRE
+assets/AnathemaRGE.kext/Contents/Info.plist	built tools/m27/kext/AnathemaRGE
+assets/AnathemaRGE.kext/Contents/MacOS/AnathemaRGE	built tools/m27/kext/AnathemaRGE
+assets/AnathemaUSBMap.kext/Contents/Info.plist	built tools/m27/kext/AnathemaUSBMap
+assets/AnathemaUSBMap.kext/Contents/MacOS/AnathemaUSBMap	built tools/m27/kext/AnathemaUSBMap
+assets/AnathemaWiFi.kext/Contents/Info.plist	built tools/m27/kext/AnathemaWiFi
+assets/AnathemaWiFi.kext/Contents/MacOS/AnathemaWiFi	built tools/m27/kext/AnathemaWiFi
+assets/AnxWiFi80211.kext/Contents/Info.plist	built tools/m27/kext/AnxWiFi80211
+assets/AnxWiFi80211.kext/Contents/MacOS/AnxWiFi80211	built tools/m27/kext/AnxWiFi80211
+assets/AnathemaRGE.kext/Contents/Resources/rge-license	built tools/m27/kext/AnathemaRGE
+layer/Library/Anathema/Vulkan-{MARK}/lib/libvulkan.1.4.363.dylib	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/lib/libvulkan_virtio.dylib	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/lib/libVkLayer_MESA_device_select.dylib	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/lib/libvulkan_lvp.dylib	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/lib/libvulkan_nouveau.dylib	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/bin/vulkaninfo	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/bin/vktest	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/bin/vktri	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/bin/anvgpu-test	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/icd.d/anathema_venus_icd.x86_64.json	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/icd.d/anathema_lvp_icd.x86_64.json	built tools/m27/virtio3d
+layer/Library/Anathema/Vulkan-{MARK}/LICENSES/	built tools/m27/virtio3d
+layer/Library/Anathema/Metal-{MARK}/metalshaders	built tools/m27/metal
+layer/Library/Anathema/Metal-{MARK}/pipelines.txt	built tools/m27/metal
+layer/System/Library/Extensions/AnathemaMetal-{MARK}.bundle/Contents/Info.plist	built tools/m27/metal
+layer/System/Library/Extensions/AnathemaMetal-{MARK}.bundle/Contents/MacOS/AnathemaMetalGate	built tools/m27/metal
+layer/System/Library/Extensions/AnathemaMetal-{MARK}.bundle/Contents/Frameworks/libanametal.dylib	built tools/m27/metal
+layer/System/Library/Extensions/AnathemaMetal-{MARK}.bundle/Contents/Resources/LICENSES/	built tools/m27/metal
