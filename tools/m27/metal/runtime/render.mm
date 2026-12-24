@@ -310,7 +310,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	_vsConst = constUpload(vk, _vsInfo.constantData);
 	if (!(_vsSamplers = anaConstSamplers(d, _vsInfo, _vsSamplerSlots)))
 		return fail(@"constexpr samplers of the vertex function");
-	_rasterizes = desc.rasterizationEnabled && !_vsInfo.returnsVoid && ff;
+	_rasterizes = desc.rasterizationEnabled && !_vsInfo.returnsVoid; // also without a fragment function: depth and stencil are still written
 	if (ff && _rasterizes) {
 		opt.link = _vsInfo.varyings; // fragment inputs take the vertex outputs' locations (03 §14.4)
 		for (uint32_t i = 0; i < 8; i++) // A8Unorm attachments are R8 images
