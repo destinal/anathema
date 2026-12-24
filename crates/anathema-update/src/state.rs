@@ -75,6 +75,13 @@ impl Paths {
     pub fn helper(&self) -> PathBuf {
         self.abs("/Library/Anathema/anathema-update-helper")
     }
+    /// There once the first account's home has been looked at (`home`).
+    pub fn home_repaired(&self) -> PathBuf {
+        self.abs("/Library/Anathema/home-repaired")
+    }
+    pub fn users(&self) -> PathBuf {
+        self.abs("/Users")
+    }
     pub fn applications(&self) -> PathBuf {
         self.abs("/Applications")
     }

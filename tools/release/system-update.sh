@@ -9,7 +9,8 @@
 # Machines on another build are not given them as an ordinary update.
 # --min-from is 0.2.0 when it is left out and a loader, kernel or kext collection is among the files, and no less is
 # taken then: installs before 0.2.0 have no list of system programs for the new collection, and the loader would not
-# start it.
+# start it. 0.2.0 also covers the loader's place: systems before 0.1.1 have an update helper that writes
+# EFI/BOOT/BOOTX64.EFI, which brings back the file an installation beside another system keeps away from that path.
 # --programs NEW OLD adds system programs to replace: NEW is a tree with just those (NEW/usr/libexec/x), OLD the system
 # tree of the version before. Refused when one of them would lose its place on the list of system programs or its keychain
 # items on an installed system (another signing identifier or designated requirement, or a second copy left out). Needs

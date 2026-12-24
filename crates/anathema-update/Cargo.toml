@@ -19,6 +19,8 @@ name = "pack-programs"
 path = "src/bin/pack-programs.rs"
 
 [dependencies]
+# what a new home looks like, for the one-time repair of an existing home
+anathema-rootapply = { path = "../anathema-rootapply" }
 # the loader's own rules for which file on the boot partition is ours
 anathema-xboot = { path = "../anathema-xboot" }
 # files change by one sector, so that no power cut loses one

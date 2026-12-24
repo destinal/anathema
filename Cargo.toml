@@ -6,6 +6,7 @@ members = [
     "crates/anathema-flash",
     "crates/anathema-kc",
     "crates/anathema-media",
+    "crates/anathema-mediapack",
     "crates/anathema-rootapply",
     "crates/anathema-setup",
     "crates/anathema-test",
@@ -20,6 +21,7 @@ default-members = [
     "crates/anathema-flash",
     "crates/anathema-kc",
     "crates/anathema-media",
+    "crates/anathema-mediapack",
     "crates/anathema-setup",
     "crates/anathema-translate",
 ]
