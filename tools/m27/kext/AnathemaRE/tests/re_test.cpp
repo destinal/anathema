@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <initializer_list>
 #include <libkern/OSByteOrder.h>
 #include "../re_var.h"
 
@@ -13,7 +14,19 @@ static int failures, done;
 
 #define CHECK(c) do { if (!(c)) { failures++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 
-void IODelay(unsigned us) { (void)us; }
+/* the chip's extended registers behind ERIDR and ERIAR, and its reset: they answer while the driver waits */
+static uint32_t E[0x800 / 4];
+static uint32_t &reg32(int r) { return *(uint32_t *)(R + r); }
+void IODelay(unsigned) {
+	uint32_t a = reg32(RL_ERIAR);
+	if ((a & RL_ERIAR_BYTES) == RL_ERIAR_BYTES) {
+		if (a & RL_ERIAR_FLAG) E[(a & 0xfff) / 4] = reg32(RL_ERIDR);
+		else reg32(RL_ERIDR) = E[(a & 0xfff) / 4];
+		reg32(RL_ERIAR) = (a & 0xfff) | (~a & RL_ERIAR_FLAG);
+	}
+	reg32(RL_PHYAR) ^= RL_PHYAR_BUSY;
+	R[RL_COMMAND] &= ~RL_CMD_RESET;
+}
 static void input(void *, const uint8_t *, int, int) {}
 static void txdone(void *) { done++; }
 static void ierror(void *) {}
@@ -34,7 +47,49 @@ static void sent(int i) { tx[i].rl_cmdstat &= ~RL_TDESC_CMD_OWN; }
 /* the clock's second, as AnathemaRE::tick() counts it */
 static bool second() { return sc.sc_timer > 0 && --sc.sc_timer == 0; }
 
+/* attach and start a chip whose TXCFG says rev; every register starts as ones, so that what is left alone shows */
+static void start(uint32_t rev, uint16_t product) {
+	fresh();
+	static struct re_stats st;
+	memset(&sc, 0, sizeof sc);
+	memset(R, 0xff, sizeof R); memset(E, 0xff, sizeof E);
+	reg32(RL_ERIAR) = 0; *(uint16_t *)(R + RL_ISR) = 0; reg32(RL_PHYAR) = 0;
+	sc.rl_regs = R; sc.sc_name = "test"; sc.sc_product = product; sc.rl_flags = RL_FLAG_PCIE | RL_FLAG_MSI;
+	sc.rl_tx_list = tx; sc.rl_rx_list = rx; sc.rl_tx_buf = txbuf; sc.rl_rx_buf = rxbuf; sc.rl_stats = &st;
+	sc.sc_input = input; sc.sc_txdone = txdone; sc.sc_ierror = ierror; sc.sc_oerror = oerror;
+	reg32(RL_TXCFG) = rev | 0x000fffff;
+	re_attach(&sc);
+	re_init(&sc);
+}
+
+/* what Realtek's driver leaves in the chip at MTU 1500; the numbers are written out again here on purpose */
+static void fifo(uint32_t rev, uint16_t product, uint32_t cc, uint32_t d0, uint32_t e5f0, uint32_t e2fc, uint32_t e1b0) {
+	start(rev, product);
+	int before = failures;
+	CHECK(E[0xc8 / 4] == 0x00080002 && E[0xe8 / 4] == 0x00100006);
+	CHECK(E[0xcc / 4] == cc && E[0xd0 / 4] == d0);
+	CHECK(E[0x5f0 / 4] == e5f0 && E[0x2fc / 4] == e2fc && E[0x1b0 / 4] == e1b0);
+	CHECK((R[0x1b] & 7) == 0 && R[0x57] == 4 && R[0xec] == 0x3f);
+	CHECK((reg32(RL_TXCFG) & 0x780) == 0x780);
+	CHECK((reg32(RL_RXCFG) & 0xff00) == 0x8f00);
+	CHECK(!(R[RL_CFG3] & 0x04) && !(R[RL_CFG4] & 0x02));
+	if (failures != before) printf("  ... chip %08x\n", rev);
+}
+
 int main() {
+	for (uint32_t rev : {0x4c000000u, 0x4c100000u, 0x50800000u, 0x50900000u, 0x5c800000u})
+		fifo(rev, rev >> 20 == 0x508 ? RT_DEVICEID_8101E : 0x8168, 0xffff0038, 0xffff0048, 0xffff4f87, 0xfffffff9, 0xffffefff);
+	for (uint32_t rev : {0x54000000u, 0x54100000u})
+		fifo(rev, 0x8168, 0xffff0038, 0xffff0048, 0xfffff0f0, 0xfffffff9, 0xffffefff);
+
+	/* a chip without an entry gets none of it: a new revision of the G, the 8168E, the PCI 8169 */
+	for (uint32_t rev : {0x4c700000u, 0x2c100000u, 0x10000000u}) {
+		start(rev, 0x8168);
+		bool left = R[0x57] == 0xff && !(reg32(RL_TXCFG) & 0x80);
+		for (uint32_t e : E) left = left && e == 0xffffffff;
+		CHECK(left);
+	}
+
 	/* a dead transmitter is noticed although a new frame is queued every second */
 	fresh();
 	int s = 0;

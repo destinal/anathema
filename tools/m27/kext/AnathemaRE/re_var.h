@@ -123,7 +123,6 @@
 #define	RL_FLAG_WOL_MANLINK	0x00200000
 #define	RL_FLAG_WAIT_TXPOLL	0x00400000
 #define	RL_FLAG_WOLRXENB	0x00800000
-#define	RL_FLAG_FIFOSETUP	0x01000000	/* 8168G and later: re_fifo_setup */
 
 #define	RL_IMTYPE_NONE		0
 #define	RL_IMTYPE_SIM		1	/* simulated */
@@ -152,6 +151,7 @@ struct rl_softc {
 	const char		*sc_name;	/* "AnathemaRE" in log lines */
 	volatile uint8_t	*rl_regs;	/* mapped register BAR */
 	uint32_t		sc_hwrev;
+	const struct re_fifo	*sc_fifo;	/* Realtek's FIFO settings for this version, NULL: none known */
 	uint16_t		sc_product;
 	int			rl_max_mtu;
 	int			rl_bus_speed;

@@ -99,6 +99,7 @@
 #define RL_CFG3		0x0054		/* config register #3 */
 #define RL_CFG4		0x0055		/* config register #4 */
 #define RL_CFG5		0x0056		/* config register #5 */
+#define RL_TDFNR	0x0057		/* 8168D or higher: descriptors fetched at once */
 					/* 0057 reserved */
 #define RL_MEDIASTAT	0x0058		/* media status register (8139) */
 					/* 0059-005A reserved */
