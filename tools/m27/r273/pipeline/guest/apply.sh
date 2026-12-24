@@ -109,6 +109,10 @@ for j in com.apple.AirPlayXPCHelper com.apple.analyticsd com.apple.audioanalytic
 	com.apple.ecosystemanalyticsd com.apple.icloud.searchpartyd com.apple.mobileassetd \
 	com.apple.security.cryptexd com.apple.watchdogd com.apple.wifianalyticsd; do off $LD/$j.plist; done
 
+# both end when they don't find its driver, and launchd started them again every 30 and 10 seconds for good
+say "== no EndpointSecurity kext: endpointsecurityd and xprotectd only fail to start"
+for j in com.apple.endpointsecurity.endpointsecurityd com.apple.security.xprotectd; do off $LD/$j.plist; done
+
 # m27_apply.rs system_fixes: what makes the desktop work without hand fixes
 H=$MP/System/Library/Audio/Plug-Ins/HAL/MacAudio.driver
 [ -d "$H" ] && { say "== MacAudio.driver aside (coreaudiod dies with it)"; /bin/rm -rf "$H.disabled-by-anathema"; /bin/mv "$H" "$H.disabled-by-anathema"; }
@@ -138,6 +142,11 @@ fix37
 say "== fix39: CoreDisplay IOPresentment off (can't map the IONDRV framebuffer)"
 P=$MP/Library/Preferences/com.apple.CoreDisplay
 /usr/bin/defaults write $P useIOP -bool NO; /usr/bin/defaults write $P useIOP_onIG -bool NO
+/bin/chmod 644 $P.plist; /usr/sbin/chown root:wheel $P.plist
+
+say "== no screen saver at the login window (nothing to lock there; in a session it is the only idle lock and stays on)"
+P=$MP/Library/Preferences/com.apple.screensaver
+/usr/bin/defaults write $P loginWindowIdleTime -int 0
 /bin/chmod 644 $P.plist; /usr/sbin/chown root:wheel $P.plist
 
 say "== fix56: no .AppleSetupDone, no /System/Installation (WindowServer lets windows order in before login)"
@@ -210,11 +219,18 @@ S="$MP/Library/User Template/Non_localized/Library/Application Support/com.apple
 /bin/mkdir -p "$S" && /bin/cp $W/Index.plist "$S/Index.plist" && /bin/chmod 644 "$S/Index.plist" && /usr/sbin/chown -R root:wheel "${S%/Store}"
 
 say "== fix273t: the home belongs to the user; container roots exist (containermanagerd EACCES otherwise)"
-/usr/sbin/chown -R 501:20 $UH
-for d in Containers "Group Containers" "Daemon Containers" "Application Support" Caches Preferences; do
-	/bin/mkdir -p "$UH/Library/$d"; /usr/sbin/chown 501:20 "$UH/Library/$d"
+# the folders macOS copies from its user template into a new home: the login makes Desktop, Documents and Downloads itself, but
+# not the others, and without Pictures Photos has no place for its library ("cannot find the System Photo Library"). The modes
+# are a new home's on macOS (crates/anathema-rootapply/src/home.rs has the list): they keep the other accounts out
+for d in Desktop Documents Downloads Library Movies Music Pictures Public "Public/Drop Box" \
+	Library/Compositions Library/Favorites "Library/Input Methods"; do
+	/bin/mkdir -p "$UH/$d"; : > "$UH/$d/.localized"; /bin/chmod 700 "$UH/$d"
 done
-/bin/chmod 755 $UH; /bin/chmod 700 $UH/Library/Containers "$UH/Library/Group Containers" "$UH/Library/Daemon Containers"
+for d in Containers "Group Containers" "Daemon Containers" "Application Support" Caches Preferences; do
+	/bin/mkdir -p "$UH/Library/$d"; /bin/chmod 700 "$UH/Library/$d"
+done
+/usr/sbin/chown -R 501:20 $UH
+/bin/chmod 750 $UH; /bin/chmod 755 "$UH/Public" "$UH/Library/Application Support"; /bin/chmod 733 "$UH/Public/Drop Box"
 
 say "== no Apple software updates (arm64e payloads would overwrite the recompiled system; anathema ships its own)"
 SU=$MP/Library/Preferences/com.apple.SoftwareUpdate
@@ -233,6 +249,10 @@ for j in com.apple.softwareupdated com.apple.mobile.softwareupdated com.apple.so
 	/usr/bin/defaults write "${DP%.plist}" $j -bool true
 done
 /usr/sbin/chown 0:0 "$DP"; /bin/chmod 644 "$DP"
+# With nobody behind softwareupdated's name, Safari and System Settings ask about 10 times a second how far the scan is, and
+# log every try. The stub (../../sustub) answers in its place; it can't start an update.
+inst $W/anathema-sustub $MP/usr/local/sbin/anathema-sustub 755 0:0
+inst $W/com.anathema.sustub.plist $LD/com.anathema.sustub.plist 644 0:0
 say "updates blocked"
 
 say "== networking: NECP management drop off"
