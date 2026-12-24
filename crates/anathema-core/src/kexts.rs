@@ -111,7 +111,7 @@ fn cards(assets: &Path, k: &Kext) -> Vec<(u16, u16)> {
 /// them. Only cards count: a USB adapter that stops the start can be pulled out.
 pub fn untried(assets: &Path, pci: Option<&[(u16, u16)]>) -> Vec<&'static str> {
     let here = |k: &Kext| cards(assets, k).iter().any(|c| pci.is_none_or(|p| p.contains(c)));
-    linkable().filter(|k| k.new && has(assets, k) && here(k)).map(|k| k.name.as_str()).collect()
+    linkable().filter(|k| k.new && has(assets, &k.name) && here(k)).map(|k| k.name.as_str()).collect()
 }
 
 /// `assets --assets DIR`: may an installer image be made with these? For the scripts that package one.
