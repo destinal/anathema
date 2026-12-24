@@ -140,6 +140,13 @@ SOURCE_DATE_EPOCH=0 nice -n 15 mksquashfs "$stage/pack" "$dist/wifi.sqfs" -noapp
 # the start-up reads it off the stick and checks it (board/overlay/etc/anathema/rc)
 sha256sum "$dist/wifi.sqfs" | cut -d' ' -f1 > "$stage/ours/etc/anathema/pack.sha256"
 
+say "the start menu (before the initramfs, which carries it)"
+# (as in chooser/README.md: the same source gives the same file, so the one that ships can be compared with the one tested)
+(cd "$repo/tools/m27/gui/chooser" && RUSTFLAGS="-Clink-arg=/Brepro -Clink-arg=/DEBUG:NONE --remap-path-prefix=$repo=/anathema --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup" \
+	CARGO_TARGET_DIR=$work/target-menu nice -n 15 cargo build -j"$jobs" --release --locked --target x86_64-unknown-uefi)
+# the start menu the installer puts on the boot partition beside another system
+install -D -m 644 "$work/target-menu/x86_64-unknown-uefi/release/anathema-start-menu.efi" "$stage/ours/usr/share/anathema/start-menu.efi"
+
 say "the initramfs"
 # the image knows itself by this id; the stick carries the same one, and that is how the boot medium is found
 id=$( (cat "$out/images/rootfs.cpio"; find "$stage/ours" -type f | sort | xargs cat) | sha256sum | cut -c1-16)
@@ -150,11 +157,6 @@ cp "$out/images/bzImage" "$dist/vmlinuz"
 
 say "the EFI program"
 (cd "$repo/tools/m27/gui/stub" && CARGO_TARGET_DIR=$work/target-stub nice -n 15 cargo build -j"$jobs" --release --target x86_64-unknown-uefi)
-# (as in chooser/README.md: the same source gives the same file, so the one that ships can be compared with the one tested)
-(cd "$repo/tools/m27/gui/chooser" && RUSTFLAGS="-Clink-arg=/Brepro -Clink-arg=/DEBUG:NONE --remap-path-prefix=$repo=/anathema --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup" \
-	CARGO_TARGET_DIR=$work/target-menu nice -n 15 cargo build -j"$jobs" --release --locked --target x86_64-unknown-uefi)
-# the start menu the installer puts on the boot partition beside another system
-install -D -m 644 "$work/target-menu/x86_64-unknown-uefi/release/anathema-start-menu.efi" "$stage/ours/usr/share/anathema/start-menu.efi"
 base_cmdline="quiet loglevel=3 vt.global_cursor_default=0 console=tty0 $cmdline"
 python3 "$here/mkefi.py" --stub "$work/target-stub/x86_64-unknown-uefi/release/anathema-stub.efi" --kernel "$dist/vmlinuz" \
 	--initrd "$dist/initramfs.img" --cmdline "$base_cmdline" --out "$dist/anathema-installer.efi"
