@@ -135,6 +135,42 @@ class Check(unittest.TestCase):
         self.refused("lists for", lists=revoked(["0.1"]))
         self.refused("signed with", lists=(revoked()[0], revoked(serial=2)[1]))
 
+    def ask_github(self, published=True, prerelease=False, tag="app-v0.1.3", latest="installer-v0.1.2"):
+        """--online against a pretended GitHub. A draft is not served to anybody who isn't signed in."""
+        base, api = "https://github.com/o/r/releases/download", "https://api.github.com/repos/o/r/releases"
+        files = {f"{base}/{tag}/{n}": b for n, b in zip(("manifest.json", "manifest.json.sig", "Anathema.app.tar"), release())}
+        files.update({f"{base}/revoked/{n}": b for n, b in zip(("revoked.json", "revoked.json.sig"), revoked())})
+
+        def rel(t):
+            return {"tag_name": t, "draft": False, "prerelease": prerelease and t == tag,
+                    "assets": [{"name": u.rsplit("/", 1)[1], "browser_download_url": u} for u in files if f"/{t}/" in u]}
+        pages = {api + "?per_page=100": [rel("installer-v0.1.2"), rel(tag)], api + "/latest": rel(latest)}
+        if published:
+            pages[api + "/tags/revoked"] = rel("revoked")
+
+        def fetch(url, accept=""):
+            if url in pages:
+                return json.dumps(pages[url]).encode()
+            if url in files:
+                return files[url]
+            raise c.urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        c.problems.clear()
+        c.warnings.clear()
+        real, c.fetch = c.fetch, fetch
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                c.online("o/r", KEY, "0.1.0")
+        finally:
+            c.fetch = real
+        return list(c.problems), list(c.warnings)
+
+    def test_what_github_serves(self):
+        self.assertEqual(self.ask_github(), ([], []))
+        self.assertIn("the release `revoked` is published", self.ask_github(published=False)[0])
+        self.assertIn("a published app-vX.Y.Z", self.ask_github(prerelease=True)[0][0])
+        self.assertIn("tagged app-v0.1.3", self.ask_github(tag="app-v0.1.4")[0][0])
+        self.assertIn("as the latest release", self.ask_github(latest="app-v0.1.3")[1][0])
+
 
 if __name__ == "__main__":
     unittest.main()
