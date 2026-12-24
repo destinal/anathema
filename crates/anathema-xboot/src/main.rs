@@ -35,6 +35,7 @@ mod uefi_app {
     use anathema_xboot::fwcfg;
     use anathema_xboot::fwvars;
     use anathema_xboot::usbmap;
+    use anathema_xboot::netdma;
     use anathema_xboot::tco;
     use anathema_xboot::trustlist;
     use anathema_xboot::tsc;
@@ -937,6 +938,19 @@ mod uefi_app {
         asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") addr, options(nomem, nostack));
         asm!("in eax, dx", out("eax") v, in("dx") 0xcfcu16, options(nomem, nostack));
         v
+    }
+
+    // the configuration ports for netdma.rs, once the firmware is gone
+    struct Cf8;
+    impl netdma::Config for Cf8 {
+        fn read32(&mut self, at: (u8, u8, u8), off: u8) -> u32 {
+            unsafe { cf8_read32(at.0, at.1, at.2, off) }
+        }
+        fn write32(&mut self, at: (u8, u8, u8), off: u8, v: u32) {
+            // the read leaves the address port on this dword
+            let _ = self.read32(at, off);
+            unsafe { asm!("out dx, eax", in("dx") 0xcfcu16, in("eax") v, options(nomem, nostack)) };
+        }
     }
 
     // \anathema\hwdump.txt (when \anathema\xhwdump exists): what hardware this pc has, for the driver coverage check
@@ -3337,6 +3351,7 @@ mod uefi_app {
             }
         }
         boot::stall(core::time::Duration::from_secs(pause));
+        let quiet_net = netdma::wanted(&args);
         com1("anathema-xboot: exiting boot services\n");
 
         // nothing may allocate after exit_boot_services
@@ -3352,6 +3367,20 @@ mod uefi_app {
         crate::apple_set_os::set_os();
         let mmap = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
         probe(1);
+        // the firmware's network drivers are gone, and everything was read before: no card may write into macos's memory
+        if quiet_net {
+            netdma::quiet(&mut Cf8, &mut |c| {
+                com1("anathema-xboot: network card ");
+                com1_hex((c.at.0 as u64) << 8 | (c.at.1 as u64) << 3 | c.at.2 as u64);
+                com1(" id ");
+                com1_hex(c.id as u64);
+                com1(" command ");
+                com1_hex(c.before as u64);
+                com1(" -> ");
+                com1_hex(c.after as u64);
+                com1("\n");
+            });
+        }
         let raw = mmap.buffer();
         let meta = mmap.meta();
         let mut phys: u64 = 0;
