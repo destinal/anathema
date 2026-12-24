@@ -14,6 +14,7 @@
 //! kept, and the call is marshalled only if they agree.
 
 use crate::swift_demangle::{demangle, path, Note, N};
+use crate::swift_private_db as private;
 use crate::swift_types_db as db;
 use std::collections::{BTreeSet, HashMap};
 
@@ -28,6 +29,8 @@ pub enum Arg {
     Is(Piece),
     /// one of these
     OneOf(Vec<Vec<Piece>>),
+    /// an address, most likely, or these
+    Either(Vec<Piece>),
     /// a type of unknown layout
     Unknown(String),
     /// a type its library's public interface doesn't mark @frozen, or doesn't show at all: an address, unless the calls say
@@ -48,6 +51,8 @@ enum Lay {
     Is { fields: Vec<(u32, u32, bool)>, size: u32, align: u32, spare: u32 },
     Address,
     OneOf(Vec<Vec<Piece>>),
+    /// an address or this, depending on whether its library may still change the type
+    Either(Box<Lay>),
     Unknown(String),
 }
 
@@ -90,7 +95,7 @@ fn join(parts: Vec<Lay>) -> Lay {
                 sp = sp.max(spare);
             }
             Lay::Address => return Lay::Address,
-            Lay::OneOf(_) => unknown = Some("a protocol in a tuple".into()),
+            Lay::OneOf(_) | Lay::Either(_) => unknown = Some("a protocol or an undecided type in a tuple".into()),
             Lay::Unknown(s) => unknown = Some(s),
         }
     }
@@ -99,6 +104,9 @@ fn join(parts: Vec<Lay>) -> Lay {
 
 /// An Optional: nil is one of the payload's invalid values, or a byte behind it. The payload goes as whole numbers.
 fn optional(l: Lay) -> Lay {
+    if let Lay::Either(l) = l {
+        return Lay::Either(Box::new(optional(*l)));
+    }
     let Lay::Is { size, align, spare, .. } = l else { return l };
     let mut fields: Vec<_> = (0..size.div_ceil(8)).map(|k| (8 * k, (size - 8 * k).min(8), false)).collect();
     let mut size = size;
@@ -121,6 +129,8 @@ fn existential(protos: &[crate::swift_demangle::P], object: bool) -> Lay {
         Some(("__C", _)) => Some(true),
         _ if db::OBJECT_PROTOCOLS.binary_search(&n.as_str()).is_ok() => Some(true),
         Some((m, _)) if m == "Swift" || db::RESILIENT.binary_search(&m).is_ok() => Some(false),
+        _ if private::OBJECT_PROTOCOLS.binary_search(&n.as_str()).is_ok() => Some(true),
+        _ if private::VALUE_PROTOCOLS.binary_search(&n.as_str()).is_ok() => Some(false),
         _ => None,
     };
     let b: Vec<_> = names.iter().map(bound).collect();
@@ -177,6 +187,11 @@ fn named(name: &str, args: &[crate::swift_demangle::P]) -> Lay {
         "Swift.UnsafeRawBufferPointer" | "Swift.UnsafeMutableRawBufferPointer" => "ww",
         "Swift.StaticString" => "wwc",
         "Swift.AnyHashable" => return Lay::Address,
+        _ if private_type(name).is_some() => match private_type(name).unwrap() {
+            "@" => return Lay::Address,
+            l if l.starts_with('~') => return Lay::Either(Box::new(letters(&l[1..]))),
+            l => l,
+        },
         _ => match db::TYPES.binary_search_by(|e| e.0.cmp(name)) {
             Ok(i) => db::TYPES[i].1,
             // a type of a library with a public interface that doesn't say @frozen
@@ -189,6 +204,45 @@ fn named(name: &str, args: &[crate::swift_demangle::P]) -> Lay {
     if l == "?" { Lay::Unknown(name.into()) } else { letters(l) }
 }
 
+/// What the metadata of a library without a public interface says about a type (gen_swift_private_types.py).
+fn private_type(name: &str) -> Option<&'static str> {
+    private::TYPES.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| private::TYPES[i].1)
+}
+
+/// The structs, enums and protocols in the types of the functions `names`, one a line
+/// for gen_swift_private_types.py: V, O or P and the path.
+pub fn types_in<'a>(names: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    fn walk(n: &N, out: &mut BTreeSet<String>) {
+        match n {
+            N::Nominal(k @ ('V' | 'O' | 'P'), c, _) if !path(n).contains('?') && !path(c).starts_with("__C") => {
+                out.insert(format!("{k} {}", path(n)));
+            }
+            N::Bound(n, v) => {
+                walk(n, out);
+                v.iter().for_each(|n| walk(n, out));
+            }
+            N::Tuple(v) | N::Existential(v, _) => v.iter().for_each(|n| walk(n, out)),
+            N::Func(_, a, b, _) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            N::Metatype(n) | N::ExistentialMetatype(n) | N::InOut(n) | N::Extension(n) | N::Accessor(_, n) | N::Static(n) | N::Thunk(n) => walk(n, out),
+            N::Entity(_, c, t, _) => {
+                walk(c, out);
+                walk(t, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for n in names {
+        if let Some(n) = demangle(n) {
+            walk(&n, &mut out);
+        }
+    }
+    out
+}
+
 /// The type that makes `t` an address only because nothing says it is @frozen.
 fn guessed(t: &N) -> Option<String> {
     let name = match t {
@@ -197,7 +251,7 @@ fn guessed(t: &N) -> Option<String> {
         N::Nominal(k, ..) if *k != 'C' => path(t),
         _ => return None,
     };
-    let unlisted = db::TYPES.binary_search_by(|e| e.0.cmp(&name)).is_err();
+    let unlisted = db::TYPES.binary_search_by(|e| e.0.cmp(&name)).is_err() && private_type(&name).is_none();
     let resilient = name.split_once('.').is_some_and(|(m, _)| m != "Swift" && db::RESILIENT.binary_search(&m).is_ok());
     (unlisted && resilient).then_some(name)
 }
@@ -208,6 +262,10 @@ fn explode(l: Lay) -> Arg2 {
         Lay::Is { fields, .. } => fields,
         Lay::Address => return Ok(vec![(8, false)]),
         Lay::OneOf(v) => return Err(Arg::OneOf(v)),
+        Lay::Either(l) => {
+            let v = explode(*l)?;
+            return if v == [(8, false)] { Ok(v) } else { Err(Arg::Either(v)) };
+        }
         Lay::Unknown(s) => return Err(Arg::Unknown(s)),
     };
     let mut out: Vec<Piece> = vec![];
@@ -286,7 +344,7 @@ pub fn signature(name: &str) -> Option<Sig> {
         if !matches!(acc, Some('s' | 'M' | 'r')) {
             let l: Vec<Lay> = v.iter().map(|t| lay(t)).collect();
             let sure = l.iter().filter(|l| **l == Lay::Address).count();
-            let may = l.iter().filter(|l| matches!(l, Lay::Unknown(_) | Lay::OneOf(_))).count();
+            let may = l.iter().filter(|l| matches!(l, Lay::Unknown(_) | Lay::OneOf(_) | Lay::Either(_))).count();
             let words = |n: usize| if n > 1 { vec![(8, false); n] } else { vec![] };
             if may > 0 && sure + may > 1 {
                 args.push(Arg::OneOf((sure..=sure + may).map(words).collect()));
@@ -328,6 +386,7 @@ pub fn stack_words(name: &str) -> (u32, u32) {
     let most = |a: &Arg| match a {
         Arg::Is(_) | Arg::Address(_) => 1,
         Arg::OneOf(v) => v.iter().map(|v| v.len()).max().unwrap_or(0),
+        Arg::Either(v) => v.len().max(1),
         // more than four pieces and it goes by address
         Arg::Unknown(_) => 4,
     };
@@ -456,6 +515,7 @@ impl Solve<'_> {
             }
             Some(Arg::Is(p)) => self.with(at, &[*p], &mut found),
             Some(Arg::OneOf(v)) => v.iter().for_each(|v| self.with(at, v, &mut found)),
+            Some(Arg::Either(v)) => [&[(8, false)][..], v].iter().for_each(|v| self.with(at, v, &mut found)),
             Some(Arg::Address(_)) => self.with(at, &[(8, false)], &mut found),
             Some(Arg::Unknown(_)) => self.any(at, 4, vec![], &mut found),
         }
@@ -528,13 +588,14 @@ pub enum Answer {
 pub fn from_name(sig: &Sig) -> Answer {
     let unknown: Vec<String> = sig.args.iter().filter_map(|a| if let Arg::Unknown(s) = a { Some(s.clone()) } else { None }).collect();
     let few = |p: &[Piece]| p.iter().filter(|p| !p.1).count();
-    if !unknown.is_empty() || sig.args.iter().any(|a| matches!(a, Arg::OneOf(v) if v.len() != 2 || !v[1].is_empty())) {
+    if !unknown.is_empty() || sig.args.iter().any(|a| matches!(a, Arg::Either(_)) || matches!(a, Arg::OneOf(v) if v.len() != 2 || !v[1].is_empty())) {
         // four pieces at most each: with room left in the registers none of it matters
         let (mut n, mut fp) = (0, 0);
         for a in &sig.args {
             let (i, f) = match a {
                 Arg::Is(p) => (few(&[*p]), 1 - few(&[*p])),
                 Arg::OneOf(v) => (v.iter().map(|v| few(v)).max().unwrap_or(0), v.iter().map(|v| v.len() - few(v)).max().unwrap_or(0)),
+                Arg::Either(v) => (few(v).max(1), v.len() - few(v)),
                 Arg::Unknown(_) => (4, 4),
                 Arg::Address(_) => (1, 0),
             };
@@ -566,6 +627,23 @@ fn refuted((l, tail): &(Layout, usize), st: &[Store]) -> bool {
 
 /// What the name and the stores before its calls say together.
 pub fn from_calls(sig: &Sig, sites: &[Site]) -> Answer {
+    match settle(sig, sites) {
+        // the calls allow more than one layout: the likely one, if it is among them
+        Answer::Open(v) if sig.args.iter().any(|a| matches!(a, Arg::Either(_))) => {
+            let args = sig.args.iter().map(|a| if let Arg::Either(_) = a { Arg::Is((8, false)) } else { a.clone() }).collect();
+            let sig = Sig { args, tail: sig.tail };
+            let told = |l: &Layout| sites.iter().all(|s| l.iter().filter(|e| e.1 < REG).all(|e| covered(&s.stores, e.1, e.2, true)));
+            match settle(&sig, sites) {
+                Answer::Packed(l) if told(&l[..l.len() - (sig.tail as usize).min(l.len())].to_vec()) => Answer::Packed(l),
+                Answer::Plain => Answer::Plain,
+                _ => Answer::Open(v),
+            }
+        }
+        a => a,
+    }
+}
+
+fn settle(sig: &Sig, sites: &[Site]) -> Answer {
     let mut all: Option<Layout> = None;
     let guesses = || sig.args.iter().filter_map(|a| if let Arg::Address(s) = a { Some(s.clone()) } else { None });
     let (open, sigs) = match from_name(sig) {
@@ -691,6 +769,35 @@ mod tests {
         assert_eq!(complete(&l, &[st(&a)]), None);
     }
 
+    /// Podcasts, on Play. MediaLibrary.Item.init, 48 words: three enums its library may still change go by address, the
+    /// ones it says it won't are a byte (a state) and a number with a nil flag (AdamID). Copied as words, the callee read
+    /// Bools as pointers.
+    #[test]
+    fn podcast_episode() {
+        let s = signature("$s18PodcastsFoundation0A12MediaLibraryC0C4ItemV5title8assetURL013fallbackAssetH006streamH004feedH011languageTag12storeTrackId012podcastStoreQ04uuid4guid17externalContentID6author8duration8playhead21preferredPlaybackRate22playbackSettingsSource07artworkH015itemDescription13serverArtwork14isSubscribable11releaseDate5album20isSubscriptionActive10isExplicit12isRestricted20subscriptionRequired8itemType9priceType9mediaKind010downloadedC5Kinds08requiresJ5Token0G19TokenExpirationDate13episodeNumber12seasonNumber0R8IsSerial019showArtworkTemplateH011artworkInfo20transcriptIdentifier18isAppleNewsEpisode19isAppleMusicEpisode16transcriptSource05shareH00R4UUID011restorationweX09isShallow14isFromSidepack0L7Deleted0R17SubscriptionState0R11PageContextAESSSg_A27_A27_A27_A27_A27_AA04AdamX0VSgA30_A27_A27_A27_A27_S2dSgSfSgA27_0B00H0VSgA27_AA13ServerArtworkCSgSbA33_4DateVSgA27_S4bAE0E4TypeOSgAA9PriceTypeOSgAA24PodcastEpisodeAttributesC0C4KindOSgShyA52_GSbA42_s5Int64VA56_SbA27_SDySSA33_4DataVGA27_S2bA27_A36_A27_A27_S3bAA17PodcastStateModelV14SanitizedStateOSgA27_tcfC").unwrap();
+        let Answer::Packed(l) = from_name(&s) else { panic!() };
+        // storeTrackId and its flag; itemType, priceType, mediaKind; the last Bool, the state, the page's context
+        for e in [(6, 32, 8), (7, 40, 1), (35, 240, 8), (36, 248, 8), (37, 256, 8)] {
+            assert!(l.contains(&e), "{e:?} {l:?}");
+        }
+        assert_eq!(l[60..64].iter().map(|e| (e.1, e.2)).collect::<Vec<_>>(), [(418, 1), (419, 1), (424, 8), (432, 8)]);
+        // what ShelfKit stores before its call
+        let at = [(0, 8), (8, 8), (16, 16), (32, 8), (40, 1), (48, 8), (56, 1), (64, 16), (80, 16), (96, 16), (112, 8), (120, 8), (128, 8), (136, 1), (144, 8), (152, 16), (168, 8), (176, 16), (192, 8), (200, 1), (208, 8), (216, 16), (232, 1), (233, 1), (234, 1), (235, 1), (240, 8), (248, 8), (256, 8), (264, 8), (272, 1), (280, 8), (288, 8), (296, 8), (304, 1), (312, 16), (328, 8), (336, 8), (344, 8), (352, 2), (360, 16), (376, 8), (384, 16), (400, 16), (416, 4), (424, 16)];
+        assert!(at.iter().all(|&(o, z)| l.iter().filter(|e| e.1 < REG && o <= e.1 && e.1 + e.2 <= o + z).map(|e| e.2).sum::<u16>() == z));
+    }
+
+    /// WidgetNowPlayingInfo.init: the metadata leaves open whether a ContentID goes by address or in three pieces; the call says
+    /// pieces.
+    #[test]
+    fn address_or_pieces() {
+        let s = signature("$s18PodcastsFoundation20WidgetNowPlayingInfoV16currentEpisodeID02isE018predictedStartDate0k10CompletionM013timeRemaining8duration022showPlayerArtworkUntilM0AcA07ContentI0OSg_Sb0B00M0VSgAQSdSgArQtcfC").unwrap();
+        assert!(matches!(from_name(&s), Answer::Open(_)));
+        let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 8), (8, 1), (16, 8)])]) else { panic!() };
+        assert_eq!(l[..5], [(0, REG + 6, 8), (1, REG + 7, 8), (2, 0, 8), (3, 8, 1), (4, 16, 8)]);
+        // nothing seen: the address
+        assert_eq!(from_calls(&s, &[st(&[(0, 8)])]), Answer::Plain);
+    }
+
     /// Two calls that say different things settle nothing.
     #[test]
     fn calls_that_disagree() {
@@ -721,11 +828,16 @@ mod tests {
         assert_eq!(l[..5], [(0, REG + 6, 8), (1, REG + 7, 8), (2, 0, 8), (3, 8, 1), (4, 9, 1)]);
     }
 
-    /// ActivityKit's ActivityRequest.init (mediaremoteagent): ActivityProtectionType isn't in the public interface, and the
-    /// name alone makes it an address. Its call stores a byte for it, behind two Bools in one store.
+    /// ActivityKit's ActivityRequest.init (mediaremoteagent): ActivityProtectionType isn't in the public interface. Its
+    /// metadata says a byte; without that, as here, the name alone makes it an address. Its call stores a byte for it, behind two Bools in one store.
     #[test]
     fn name_refuted_by_the_call() {
         let s = signature("$s11ActivityKit0A0C7RequestV10attributes7content12sceneTargets010alertSceneG019presentationOptions0E14SourceRequests11isEphemeral0N9Unbounded0N9Momentary0N9Important15protectionClass9startDateAEyx_Gx_AA0A7ContentVy0W5StateQzGSDyAA0a12PresentationK0V0aY11DestinationOAA0I6TargetOADOGA3_AYSayAA0awL0OADOGS4bAA0a10ProtectionT0OSg10Foundation0V0VtcfC").unwrap();
+        let Answer::Packed(l) = from_name(&s) else { panic!() };
+        assert_eq!(l[2..5], [(2, 0, 1), (3, 1, 1), (4, 2, 1)]);
+        let mut s = s;
+        let i = s.args.iter().rposition(|a| *a == Arg::Is((1, false))).unwrap();
+        s.args[i] = Arg::Address("ActivityKit.ActivityProtectionType".into());
         let Answer::Packed(l) = from_name(&s) else { panic!() };
         assert_eq!(l[2..5], [(2, 0, 1), (3, 1, 1), (4, 8, 8)]);
         let call = st(&[(0, 2), (2, 1), (8, 8), (16, 8), (24, 8)]);

@@ -29,6 +29,7 @@ mod glue;
 mod csig_db;
 mod swiftdoors;
 mod swift_demangle;
+mod swift_private_db;
 mod swift_sig;
 mod swift_types_db;
 mod swiftpk_db;
@@ -531,6 +532,14 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
         println!("imports called with packed stack arguments: {}", l.len());
         return Ok(());
     }
+    if what == "--dump-swift-types" {
+        // what a program imports, by its load commands: many a symbol table (NLIST_OUTOFSYNC) lacks names
+        let m = macho::Macho::parse(data)?;
+        for t in swift_sig::types_in(m.imports.iter().map(|i| i.name.as_str())) {
+            println!("{t}");
+        }
+        return Ok(());
+    }
     if what == "--dump-swift-calls" {
         // calls of Swift imports with arguments past the registers (swift_sig.rs): what the bridge does with them.
         // name: the mangled name says it all; calls: the call sites settle it; word: passed as before, layout unknown
@@ -765,7 +774,7 @@ fn real_main() -> Result<(), String> {
                 build_rt_dir = Some(args[i + 1].clone());
                 i += 1
             }
-            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-async" | "--dump-stack-args" | "--dump-packed-calls" | "--dump-blocks" | "--dump-boundary-calls" | "--dump-swift-calls" | "--dump-fp-calls" | "--dump-variadic-sends" => {
+            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-async" | "--dump-stack-args" | "--dump-packed-calls" | "--dump-blocks" | "--dump-boundary-calls" | "--dump-swift-calls" | "--dump-swift-types" | "--dump-fp-calls" | "--dump-variadic-sends" => {
                 dump = Some((args[i].clone(), args[i + 1].clone()));
                 i += 1
             }
