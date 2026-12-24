@@ -182,7 +182,7 @@ fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path) -> Result<
 }
 
 pub fn run(a: &crate::Args) -> Result<()> {
-    let (kit, out, keep) = (PathBuf::from(a.need("kit")?), PathBuf::from(a.need("out")?), PathBuf::from(a.need("keep")?));
+    let (kit, out, keep) = (PathBuf::from(a.need("kit")?), PathBuf::from(a.need("out")?), PathBuf::from(a.need("work")?));
     let system = a.path("system").unwrap_or_else(|| "/".into());
     let list = wanted(&fs::read(a.need("parts")?)?)?;
     let recipe = Recipe::parse(&fs::read(kit.join("recipe.json"))?).context("recipe.json")?;

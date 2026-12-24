@@ -371,6 +371,19 @@ pub fn report(o: &ReportOptions) -> Result<()> {
 }
 
 #[cfg(test)]
+mod args_tests {
+    /// An option that is also in FLAGS takes no value: `--keep DIR` ended every "prepare" of the update helper.
+    #[test]
+    fn the_update_helpers_command_line_is_understood() {
+        let line = "--kit k --parts p --out o --work w --system / --collection-sha256 0";
+        let a = super::Args::parse(&line.split(' ').map(String::from).collect::<Vec<_>>(), &super::FLAGS).unwrap();
+        for (k, v) in [("kit", "k"), ("parts", "p"), ("out", "o"), ("work", "w"), ("system", "/"), ("collection-sha256", "0")] {
+            assert_eq!(a.need(k).unwrap(), v);
+        }
+    }
+}
+
+#[cfg(test)]
 mod notices_tests {
     #[test]
     fn the_shipped_notices_carry_the_licence_texts() {

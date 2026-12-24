@@ -138,7 +138,7 @@ impl Updater<'_> {
         private_dir(&tmp).map_err(fe)?;
 
         let mut c = Command::new(dir.join("kit/bin/anathema-core"));
-        c.arg("prepare").arg("--kit").arg(dir.join("kit")).arg("--parts").arg(&list).arg("--out").arg(self.system().prepared(&m.version)).arg("--keep").arg(dir.join("keep"));
+        c.arg("prepare").arg("--kit").arg(dir.join("kit")).arg("--parts").arg(&list).arg("--out").arg(self.system().prepared(&m.version)).arg("--work").arg(dir.join("keep"));
         c.arg("--system").arg(self.paths.system("/")).args(["--collection-sha256", &collection.sha256]);
         c.env("TMPDIR", &tmp).current_dir(&tmp).stdin(Stdio::null()).stdout(Stdio::piped());
         c.stderr(File::create(dir.join("prepare.log")).map_err(fe)?).process_group(0);

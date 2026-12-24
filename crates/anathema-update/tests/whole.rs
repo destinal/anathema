@@ -573,8 +573,8 @@ fn kit(script: &str) -> Vec<u8> {
     b.into_inner().unwrap()
 }
 
-/// arguments: prepare --kit K --parts P --out O --keep D ...
-const MAKES: &str = r#"[ "$1 $2 $4 $6 $8" = "prepare --kit --parts --out --keep" ] || exit 9
+/// arguments: prepare --kit K --parts P --out O --work D ...
+const MAKES: &str = r#"[ "$1 $2 $4 $6 $8" = "prepare --kit --parts --out --work" ] || exit 9
 echo '{"event":"prepare","phase":"fetch","done":1000000000,"total":4000000000}'
 mkdir -p "$7/usr/bin" "$9/boot"; cp "$3"/made/p* "$7/usr/bin/"; mkdir -p "$7/Library/LaunchDaemons"; cp "$3/made/job" "$7/Library/LaunchDaemons/net.summyt.anathema.metalshaders.plist"; cp "$3/made/xkc.bin" "$9/boot/"; echo run >> "$9/runs""#;
 
