@@ -180,7 +180,7 @@ enum DriverTexts {
     // MARK: the report
 
     static let reportTitle = "Report for the developer"
-    static let reportNote = "This is everything in it. It has no serial numbers, names or addresses. Nothing is sent: you save it and give it to the developer yourself."
+    static let reportNote = "This is everything in it. It has no serial numbers, no account names and no network addresses. Nothing is sent: you save it and give it to the developer yourself."
     static let save = "Save\u{2026}"
     static let reportFile = "Driver report"
 

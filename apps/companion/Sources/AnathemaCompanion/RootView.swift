@@ -39,6 +39,7 @@ struct RootView: View {
         .sheet(isPresented: Binding(get: { model.driverPage.dialog != nil }, set: { if !$0 { model.driverPage.close() } })) {
             DriverDialogView().environment(model.driverPage).presentationBackground(.clear)
         }
+        .modifier(DriverDrop(model: model))
         .environment(model.driverPage)
         .task {
             guard autoload else { return }

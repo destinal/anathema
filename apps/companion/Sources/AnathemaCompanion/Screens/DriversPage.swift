@@ -7,7 +7,6 @@ import AnathemaUI
 struct DriversPage: View {
     @Environment(DriverModel.self) private var drivers
     @State private var choosing = false
-    @State private var over = false
     @State private var removing: AddedDriver?
 
     var body: some View {
@@ -23,11 +22,6 @@ struct DriversPage: View {
             }
             .padding(.trailing, 4).padding(.bottom, 12)
         }
-        .overlay { if over { DropMark() } }
-        .dropDestination(for: URL.self) { urls, _ in
-            Task { await drivers.open(urls) }
-            return !urls.isEmpty
-        } isTargeted: { over = $0 && drivers.dialog == nil }
         .fileImporter(isPresented: $choosing, allowedContentTypes: DriverFile.types) { result in
             if case .success(let url) = result { Task { await drivers.open([url]) } }
         }
@@ -82,7 +76,28 @@ enum DriverFile {
     static let types: [UTType] = [UTType("com.apple.kernel-extension"), .zip, .diskImage].compactMap { $0 }
 }
 
-/// Over the page while a file is dragged onto it.
+/// A driver can be dropped anywhere in the window.
+struct DriverDrop: ViewModifier {
+    @Environment(\.isSnapshot) private var snapshot
+    var model: CompanionModel
+    @State private var over = false
+
+    func body(content: Content) -> some View {
+        // ImageRenderer cannot draw a drop target
+        if snapshot { content } else {
+            content
+                .overlay { if over { DropMark() } }
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard urls.contains(where: \.isFileURL) else { return false }
+                    model.section = .drivers
+                    Task { await model.driverPage.open(urls) }
+                    return true
+                } isTargeted: { over = $0 && model.driverPage.dialog == nil }
+        }
+    }
+}
+
+/// Over the window while a file is dragged onto it.
 private struct DropMark: View {
     var body: some View {
         ZStack {
