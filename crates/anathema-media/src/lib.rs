@@ -18,6 +18,7 @@ pub mod feed;
 pub mod hash;
 pub mod http;
 pub mod im4p;
+pub mod inflate;
 pub mod kdk;
 pub mod m27_apply;
 pub mod lzraven;

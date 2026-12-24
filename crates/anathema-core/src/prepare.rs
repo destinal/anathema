@@ -222,7 +222,9 @@ pub fn kit_index(a: &crate::Args) -> Result<()> {
     let lost: Vec<&&str> = want.iter().filter(|p| !ix.files.contains_key(**p)).collect();
     ensure!(lost.is_empty(), "not in Apple's package: {lost:?}");
     fs::write(&out, ix.format())?;
-    println!("{} programs, {} chunks", ix.files.len(), ix.chunks.len());
+    // for make-kit.py --download, which adds the App image
+    let bytes = Files::open(anathema_media::m27::open_any(source)?, &ix)?.cost(&(0..ix.chunks.len()).collect())?;
+    println!("{} programs, {} chunks, {bytes} bytes to download, of the App image more", ix.files.len(), ix.chunks.len());
     Ok(())
 }
 

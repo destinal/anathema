@@ -148,10 +148,18 @@ impl Updater<'_> {
         c.arg("--system").arg(self.paths.system("/")).args(["--collection-sha256", &collection.sha256]);
         c.env("TMPDIR", &tmp).current_dir(&tmp).stdin(Stdio::null()).stdout(Stdio::piped());
         c.stderr(File::create(dir.join("prepare.log")).map_err(fe)?).process_group(0);
-        // SAFETY: only setpriority runs between fork and exec: the person's own programs go first
+        // SAFETY: only these two calls run between fork and exec: the person's own programs go first, on the processor and
+        // on the drive, where 20 GB are read and written. The programs it starts inherit both
         unsafe {
             c.pre_exec(|| {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+                #[cfg(target_os = "macos")]
+                {
+                    extern "C" {
+                        fn setiopolicy_np(kind: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+                    }
+                    setiopolicy_np(0, 0, 4); // disk, this process, "utility": sys/resource.h
+                }
                 Ok(())
             })
         };

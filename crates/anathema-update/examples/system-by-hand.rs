@@ -20,12 +20,13 @@ fn main() {
         session: var("SESSION").unwrap_or_default(),
         first_uid: anathema_update::home::FIRST_UID,
         before_write: &pause,
+        forget_items: &|_, _| (),
     };
     let t = Instant::now();
     let r = match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["ready", list, version] => std::fs::read(list).map_err(|e| e.to_string()).and_then(|b| s.ready(&Parts::parse(&b, version)?)),
-        ["exchange"] => s.begin().and_then(|_| s.exchange()),
-        ["begin"] => s.begin(),
+        ["exchange"] => s.begin(false).and_then(|_| s.exchange()),
+        ["begin"] => s.begin(false),
         ["confirm"] => s.confirm(),
         ["undo"] => s.undo(),
         ["settle", boot @ ("new" | "old")] => s.settle(if boot == "new" { BootFiles::New } else { BootFiles::Old }).map(|x| println!("settled {x:?}")),
