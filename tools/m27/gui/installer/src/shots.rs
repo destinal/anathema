@@ -465,6 +465,11 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.dialog = Dialog::Erase(Box::new(d));
         Ok(())
     })?;
+    shot("20n-kept-start-over", "kept", &|st| {
+        let d = pick(st, "sdb")?;
+        st.app.dialog = Dialog::StartOver(Box::new(d));
+        Ok(())
+    })?;
     shot("20i-disk-damaged", "damaged", &|st| pick(st, "sdb").map(|_| ()))?;
     shot("20j-disk-unrecognised", "unrecognised", &|st| pick(st, "sdb").map(|_| ()))?;
     shot("20k-disk-unrecognised-confirm", "unrecognised", &|st| {

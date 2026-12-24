@@ -1219,11 +1219,13 @@ impl App {
                         w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &crate::screens::which_drive(&disk), |_| {});
                         if disk.stopped_beside() {
                             w::para(ui, Type::Body, INK2, "macOS was started next to other things on this drive and never finished. Those sections are removed and their room is free again. Everything else on the drive stays exactly as it is.");
-                            w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
                         } else {
                             w::para(ui, Type::Body, INK2, "macOS was started on this drive and never finished, so nothing on it works. It will be erased and the drive left empty, ready for a new installation.");
-                            w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
                         }
+                        if let Some(k) = self.snap.kept_on(&disk) {
+                            w::para(ui, Type::Body, INK, format!("The download from before goes too ({}). A new installation downloads it again.", k.amount()));
+                        }
+                        w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
                         buttons(ui, &mut |ui| {
                             let r = w::button(ui, Btn::Primary, "Cancel", true);
                             if self.take_focus("Cancel") {
