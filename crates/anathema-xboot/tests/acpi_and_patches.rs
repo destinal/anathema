@@ -4,7 +4,7 @@ use anathema_xboot::acpi::{
 use anathema_xboot::macho::KBASE;
 use anathema_xboot::patches::{
     apply_patch_in_buf, build_amd_cpuid_spoof_cave, cpuid_family_model, intel_needs_cpuid_spoof, commpage_enter_blob_fits, loadkexts_blob_fits,
-    patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
+    patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
     EARLY_VM_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
@@ -432,6 +432,21 @@ fn xhci_intx_patch_skips_the_msi_branch_once() {
     half[20..30].copy_from_slice(&site);
     assert_ne!(patch_xhci_intx(&mut half), 1);
     assert_eq!(&half[24..26], &[0x75, 0x2a]);
+}
+
+#[test]
+fn analytics_hub_stays_closed_when_the_site_is_unique() {
+    let site = [0xc6, 0x83, 0x40, 0x01, 0x00, 0x00, 0x01, 0x48, 0x8d, 0x3d];
+    let mut one = vec![0u8; 64];
+    one[20..30].copy_from_slice(&site);
+    assert_eq!(patch_analytics_hub(&mut one), 1);
+    assert_eq!(&one[20..30], &[0xc6, 0x83, 0x40, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x3d]);
+    let mut two = vec![0u8; 64];
+    two[10..20].copy_from_slice(&site);
+    two[40..50].copy_from_slice(&site);
+    let before = two.clone();
+    assert_eq!(patch_analytics_hub(&mut two), 2);
+    assert_eq!(two, before);
 }
 
 #[test]

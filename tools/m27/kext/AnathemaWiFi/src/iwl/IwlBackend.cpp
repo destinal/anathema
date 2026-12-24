@@ -388,7 +388,10 @@ public:
 	void apmInit();
 	void stopRxDma();
 	void stopMaster();
-	bool allocDma(DmaBlock &b, size_t len);
+	bool allocDma(DmaBlock &b, size_t len); /* true at once when b is there already */
+	bool allocRx();
+	bool allocQueue(TxQueue &q);
+	virtual bool allocRings();
 	void freeDma(DmaBlock &b);
 
 	virtual bool transInit();
@@ -741,20 +744,25 @@ void IwlBackend::setLtr()
 
 bool IwlBackend::allocDma(DmaBlock &b, size_t len)
 {
+	if (b.va)
+		return b.len >= len;
 	/* below 4 GiB, contiguous: the TFD and RBD formats take 64-bit addresses, but the context info sections must
 	 * not cross a 4 GiB boundary (ctxt-info.c), and below 4 GiB is the simplest way to promise that */
 	b.md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, len, 0x00000000FFFFF000ULL);
-	if (!b.md || b.md->prepare() != kIOReturnSuccess)
-		return false;
-	b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
-	if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess)
+	if (b.md && b.md->prepare() != kIOReturnSuccess)
+		OSSafeReleaseNULL(b.md);
+	if (!b.md)
 		return false;
 	UInt64 off = 0;
 	IODMACommand::Segment64 seg;
 	UInt32 n = 1;
-	if (b.cmd->gen64IOVMSegments(&off, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < len)
+	b.cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
+	if (!b.cmd || b.cmd->setMemoryDescriptor(b.md) != kIOReturnSuccess ||
+	    b.cmd->gen64IOVMSegments(&off, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < len) {
+		freeDma(b);                     /* the next try starts from nothing */
 		return false;
+	}
 	b.va = (uint8_t *)b.md->getBytesNoCopy();
 	b.pa = seg.fIOVMAddr;
 	b.len = len;
@@ -767,6 +775,29 @@ void IwlBackend::freeDma(DmaBlock &b)
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
 	if (b.md) { b.md->complete(); b.md->release(); b.md = nullptr; }
 	b.va = nullptr;
+}
+
+/* The rings and their buffers, up to 1 MB in one piece: taken at attach, soon after the machine's start, and kept. Later
+ * the memory below 4 GiB may have no such piece left, and the first join would fail for want of one. Every block is asked
+ * for by itself, so a start after a partial failure takes what is still missing. */
+bool IwlBackend::allocRx()
+{
+	return allocDma(rxFree, kRxQueueSize * (gen3 ? sizeof(iwl_rx_transfer_desc) : 8)) &&
+	    allocDma(rxUsed, kRxQueueSize * (gen3 ? sizeof(iwl_rx_completion_desc) : 4)) &&
+	    allocDma(rxStatus, 64) && allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize);
+}
+
+bool IwlBackend::allocQueue(TxQueue &q)
+{
+	return allocDma(q.tfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(q.bc, 4096) &&
+	    allocDma(q.buf, (size_t)kDataQueueSize * kTxBufSize);
+}
+
+bool IwlBackend::allocRings()
+{
+	return allocRx() && allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) &&
+	    allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize) &&
+	    allocQueue(txq[0]) && allocQueue(txq[1]);
 }
 
 /* ---- attach: map, interrupts, threads ------------------------------------------------------------------- */
@@ -819,6 +850,9 @@ bool IwlBackend::attach()
 		pnvmName[0] = 0;
 	LOG("firmware %s: %s, %u sections (lmac %u, umac %u, paging %u)%s%s", fwName, fw.name, fw.n_rt,
 	    fw.n_lmac, fw.n_umac, fw.n_paging, pnvmName[0] ? ", platform NVM " : "", pnvmName);
+
+	if (!allocRings())
+		LOG("no memory for the rings yet: the next power-on asks again");
 
 	wl = IOWorkLoop::workLoop();
 	if (!wl)
@@ -971,19 +1005,16 @@ bool IwlBackend::transInit()
 	}
 
 	/* RX queue 0: free RBDs (64-bit: address | vid), used RBDs (32-bit vid), status, the buffers */
-	if (!rxFree.va && (!allocDma(rxFree, kRxQueueSize * (gen3 ? sizeof(iwl_rx_transfer_desc) : 8)) ||
-	    !allocDma(rxUsed, kRxQueueSize * (gen3 ? sizeof(iwl_rx_completion_desc) : 4)) ||
-	    !allocDma(rxStatus, 64) || !allocDma(rxBufs, (size_t)kRxQueueSize * kRbSize)))
+	if (!allocRings()) {
+		LOG("no memory for the rings");
 		return false;
+	}
 	bzero(rxUsed.va, rxUsed.len);
 	bzero(rxStatus.va, rxStatus.len);
 	rxRead = rxWrite = 0;
 	for (uint32_t i = 0; i < kRxQueueSize; i++)
 		rxPut(i, i + 1);                /* vid 1..N */
 	/* the command queue: TFDs and one buffer per slot */
-	if (!cmdTfd.va && (!allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) ||
-	    !allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize)))
-		return false;
 	bzero(cmdTfd.va, cmdTfd.len);
 	cmdWrite = 0;
 	dataQueue = -1;
@@ -2828,8 +2859,7 @@ int IwlBackend::addDataQueue(int which)
 	const uint8_t tid = which ? 0 : IWL_MGMT_TID;
 	if (t.id >= 0)
 		return kWiFiOK;
-	if (!t.tfd.va && (!allocDma(t.tfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) || !allocDma(t.bc, 4096) ||
-	    !allocDma(t.buf, (size_t)kDataQueueSize * kTxBufSize)))
+	if (!allocRings())
 		return kWiFiErrNoMem;
 	bzero(t.tfd.va, t.tfd.len);
 	iwl_scd_queue_cfg_cmd q;

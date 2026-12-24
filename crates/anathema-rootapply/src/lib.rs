@@ -586,6 +586,12 @@ impl Applier {
             self.off(&format!("{ld}/{j}.plist"))?;
         }
 
+        // both end when they don't find its driver, and launchd started them again every 30 and 10 seconds for good
+        say("== no EndpointSecurity kext: endpointsecurityd and xprotectd only fail to start");
+        for j in ["com.apple.endpointsecurity.endpointsecurityd", "com.apple.security.xprotectd"] {
+            self.off(&format!("{ld}/{j}.plist"))?;
+        }
+
         let h = "/System/Library/Audio/Plug-Ins/HAL/MacAudio.driver";
         if self.t.is_dir(h) {
             say("== MacAudio.driver aside (coreaudiod dies with it)");
