@@ -19,6 +19,8 @@ mod kc;
 mod media;
 mod media_manifest;
 mod payload;
+#[cfg(all(feature = "ready-files", unix))]
+mod ready;
 mod report;
 mod root;
 mod rt;

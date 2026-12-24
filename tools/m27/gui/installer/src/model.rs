@@ -857,6 +857,8 @@ pub struct Versions {
     /// what that commit holds beyond main ("main 8714498c + #342 #347 …"), from image/engine.txt
     pub engine_contains: String,
     /// this program: its version, the commit it was built from, and when
+    /// a TEST image whose engine takes ready files instead of making them (image/ready-image.py marks it)
+    pub ready_files: bool,
     pub installer: String,
     pub installer_commit: String,
     pub built: String,

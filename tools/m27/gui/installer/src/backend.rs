@@ -169,6 +169,9 @@ impl Backend {
         sh.set(|s| s.vendor = vendor);
         let pack = sh.platform.wifi_pack();
         sh.log("info", format!("{}; kexts, loader and companion app from bundle {}; engine {} holds {}; installer {} ({}, {}); image {}", versions.line(), versions.bundle, versions.engine_commit, versions.engine_contains, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
+        if versions.ready_files {
+            sh.log("warn", "TEST: uses ready files (this image is for tests only, not for anyone's PC)");
+        }
         if versions.safe_mode {
             sh.log("warn", "started in safe mode (kernel arguments for PCs that do not come up with the usual ones)");
         }

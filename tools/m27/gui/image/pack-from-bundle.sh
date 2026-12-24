@@ -26,7 +26,7 @@
 # What it checks before it ends, and fails on:
 #   - every file of the bundle against BUILD-INFO.txt, before use and again inside the finished initramfs
 #   - the companion app in the bundle has the version of the system this release installs
-#   - no test-runtime marker (the bundle's runtime must have its manifest)
+#   - no test-runtime marker (the bundle's runtime must have its manifest), nothing that uses ready files
 #   - the debug port: its code is in the installer and stays closed unless a boot parameter (anathema.debug)
 #     opens it; no command line made here has that parameter, the stick's cmdline.txt has only comment lines,
 #     and no token is made
@@ -85,6 +85,7 @@ head_commit=$(git -C "$src" rev-parse HEAD)
 # still belong to this source, and the installer is the newer one (a fix to the installer after the bundle was cut).
 git -C "$src" merge-base --is-ancestor "$cut_from" "$head_commit" || { echo "pack-from-bundle.sh: the bundle was cut from $cut_from, which the checkout ($head_commit) does not contain" >&2; exit 1; }
 [ -z "$(git -C "$src" diff --name-only "$cut_from" "$head_commit" | grep -v -e '^tools/m27/gui/' -e '^tools/release/' -e '^docs/' -e '^.github/workflows/' -e '^crates/anathema-flash/' -e '^installers/')" ] || { echo "pack-from-bundle.sh: the checkout differs from the bundle's commit $cut_from in something the engine is built from" >&2; exit 1; }
+"$here/no-ready-files.sh" "$b"
 [ -f "$b/assets/rt/rt.manifest" ] || { echo "pack-from-bundle.sh: the bundle's runtime has no manifest (a test runtime)" >&2; exit 1; }
 # Releases reuse bundles, and the app in one is a built program: a new version number in the source does not reach it.
 want=$(sed -n 's/^pub const SYSTEM_VERSION: &str = "\(.*\)";$/\1/p' "$src/crates/anathema-rootapply/src/lib.rs")
@@ -221,6 +222,7 @@ while True:
 (cd "$work/verify/opt/anathema" && find anathema-core assets -type f | sort) | diff - "$work/bundle-files.txt" > /dev/null || { echo "pack-from-bundle.sh: the image's engine folder does not hold exactly the bundle's files" >&2; exit 1; }
 (cd "$work/verify/opt/anathema" && sha256sum $(cut -c67- "$work/build-info.sha256")) > "$dist/engine-sha256.txt"
 echo "engine files identical to the bundle: $(grep -c ': OK$' "$dist/engine-check.txt") of $(wc -l < "$work/build-info.sha256") (dist/engine-sha256.txt)"
+"$here/no-ready-files.sh" "$work/verify"
 [ ! -e "$work/verify/etc/anathema/dev-rt" ] || { echo "pack-from-bundle.sh: a test-runtime marker is in the image" >&2; exit 1; }
 for f in anathema-installer.efi anathema-installer-safe.efi; do
 	python3 "$img/mkefi.py" --in "$dist/$f" --show > "$dist/$f.show.txt"

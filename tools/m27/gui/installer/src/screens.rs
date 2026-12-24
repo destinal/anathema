@@ -1220,6 +1220,9 @@ impl App {
     fn install(&mut self, ui: &mut Ui) {
         let i = self.snap.install.clone();
         let failed = i.phase == Phase::Failed;
+        if self.snap.versions.ready_files {
+            w::notice(ui, Tone::Warn, "TEST: uses ready files", "Some parts were made by an earlier installation. Not for real use.", |_| {});
+        }
         match i.phase {
             Phase::Failed => {
                 let mut f = failure_words(i.failure.as_ref());
