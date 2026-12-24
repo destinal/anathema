@@ -385,6 +385,8 @@ pub enum OtherSystem {
     None,
     /// "Windows on Samsung SSD 870"
     Named { name: String, on: String },
+    /// more than one could be the one this PC uses, each as it is offered
+    Several(Vec<String>),
     /// something that may be a system, and nothing that says what it is
     Unclear { on: String, old: bool },
 }
@@ -443,7 +445,7 @@ pub fn unread_line(on: &str, old: bool) -> String {
 }
 
 /// The Done screen, where the other system keeps starting first: said before what the first start of macOS is like.
-/// Picking “Anathema” in the boot menu opens our start menu, which goes on to the other system after five seconds.
+/// Picking “Anathema” in the boot menu opens our start menu, which goes on to the other system after ten seconds.
 /// None in every other case, where `start_text` is what is said.
 pub fn installed_other_first(o: &Outcome, vendor: &str) -> Option<String> {
     if o.unread || !o.kept || o.asked != Start::Other {
@@ -453,7 +455,7 @@ pub fn installed_other_first(o: &Outcome, vendor: &str) -> Option<String> {
         Some(k) => format!("press {k}"),
         None => "press the boot-menu key (F12 on most PCs; F8, F9, F11 or Esc on others)".into(),
     };
-    Some(format!("When you restart, this PC starts {}, as before. To start macOS: turn on the PC, {key}, choose Anathema, and then choose macOS before the five seconds are over. {FROM_FILE} If macOS starts by itself all the same, start this installer again and choose “Change which system starts first”.", o.other))
+    Some(format!("When you restart, this PC starts {}, as before. To start macOS: turn on the PC, {key}, choose Anathema, and then choose macOS before the ten seconds are over. {FROM_FILE} If macOS starts by itself all the same, start this installer again and choose “Change which system starts first”.", o.other))
 }
 
 /// What the Done screen says about starting the two systems: only what the PC kept.
@@ -474,6 +476,16 @@ pub fn start_text(o: &Outcome, vendor: &str) -> String {
     }
 }
 
+/// Said beside another system where a partition here is encrypted by BitLocker (device encryption is the same). Windows
+/// asks for the recovery key when anything but its own boot entry starts it, as the start menu's last line does; it was
+/// seen to start without it by its own entry afterwards, unless the key had been typed: then it is bound to that way, and
+/// its own entry asks (Windows 11 26300 with a TPM, in a VM).
+pub fn locked_windows(disks: &[Disk]) -> Option<&'static str> {
+    disks.iter().flat_map(|d| &d.parts).any(|p| p.fs == "BitLocker").then_some(
+        "Windows on this PC is encrypted with BitLocker. If it asks for its recovery key, don’t type it: switch the PC off, start it again and choose the first line with Windows in the start menu, or Windows in the boot menu. Type the key only if it asks there too. Save the key in any case: aka.ms/myrecoverykey.",
+    )
+}
+
 /// "Change which system starts first", or the way back: what was found and can be done.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BootMovePlan {
@@ -481,6 +493,8 @@ pub struct BootMovePlan {
     pub can_go_back: bool,
     /// the other system, when there is one to choose against
     pub other: Option<String>,
+    /// more than one could be the one this PC uses: chosen from before anything else
+    pub several: Vec<String>,
     /// a drive the menu has nothing to start on, and whether it was read
     pub unclear: Option<(String, bool)>,
     pub found: Vec<String>,
@@ -1288,6 +1302,13 @@ mod place_tests {
         assert_eq!(layout_beside(REGION_MIN, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
         assert!(layout_beside(REGION_MIN, Some(MACOS_MIN + 5 * GIB)).is_none(), "more than fits");
         assert_eq!(macos_room_beside(REGION_MIN), Some(41 * GIB));
+    }
+
+    #[test]
+    fn an_encrypted_windows_is_named_and_a_plain_one_is_not() {
+        let with = |fs: &str| [gpt_disk(vec![], 64 * GIB), gpt_disk(vec![part(1, 0, 1, "EFI system", "", "FAT32"), part(3, 1, 200, "Microsoft basic data", "", fs)], 256 * GIB)];
+        assert_eq!(locked_windows(&with("NTFS")), None);
+        assert!(locked_windows(&with("BitLocker")).unwrap().contains("recovery key"));
     }
 
     #[test]
