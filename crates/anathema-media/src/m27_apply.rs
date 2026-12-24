@@ -75,6 +75,12 @@ impl Tree {
     }
     /// Write a file with its final mode (host copy gets at least 0600).
     pub fn put(&mut self, rel: &str, data: &[u8], mode: u16) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if rel.starts_with("Library/Preferences/FeatureFlags/") {
+            for (k, _) in parse_any(data)?.0.as_dict().into_iter().flatten() {
+                assert!(anathema_rootapply::setting_listed(&format!("/{rel}"), k), "{k} in /{rel} is not in tools/release/settings.txt: an update would leave it out");
+            }
+        }
         if let Some(d) = self.p(rel).parent() {
             fs::create_dir_all(d)?;
         }
@@ -147,6 +153,8 @@ impl Tree {
     pub fn defaults_write(&mut self, rel: &str, key: &str, val: Value, mode: u16) -> Result<()> {
         let (mut v, bin) = if self.exists(rel) { self.read_plist(rel)? } else { (Value::Dict(vec![]), true) };
         dict_set(&mut v, key, val)?;
+        let at = format!("/{rel}");
+        debug_assert!(anathema_rootapply::setting_listed(&at, key) || HEADLESS_OFF.contains(&key), "{key} in {at} is not in tools/release/settings.txt: an update would leave it out");
         self.write_plist(rel, &v, bin, mode)
     }
     /// `defaults delete FILE KEY`: true when the key was there. A missing file or key leaves the tree alone.

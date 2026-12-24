@@ -1,0 +1,31 @@
+# Every setting the installer writes into preference files that macOS and people write into as well, and what an update of
+# the whole system does about it on an installed Mac (started-set.py). A new one in the installer without a line here
+# fails the installer's tests: nobody would notice that updated Macs lack it.
+#
+#   file <TAB> key <TAB> rule      * as key: any
+#
+#   bring    the update brings it: read from both installations, changed only on a Mac where the key is still as the
+#            version before left it, put back by the undo. Files that hold nothing else (FeatureFlags) belong here too: as
+#            whole files a line a person has added would refuse the whole update
+#   there    every released version has written it already
+#   person   an answer given at the installation or in System Settings
+#   test     only in test builds
+/Library/Preferences/FeatureFlags/Domain/FuseBoard.plist	enable_skybridge	bring
+/Library/Preferences/FeatureFlags/Domain/MenuBar.plist	MenuBarQFA	bring
+/Library/Preferences/FeatureFlags/Domain/MenuBar.plist	LiveActivitiesQFA	bring
+/Library/Preferences/com.apple.screensaver.plist	loginWindowIdleTime	bring
+/Library/Preferences/com.apple.CoreDisplay.plist	useIOP	there
+/Library/Preferences/com.apple.CoreDisplay.plist	useIOP_onIG	there
+/Library/Preferences/com.apple.SoftwareUpdate.plist	*	there
+/Library/Preferences/com.apple.commerce.plist	AutoUpdate	there
+/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist	DADisableUnreadableNotification	there
+/Library/Preferences/com.apple.loginwindow.plist	MiniBuddyLaunch	there
+/private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.softwareupdated	there
+/private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.mobile.softwareupdated	there
+/private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.softwareupdate_firstrun_tasks	there
+/private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.modelmanagerd	there
+/Library/Preferences/.GlobalPreferences.plist	*	person
+/Library/Preferences/com.apple.HIToolbox.plist	*	person
+/Library/Preferences/com.apple.loginwindow.plist	GuestEnabled	person
+/Library/Preferences/com.apple.loginwindow.plist	autoLoginUser	test
+/Library/Preferences/com.apple.loginwindow.plist	autoLoginUserScreenLocked	test

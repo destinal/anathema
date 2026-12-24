@@ -16,6 +16,8 @@ pub use tree::{Data, Inode, MemFs, Meta, Node, Tree};
 const NECP: &[u8] = include_bytes!("../data/necp.plist");
 const NETDETECT: &[u8] = include_bytes!("../data/netdetect.plist");
 const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
+/// What an update does about each setting the installer writes (tools/release/settings.txt).
+const SETTINGS: &str = include_str!("../../../tools/release/settings.txt");
 const KEYBOARDS: &str = include_str!("../data/keyboards.tsv");
 // apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
@@ -296,6 +298,15 @@ fn rel(p: &str) -> &str {
     p.trim_start_matches('/')
 }
 
+/// Whether an update knows what to do about this setting. Homes have their own repair (`home`), and headless test images
+/// (`HEADLESS_OFF`) and the installer's own stick (disabled.501) are never updated.
+pub fn setting_listed(file: &str, key: &str) -> bool {
+    if !file.starts_with("/Library/Preferences/") && !file.starts_with("/private/var/root/Library/Preferences/") && file != "/private/var/db/com.apple.xpc.launchd/disabled.plist" {
+        return true;
+    }
+    SETTINGS.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).any(|(f, r)| f == file && r.split_once('\t').is_some_and(|(k, _)| k == key || k == "*"))
+}
+
 impl Applier {
     fn glob(&self, dir: &str, prefix: &str, suffix: &str) -> Vec<String> {
         self.t
@@ -337,6 +348,7 @@ impl Applier {
     /// `defaults write BASE KEY value`: binary result, existing meta kept, new files 0644
     fn defaults(&mut self, base: &str, key: &str, val: Value) -> Result<()> {
         let p = format!("{base}.plist");
+        debug_assert!(setting_listed(&p, key), "{key} in {p} is not in tools/release/settings.txt: an update would leave it out");
         let mut v = if self.t.is_file(&p) {
             let bytes = self.t.read(&p)?;
             match pl::load(&bytes) {

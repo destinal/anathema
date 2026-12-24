@@ -32,7 +32,7 @@ pub struct Setting {
     pub old: Vec<Option<Value>>,
     /// null: the key goes away
     pub new: Option<Value>,
-    /// of the file, when there is none yet
+    /// of the file, when there is none: a new one, or one that went with its last key and comes back
     pub mode: u32,
 }
 
@@ -44,7 +44,7 @@ pub(crate) struct Change {
     was: Option<Value>,
     new: Option<Value>,
     mode: u32,
-    /// there was no such file: an empty one goes away again
+    /// there was no such file: an empty one goes away again, as one does that the update takes the last key out of
     made: bool,
 }
 
@@ -145,11 +145,11 @@ pub(crate) fn turn(list: &[Change], forward: bool, at: &dyn Fn(&str) -> std::pat
         let (from, to) = if forward { (&c.was, &c.new) } else { (&c.new, &c.was) };
         let file = at(&c.file);
         let r = open(&file).and_then(|o| {
-            if o.is(&c.key, to) || !o.is(&c.key, from) || (!forward && o.meta.is_none()) {
+            if o.is(&c.key, to) || !o.is(&c.key, from) {
                 return Ok(0);
             }
             before_write();
-            o.put(&file, &c.key, to, c.mode, !forward && c.made).map(|_| 1)
+            o.put(&file, &c.key, to, c.mode, if forward { c.new.is_none() } else { c.made }).map(|_| 1)
         });
         match r {
             Ok(n) => done += n,
