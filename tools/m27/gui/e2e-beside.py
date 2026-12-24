@@ -332,6 +332,11 @@ def beside(a):
         run.shot("disk-beside-chosen")
         d.click("Install…")
         time.sleep(2.8)
+        if d.state()["ui"].get("dialog") == "Which":      # a system the installer knows: it stays the one that starts first
+            run.shot("which-first")
+            result["which_first"] = [w["label"] for w in d.widgets()][-4:]
+            d.click("Continue")
+            time.sleep(2.8)
         run.shot("beside-confirm")
         asked = d.state()["ui"].get("dialog_drive") or {}
         if asked.get("serial") != "OTHEROS000001" or asked.get("replaces_partition") is not None:
