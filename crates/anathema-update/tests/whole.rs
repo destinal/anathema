@@ -180,7 +180,7 @@ impl Pc {
         self.helper("one", power, |u| u.apply(dir.to_str().unwrap())).0
     }
     fn stage_now(&self) -> Option<Stage> {
-        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| () };
+        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| () };
         s.stage().unwrap().map(|x| x.1)
     }
     /// The loader, with what it is about to start looked at. False: it went back and resets.
@@ -263,7 +263,10 @@ impl Pc {
         assert_eq!(self.env.install()["system"], VERSIONS[s + new as usize], "{at}: record");
         assert!(!on.contains_key("anathema/update-pending"), "{at}: still pending");
         if self.stage_now().is_some_and(|s| s != Stage::Ready) {
-            assert_eq!(self.stage_now(), Some(if new { Stage::Confirmed } else { Stage::Old }), "{at}");
+            let now = self.stage_now().unwrap();
+            // given up before it began: the journal is still the one of the update before
+            let before = !new && s > 0 && now == Stage::Confirmed;
+            assert!(now == if new { Stage::Confirmed } else { Stage::Old } || before, "{at}: {now:?}");
         }
     }
     fn keychain(&self) -> String {

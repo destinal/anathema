@@ -59,13 +59,17 @@ This Mac makes the new files itself ([prepare.rs](../crates/anathema-update/src/
 
 A kit is handed out, so it holds our own work and nothing else. `system-update.sh` holds every file in it against [kit-files.txt](../tools/release/kit-files.txt), the list of all a kit may hold and where each file comes from, and against `--sums`, the hashes written where our files were built ([check-kit.py](../tools/release/check-kit.py)). Anything else stops the release: a file that is not on the list, one signed under an identifier of Apple's, one whose hash is Apple's or that of a file the Mac is to make. Programs the installer keeps under another name are made from Apple's original too (`place` in `recipe.json`), and a switch in one of Apple's texts goes in as that line alone (`insert`). Kext collections without a kit, kernels and `--programs` hold Apple's code and need `--private`: such a release is for our own machines and must not be uploaded.
 
-1. The new files lie beside the old ones. Every old and new file is read and compared with the list. The update's collection must list the old and the new programs, or nothing is changed.
+1. The new files lie beside the old ones. Every old and new file is read and compared with the list. Every one of these programs must be on a list, or nothing is changed. On a Mac with a list of its own, both collections, the new one and the one the loader would go back to, get one list out of the two.
 2. The login keychains are copied, and a journal says that the update has begun. This comes before the first change to the boot partition.
 3. The boot files change places, then the system files, one step each. The Mac restarts.
 4. At every start the helper brings the system files to the side the boot files are on: all new, or all old. A power cut costs one more restart.
 5. The update counts as good when the login window has stayed for two minutes. Until then the loader counts the starts, and after three it goes back; the system files follow.
 
 Going back puts the login keychain from before the update back too, because the earlier system can't open the newer one. The newer one stays beside it as `login-from-<version>.keychain-db`. The question before going back says so when `previous.keychain` in `install.json` is true.
+
+Up to 0.1.2 our translated programs had no lasting identity, so what they kept in the login keychain belongs to exactly that build. After the update macOS would ask for the login password on behalf of "Accessibility" and `sharingd`. The helper takes three such items out before the first login (`OLD_ITEMS` in system.rs): a random name for this Mac, Handoff's own key and the key of remembered file permissions. The programs make them anew. An app that remembered access to a file by a security-scoped bookmark may ask for that file once more. From 0.1.3 on the programs have Apple's designated requirement and are on the list, and what they save outlives every update.
+
+Going back to a version without `PlatformSSOUIAgent` (up to 0.1.2) also switches the login window back to the list of accounts: with "Name and password" it would never come there.
 
 `parts.json` can also bring the Metal layer (`layer`: its mark, and path, hash and mode of each file; the files are in the kit's `layer/`). Its folders have the mark of the `AnathemaAccel` they belong to in their names:
 `/Library/Anathema/Vulkan-MARK`, `Metal-MARK`, `Shaders-MARK` and `/System/Library/Extensions/AnathemaMetal-MARK.bundle`. They are written under temporary names, checked and renamed before the boot files change, so old and new ones lie side by side and going back needs no change to them.

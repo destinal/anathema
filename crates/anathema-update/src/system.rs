@@ -36,6 +36,10 @@ const KEYCHAIN_PART: &CStr = c".anathema-keychain.part";
 const KEYCHAIN_SWAP: &CStr = c".anathema-keychain";
 const KEYCHAIN_MAX: u64 = 256 << 20;
 
+/// Without this program the login window that asks for name and password never comes: macOS waits for its answer. 0.1.0 to
+/// 0.1.2 don't have it.
+const NAME_AND_PASSWORD: &str = "/System/Library/PrivateFrameworks/PlatformSSO.framework/Support/PlatformSSOUIAgent.app/Contents/MacOS/PlatformSSOUIAgent";
+
 /// Service and account of what the programs of 0.1.0 to 0.1.2 kept for themselves in a login keychain: a random name for
 /// this Mac (Accessibility), Handoff's own key (sharingd), and the key of remembered file permissions
 /// (ScopedBookmarkAgent). The person has typed in none of it. talagentd replaces its own by itself.
@@ -190,6 +194,8 @@ pub struct System<'a> {
     pub before_write: &'a dyn Fn(),
     /// takes [`OLD_ITEMS`] out of the login keychain at this path, as the person with this user id
     pub forget_items: &'a dyn Fn(u32, &Path),
+    /// the login window shows the list of accounts from the next start on
+    pub login_list: &'a dyn Fn(),
 }
 
 impl Parts {
@@ -494,6 +500,10 @@ impl System<'_> {
         }
         self.save(j)?;
         self.move_all(j, false)?;
+        if j.files.iter().any(|f| f.path == NAME_AND_PASSWORD && f.old == 0) {
+            // switched on since the update, it would lock everybody out
+            (self.login_list)();
+        }
         j.stage = Stage::Old;
         self.save(j)
     }

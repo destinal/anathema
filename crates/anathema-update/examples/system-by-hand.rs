@@ -21,6 +21,7 @@ fn main() {
         first_uid: anathema_update::home::FIRST_UID,
         before_write: &pause,
         forget_items: &|_, _| (),
+        login_list: &|| (),
     };
     let t = Instant::now();
     let r = match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {

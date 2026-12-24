@@ -66,7 +66,7 @@ impl Mac {
         let s = System { paths: Paths::new(self.root()), session: session.into(), first_uid: uid, before_write: &step, forget_items: &|u, k| {
             assert_eq!(u, uid);
             fs::write(k, fs::read_to_string(k).unwrap().replace("old", "old, less")).unwrap();
-        } };
+        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap() };
         (catch_unwind(AssertUnwindSafe(|| f(&s))).ok(), n.get())
     }
     fn ready(&self) {
@@ -294,4 +294,28 @@ fn the_tool_is_asked_for_exactly_these_items() {
     forget_old_items(tool.to_str().unwrap(), uid, std::path::Path::new("/Users/ada/Library/Keychains/login.keychain-db"));
     let k = "/Users/ada/Library/Keychains/login.keychain-db";
     assert_eq!(fs::read_to_string(said).unwrap(), format!("/Users/ada delete-generic-password -s com.apple.accessibility.guestpass {k}\n/Users/ada delete-generic-password -s com.apple.continuity.encryption -a handoff-own-encryption-key {k}\n/Users/ada delete-generic-password -s com.apple.scopedbookmarksagent.xpc.encrypted {k}\n"));
+}
+
+/// Back on a version whose login window can't ask for name and password: a person who switched that on would be locked out.
+#[test]
+fn the_way_back_leaves_a_login_window_that_comes() {
+    const AGENT: &str = "System/Library/PrivateFrameworks/PlatformSSO.framework/Support/PlatformSSOUIAgent.app/Contents/MacOS/PlatformSSOUIAgent";
+    for new in [true, false] {
+        let mut m = Mac::new();
+        let laid = Paths::new(m.root()).whole_system().join("0.1.3/files").join(AGENT);
+        for f in [&laid, &m.root().join(AGENT)] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+        }
+        fs::write(&laid, "agent").unwrap();
+        if !new {
+            fs::write(m.root().join(AGENT), "agent before").unwrap();
+        }
+        m.parts.files.push(Part { path: format!("/{AGENT}"), old: if new { vec![] } else { vec![sha(b"agent before")] }, new: Some(sha(b"agent")), mode: 0o755, own: false });
+        m.ready();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        starts(&m, BootFiles::New);
+        assert!(!m.root().join("login-list").exists());
+        m.run("b", None, |s| s.undo()).0.unwrap().unwrap();
+        assert_eq!(m.root().join("login-list").exists(), new);
+    }
 }

@@ -79,6 +79,12 @@ fn main() {
         !real || anathema_update::whole::steady(&look, &std::thread::sleep)
     };
     u.steady = &steady;
+    let login_list = move || {
+        if real {
+            let _ = std::process::Command::new("/usr/bin/defaults").args(["write", "/Library/Preferences/com.apple.loginwindow", "SHOWFULLNAME", "-bool", "false"]).status();
+        }
+    };
+    u.login_list = &login_list;
     #[cfg(unix)]
     let forget = move |uid: u32, keychain: &std::path::Path| {
         if real {

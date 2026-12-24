@@ -59,6 +59,7 @@ pub struct Updater<'a> {
     pub steady: &'a dyn Fn() -> bool,
     /// see system.rs
     pub forget_items: &'a dyn Fn(u32, &Path),
+    pub login_list: &'a dyn Fn(),
 }
 
 #[cfg(target_os = "macos")]
@@ -346,7 +347,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true, forget_items: &|_, _| {} }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {}, steady: &|| true, forget_items: &|_, _| {}, login_list: &|| {} }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
