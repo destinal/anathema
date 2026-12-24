@@ -129,9 +129,11 @@ fn bundles(what: What) -> Vec<Bundle> {
     };
     match what {
         What::Apps => {
-            let mut v = inside("/System/Applications", "app");
+            // ours is the first that Finder and the launcher show
+            let mut v = vec!["/Applications/Anathema.app".into()];
+            v.extend(inside("/System/Applications", "app"));
             v.extend(inside("/System/Applications/Utilities", "app"));
-            v.extend(["/System/Library/CoreServices/Finder.app", "/System/Cryptexes/App/System/Applications/Safari.app", "/Applications/Anathema.app"].map(Into::into));
+            v.extend(["/System/Library/CoreServices/Finder.app", "/System/Cryptexes/App/System/Applications/Safari.app"].map(Into::into));
             // named by their path only, as Finder and the Dock do
             // the Dock's first, the rest stays in the order Finder and the launcher show it
             v.sort_by_key(|p| in_dock(p).unwrap_or(DOCK.len()));
