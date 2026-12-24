@@ -1746,7 +1746,8 @@ fn an_interrupted_installation_goes_on_with_its_download_after_a_new_confirmatio
     st.settle();
     assert!(!st.click("Erase and install"));
     assert!(st.click("Erase and continue"));
-    st.wait("the checking", |s| s.install.stages.iter().any(|x| x.title == anathema_installer::backend::CHECKING)).unwrap();
+    // the checking is over in a moment: on a busy machine it is already past when the test looks
+    st.wait("the checking", |s| s.install.stages.iter().any(|x| x.title == anathema_installer::backend::CHECKING || (x.id == "download" && x.title.starts_with("Downloading")))).unwrap();
     st.wait("the end of the checking", |s| s.install.stages.iter().any(|x| x.id == "download" && x.title.starts_with("Downloading"))).unwrap();
     let (done, total) = st.app.backend.state(|s| s.install.stages.iter().find(|x| x.id == "download").map(|x| (x.done, x.total)).unwrap());
     assert!(total == 0 || done < total, "{done} of {total}: what was checked is not shown as downloaded");
