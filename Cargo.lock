@@ -130,8 +130,8 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "libc",
+ "plist",
  "sha2 0.10.9",
- "tempfile",
 ]
 
 [[package]]

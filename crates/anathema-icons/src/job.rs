@@ -6,6 +6,7 @@ use crate::{ident, index};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{chown, DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -147,11 +148,18 @@ fn cache_folder() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(&b[..n - 1])).join("com.apple.iconservices"))
 }
 
-/// Writes beside the file and renames, so that nobody ever sees half of it.
+/// Writes beside the file and renames, so that nobody ever sees half of it, also after a power cut: every program that
+/// draws an icon maps the index, and crashes when the table in it is longer than the file.
 fn put(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     let tmp = path.with_extension("anathema-new");
     let _ = fs::remove_file(&tmp);
-    fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?.write_all(data)?;
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    f.write_all(data)?;
+    // SAFETY: a file of ours. The data reach the disk before the new name does; waiting for the disk itself (F_FULLFSYNC)
+    // isn't needed for that, and would hold up everybody else's writing.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_BARRIERFSYNC) } != 0 {
+        f.sync_all()?;
+    }
     fs::rename(&tmp, path)
 }
 
@@ -280,12 +288,11 @@ fn place_all() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Runs as the account: adds the entries from root to the account's own index. What the account has stays in front. An index
-/// of another system build or language, or a broken one, is replaced: macOS itself would go on finding old pictures after a
-/// system update, and throw the index away after a change of language.
+/// Runs as the account: adds the entries from root to the account's own index, and only adds. What the account has stays as
+/// it is and in front. An index of another language is replaced: macOS itself would throw it away. One of another system
+/// build keeps everything but the names we have new pictures for, which macOS would go on showing as they were.
 /// The account may be logged in: the old file is then marked as replaced, the way the icon service does it itself when it
-/// makes a larger one, and everybody who has it open turns to the new one. An entry written into the old one in between is
-/// lost, and that one icon is drawn again.
+/// makes a larger one, and everybody who has it open turns to the new one.
 pub fn receive() -> Result<(), Box<dyn std::error::Error>> {
     let mut all = Vec::new();
     io::stdin().take(64 << 20).read_to_end(&mut all)?;
@@ -293,19 +300,58 @@ pub fn receive() -> Result<(), Box<dyn std::error::Error>> {
     let (info, file) = all[4..].split_at_checked(n).ok_or("cut")?;
     let ours = index::read(file)?;
     let to = cache_folder()?;
-    let mut entries = Vec::new();
-    if fs::read(to.join(INFO)).is_ok_and(|i| i == info) {
-        entries = fs::read(to.join(INDEX)).ok().and_then(|b| index::read(&b).ok()).unwrap_or_default();
-    }
-    entries.extend(ours);
+    let had = fs::read(to.join(INFO)).unwrap_or_default();
+    let keep = had.is_empty() || plan::language(&had) == plan::language(info);
+    let same_build = had.is_empty() || had == info;
     let _ = fs::DirBuilder::new().mode(0o711).create(&to);
-    let old = fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(to.join(INDEX));
-    put(&to.join(INDEX), &index::write(&entries), 0o600)?;
-    if let Ok(old) = old {
+    // what the service wrote into the file between our reading and its replacement goes into the next try
+    let mut late: Vec<index::Entry> = Vec::new();
+    for _ in 0..5 {
+        let old = match fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(to.join(INDEX)) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let theirs = match &old {
+            Some(f) if keep => settled(f)?,
+            _ => Vec::new(),
+        };
+        let entries = plan::merge(&theirs, &late, &ours, same_build);
+        put(&to.join(INDEX), &index::write(&entries), 0o600)?;
+        put(&to.join(INFO), info, 0o644)?;
+        let Some(old) = old else { break };
         old.write_at(&[0], index::VALID)?;
+        if !keep {
+            break;
+        }
+        late = settled(&old)?.into_iter().filter(|e| !theirs.contains(e)).collect();
+        if late.is_empty() {
+            break;
+        }
     }
-    put(&to.join(INFO), info, 0o644)?;
     Ok(())
+}
+
+/// The entries of an index that its service may be writing to. An empty or replaced file has none. A file that stays
+/// unreadable is an error, and the caller leaves it alone: it is the account's, and macOS knows best what to do with it.
+fn settled(f: &fs::File) -> Result<Vec<index::Entry>, &'static str> {
+    let mut last = "unreadable";
+    for _ in 0..10 {
+        let mut b = vec![0; f.metadata().map_or(0, |m| m.len().min(64 << 20)) as usize];
+        if b.is_empty() {
+            return Ok(Vec::new());
+        }
+        if f.read_exact_at(&mut b, 0).is_ok() {
+            // we may have marked it as replaced ourselves
+            b[index::VALID as usize] = 1;
+            match index::read(&b) {
+                Ok(e) => return Ok(e),
+                Err(e) => last = e,
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(last)
 }
 
 /// What launchd starts at boot, when an account is made, and every few minutes.

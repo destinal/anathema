@@ -29,8 +29,12 @@ const LOOKS: [[Id; 2]; 2] = [
 pub struct Entry(Vec<u8>);
 
 impl Entry {
+    /// Without its place in the file and in the chain: those are given anew by `write`.
     fn new(b: &[u8]) -> Self {
-        Entry(b.to_vec())
+        let mut b = b.to_vec();
+        b[..8].fill(0);
+        b[24..36].fill(0);
+        Entry(b)
     }
     pub fn id(&self) -> Id {
         self.uuid(8)

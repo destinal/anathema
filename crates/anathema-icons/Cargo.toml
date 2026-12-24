@@ -10,13 +10,11 @@ name = "anathema_icons"
 path = "src/lib.rs"
 
 [dependencies]
+plist = "1"
 sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"
 
 [build-dependencies]
 cc = "1"

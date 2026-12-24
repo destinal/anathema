@@ -2,7 +2,7 @@
 
 use crate::ident::{self, Id};
 use crate::index::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// An app or a page of System Settings, with what its names are made of.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +75,22 @@ pub fn for_account(shared: &[Entry], drawn: &[Bundle], now: impl Fn(&str) -> Opt
     out
 }
 
+/// An account's index after ours were added. Everything it had (`late` is what its service wrote last) stays, and in front,
+/// where it answers first. After a
+/// system update (`same_build` false) its entries for names we bring are left out: they would go on showing old pictures.
+pub fn merge(theirs: &[Entry], late: &[Entry], ours: &[Entry], same_build: bool) -> Vec<Entry> {
+    let new: HashSet<Id> = if same_build { HashSet::new() } else { ours.iter().map(|e| e.id()).collect() };
+    let mut out: Vec<Entry> = late.iter().chain(theirs).filter(|e| !new.contains(&e.id())).cloned().collect();
+    out.extend_from_slice(ours);
+    out
+}
+
+/// The language in the service's note (`__cache_info__`).
+pub fn language(note: &[u8]) -> Option<String> {
+    let p = plist::Value::from_reader(std::io::Cursor::new(note)).ok()?;
+    Some(p.as_dictionary()?.get("language")?.as_string()?.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +142,29 @@ mod tests {
         assert_eq!(has(folder), [11]);
         assert_eq!(mine.len(), 2 * 3 + 4 + 1);
         assert!(!mine.iter().any(|e| matches!(e.picture()[0], 2 | 3)), "gone or changed since");
+    }
+
+    /// An account that has icons of its own, as every account from before this job: nothing of it is lost or answered
+    /// differently, only what it lacks is added.
+    #[test]
+    fn an_account_with_its_own() {
+        let mail = |points, picture| entry(ident::by_bundle_id("mail"), points, 1, picture);
+        let theirs = [mail(32.0, 1), entry(ident::by_bundle_id("an app of hers"), 128.0, 1, 2)];
+        let ours = [mail(32.0, 50), mail(128.0, 51).always_valid()];
+        let pictures = |v: Vec<Entry>| read(&write(&v)).unwrap().iter().map(|e| e.picture()[0]).collect::<Vec<_>>();
+        assert_eq!(pictures(merge(&theirs, &[], &ours, true)), [1, 2, 51]);
+        assert_eq!(read(&write(&merge(&theirs, &[], &ours, true))).unwrap()[..2], theirs, "hers unchanged to the byte");
+        assert_eq!(pictures(merge(&theirs, &[mail(32.0, 9)], &ours, true)), [9, 2, 51], "what her service wrote last");
+        assert_eq!(pictures(merge(&theirs, &[], &ours, false)), [2, 50, 51], "after a system update");
+        // given twice, nothing changes
+        let once = read(&write(&merge(&theirs, &[], &ours, true))).unwrap();
+        assert_eq!(read(&write(&merge(&once, &[], &ours, true))).unwrap(), once);
+    }
+
+    #[test]
+    fn notes() {
+        let note = |l: &str| format!("<plist version=\"1.0\"><dict><key>ProductBuildVersion</key><string>26C62</string><key>language</key><string>{l}</string></dict></plist>");
+        assert_eq!(language(note("de").as_bytes()).as_deref(), Some("de"));
+        assert_eq!(language(b"nonsense"), None);
     }
 }
