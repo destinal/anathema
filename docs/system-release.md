@@ -14,35 +14,23 @@ For installed 0.1.2 and later. The background is in [Companion app](companion-ap
 
 **1. Install the new version** from the image that will be published, on an empty disk (a raw file). Start it once, log in, shut it down.
 
-**2. Read what is new.** Lists of both disks, the version before and the new one; each takes some minutes. The view is the disk's macOS partition.
+**2. Make the update.** One command reads the disks, writes the lists, makes every file and the kext collection the way a Mac makes them, and compares each with the installation. A run that is stopped goes on where it was; about an hour and 45 GB.
 
-    anathema-media fsmanifest VIEW --volume 0 > new.tsv
-    tools/release/started-set.py --media anathema-media --old OLD.raw old.tsv --new NEW.raw new.tsv \
-      --version 0.1.3 --absent LIBRARY ... --out set
+    tools/release/make-kit.py --version 0.1.3 --new NEW.qcow2 --old OLD.raw [--also OLDER.raw] \
+      --assets ASSETS --rt RT --bin MAC-PROGRAMS --tools PROGRAMS-FOR-THIS-MACHINE --kdk KDK/26C60 \
+      --source URL-AT-APPLE --package InstallAssistant.pkg --notes notes.txt --sums SUMS --key KEY.pem --out OUT
 
-`--absent` names a library that Apple has for arm64 only and that a program imports weakly. Without it such a program comes out with another hash than in the installation, and step 4 fails.
+- `--new` is the disk of step 1, `--old` a fresh installation of the version before. `--also` names one of a version before that: the update then fits both. Only our own files and translated programs may differ between them.
+- `--assets` and `--rt` are the folders the image was built with, `m27aot` in `--bin` and `--tools` comes from the same tree; `anathema-core` and `anathema-media` come from this checkout.
+- `SUMS` holds the hashes of our files, written where they were built. `--test` instead takes them from the kit, for our own machines only.
+- Without `--key` the run ends with `OUT/to-sign`. Copy that folder to the computer with the key: `bash sign.sh CHECKOUT KEY.pem RELEASE`. `OUT` and `to-sign` hold Apple's kexts and stay here; only what is in the release folder goes out. `xkc.bin` is not in it, and the script leaves only its hash in the manifest.
 
-**3. Make the kit.** `m27aot` and `rt` have to come from the tree the image was built from, for macOS on Intel; `anathema-core` from this checkout; the kexts from the image's assets folder.
+It stops and names the reason when the installation calls itself another version, never started, has a changed file nobody can make, a kext or own file that is not in [`kit-files.txt`](../tools/release/kit-files.txt), a program that is not on its list, or when anything made here is not the installation's. A program that differs means another `m27aot` or `rt`, or a library that Apple has for arm64 only and that a program imports weakly: those are listed in [`absent.txt`](../tools/release/absent.txt).
 
-    anathema-core kit-index --source InstallAssistant.pkg --build 26C62 --recipe set/recipe-part.json --out files.txt
-The last line says how many bytes each Mac downloads for it; `--download` is that and 60 MB for the App image. The index also holds places inside the deflated parts of Apple's package where reading can start: without them a Mac fetches 3.5 GB instead of 0.9.
+**3. Try the kit's own tools on a Mac.** Unpack `OUT/mac.tar` there and run `sh try.sh`: every program is made once more, with the `m27aot` people get.
 
-    tools/release/make-kit.py --set set --bin BIN --rt RT --assets ASSETS --index files.txt \
-      --source URL-AT-APPLE --download BYTES --minutes 45 --out kit
-
-**4. Try it before signing.** `anathema-core prepare` with that kit has to make every file with the hash in `parts.json`, and the kext collection.
-
-**5. Sign.**
-
-    tools/release/system-update.sh --notes notes.txt --macos-version 27.3 --macos-build 26C62 \
-      --started set/started.json --system kit/parts.json --kit kit/kit.tar --sums SUMS 0.1.3 OUT KEY.pem \
-      xkc.bin=esp:anathema/xkc.bin:kexts set/boot/BOOTX64.EFI=esp:EFI/BOOT/BOOTX64.EFI:loader \
-      set/boot/xcp3.bin=esp:anathema/xcp3.bin:other
-
-Name each boot file that differs from the version before; the script says which one is missing. `SUMS` holds the hashes of our files, written where they were built. `xkc.bin` is not copied to `OUT` and must not be uploaded: it holds Apple's kexts, and the script leaves only its hash in the manifest.
-
-**6. Try the finished release** on an installed 0.1.2, by clicks: app update, system update, restart, login, saved passwords, undo.
+**4. Try the finished release** on an installed 0.1.2, by clicks: app update, system update, restart, login, saved passwords, undo.
 
 Then install a second update on top of it, a small one made for the test: a version that can't be updated again would be the last one.
 
-**7. Upload everything in `OUT`** to a release with the tag `system-update-v0.1.3` and `--latest=false`.
+**5. Upload everything in `OUT`** to a release with the tag `system-update-v0.1.3` and `--latest=false`.
