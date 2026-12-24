@@ -20,6 +20,8 @@ one() {
 cmp "$K/AnathemaAccel/AnaScanout.h" "$K/AnathemaFB/AnaScanout.h"
 
 one AnathemaPS2 test.cpp
+# the new drivers' off switch (boot argument anx_off)
+one shared tests/anx_off_test.cpp
 one AnathemaFB test.cpp
 one AnathemaFB busymarks_test.cpp
 one AnathemaAccel test.cpp
