@@ -186,6 +186,9 @@ pub struct App {
     press_armed: bool,
     release_armed: bool,
     entered: f64,
+    /// how the installation stood in the last frame, and when that changed: the page then turns under the user's hand
+    seen_phase: Phase,
+    turned: f64,
     /// where the window's body ends on the screen: a screen that fills the body (the license) sizes itself by it
     pub(crate) body_bottom: f32,
     /// how much of the page was out of sight last frame, above and below, and how tall the part in sight is
@@ -270,6 +273,8 @@ impl App {
             press_armed: false,
             release_armed: false,
             entered: -1.0,
+            seen_phase: Phase::Idle,
+            turned: f64::NEG_INFINITY,
             body_bottom: 0.0,
             scroll_room: (0.0, 0.0, 0.0),
             scroll_by: 0.0,
@@ -593,6 +598,9 @@ impl App {
     /// Seconds of quiet a destructive answer needs before it is taken.
     pub const ARM_SECS: f64 = 2.0;
 
+    /// Seconds a page that came by itself must have been there before its Restart and Shut down are taken.
+    pub const SEEN_SECS: f64 = 1.0;
+
     /// Called with every frame's input before egui sees it. While an installation runs or a question is on the
     /// screen, a held key counts once: its repeats are dropped, so leaning on the keyboard is one key press.
     pub fn filter_input(&mut self, raw: &mut egui::RawInput) {
@@ -688,6 +696,10 @@ impl App {
         }
         if self.entered < 0.0 {
             self.entered = now;
+        }
+        if self.snap.install.phase != self.seen_phase {
+            self.seen_phase = self.snap.install.phase;
+            self.turned = now;
         }
         self.automatic(now);
         let open = self.dialog != Dialog::None;
@@ -791,6 +803,11 @@ impl App {
             }
         });
 
+        // "Restart" comes up where "Stop installing" was, and Return presses it: what was aimed at the page before must
+        // not switch the PC off before anyone has read that macOS is installed
+        if matches!(clicked, Some(Act::Restart | Act::PowerOff)) && now - self.turned < Self::SEEN_SECS {
+            clicked = None;
+        }
         if let Some(a) = clicked {
             self.act(a, now);
         }

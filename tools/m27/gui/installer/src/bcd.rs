@@ -12,7 +12,7 @@ pub enum Behind {
     There,
     /// it names GPT partitions, and none of them is in this PC
     Gone,
-    /// not a system that says so, or not understood
+    /// not a system that says so, or not understood, or its partition is there and what it holds isn't
     Unknown,
 }
 
@@ -22,12 +22,15 @@ const DISPLAY_ORDER: &str = "24000001";
 /// the partition with Windows' folder
 const OS_DEVICE: &str = "21000001";
 
-/// `present`: the unique ids of all partitions, as the partition tables store them.
-pub fn behind(bcd: &[u8], present: &[[u8; 16]]) -> Behind {
+/// The unique ids of partitions, as the partition tables store them. `present`: those a Windows can be on. `unread`:
+/// those with something on them that isn't recognised, which a Windows encrypted by another program looks like.
+pub fn behind(bcd: &[u8], present: &[[u8; 16]], unread: &[[u8; 16]]) -> Behind {
     let Some(devices) = devices(bcd) else { return Behind::Unknown };
     let known: Vec<Option<[u8; 16]>> = devices.iter().map(|d| gpt_partition(d)).collect();
     if known.iter().flatten().any(|id| present.contains(id)) {
         Behind::There
+    } else if known.iter().flatten().any(|id| unread.contains(id)) {
+        Behind::Unknown
     } else if !known.is_empty() && known.iter().all(Option::is_some) {
         Behind::Gone
     } else {
@@ -219,10 +222,10 @@ pub mod tests {
     #[test]
     fn a_windows_whose_partition_is_gone_is_told_from_one_that_is_there() {
         let here = [[1; 16], [2; 16]];
-        assert_eq!(behind(&windows_on([2; 16]), &here), Behind::There);
-        assert_eq!(behind(&windows_on([3; 16]), &here), Behind::Gone);
+        assert_eq!(behind(&windows_on([2; 16]), &here, &[]), Behind::There);
+        assert_eq!(behind(&windows_on([3; 16]), &here, &[]), Behind::Gone);
         // two in Microsoft's own list, one of them still there
-        assert_eq!(behind(&store(&[device([3; 16], 6, 0), device([1; 16], 6, 0)]), &here), Behind::There);
+        assert_eq!(behind(&store(&[device([3; 16], 6, 0), device([1; 16], 6, 0)]), &here, &[]), Behind::There);
     }
 
     /// Left behind by a Windows that is gone: its boot files still name the recovery partition, which is often still
@@ -230,11 +233,21 @@ pub mod tests {
     #[test]
     fn a_configuration_that_only_reaches_recovery_partitions_is_gone() {
         let (windows, recovery) = ([1; 16], [8; 16]);
-        assert_eq!(behind(&store(&[device(recovery, 6, 0)]), &[windows]), Behind::Gone);
-        assert_eq!(behind(&store(&[device(recovery, 6, 0), device([3; 16], 6, 0)]), &[windows]), Behind::Gone);
+        assert_eq!(behind(&store(&[device(recovery, 6, 0)]), &[windows], &[]), Behind::Gone);
+        assert_eq!(behind(&store(&[device(recovery, 6, 0), device([3; 16], 6, 0)]), &[windows], &[]), Behind::Gone);
         assert_eq!(partitions(&store(&[device(recovery, 6, 0)])), vec![recovery]);
         // recovery started from a file in memory can't be followed: nothing is proven
-        assert_eq!(behind(&store(&[device(recovery, 4, 0)]), &[windows]), Behind::Unknown);
+        assert_eq!(behind(&store(&[device(recovery, 4, 0)]), &[windows], &[]), Behind::Unknown);
+    }
+
+    /// VeraCrypt leaves nothing in the first sector that names a file system.
+    #[test]
+    fn a_windows_whose_partition_is_there_but_not_recognised_is_never_gone() {
+        let (here, odd) = ([[1; 16]], [[4; 16]]);
+        assert_eq!(behind(&windows_on([4; 16]), &here, &odd), Behind::Unknown);
+        assert_eq!(behind(&store(&[device([3; 16], 6, 0), device([4; 16], 6, 0)]), &here, &odd), Behind::Unknown, "one of two");
+        assert_eq!(behind(&store(&[device([4; 16], 6, 0), device([1; 16], 6, 0)]), &here, &odd), Behind::There, "the other one is a Windows");
+        assert_eq!(behind(&windows_on([3; 16]), &here, &odd), Behind::Gone, "an id that no table has");
     }
 
     /// "Gone" makes the installer prefer another Windows, so it takes proof.
@@ -242,18 +255,18 @@ pub mod tests {
     fn what_is_not_understood_is_unknown_and_never_gone() {
         let here = [[1; 16]];
         let good = windows_on([3; 16]);
-        assert_eq!(behind(&store(&[device([3; 16], 6, 1)]), &here), Behind::Unknown, "a drive with an old MBR table");
-        assert_eq!(behind(&store(&[device([3; 16], 4, 0)]), &here), Behind::Unknown, "a system in a memory disk");
-        assert_eq!(behind(&store(&[device([3; 16], 6, 0), device([0; 16], 5, 0)]), &here), Behind::Unknown, "one of two not understood");
-        assert_eq!(behind(&store(&[]), &here), Behind::Unknown);
-        assert_eq!(behind(b"", &here), Behind::Unknown);
+        assert_eq!(behind(&store(&[device([3; 16], 6, 1)]), &here, &[]), Behind::Unknown, "a drive with an old MBR table");
+        assert_eq!(behind(&store(&[device([3; 16], 4, 0)]), &here, &[]), Behind::Unknown, "a system in a memory disk");
+        assert_eq!(behind(&store(&[device([3; 16], 6, 0), device([0; 16], 5, 0)]), &here, &[]), Behind::Unknown, "one of two not understood");
+        assert_eq!(behind(&store(&[]), &here, &[]), Behind::Unknown);
+        assert_eq!(behind(b"", &here, &[]), Behind::Unknown);
         for cut in 0..good.len() {
-            behind(&good[..cut], &here); // no panic, whatever is missing
+            behind(&good[..cut], &here, &[]); // no panic, whatever is missing
         }
         for at in 0..good.len() {
             let mut bad = good.clone();
             bad[at] ^= 0xff;
-            behind(&bad, &here);
+            behind(&bad, &here, &[]);
         }
     }
 
@@ -263,7 +276,7 @@ pub mod tests {
         for one in std::env::var("ANATHEMA_BCD").unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
             let [file, want, id] = one.split('=').collect::<Vec<_>>()[..] else { panic!("{one}") };
             let id: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()).collect();
-            let got = behind(&std::fs::read(file).unwrap(), &[id.try_into().unwrap()]);
+            let got = behind(&std::fs::read(file).unwrap(), &[id.try_into().unwrap()], &[]);
             assert_eq!(format!("{got:?}").to_lowercase(), want, "{file}");
         }
     }

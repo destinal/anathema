@@ -39,6 +39,8 @@ CASES = {
     "next-ignored": dict(quirks="by-drive+ignore-next", plan="a3a", want="WOW"),
     # the menu that waits there: Enter asks for a restart once more, and never starts the other system from here
     "next-ignored-enter": dict(quirks="by-drive+ignore-next", plan="aea", want="WWW"),
+    # three starts that all come back: what the menu notes about such a PC is written into its flash memory once
+    "next-ignored-noted-once": dict(quirks="by-drive+ignore-next", plan="aaa", want="WWW", writes=1),
     "next-ignored-slow-start": dict(quirks="by-drive+ignore-next+slow-return", plan="a", want="W"),
     "next-ignored-no-clock": dict(quirks="by-drive+ignore-next+no-clock+count-error", plan="a", want="W"),
     "next-ignored-stopped-clock": dict(quirks="by-drive+ignore-next+same-clock+count-same", plan="a", want="W"),
@@ -88,6 +90,14 @@ CASES = {
            "right-one-outside-the-order": dict(listed=["stale"], outside=["other"]),
            "only-stale-has-entry": dict(listed=["stale"]),
        }.items()},
+    # both are there: one on NTFS, one on ReFS. The order says which is in use, without a question
+    **{f"two-windows-refs-{where}": dict(quirks="by-drive", plan="a1d", want="OOO", drives=order, listed=["other"], behind={"other": "there", "stale": "there"})
+       for where, order in {"before": ["stale", "other"], "after": ["other", "stale"]}.items()},
+    # the one in use is on a partition that isn't recognised (encrypted by another program), and another Windows is
+    # there: it must not be passed over in silence, whatever the order says
+    **{f"two-windows-unrecognised-{where}-{name}": dict(quirks="by-drive", plan="a1d", want="OOO", drives=order, listed=listed, behind={"other": "unknown", "stale": "there"}, pick="other")
+       for where, order in {"before": ["stale", "other"], "after": ["other", "stale"]}.items()
+       for name, listed in {"listed-first": ["other", "stale"], "only-it-has-entry": ["other"], "no-entries": []}.items()},
     # a drive could not be read, so nothing says which Windows is gone: the installer has to ask, whatever the order says
     "two-windows-asked-right-one-listed-first": dict(quirks="by-drive", drives=["stale", "other"], listed=["other", "stale"], behind={}, pick="other", plan="a1d", want="OOO"),
     "two-windows-asked-stale-listed-first": dict(quirks="by-drive", drives=["stale", "other"], listed=["stale", "other"], behind={}, pick="other", plan="a1d", want="OOO"),
@@ -145,7 +155,7 @@ def entry_of(vars_file, who):
 class Pc:
     """One power-on after another, until the plan is through."""
     def __init__(self, name, c, vars_file, images):
-        self.name, self.c, self.vars, self.images, self.out = name, c, vars_file, images, []
+        self.name, self.c, self.vars, self.images, self.out, self.writes = name, c, vars_file, images, [], 0
 
     def screen(self, text):
         """The menu's last screen as lines, None when it has not come up."""
@@ -238,6 +248,7 @@ class Pc:
             n = int(p.split()[0])
             m = re.search(r"@@ RUN (\S+)", p)
             if n == len(self.out) and m and (done or p is not parts[-1]):
+                self.writes += p.count("@@ WRITE")
                 self.out.append(({"other": "O", "ours": "A", "stale": "S"}.get(m[1], m[1].upper()), p.count("@@ RESTART"), self.notes(p)))
         return done
 
@@ -246,6 +257,7 @@ class Pc:
 
     def end(self, p, what, screen):
         """Nothing more comes: the person sees this and switches the PC off."""
+        self.writes += p.count("@@ WRITE")
         self.out.append((what, p.count("@@ RESTART"), screen))
         set_var(self.vars, lambda f: [f.pop((k, SIM), None) for k in ("Pending", "Again", "Extra")])
 
@@ -304,11 +316,14 @@ def play(name):
     # with by-drive the PC has seen both drives, ours last: that one goes first
     if c.get("spoil") in ("entry", "unlist", "large"):
         spoil(c["spoil"], v)
-    out = Pc(name, c, v, drives(name, c, settings)).play()
+    pc = Pc(name, c, v, drives(name, c, settings))
+    out = pc.play()
     # entries for the other system's partition must not pile up
     found = run.read_vars(v)
     left = [n for (n, g), x in found.items() if g == run.GLOBAL.bytes_le and re.fullmatch("Boot[0-9A-F]{4}", n) and run.GUID["other"] in x[4]]
     out[-1] = (*out[-1][:2], [*out[-1][2], f"entries for the other system: {len(left)}"])
+    if pc.writes != c.get("writes", pc.writes):
+        out[-1] = (*out[-1][:2], [*out[-1][2], f"WROTE its note {pc.writes} times, not {c['writes']}"])
     return out
 
 
@@ -332,7 +347,7 @@ def main():
             bad += 1
             continue
         want = [{"W": "W"}.get(w, w) for w in c["want"]]
-        ok = [x[0] for x in out] == want and not re.search(r"system: ([2-9]|\d\d)", str(out[-1][2]))
+        ok = [x[0] for x in out] == want and not re.search(r"system: ([2-9]|\d\d)", str(out[-1][2])) and "WROTE" not in str(out[-1][2])
         # where ours is started first, the other system can only come up through a restart by our menu, or not at all
         # (keep-next: after one pick that board goes there by itself for good)
         unused = "by-drive" in c["quirks"] and "keep-next" not in c["quirks"] and any(w in "OS" and not n and l in "ae" for (w, n, _), l in zip(out, c["plan"]))
