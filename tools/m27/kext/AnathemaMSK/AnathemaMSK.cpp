@@ -309,6 +309,7 @@ bool AnathemaMSK::start(IOService *provider) {
     msk_attach(&sc, &sc_if);
     msk_led_on(&sc);
     irq->enable();
+    anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
 
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaMSK::tick));

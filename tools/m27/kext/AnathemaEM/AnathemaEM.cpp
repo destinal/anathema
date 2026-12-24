@@ -245,7 +245,8 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
-    bool setupInterrupt(IOService *provider);
+    void chooseInterrupt();
+    bool registerInterrupt(IOService *provider);
 
     void legacyIrqQuirkSpt();
     void disableAspm();
@@ -1144,7 +1145,7 @@ IOOutputQueue *AnathemaEM::createOutputQueue() { return IOGatedOutputQueue::with
  * receive and transmit through IVAR-routed per-queue causes, so without MSI-X set up there frames arrive without an
  * interrupt (AnathemaGbE saw downloads stall that way). So the others ask for plain MSI and skip any MSI-X vector.
  */
-bool AnathemaEM::setupInterrupt(IOService *provider) {
+void AnathemaEM::chooseInterrupt() {
     em_mac_type mac = sc.hw.mac_type;
     intrMode = kIntrLegacy;
     int index = 0, type = 0, legacyIndex = -1;
@@ -1166,12 +1167,17 @@ bool AnathemaEM::setupInterrupt(IOService *provider) {
     }
     intrIndex = index;
     legacyIrq = intrMode == kIntrLegacy;
+}
+
+/* After the chip's first reset: macOS lets the card transfer from here on, whatever we set before (shared/pci_quiet.h) */
+bool AnathemaEM::registerInterrupt(IOService *provider) {
     irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
         OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaEM::interrupt),
         OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaEM::interruptFilter),
         provider, intrIndex);
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) return false;
     irq->enable();
+    if (!keepsMaster()) anaPCIQuiet(pci);
     return true;
 }
 
@@ -1272,7 +1278,7 @@ bool AnathemaEM::start(IOService *provider) {
     que0.me = 0;
     sc.queues = &que0;
     sc.num_queues = 1;
-    if (!setupInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
+    chooseInterrupt();   /* the reset code asks which kind it is (legacyIrq) */
 
     em_init_eeprom_params(hw);
     hw->max_frame_size = ETHER_MAX_LEN;   /* no jumbo frames: the buffers are 2 KB */
@@ -1289,6 +1295,7 @@ bool AnathemaEM::start(IOService *provider) {
     rx = (struct em_rx_desc *)rxRing.va;
 
     if (hardwareInit() != 0) { LOG("unable to initialise the hardware"); goto fail; }
+    if (!registerInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
     /* em_init_hw found the media type: only copper (and the internal PHY) is driven here */
     if (hw->media_type != em_media_type_copper) { LOG("not a copper port (media type %d)", hw->media_type); goto fail; }
 

@@ -470,6 +470,11 @@ bool AnathemaRGE::start(IOService *provider) {
         if (msiIndex >= 0) sc.rge_flags |= RGE_FLAG_MSI;
         UInt8 pcie = 0;
         if (pci->findPCICapability(kIOPCICapabilityIDPCIExpress, &pcie)) sc.sc_pcie_off = pcie;
+
+        /* Reset and our ring addresses in BEFORE the interrupt: macOS 27.3 switches bus mastering on by itself for it */
+        touched = true;
+        if (rge_attach(&sc) != 0) { LOG("chip init failed"); goto fail; }
+        attached = true;
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRGE::interrupt),
             OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaRGE::interruptFilter),
@@ -477,10 +482,8 @@ bool AnathemaRGE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
 
-    touched = true;
-    if (rge_attach(&sc) != 0) { LOG("chip init failed"); goto fail; }
-    attached = true;
     irq->enable();
+    busMaster(false);                   /* macOS switched it on; ours comes with rge_init */
 
     kick = IOInterruptEventSource::interruptEventSource(this,
         OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRGE::kickTx));

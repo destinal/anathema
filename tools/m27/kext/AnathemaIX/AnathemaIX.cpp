@@ -944,6 +944,7 @@ bool AnathemaIX::setupInterrupts(IOService *provider) {
         linkIrq->enable();
     }
     irq->enable();
+    anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     return true;
 }
 
@@ -1067,6 +1068,11 @@ bool AnathemaIX::start(IOService *provider) {
     tx = (union ixgbe_adv_tx_desc *)txRing.va;
     rx = (union ixgbe_adv_rx_desc *)rxRing.va;
 
+    /* the 82599's reset leaves the last owner's ring addresses in: ours first, then the interrupt (shared/pci_quiet.h) */
+    IXGBE_WRITE_REG(&hw, IXGBE_TDBAL(0), (uint32_t)txRing.pa);
+    IXGBE_WRITE_REG(&hw, IXGBE_TDBAH(0), (uint32_t)(txRing.pa >> 32));
+    IXGBE_WRITE_REG(&hw, IXGBE_RDBAL(0), (uint32_t)rxRing.pa);
+    IXGBE_WRITE_REG(&hw, IXGBE_RDBAH(0), (uint32_t)(rxRing.pa >> 32));
     if (!setupInterrupts(provider)) { LOG("cannot register the interrupts"); goto fail; }
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaIX::tick));

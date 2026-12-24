@@ -9,6 +9,10 @@ def of(drv, tree):
                ("bus mastering never goes off", [(f"{d}/{d}.cpp", "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);"), (Q, "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);")]))
     if "anaPCIQuiet(pci);   /* on again" in main:
         out.append(("on from the start, as before", [(f"{d}/{d}.cpp", "anaPCIQuiet(pci);   /* on again", "pci->setBusMasterEnable(true);   /* on again")]))
+    on = next((x for x in ("    irq->enable();\n    anaPCIQuiet(pci);", "    irq->enable();\n    busMaster(false);", "    irq->enable();\n    if (!keepsMaster()) anaPCIQuiet(pci);", "\tirq->enable();\n\tanaPCIQuiet(pci);") if x in main), None)
+    if on: out.append(("left on after the interrupt", [(f"{d}/{d}.cpp", on, on.split("\n")[0])]))
+    if drv == "EM": out.append(("interrupt before the reset", [(f"{d}/{d}.cpp", "    if (hardwareInit() != 0) { LOG(\"unable", "    if (!registerInterrupt(provider)) goto fail;\n    if (hardwareInit() != 0) { LOG(\"unable")]))
+    if drv in ("RE", "RGE"): out.append(("the last owner's rings stay in", [(f"{d}/{drv.lower()}.cpp", f"\t{drv.lower()}_load_rings(sc);\n" + ("" if drv == "RE" else "\tRGE_CLRBIT_1"), "" if drv == "RE" else "\tRGE_CLRBIT_1")]))
     if "anaNetShutdown(this" in main:
         out.append(("nothing at shutdown", [(f"{d}/{d}.cpp", "anaNetShutdown(this, workLoop, specifier);", ";")]))
     if "registerPowerDriver" in main:

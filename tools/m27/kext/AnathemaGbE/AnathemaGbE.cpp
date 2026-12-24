@@ -584,6 +584,7 @@ bool AnathemaGbE::start(IOService *provider) {
     }
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) { LOG("cannot register the interrupt"); goto fail; }
     irq->enable();
+    if (!keepsMaster()) anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaGbE::tick));
     if (!timer || workLoop->addEventSource(timer) != kIOReturnSuccess) { LOG("cannot create the timer"); goto fail; }

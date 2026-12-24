@@ -715,6 +715,7 @@ bool AnathemaIGC::setupInterrupt(IOService *provider) {
         provider, intrIndex);
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) return false;
     irq->enable();
+    anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     return true;
 }
 

@@ -316,7 +316,8 @@ private:
 
 	bool allocDma(DmaBlock &b, size_t bytes);
 	void freeDma(DmaBlock &b);
-	bool setupInterrupt(IOService *provider);
+	void chooseInterrupt();
+	bool registerInterrupt(IOService *provider);
 
 	int fwReboot();
 	int macSoftReset(enum aq_fw_bootloader_mode *mode);
@@ -1636,7 +1637,7 @@ IOWorkLoop *AnathemaAQ::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaAQ::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 /* MSI-X with one vector, else MSI, else the legacy line (OpenBSD tries them in the same order) */
-bool AnathemaAQ::setupInterrupt(IOService *provider) {
+void AnathemaAQ::chooseInterrupt() {
 	intrMode = kIntrLegacy;
 	intrIndex = 0;
 	UInt32 want = 0;
@@ -1652,6 +1653,10 @@ bool AnathemaAQ::setupInterrupt(IOService *provider) {
 			break;
 		}
 	}
+}
+
+/* After the chip's first reset: macOS lets the card transfer from here on, whatever we set before (shared/pci_quiet.h) */
+bool AnathemaAQ::registerInterrupt(IOService *provider) {
 	irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
 	    OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaAQ::interrupt),
 	    OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaAQ::interruptFilter),
@@ -1659,6 +1664,7 @@ bool AnathemaAQ::setupInterrupt(IOService *provider) {
 	if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess)
 		return false;
 	irq->enable();
+	anaPCIQuiet(pci);
 	return true;
 }
 
@@ -1693,7 +1699,7 @@ bool AnathemaAQ::start(IOService *provider) {
 	tx = (struct aq_tx_desc *)txRing.va;
 	rx = (union aq_rx_desc *)rxRing.va;
 
-	if (!setupInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
+	chooseInterrupt();
 	irqmode = intrMode == kIntrMSIX ? AQ_INTR_CTRL_IRQMODE_MSIX :
 	    intrMode == kIntrMSI ? AQ_INTR_CTRL_IRQMODE_MSI : AQ_INTR_CTRL_IRQMODE_LEGACY;
 
@@ -1701,6 +1707,7 @@ bool AnathemaAQ::start(IOService *provider) {
 	if (hwReset() != 0) goto fail;
 	if (getMacAddr() != 0) goto fail;
 	if (hwInit(irqmode) != 0) goto fail;
+	if (!registerInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
 
 	timer = IOTimerEventSource::timerEventSource(this,
 	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaAQ::tick));

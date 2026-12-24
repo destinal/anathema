@@ -5,6 +5,10 @@
 //                       as soon as it may. Seen on an RTL8111G behind an IOMMU; without one nobody notices.
 //   setting the card up reset, our ring addresses in, then anaPCIMaster(). Before interrupts are asked for: MSI is a
 //                       transfer too.
+//   the interrupt       registered (filterInterruptEventSource) only after the chip's first reset, then anaPCIQuiet() again:
+//                       macOS 27.3 switches bus mastering on by itself for a message interrupt, whatever we set before
+//                       (command 0x2 before the call, 0x406 after it). Realtek's chips keep the ring addresses over a
+//                       reset, so there ours go in first.
 //   stopping it         transmit and receive off, reset, then anaPCIQuiet(). Interface down, sleep, stop(), and
 //                       anaNetShutdown() for shutdown and restart, where stop() isn't called.
 // docs/kext-citizenship.md.

@@ -1419,6 +1419,16 @@ rge_lost_intr(struct rge_softc *sc, struct rge_lostintr *l)
 	return (1);
 }
 
+/* Load the addresses of the RX and TX lists into the chip. */
+static void
+rge_load_rings(struct rge_softc *sc)
+{
+	RGE_WRITE_4(sc, RGE_RXDESC_ADDR_LO, (uint32_t)sc->rge_rx_list_pa);
+	RGE_WRITE_4(sc, RGE_RXDESC_ADDR_HI, (uint32_t)(sc->rge_rx_list_pa >> 32));
+	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_LO, (uint32_t)sc->rge_tx_list_pa);
+	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_HI, (uint32_t)(sc->rge_tx_list_pa >> 32));
+}
+
 /*
  * rge_attach: the revision probe and what the attach hook does before the interface exists. The firmware the
  * hook loads from disk comes from rge_fw.h instead; 8127 revisions are refused (AnathemaRGE matches 10ec:8125,
@@ -1515,6 +1525,11 @@ rge_attach(struct rge_softc *sc)
 	/* rge_attachhook: chip init once, so the PHY and MAC microcode are in before the first ifconfig up */
 	if (rge_chipinit(sc))
 		return (ETIMEDOUT);
+
+	/* The reset left the last owner's ring addresses in: ours (empty) instead, before macOS lets the chip transfer. */
+	RGE_SETBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
+	rge_load_rings(sc);
+	RGE_CLRBIT_1(sc, RGE_EECMD, RGE_EECMD_WRITECFG);
 	sc->sc_media = RGE_MEDIA_AUTO;
 	return (0);
 }
@@ -1593,11 +1608,7 @@ rge_init(struct rge_softc *sc)
 	RGE_WRITE_2(sc, RGE_EEE_TXIDLE_TIMER,
 	    RGE_JUMBO_MTU + ETHER_HDR_LEN + 32);
 
-	/* Load the addresses of the RX and TX lists into the chip. */
-	RGE_WRITE_4(sc, RGE_RXDESC_ADDR_LO, (uint32_t)sc->rge_rx_list_pa);
-	RGE_WRITE_4(sc, RGE_RXDESC_ADDR_HI, (uint32_t)(sc->rge_rx_list_pa >> 32));
-	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_LO, (uint32_t)sc->rge_tx_list_pa);
-	RGE_WRITE_4(sc, RGE_TXDESC_ADDR_HI, (uint32_t)(sc->rge_tx_list_pa >> 32));
+	rge_load_rings(sc);
 	if (sc->sc_busmaster)
 		sc->sc_busmaster(sc->sc_ctx, 1);
 

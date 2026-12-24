@@ -1821,6 +1821,7 @@ bool AnathemaALC::setupInterrupt(IOService *provider) {
         provider, chosen);
     if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess) return false;
     irq->enable();
+    anaPCIQuiet(pci);   /* macOS switched it on for the interrupt; ours comes with our rings */
     return true;
 }
 
@@ -1922,8 +1923,6 @@ bool AnathemaALC::start(IOService *provider) {
     sc->alc_process_limit = ALC_PROC_DEFAULT;
     sc->mii_media = kMediaAuto;
 
-    if (!setupInterrupt(provider)) { LOG("could not set up interrupt handler."); goto fail; }
-
     /* alc_dma_alloc */
     if (!allocDma(txRing, ALC_TX_RING_SZ) || !allocDma(rxRing, ALC_RX_RING_SZ) || !allocDma(rrRing, ALC_RR_RING_SZ) ||
         !allocDma(cmbBlk, ALC_CMB_SZ) || !allocDma(smbBlk, ALC_SMB_SZ) ||
@@ -1940,6 +1939,15 @@ bool AnathemaALC::start(IOService *provider) {
     sc->alc_cmb_paddr = cmbBlk.pa;
     sc->alc_smb = (struct smb *)smbBlk.va;
     sc->alc_smb_paddr = smbBlk.pa;
+
+    /* The reset leaves the last owner's ring addresses in: ours first, then the interrupt (shared/pci_quiet.h). */
+    CSR_WRITE_4(sc, ALC_TX_BASE_ADDR_HI, ALC_ADDR_HI(sc->alc_tx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_TDL_HEAD_ADDR_LO, ALC_ADDR_LO(sc->alc_tx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_TDH_HEAD_ADDR_LO, 0);
+    CSR_WRITE_4(sc, ALC_RX_BASE_ADDR_HI, ALC_ADDR_HI(sc->alc_rx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_RD0_HEAD_ADDR_LO, ALC_ADDR_LO(sc->alc_rx_ring_paddr));
+    CSR_WRITE_4(sc, ALC_RRD0_HEAD_ADDR_LO, ALC_ADDR_LO(sc->alc_rr_ring_paddr));
+    if (!setupInterrupt(provider)) { LOG("could not set up interrupt handler."); goto fail; }
 
     /* Load station address. */
     alc_get_macaddr_816x(sc);
