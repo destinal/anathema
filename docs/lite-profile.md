@@ -115,7 +115,7 @@ The same scripts ran on the standard image and on lite-test (saved VMs, 2026-12-
 |---|---|---|---|
 | an app's window, typing, menus, dragging, save panel | yes: same result | yes: same result | |
 | an app starts, works, crashes: nine apps (Finder, Terminal, TextEdit, System Settings, Calculator, Preview, Safari, one Intel, one translated) | yes: same verdict for all nine, the crashes of Preview and of the translated one too | yes: same verdict but for Preview, which ended at once; fixed since | |
-| every app is started for 8 s (66 apps): stays or ends | same but Siri AI (ends) | same but Siri AI (ends) | windows that come late on a busy machine were not counted |
+| every app is started for 8 s (66 apps): stays or ends | 63 of 66 the same: Siri AI ends; **Clock and Journal crashed only on the standard** | the same 63 | app crashes that need the background services (one run each) |
 | text in six scripts, image, video, WebGL in Safari (self-check page) | yes: same numbers | yes: same numbers | |
 | a program that crashes leaves its report | yes | yes | |
 | settings pages | yes for 50 of 53 pages (each opened and photographed on both) | no | Spotlight (loads for ever), Software Update ("unable to check"), Screen Time (its extension crashes) |
