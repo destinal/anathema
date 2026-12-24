@@ -29,7 +29,8 @@ pub fn parse(text: &str) -> Vec<Bundle> {
     text.lines().filter_map(line).collect()
 }
 
-fn path_name(b: &Bundle) -> Option<Id> {
+/// The name an app or a page has by its path.
+pub fn path_name(b: &Bundle) -> Option<Id> {
     Some(ident::by_url(&format!("{}/", ident::file_url(&b.path)?), b.secs, b.nanos))
 }
 

@@ -4,6 +4,7 @@ use crate::ident::text;
 use crate::plan::{self, Bundle};
 use crate::{ident, index};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 /// Root's own folder: `shared.index`, `list.tsv`, `info` (the service's note of language and system build), `stamp`,
-/// `passes` (which are done, a bit each) and `placed/UID` (what an account was given).
+/// `passes` (which are done, a bit each), `way` (how the pictures were drawn, and the signs of it) and `placed/UID` (what an account was given).
 const HOME: &str = "/Library/Anathema/Icons";
 const STORE: &str = "/Library/Caches/com.apple.iconservices.store";
 /// On the installer stick only. There the drawing goes on while somebody is logged in: it's the installer's user, and the
@@ -27,6 +28,14 @@ const INSTALLER: &str = "/usr/local/m27/installer-mode";
 const REV: &str = "1";
 const INDEX: &str = "store.index";
 const INFO: &str = "__cache_info__";
+/// The Metal layer: another one may draw icons the old one could not.
+const METAL: &str = "/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal";
+/// How long a pass waits for the service to write its last pictures, and in how many starts of the job it is tried again
+/// when some are missing then.
+const WRITING: Duration = Duration::from_secs(120);
+const TRIES: u32 = 5;
+/// The note of an account whose index is to be replaced, not added to.
+const EMPTY: &str = "empty";
 
 extern "C" {
     fn icons_draw(name: *const libc::c_char, is_type: libc::c_int, points: libc::c_int, scale: libc::c_int) -> libc::c_int;
@@ -35,6 +44,9 @@ extern "C" {
     fn icons_language(out: *mut libc::c_char, n: usize) -> libc::c_int;
     fn icons_logged_in() -> libc::c_int;
     fn icons_on_battery() -> libc::c_int;
+    fn icons_cards(out: *mut libc::c_char, n: usize) -> libc::c_int;
+    fn icons_way(out: *mut libc::c_char, n: usize) -> libc::c_int;
+    fn icons_restart();
 }
 
 fn string(f: impl FnOnce(*mut libc::c_char, usize) -> libc::c_int) -> Option<String> {
@@ -236,18 +248,31 @@ fn draw(what: What, sizes: &[(i32, i32)], threads: usize, urgent: bool, stop: &(
 }
 
 /// Adds what root's index has by now to ours, for the accounts and for an installation. Of the passes up to `pass`: looking
-/// through the hundreds of extensions takes seconds right after a start, and the Dock doesn't need them.
-fn publish(pass: usize) -> Result<usize, Box<dyn std::error::Error>> {
+/// through the hundreds of extensions takes seconds right after a start, and the Dock doesn't need them. Returns how many
+/// there are, and how many are drawn but not in the store yet: another service writes the files, later than the index.
+fn publish(pass: usize) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     let from = cache_folder()?;
     let mut all = index::read(&fs::read(from.join(INDEX))?)?;
+    let new = all.clone();
     // the service writes its index through a mapping: a power cut takes what was drawn last out of it, not out of ours
     all.extend(fs::read(home("shared.index")).ok().and_then(|b| index::read(&b).ok()).unwrap_or_default());
     let drawn: Vec<Bundle> = [What::Apps, What::Pages, What::Extensions].into_iter().filter(|w| PASSES[..=pass].iter().any(|p| p.0 == *w || *w == What::Apps)).flat_map(bundles).collect();
-    let shared = plan::shared(&all, &drawn, |p| fs::metadata(picture(p)).is_ok_and(|m| m.len() > 0));
+    let exists = |p: &ident::Id| fs::metadata(picture(p)).is_ok_and(|m| m.len() > 0);
+    let shared = plan::shared(&all, &drawn, exists);
+    let missing = plan::shared(&new, &drawn, |p| !exists(p)).len();
     put(&home("shared.index"), &index::write(&shared), 0o600)?;
     put(&home("list.tsv"), plan::list(&drawn).as_bytes(), 0o600)?;
     put(&home("info"), &fs::read(from.join(INFO))?, 0o600)?;
-    Ok(shared.len())
+    Ok((shared.len(), missing))
+}
+
+/// How many pictures of apps the service was asked for and did not make: it was stopped, or gave up on a PC too busy.
+fn undrawn(what: What, sizes: &[(i32, i32)]) -> Result<usize, Box<dyn std::error::Error>> {
+    if !matches!(what, What::Dock | What::Apps) {
+        return Ok(0);
+    }
+    let have: HashSet<_> = index::read(&fs::read(cache_folder()?.join(INDEX))?)?.iter().map(|e| (e.id(), e.size().0 as i32, e.size().1 as i32)).collect();
+    Ok(bundles(what).iter().filter_map(plan::path_name).flat_map(|n| sizes.iter().map(move |s| (n, s.0, s.1))).filter(|q| !have.contains(q)).count())
 }
 
 /// Accounts of people: macOS counts them from 501.
@@ -272,6 +297,17 @@ fn sha(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Has the account itself add these entries: root never writes into a folder that belongs to somebody else. `anew`: they
+/// replace what it has.
+fn give(uid: u32, gid: u32, info: &[u8], file: &[u8], anew: bool) -> io::Result<bool> {
+    let args: &[&str] = if anew { &["icons", "receive", "anew"] } else { &["icons", "receive"] };
+    let mut child = Command::new(std::env::current_exe()?).args(args).uid(uid).gid(gid).current_dir("/").env_clear().stdin(Stdio::piped()).spawn()?;
+    let mut to = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    to.write_all(&(info.len() as u32).to_le_bytes()).and_then(|_| to.write_all(info)).and_then(|_| to.write_all(file))?;
+    drop(to);
+    Ok(child.wait()?.success())
+}
+
 /// Gives every account the shared entries, with the names of this disk.
 fn place_all() -> Result<(), Box<dyn std::error::Error>> {
     let shared = index::read(&fs::read(home("shared.index"))?)?;
@@ -294,12 +330,7 @@ fn place_all() -> Result<(), Box<dyn std::error::Error>> {
         if before == sum {
             continue;
         }
-        // as the account itself: root never writes into a folder that belongs to somebody else
-        let mut child = Command::new(std::env::current_exe()?).args(["icons", "receive"]).uid(uid).gid(gid).current_dir("/").env_clear().stdin(Stdio::piped()).spawn()?;
-        let mut to = child.stdin.take().ok_or("no pipe")?;
-        to.write_all(&(info.len() as u32).to_le_bytes()).and_then(|_| to.write_all(&info)).and_then(|_| to.write_all(&file))?;
-        drop(to);
-        if child.wait()?.success() {
+        if give(uid, gid, &info, &file, before == EMPTY)? {
             put(&note, sum.as_bytes(), 0o600)?;
         } else {
             say(format!("account {uid} could not take the icons"));
@@ -313,7 +344,8 @@ fn place_all() -> Result<(), Box<dyn std::error::Error>> {
 /// build keeps everything but the names we have new pictures for, which macOS would go on showing as they were.
 /// The account may be logged in: the old file is then marked as replaced, the way the icon service does it itself when it
 /// makes a larger one, and everybody who has it open turns to the new one.
-pub fn receive() -> Result<(), Box<dyn std::error::Error>> {
+/// `anew`: the pictures it names were drawn in a way that is over (`forget`), and nothing of it is kept.
+pub fn receive(anew: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut all = Vec::new();
     io::stdin().take(64 << 20).read_to_end(&mut all)?;
     let n = u32::from_le_bytes(all.get(..4).ok_or("nothing")?.try_into()?) as usize;
@@ -321,7 +353,7 @@ pub fn receive() -> Result<(), Box<dyn std::error::Error>> {
     let ours = index::read(file)?;
     let to = cache_folder()?;
     let had = fs::read(to.join(INFO)).unwrap_or_default();
-    let keep = had.is_empty() || plan::language(&had) == plan::language(info);
+    let keep = !anew && (had.is_empty() || plan::language(&had) == plan::language(info));
     let same_build = had.is_empty() || had == info;
     let _ = fs::DirBuilder::new().mode(0o711).create(&to);
     // what the service wrote into the file between our reading and its replacement goes into the next try
@@ -374,19 +406,153 @@ fn settled(f: &fs::File) -> Result<Vec<index::Entry>, &'static str> {
     Err(last)
 }
 
+/// What decides how icons are drawn, as far as it can be seen before one is: the cards, and which Metal layer is there.
+fn signs() -> String {
+    let cards = string(|b, n| unsafe { icons_cards(b, n) }).unwrap_or_default();
+    let layer = fs::metadata(METAL).map_or(String::new(), |m| format!("{} {}", m.len(), m.mtime()));
+    format!("{cards}; layer {layer}")
+}
+
+fn way() -> Option<String> {
+    string(|b, n| unsafe { icons_way(b, n) })
+}
+
+fn note_way(way: &str, signs: &str) -> io::Result<()> {
+    put(&home("way"), format!("{way}\n{signs}\n").as_bytes(), 0o600)
+}
+
+/// A PC that got a card, or Metal: what was drawn before, by the processor, may be wrong (some icons need Metal and are
+/// empty squares without), and macOS would show it for ever, since for it nothing has changed. When the signs are others
+/// than last time, one picture is drawn to see how it is done now, and when that is another way too, all pictures go.
+fn check_way() -> Result<(), Box<dyn std::error::Error>> {
+    let signs = signs();
+    let note = fs::read_to_string(home("way")).unwrap_or_default();
+    let mut lines = note.lines();
+    let (old, old_signs) = (lines.next(), lines.next());
+    if old_signs == Some(&signs) {
+        return Ok(());
+    }
+    // the first start on this system: whatever is there was drawn before this job existed, and then without Metal
+    let Ok(index) = fs::read(cache_folder()?.join(INDEX)) else { return Ok(()) };
+    let had = index::read(&index).unwrap_or_default();
+    // one that isn't there yet: a stored one tells nothing
+    let Some(new) = bundles(What::Apps).into_iter().find(|b| !had.iter().any(|e| Some(e.id()) == plan::path_name(b) && e.size() == (512.0, 1))) else { return Ok(()) };
+    // SAFETY: a C string and numbers
+    unsafe { icons_draw(CString::new(new.path)?.as_ptr(), 0, 512, 1) };
+    let Some(now) = way() else { return Ok(()) };
+    let old = old.unwrap_or("software");
+    if old != now {
+        say(format!("icons were drawn by: {old}; now by: {now}. All of them are drawn again"));
+        forget()?;
+    }
+    Ok(note_way(&now, &signs)?)
+}
+
+/// Empties the accounts' indexes, then root's, then the store: no index ever names a picture that is gone. The accounts
+/// are given the new pictures as they come.
+fn forget() -> Result<(), Box<dyn std::error::Error>> {
+    let cache = cache_folder()?;
+    let info = fs::read(cache.join(INFO))?;
+    let _ = fs::DirBuilder::new().mode(0o700).create(home("placed"));
+    for (uid, gid) in accounts() {
+        // the note first: were we stopped here, the next hand-over would replace what the account has
+        put(&home("placed").join(uid.to_string()), EMPTY.as_bytes(), 0o600)?;
+        if !give(uid, gid, &info, &index::write(&[]), true)? {
+            say(format!("account {uid}: its icons could not be emptied"));
+        }
+    }
+    for f in ["passes", "tries", "shared.index"] {
+        let _ = fs::remove_file(home(f));
+    }
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(cache.join(INDEX)) {
+        f.write_all_at(&[0], index::VALID)?;
+    }
+    fs::remove_file(cache.join(INDEX))?;
+    // SAFETY: no arguments
+    unsafe { icons_restart() };
+    for e in fs::read_dir(STORE)?.flatten() {
+        if e.path().extension() == Some(OsStr::new("isdata")) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// Which passes are done, a bit each. A pass is done when its pictures are in the store, not when they are drawn.
+struct Done {
+    done: u32,
+    /// drawn, with pictures still to be written
+    open: u32,
+    /// starts of the job that ended with pictures missing
+    tries: u32,
+    lacking: bool,
+}
+
+impl Done {
+    fn load() -> Self {
+        let n = |f: &str| fs::read_to_string(home(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        Done { done: n("passes"), open: 0, tries: n("tries"), lacking: false }
+    }
+    fn close(&mut self) -> io::Result<()> {
+        self.done |= std::mem::take(&mut self.open);
+        put(&home("passes"), self.done.to_string().as_bytes(), 0o600)
+    }
+    /// Something is missing: whether the next start of the job is to try again.
+    fn again(&mut self) -> bool {
+        self.lacking = true;
+        self.tries + 1 < TRIES
+    }
+    /// Gives the service time to write the pictures of the passes before `n`, and hands them over as they come. Those that
+    /// don't come are for the next start of the job, a few times.
+    fn wait(&mut self, n: usize) -> Result<(), Box<dyn std::error::Error>> {
+        if self.open == 0 {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let mut missing = publish(n)?.1;
+        while missing > 0 && t.elapsed() < WRITING {
+            place_all()?;
+            thread::sleep(Duration::from_secs(1));
+            missing = publish(n)?.1;
+        }
+        place_all()?;
+        if missing > 0 {
+            say(format!("{missing} pictures are drawn but not stored after {:.0} s", t.elapsed().as_secs_f32()));
+            if self.again() {
+                self.open = 0;
+                return Ok(());
+            }
+        }
+        Ok(self.close()?)
+    }
+}
+
 /// What launchd starts at boot, when an account is made, and every few minutes.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = fs::DirBuilder::new().mode(0o700).create(HOME);
+    check_way()?;
     let now = stamp();
     if fs::read_to_string(home("stamp")).ok().as_ref() != Some(&now) {
-        for f in ["passes", "shared.index"] {
+        for f in ["passes", "tries", "shared.index"] {
             let _ = fs::remove_file(home(f));
         }
         put(&home("stamp"), now.as_bytes(), 0o600)?;
     } else if home("shared.index").exists() {
         place_all()?;
     }
-    let mut done = fs::read_to_string(home("passes")).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+    let mut state = Done::load();
+    let r = passes(&mut state);
+    // also after a pass that was stopped: what was drawn before it may still be on its way
+    state.wait(PASSES.len() - 1)?;
+    if state.lacking {
+        put(&home("tries"), (state.tries + 1).to_string().as_bytes(), 0o600)?;
+    } else {
+        let _ = fs::remove_file(home("tries"));
+    }
+    r
+}
+
+fn passes(state: &mut Done) -> Result<(), Box<dyn std::error::Error>> {
     let installer = Path::new(INSTALLER).exists();
     // SAFETY: no arguments
     let somebody = || !installer && unsafe { icons_logged_in() != 0 };
@@ -398,8 +564,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         background();
     }
     for (n, (what, sizes)) in PASSES.iter().enumerate() {
-        if done & 1 << n != 0 {
+        if state.done & 1 << n != 0 {
             continue;
+        }
+        if n == FIRST {
+            state.wait(n - 1)?;
         }
         let working = somebody();
         if n >= FIRST {
@@ -421,13 +590,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = place_all();
             }
         });
-        let have = publish(n)?;
-        say(format!("pass {} of {}: {:.0} s, {have} pictures, {}, {:.0} s after the start", n + 1, PASSES.len(), t.elapsed().as_secs_f32(), if whole { "done" } else { "stopped" }, uptime().as_secs_f32()));
-        if whole {
-            done |= 1 << n;
-            put(&home("passes"), done.to_string().as_bytes(), 0o600)?;
+        let (have, missing) = publish(n)?;
+        say(format!("pass {} of {}: {:.0} s, {have} pictures, {missing} on their way, {}, {:.0} s after the start", n + 1, PASSES.len(), t.elapsed().as_secs_f32(), if whole { "done" } else { "stopped" }, uptime().as_secs_f32()));
+        let undrawn = if whole { undrawn(*what, sizes)? } else { 0 };
+        if undrawn > 0 {
+            say(format!("{undrawn} of them could not be drawn"));
+        }
+        if whole && (undrawn == 0 || !state.again()) {
+            state.open |= 1 << n;
+        }
+        if missing == 0 {
+            state.close()?;
         }
         place_all()?;
+        if !home("way").exists() {
+            if let Some(way) = way() {
+                note_way(&way, &signs())?;
+            }
+        }
         // beside somebody's work one at a time: launchd starts the job again in a few minutes
         if !whole || n >= FIRST && working {
             break;
@@ -476,7 +656,7 @@ pub fn hand_over(to: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // the list last: without it the new system draws for itself
-    for f in ["info", "list.tsv", "stamp", "passes", "shared.index"] {
+    for f in ["info", "list.tsv", "stamp", "way", "passes", "shared.index"] {
         if let Ok(b) = fs::read(home(f)) {
             put(&home_to.join(f), &b, 0o600)?;
         }

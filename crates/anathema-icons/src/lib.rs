@@ -27,7 +27,9 @@ pub fn command(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "macos")]
         ["hand-over", to] => job::hand_over(std::path::Path::new(to)),
         #[cfg(target_os = "macos")]
-        ["receive"] => job::receive(),
+        ["receive"] => job::receive(false),
+        #[cfg(target_os = "macos")]
+        ["receive", "anew"] => job::receive(true),
         _ => Err("usage: icons run | hand-over DIR | receive | check FILE".into()),
     }
 }
