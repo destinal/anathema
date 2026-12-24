@@ -20,6 +20,7 @@ P
 	cp "$2" "$m/a/$2"
 }
 B=src/iwl/IwlBackend.cpp
+try "a waiting frame's number" src/iwl/rx_ba.h 'return b->sns[i] != sn;' 'return i != (sn & b->r.mask);'
 try "replay check" $B 'if (!fresh) {' 'if (0) {'
 try "frames in clear" $B '} else if (keysSet) {' '} else if (0) {'
 try "failed decryption" $B 'if (!(status & IWL_RX_MPDU_STATUS_DECRYPTED) || !(status & IWL_RX_MPDU_STATUS_MIC_OK) ||' 'if ('

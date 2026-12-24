@@ -30,6 +30,7 @@ struct anx_rx_ba {
 	uint16_t fill[ANX_HOLD_PLACES];
 	uint8_t bad[ANX_HOLD_PLACES];       /* did not fit: all of this frame is lost */
 	uint64_t pns[ANX_HOLD_PLACES];      /* the packet number of the frame in this place */
+	uint16_t sns[ANX_HOLD_PLACES];      /* and its sequence number: the place says it only up to whole windows */
 	/* the A-MSDU whose parts are coming in */
 	uint8_t open, idx;
 	int at;
@@ -85,7 +86,7 @@ static inline int anx_rx_ba_waits(const struct anx_rx_ba *b, uint16_t sn, uint64
 		return 0;
 	for (uint32_t i = 0; i < ANX_HOLD_PLACES; i++)
 		if ((b->r.have[i / 32] >> (i % 32) & 1) && b->pns[i] == pn)
-			return i != (sn & b->r.mask);   /* sent again as it was: a duplicate like any other */
+			return b->sns[i] != sn;   /* sent again as it was: a duplicate like any other */
 	return 0;
 }
 
@@ -120,6 +121,7 @@ static inline void anx_rx_ba_frame(struct anx_rx_ba *b, uint64_t now, const uint
 		if (b->at >= 0) {
 			b->fill[b->at] = b->bad[b->at] = 0;
 			b->pns[b->at] = pn;
+			b->sns[b->at] = sn;
 			b->waited++;
 		} else if (b->at == ANX_REORDER_DROP) {
 			b->twice++;

@@ -52,6 +52,21 @@ static void replayHeld(const FakeCard &c)
 	T(j.cl.packets == 4 + 2 + 24, "a replay of a waiting frame moved the window: genuine frames lost");
 }
 
+/* one window further on it has the same place as the frame that waits, but it is not that frame */
+static void replaySamePlace(const FakeCard &c)
+{
+	Joined j(c);
+	session(j, 10);
+	j.got(10, 1, 1);
+	j.got(12, 3, 3);                        /* waits for 11 */
+	j.got(12 + 64, 3, 3);
+	j.got(12 + 20 * 64, 3, 3);
+	j.got(11, 2, 2);
+	for (uint16_t i = 13; i < 40; i++)
+		j.got(i, i - 9u, (uint8_t)i);
+	T(j.cl.packets == 30, "a replay of a waiting frame, a window further on, moved the window");
+}
+
 /* the same with a frame that macOS has already */
 static void replayOld(const FakeCard &c)
 {
@@ -214,7 +229,7 @@ int main()
 	for (auto &c : kCards) {
 		if (c.device == 0x2526) continue;       /* no 802.11n there */
 		card = c.name;
-		ordinary(c); replayHeld(c); replayOld(c); clearBeforeKeys(c); unsealed(c); afterLeaving(c); flood(c); logs(c); amsdu(c); rekey(c); ends(c);
+		ordinary(c); replayHeld(c); replaySamePlace(c); replayOld(c); clearBeforeKeys(c); unsealed(c); afterLeaving(c); flood(c); logs(c); amsdu(c); rekey(c); ends(c);
 	}
 	if (kitMallocLive || kitDmaLive) { bad++; printf("FAIL %ld pieces of memory, %ld DMA blocks left\n", kitMallocLive, kitDmaLive); }
 	printf("test_attack: %s\n", bad ? "FAILED" : "ok");
