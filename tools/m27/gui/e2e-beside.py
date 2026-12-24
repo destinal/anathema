@@ -73,9 +73,11 @@ def make_gpt(path, size, parts, disk_guid=None):
         f.write(bytes(ent) + header(sectors - 1, 1, sectors - 33))
 
 
-def make_other_system(path, gib):
+def make_other_system(path, gib, known=None):
     """A drive somebody else's PC starts from: an EFI system partition with a boot loader file, a Linux partition with
-    data in it (ext4's magic number and random data in several places), and the rest free."""
+    data in it (ext4's magic number and random data in several places), and the rest free. The installer knows no
+    system by its loader EFI/other/loader.efi, so it sets up no start menu; `known` (--other-loader) is a program put
+    where Ubuntu has its loader, for the start menu."""
     size = gib << 30
     esp = (2048, 2048 + (300 << 20) // 512 - 1)
     root = (esp[1] + 1, esp[1] + (16 << 30) // 512)
@@ -86,6 +88,9 @@ def make_other_system(path, gib):
     note = Path(str(path) + ".note")
     note.write_bytes(os.urandom(150000))
     subprocess.run(["mcopy", "-i", fat, str(note), "::EFI/other/loader.efi"], check=True, env=ENV)
+    if known:
+        subprocess.run(["mmd", "-i", fat, "::EFI/ubuntu"], check=True, env=ENV)
+        subprocess.run(["mcopy", "-i", fat, str(known), "::EFI/ubuntu/shimx64.efi"], check=True, env=ENV)
     note.unlink()
     with open(path, "r+b") as f:
         f.seek(root[0] * 512 + 1080)
@@ -301,7 +306,7 @@ def region_tick(d, word):
 def beside(a):
     out = a.out
     other, bystander = out / "other.raw", out / "bystander.raw"
-    parts = make_other_system(other, a.size_gib)
+    parts = make_other_system(other, a.size_gib, a.other_loader)
     e2e.make_bystander(bystander, a.size_gib)
     before = {"sector0": sha_range(other, 0, 0), "parts": [sha_range(other, *p) for p in parts], "table": read_table(other),
               "bystander": digest_whole(bystander), "whole": digest_whole(other)}
@@ -629,6 +634,7 @@ def main():
     ap.add_argument("disk", nargs="?", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--license-sha256", required=True)
+    ap.add_argument("--other-loader", type=Path, help="beside: an EFI program that stands where Ubuntu has its loader, so that the installer finds another system")
     ap.add_argument("--size-gib", type=int, default=150)
     ap.add_argument("--mem", type=int, default=6144)
     ap.add_argument("--smp", type=int, default=4)
