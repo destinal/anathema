@@ -26,7 +26,7 @@ struct UpdatesView: View {
                     Text("Check for updates automatically").font(AppFonts.sys(15, bold: true)).foregroundStyle(Theme.ink)
                 }
                 .toggleStyle(CheckboxStyle())
-                Text("Anathema checks GitHub for new versions \(model.autoCheck ? "when it opens" : "only when you press Check now"). GitHub can see your IP address. Your name and hardware list are not sent. The update itself downloads only when you press Install update or Update the app.\(model.driversEnabled ? " Drivers download only when you press Add drivers. GitHub can see which drivers you download." : "")")
+                Text("Anathema checks GitHub for new versions \(model.autoCheck ? "once a day and when it opens, and tells you once about each" : "only when you press Check now"). GitHub can see your IP address. Nothing about you or this Mac is sent. The update itself downloads only when you press Install update or Update the app.\(model.driversEnabled ? " Drivers download only when you press Add drivers. GitHub can see which drivers you download." : "")")
                     .voice(18, color: Theme.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                 if !model.autoCheck {
@@ -38,6 +38,8 @@ struct UpdatesView: View {
             }
             .padding(.trailing, 4).padding(.bottom, 12)
         }
+        // seen here, so the daily check does not bring it up again
+        .onChange(of: model.offers, initial: true) { _, offers in model.prefs.tell(offers) }
         .confirmationDialog("Go back to Anathema \(model.undoVersion ?? "the previous version")?", isPresented: $confirmUndo, titleVisibility: .visible) {
             Button("Undo update") { Task { await model.undoLastUpdate() } }
             Button("Cancel", role: .cancel) {}

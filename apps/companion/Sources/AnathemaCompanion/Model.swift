@@ -186,7 +186,10 @@ final class CompanionModel {
     /// Stored in UserDefaults, so it is computed. The two calls tell Observation when it is read and changed.
     var autoCheck: Bool {
         get { access(keyPath: \.autoCheck); return prefs.autoCheck }
-        set { withMutation(keyPath: \.autoCheck) { prefs.autoCheck = newValue } }
+        set {
+            withMutation(keyPath: \.autoCheck) { prefs.autoCheck = newValue }
+            services?.setCheckJob(newValue)
+        }
     }
 
     init(appVersion: String, provider: any SystemInfoProvider, compatProvider: CompatProvider, checker: UpdateChecker?,
@@ -225,6 +228,7 @@ final class CompanionModel {
         confirmLaunch()
         showLastResult()
         resetBuild()
+        services?.setCheckJob(autoCheck)
         if autoCheck { await checkForUpdates(manual: false) }
     }
 
@@ -264,6 +268,7 @@ final class CompanionModel {
         await checkForSystemUpdate(manual: manual)
         await checkForAppUpdate(manual: manual)
         await checkForDrivers(manual: manual)
+        noteCheck()
     }
 
     private func checkForSystemUpdate(manual: Bool) async {
