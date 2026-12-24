@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""make-kit.py --new DISK --old DISK --version V --assets DIR --rt DIR --bin DIR --tools DIR --kdk DIR --source URL
+"""make-kit.py --new DISK --old DISK [--also DISK]... --version V --assets DIR --rt DIR --bin DIR --tools DIR --kdk DIR --source URL
              --notes FILE [--key PEM] (--sums FILE | --test) [--package FILE] [--minutes N] [--jobs N] --out OUT
 
 From one installation of the new version that has started to a signed update of the whole system, OUT/release. Everything
@@ -8,6 +8,7 @@ way a Mac makes them and have to be the installation's, or there is no release. 
 
   --new      its disk after one start, a login and a shutdown: raw or qcow2 (with the files it stands on). Only read
   --old      the disk of a fresh installation of the version before
+  --also     a fresh installation of a version before that, which the same update has to fit
   --version  what the new one calls itself (install.json): another number stops the run
   --assets   the installer's assets folder the image was built with (the kexts)
   --rt       the translator's runtime from that image. A folder with rt.manifest must be the commit in install.json
@@ -139,11 +140,12 @@ r=$?; [ $r = 0 ] || tail -3 try.log; echo "programs made on this Mac: $(find out
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for n in ("new", "old", "version", "assets", "rt", "bin", "tools", "kdk", "source", "notes", "out"): p.add_argument("--" + n, required=True)
-    p.add_argument("--key"); p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
+    p.add_argument("--also", action="append", default=[]); p.add_argument("--key"); p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
     p.add_argument("--spare", type=int, default=7 << 29); p.add_argument("--minutes", type=int, default=45); p.add_argument("--jobs", type=int, default=os.cpu_count())
     a = p.parse_args()
     if bool(a.sums) == a.test: no("--sums FILE for a release, or --test for one of our own machines")
     for n in ("new", "old", "assets", "rt", "bin", "tools", "kdk", "notes", "out"): setattr(a, n, os.path.abspath(getattr(a, n)))
+    a.also = [os.path.abspath(d) for d in a.also]
     a.key = a.key and os.path.abspath(a.key); a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums)
     o = lambda n: os.path.join(a.out, n)
     a.set = o("set"); media, core = (os.path.join(a.tools, n) for n in ("anathema-media", "anathema-core"))
@@ -151,7 +153,7 @@ def main():
 
     # what a stopped run left counts only for the same input
     mark = lambda f: [f, os.path.getsize(f), os.stat(f).st_mtime_ns]
-    given = {"version": a.version, "disks": [mark(a.new), mark(a.old)], "files": {n: sha(n) for d in (a.assets, a.rt, a.bin, a.tools) for r, _, f in os.walk(d) for n in sorted(os.path.join(r, x) for x in f)},
+    given = {"version": a.version, "disks": [mark(d) for d in (a.new, a.old, *a.also)], "files": {n: sha(n) for d in (a.assets, a.rt, a.bin, a.tools) for r, _, f in os.walk(d) for n in sorted(os.path.join(r, x) for x in f)},
              "scripts": {n: sha(os.path.join(HERE, n)) for n in ("make-kit.py", "started-set.py", "settings.txt", "kit-files.txt", "absent.txt")}}
     if not os.path.exists(o("input.json")): json.dump(given, open(o("input.json"), "w"), indent=0)
     elif json.load(open(o("input.json"))) != given: no(f"{a.out} was begun with other files: take an empty folder")
@@ -168,27 +170,32 @@ def main():
 
     views = []
     try:
-        for d, n in ((a.new, "new.view"), (a.old, "old.view")): views.append(View(d, o(n)))
-        new, old = (v.raw for v in views)
+        names = ["new", "old", *(f"also{i}" for i in range(len(a.also)))]
+        for d, n in zip((a.new, a.old, *a.also), names): views.append(View(d, o(n + ".view")))
+        new, old, *also = (v.raw for v in views); number = lambda n: [int(x) for x in info[n]["system"].split(".")]
 
         info = {}
-        for d, n in ((new, "new"), (old, "old")):
+        for d, n in zip((new, old, *also), names):
             f = o(f"{n}.install.json")
             if not os.path.exists(f): run(f"install.json of --{n}", [media, "apfs-edit", d + "@p2", "--volume", "M27", "get", "/Library/Anathema/install.json", "--out", f], o("read.log"))
             info[n] = json.load(open(f))
         if info["new"]["system"] != a.version: (print if a.test else no)(f"the new installation calls itself {info['new']['system']}, not {a.version}: an image like that must not go out")
-        if [int(x) for x in info["old"]["system"].split(".")] >= [int(x) for x in a.version.split(".")]: no(f"--old is version {info['old']['system']}")
+        for n in names[1:]:
+            if number(n) >= [int(x) for x in a.version.split(".")] or number(n) > number("old"): no(f"the version before is {info['old']['system']}, --also {info[n]['system']}")
+        oldest = info[min(names[1:], key=number)]["system"]
         if os.path.exists(os.path.join(a.rt, "rt.manifest")):
             c = re.search(r"^commit (\w{8})", open(os.path.join(a.rt, "rt.manifest")).read(), re.M)
             if c and c[1] != info["new"]["build"]: no(f"--rt is of {c[1]}, the installation of {info['new']['build']}")
         say(f"{info['old']['system']} ({info['old']['build']}) -> {a.version} ({info['new']['build']})")
 
         def listing(disk): return lambda to: subprocess.run(["nice", "-n", "19", media, "fsmanifest", disk + "@p2", "--volume", "0"], stdout=open(to, "wb"), check=True)
-        step("new.tsv", listing(new)); step("old.tsv", listing(old)); say("both disks are read")
+        step("new.tsv", listing(new)); step("old.tsv", listing(old))
+        for d, n in zip(also, names[2:]): step(n + ".tsv", listing(d))
+        say("the disks are read")
 
         def the_set(to):
             absent = [x for l in lines("absent.txt") for x in ("--absent", l)]
-            run("started-set.py", ["nice", "-n", "19", sys.executable, "-I", os.path.join(HERE, "started-set.py"), "--media", media, "--old", old, o("old.tsv"), "--new", new, o("new.tsv"), "--version", a.version, *absent, "--out", to], o("set.log"))
+            run("started-set.py", ["nice", "-n", "19", sys.executable, "-I", os.path.join(HERE, "started-set.py"), "--media", media, "--old", old, o("old.tsv"), "--new", new, o("new.tsv"), "--version", a.version, "--from", oldest, *(x for d, n in zip(also, names[2:]) for x in ("--also", d, o(n + ".tsv"))), *absent, "--out", to], o("set.log"))
         step("set", the_set); recipe = json.load(open(o("set/recipe-part.json"))); say(open(o("set.log")).read().strip().splitlines()[-1])
         step("system", lambda to: tree(a, old, o("old.tsv"), recipe, to))
     finally:

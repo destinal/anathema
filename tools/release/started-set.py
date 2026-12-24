@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""started-set.py --media ANATHEMA-MEDIA --old DISK OLD.tsv --new DISK NEW.tsv --version V [--absent LIB]... --out DIR
+"""started-set.py --media ANATHEMA-MEDIA --old DISK OLD.tsv --new DISK NEW.tsv --version V [--absent LIB]...
+               [--also DISK LIST.tsv --from V]... --out DIR
 
 What an update of the whole system brings, all of it read from ONE installation that has started: the list of files, our
 changes in the shared cache and in Apple's texts, and the boot files. There is no other way to make these: a set put
@@ -9,6 +10,8 @@ programs from main).
 DISK is the raw image (or a view of it) of an installation of the version before / of the new one, its volume M27 on @p2 and
 the boot partition at 1 MiB; the .tsv is `anathema-media fsmanifest` of that volume. The new one must have been started: what
 the first start removes or writes is not part of the update. LIB: a library Apple has for arm64 only (prepare.rs, absent).
+--also: an installation of a version before --old that the same update has to fit; --from is the oldest version of them all.
+Only files of ours and translated programs may differ there: the others are made from the file the Mac has.
 
 DIR gets parts.json (the signed list), recipe-part.json (how each file is made; kit files under files/ are ours),
 own.txt (those), boot/ (the boot files; the collection still has the installation's own list of programs),
@@ -121,26 +124,28 @@ def rules():
 BRING = rules()
 
 
-def settings(old, new, tmp):
+def settings(old, new, tmp, also=()):
     """The listed settings that differ, as crates/anathema-update/src/settings.rs takes them."""
     def same(a, b): return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)  # 1 is not True, 0 not 0.0
     out = []
     for file, keys in sorted(BRING.items()):
         have = []
-        for d in (old, new):
+        for d in (old, new, *also):
             if file in d.prefs and d.prefs[file][0] != "f": no(f"{file} of {d.disk} is not a plain file")
             v = plistlib.load(open(d.get(file, tmp), "rb")) if file in d.prefs else {}
             have.append(v)
             if file.startswith("/Library/Preferences/FeatureFlags/") and set(v) - set(keys): no(f"{sorted(set(v) - set(keys))[0]} in {file} of {d.disk} is not in settings.txt")
         for k in keys:
-            a, b = (v.get(k) for v in have)
+            b = have[1].get(k); was = []
             try:
-                if same(a, b): continue
+                for v in (have[0], *have[2:]):
+                    if not same(v.get(k), b) and not any(same(v.get(k), x) for x in was): was.append(v.get(k))
+                if not was: continue
             except TypeError: no(f"{k} in {file} is of a kind an update can't bring")
-            if os.path.dirname(file) not in old.folders: no(f"the version before has no folder for {file}")
-            mode = (new if file in new.prefs else old).prefs[file][1]
+            if any(os.path.dirname(file) not in d.folders for d in (old, *also)): no(f"the version before has no folder for {file}")
+            mode = next(d for d in (new, old, *also) if file in d.prefs).prefs[file][1]
             if mode not in (0o644, 0o600): no(f"{file} has mode {mode:o}")
-            out.append({"file": file, "key": k, "old": [a], "new": b, "mode": mode})
+            out.append({"file": file, "key": k, "old": was, "new": b, "mode": mode})
     if os.path.exists(tmp): os.remove(tmp)
     return out
 
@@ -174,8 +179,9 @@ def insertion(a, b):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--media", required=True); p.add_argument("--version", required=True); p.add_argument("--out", required=True)
     p.add_argument("--old", nargs=2, required=True); p.add_argument("--new", nargs=2, required=True); p.add_argument("--absent", action="append", default=[])
+    p.add_argument("--also", nargs=2, action="append", default=[]); p.add_argument("--from", dest="oldest", default="0.1.2")
     a = p.parse_args(); os.makedirs(os.path.join(a.out, "boot"), exist_ok=True)
-    old, new = Disk(a.media, *a.old), Disk(a.media, *a.new)
+    old, new = Disk(a.media, *a.old), Disk(a.media, *a.new); also = [Disk(a.media, *d) for d in a.also]; before_all = (old, *also)
     if not new.started: no(f"{a.new[0]} has never been started: an update is made only from an installation that has")
     kc = new.boot(KC)
     if kc is None: no(f"{KC} is not on the boot partition of {a.new[0]}")
@@ -190,30 +196,34 @@ def main():
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
-    unlike = [q for q in old.files if q in new.files and old.files[q][:2] != new.files[q][:2]]
+    unlike = [q for d in before_all for q in d.files if q in new.files and d.files[q][:2] != new.files[q][:2]]
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
-    homeless = [q for q in new.files if q not in old.files and os.path.dirname(q) not in old.folders]
+    homeless = [q for d in before_all for q in new.files if q not in d.files and os.path.dirname(q) not in d.folders]
     if homeless: no("the version before has no folder for " + ", ".join(homeless[:20]))
     files, translate, patch, insert, copy, strings, own, unknown, replaced = [], {}, {}, {}, {}, [], [], [], set()
     tmp = [os.path.join(a.out, n) for n in ("old.tmp", "new.tmp")]
-    for q in sorted(set(old.files) | set(new.files)):
-        o, n = old.files.get(q), new.files.get(q)
-        if o == n or o and n and o[0] == n[0] and o[3] == n[3]: continue
-        if "l" in (o and o[0], n and n[0]): unknown.append(q + " (a link)"); continue
-        e = {"path": q, "old": [o[3]] if o else []}
+    for q in sorted(set(new.files).union(*(d.files for d in before_all))):
+        o, n = old.files.get(q), new.files.get(q); was = [d.files.get(q) for d in before_all]
+        if all(x == n or x and n and x[0] == n[0] and x[3] == n[3] for x in was): continue
+        if "l" in (n and n[0], *(x and x[0] for x in was)): unknown.append(q + " (a link)"); continue
+        if len({x is None for x in was}) > 1: unknown.append(q + " (not in every version before)"); continue
+        e = {"path": q, "old": list(dict.fromkeys(x[3] for x in was if x))}
         files.append(e)
         mine = n and q in ours and sha(ours[q]) == n[3]
         # our own programs run in the installation without the rights that being on its list gives: here too, old and new
         if mine and any(cdhashes(ours[q])) and not on_it(ours[q]): e["own"] = True
-        if o and o[2] and not q.startswith(CACHE) and "own" not in e: replaced |= set(cdhashes(open(old.get(q, tmp[0]), "rb").read()))
+        if o and not q.startswith(CACHE) and "own" not in e:
+            for d in before_all:
+                if d.files[q][2]: replaced |= set(cdhashes(open(d.get(q, tmp[0]), "rb").read()))
         if not n: continue
         e["new"] = n[3]
         if not o: e["mode"] = n[1] & 0o755
         if q.startswith(CACHE):
-            if not o or o[2] != n[2]: unknown.append(q); continue
+            if not o or o[2] != n[2] or len(e["old"]) > 1: unknown.append(q); continue
             patch[q] = runs(old.get(q, tmp[0]), new.get(q, tmp[1]))
         elif mine: own.append(q)
-        elif n[3] in there and old.files[there[n[3]]][2]: copy[q] = there[n[3]]
+        elif len(e["old"]) > 1 and open(new.get(q, tmp[1]), "rb").read(4) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"): unknown.append(q + " (another one in each version before)")
+        elif n[3] in there and old.files[there[n[3]]][2] and all((d.files.get(there[n[3]]) or [0] * 4)[3] == n[3] for d in also): copy[q] = there[n[3]]
         elif q == STRINGS: strings.append(q)
         else:
             y = open(new.get(q, tmp[1]), "rb").read()
@@ -230,6 +240,7 @@ def main():
     boot, before = {}, {}
     for f in (*BOOT, KC):
         b, c = new.boot(f), old.boot(f)
+        if f != KC and any(d.boot(f) != c for d in also): c = b"several"
         if b is None: no(f"{f} is not on the boot partition of {a.new[0]}")
         if f != KC: boot[f], before[f] = sha(b), c and sha(c)
         open(os.path.join(a.out, "boot", os.path.basename(f)), "wb").write(b)
@@ -237,12 +248,12 @@ def main():
             t = with_programs(listed(b)[2], replaced)
             open(os.path.join(a.out, "trustcache.bin"), "wb").write(t)
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
-    prefs = settings(old, new, tmp[0])
+    prefs = settings(old, new, tmp[0], also)
     w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot, "settings": prefs})
     w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, absent=a.absent))
-    w("started.json", {"files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs})
+    w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False)] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
-    for s in prefs: print(f"setting {s['key']} of {s['file']}: {s['old'][0]} -> {s['new']}")
+    for s in prefs: print(f"setting {s['key']} of {s['file']}: {' or '.join(map(str, s['old']))} -> {s['new']}")
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 

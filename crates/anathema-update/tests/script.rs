@@ -279,6 +279,11 @@ fn boot_files_are_only_for_installs_that_can_start_them() {
         [a, more].concat()
     }
     assert!(min_from(&with(&system, &["--min-from", "0.1.1"]), "0.2.1", kc).unwrap_err().contains("needs 0.1.2 or newer"));
+    // read from an installation of 0.1.0 as well
+    let read = std::fs::read_to_string(p("started.json")).unwrap();
+    std::fs::write(p("started.json"), read.replace(r#""from":"0.1.2""#, r#""from":"0.1.0""#)).unwrap();
+    assert_eq!(min_from(&system, "0.2.1", kc), Ok(Some("0.1.0".into())));
+    std::fs::write(p("started.json"), read).unwrap();
     assert!(min_from(&with(&system, &["--programs", "a", "b"]), "0.2.1", kc).is_err());
     assert!(min_from(&system, "0.2.2", kc).unwrap_err().contains("not a list for version 0.2.2"));
     assert!(min_from(&system[..4], "0.2.1", kc).unwrap_err().contains("--macos-build"));
@@ -473,7 +478,7 @@ fn started_with(dir: &std::path::Path, list: &std::path::Path, kc: &std::path::P
     let at = bare.windows(16).position(|w| w == b"AnathemaTCSlot1\0").unwrap();
     bare[at + 20..].fill(0);
     let files: serde_json::Map<String, serde_json::Value> = l["files"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap().into(), serde_json::json!([f["new"], f["mode"].as_u64().unwrap_or(0), false]))).collect();
-    let s = serde_json::json!({"files": files, "boot": boot, "boot_before": before, "collection": sha_hex(&bare), "programs": []});
+    let s = serde_json::json!({"from": "0.1.2", "files": files, "boot": boot, "boot_before": before, "collection": sha_hex(&bare), "programs": []});
     std::fs::write(dir.join("started.json"), s.to_string()).unwrap();
 }
 

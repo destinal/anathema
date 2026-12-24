@@ -19,7 +19,7 @@
 # --system LIST makes it an update of the whole system: LIST names every file that differs, with the hashes it may have
 # before and the one it has after (crates/anathema-update/src/system.rs). The files themselves are not in the update: each
 # Mac makes them. The kext collection has to come with a list of the new system programs, and for 0.1.2, which has none of its
-# own, of the old ones: then --min-from may go down to 0.1.2. From 0.1.3 on the helper adds what this Mac's list has. Needs --macos-build. Not together with --programs.
+# own, of the old ones: then --min-from may go down to the oldest version STARTED.json was read from. From 0.1.3 on the helper adds what this Mac's list has. Needs --macos-build. Not together with --programs.
 # --kit KIT.tar goes with --system: what each Mac makes those files and the kext collection with (`anathema-core prepare`).
 # The collection holds Apple's kexts, so with a kit only its hash is in the update: it is named among the files as always,
 # but it is not copied to <out-dir> and must not be uploaded. The manifest then says how much comes from Apple and how
@@ -199,7 +199,7 @@ PY
     names+=(parts.json)
     printf '%s\t%s\t%s\t%s\t%s\n' parts.json system:parts.json "$(sha "$out/parts.json")" "$(wc -c < "$out/parts.json" | tr -d ' ')" system >> "$rows"
     # the only way below the floor: the new list and the old programs come along, and both were in one started installation
-    BOOT_FROM=0.1.2
+    BOOT_FROM=$(python3 -I -c 'import json, re, sys; v = json.load(open(sys.argv[1]))["from"]; assert re.fullmatch(r"\d+\.\d+\.\d+", v); print(v)' "$started") || die "$started does not say which versions it was read from"
 fi
 
 if [ -n "$kit" ]; then
