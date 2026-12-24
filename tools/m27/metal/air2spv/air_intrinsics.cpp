@@ -229,14 +229,14 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 			throw Unsupported(full + ": " + std::to_string(w) + "-bit atomics");
 		if (w == 64) b.capability(spv::CapabilityInt64Atomics);
 		Id st = isFloat ? mapType(vt) : b.tInt(w);
-		Id ptr;
+		Id ptr, inside = 0;
 		if (as == 3) {
 			if (w != 32) throw Unsupported("64-bit threadgroup atomics");
 			ptr = wordPtr(3, b.op(spv::OpShiftRightLogical, tU32, {arg(0), b.cU32(2)}));
 			if (isFloat) throw Unsupported("float atomics on threadgroup memory");
 		} else if (wide(as)) {
 			curSlot = slotOf(pv);
-			Id a = checked(arg(0), w / 8, aop != "load");
+			Id a = checked(arg(0), w / 8, aop != "load", &inside);
 			curSlot = -1;
 			ptr = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, st), {a});
 		} else
@@ -245,6 +245,9 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		info.usesAtomics = true;
 		auto order = [&](unsigned i) { return b.cU32(semantics(constArg(ci, i), local)); };
 		Id res = 0;
+		// outside its buffer the operation went to the sink, where earlier ones left their values: the program gets 0, as
+		// from a load (which reads the zeros)
+		auto orZero = [&](Id old) { return inside ? b.op(spv::OpSelect, st, {inside, old, b.cNull(st)}) : old; };
 		auto rmw = [&](spv::Op o) { res = b.op(o, st, {ptr, scope, order(2), arg(1)}); };
 		auto body = [&] {
 			if (aop == "load") res = b.op(spv::OpAtomicLoad, st, {ptr, scope, order(1)});
@@ -266,10 +269,12 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 				Id expected = load(vt, ci->getArgOperand(1)->getType()->getPointerAddressSpace(), arg(1), w / 8);
 				uint32_t s1 = semantics(constArg(ci, 3), local), s2 = semantics(constArg(ci, 4), local);
 				s2 &= ~(uint32_t)(spv::MemorySemanticsReleaseMask | spv::MemorySemanticsAcquireReleaseMask);
-				res = b.op(spv::OpAtomicCompareExchange, st, {ptr, scope, b.cU32(s1), b.cU32(s2), arg(2), expected});
+				res = orZero(b.op(spv::OpAtomicCompareExchange, st, {ptr, scope, b.cU32(s1), b.cU32(s2), arg(2), expected}));
 				store(vt, ci->getArgOperand(1)->getType()->getPointerAddressSpace(), arg(1), res, w / 8);
 			} else
 				throw Unsupported("atomic operation " + full);
+			if (res && aop != "load" && aop != "cmpxchg" && !ci->use_empty())
+				res = orZero(res);
 		};
 		(void)aun;
 		if (aop == "load") {

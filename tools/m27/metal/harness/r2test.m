@@ -2021,8 +2021,14 @@ static NSString *const kBoundsSource = @"#include <metal_stdlib>\n"
 	"  if (KIND == 8) return any(((device uint4 *)b)[at.edge]);\n"
 	"  if (KIND == 9) return *p;\n"
 	"  if (KIND == 10) { uint2 r = large(b + i, 1) | large(b + i + 1, 2) | large(b + i + 2, at.n) | large(b + i + 3, 4); *noise = r.y; return r.x; }\n"
+	// a dropped write goes somewhere: what it leaves there must not come back as the next one's old value
+	"  if (KIND >= 11 && KIND <= 16 && i) atomic_store_explicit(at1, 0x40404040u, memory_order_relaxed);\n"
 	"  if (KIND == 11) return atomic_load_explicit(at1, memory_order_relaxed);\n"
 	"  if (KIND == 12) return atomic_fetch_or_explicit(at1, 0u, memory_order_relaxed);\n"
+	"  if (KIND == 13) return atomic_exchange_explicit(at1, 0x55555555u, memory_order_relaxed);\n"
+	"  if (KIND == 14) { uint e = 1; bool same = atomic_compare_exchange_weak_explicit(at1, &e, 1u, memory_order_relaxed, memory_order_relaxed); return same ? 2 : e; }\n"
+	"  if (KIND == 15) return atomic_fetch_min_explicit(at1, 0xffffffffu, memory_order_relaxed);\n"
+	"  if (KIND == 16) return as_type<uint>(atomic_fetch_add_explicit((device atomic_float *)(b + i), 0.0f, memory_order_relaxed));\n"
 	"  if (KIND == 20) b[i] = w.x;\n"
 	"  if (KIND == 21) ((device uint4 *)b)[i / 4] = w;\n"
 	"  if (KIND == 22) { S s; s.a = as_type<float4>(w); s.b = s.e = w.x; s.c = as_type<half2>(w.x); s.d = as_type<uchar4>(w.x); ((device S *)b)[i / 8] = s; }\n"
@@ -2053,6 +2059,7 @@ static void boundsCases(void)
 	static const struct { uint32_t kind; const char *name; } K[] = {
 		{0, "load-word"}, {1, "load-vector"}, {2, "load-struct"}, {3, "load-byte"}, {4, "load-short"}, {5, "load-constant"}, {6, "load-fixed"},
 		{7, "load-constant-fixed"}, {8, "load-across-end"}, {9, "load-loop-pointer"}, {10, "load-shared-function"}, {11, "load-atomic"}, {12, "atomic-or"},
+		{13, "atomic-exchange"}, {14, "atomic-compare-exchange"}, {15, "atomic-min"}, {16, "atomic-float-add"},
 		{20, "store-word"}, {21, "store-vector"}, {22, "store-struct"}, {23, "store-byte"}, {24, "store-short"}, {25, "store-fixed"}, {26, "store-across-end"},
 		{27, "store-loop-pointer"}, {28, "store-atomic"}, {29, "atomic-add"},
 	};

@@ -261,9 +261,11 @@ Id Translator::inRange(Id addr, uint64_t size)
 
 // atomics, and loads of vertex and fragment functions: an address that is safe to access `size` bytes at: itself when
 // inside its buffer, else the argument block's zero (loads) or sink (stores) area
-Id Translator::checked(Id addr, uint64_t size, bool isStore)
+Id Translator::checked(Id addr, uint64_t size, bool isStore, Id *inside)
 {
 	Id ok = size > 64 ? 0 : inRange(addr, size);
+	if (inside)
+		*inside = ok;
 	if (!ok)
 		return addr;
 	return b.op(spv::OpSelect, tU64, {ok, addr, isStore ? b.op(spv::OpIAdd, tU64, {argsAddr, b.cU64(ANA_ARGS_OFF_SINK)}) : zerosAddr});

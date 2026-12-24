@@ -194,7 +194,7 @@ public:
 	int slotOf(const llvm::Value *ptr);
 	void constData(); // constAddr and its slot
 	int curSlot = -1; // provenance of the access being emitted (-1: unchecked)
-	Id checked(Id addr, uint64_t size, bool isStore);
+	Id checked(Id addr, uint64_t size, bool isStore, Id *inside = nullptr); // *inside: the check itself, 0 if there is none
 	Id inRange(Id addr, uint64_t size);
 };
 
