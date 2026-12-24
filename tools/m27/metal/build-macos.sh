@@ -94,7 +94,7 @@ clang++ $CXXF $LLVMF -x objective-c++ -fobjc-arc -c "$here/harness/mlscan.mm" -o
 AIRO=(); for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables; do AIRO+=("$OUT/obj/$s.o"); done
 $LD -execute -o "$OUT/mlscan" "$OUT/obj/mlscan.o" "${AIRO[@]}" -L"$("$LLVM_MACOS/bin/llvm-config" --libdir)" $LLVMLIBS $LLVMSYS -framework Foundation -framework Metal -lobjc -lc++ -lSystem
 for p in mtlref mtlref_tex mtlref_draw mtlref_comp mtlref_ci; do clang $T -O1 -fobjc-arc -c "$here/harness/$p.m" -o "$OUT/obj/$p.o"; done
-$LD -execute -o "$OUT/mtlref" "$OUT"/obj/mtlref.o "$OUT"/obj/mtlref_{tex,draw,comp,ci}.o -framework Foundation -framework Metal -framework CoreImage -framework CoreGraphics -framework CoreVideo -lobjc -lSystem
+$LD -execute -o "$OUT/mtlref" "$OUT"/obj/mtlref.o "$OUT"/obj/mtlref_{tex,draw,comp,ci}.o -framework Foundation -framework Metal -framework CoreImage -framework CoreGraphics -framework CoreVideo -framework IOSurface -lobjc -lSystem
 clang $T -O2 -fobjc-arc -c "$here/fixtures/airgen.m" -o "$OUT/obj/airgen.o"
 $LD -execute -o "$OUT/airgen" "$OUT/obj/airgen.o" -framework Foundation -framework Metal -lobjc -lSystem
 if [ -n "${VULKAN_LOADER_DIR:-}" ]; then
