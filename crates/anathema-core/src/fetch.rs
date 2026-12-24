@@ -204,7 +204,7 @@ fn fetch_store(a: &Args, cache: &Path, p: &Product) -> Result<i32> {
     let dir = cache.join(STORE_NAME);
     let store = Arc::new(blockstore::Store::open(&dir, &p.url, Some(list))?);
     anyhow::ensure!(store.len() == p.size, "the server's package is {} bytes, the catalog says {}", store.len(), p.size);
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     if let Some(at) = a.opt("kept") {
         take_kept(&store, Path::new(at), a.opt("kept-bytes").and_then(|n| n.parse().ok()).unwrap_or(0))?;
     }
@@ -231,7 +231,7 @@ fn fetch_store(a: &Args, cache: &Path, p: &Product) -> Result<i32> {
 
 /// `--kept PATH`: every block also goes to this bare stretch of a drive, and what an interrupted download left there
 /// (`--kept-bytes`, about) is taken over first, each block only when it is the one in the chunk list Apple just sent.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn take_kept(store: &blockstore::Store, at: &Path, expected: u64) -> Result<()> {
     if expected > 0 {
         ev::step("kept", "Checking what is already here");

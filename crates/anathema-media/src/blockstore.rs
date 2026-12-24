@@ -24,9 +24,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod kept;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use kept::Found;
 
 /// Block size when there is no chunk list (the KDK on GitHub).
@@ -75,7 +75,7 @@ pub struct Store {
     from_disk: AtomicU64,
     stopped: std::sync::atomic::AtomicBool,
     /// a second copy of the blocks that outlives this store ([`Store::keep_copies`])
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     copies: std::sync::OnceLock<kept::Copies>,
 }
 
@@ -246,7 +246,7 @@ impl Store {
             fetched: AtomicU64::new(0),
             from_disk: AtomicU64::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             copies: std::sync::OnceLock::new(),
         })
     }
@@ -336,7 +336,7 @@ impl Store {
         };
         self.keep(a, b, &data).inspect_err(|_| seen(-(data.len() as i64)))?;
         self.fetched.fetch_add((b - a) as u64, Ordering::Relaxed);
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         self.copy_blocks(a, b, &data);
         Ok(())
     }
