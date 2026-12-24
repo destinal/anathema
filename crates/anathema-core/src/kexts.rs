@@ -262,7 +262,14 @@ mod tests {
     fn new_drivers_say_so_and_can_be_switched_off() {
         for k in all().iter().filter(|k| k.new) {
             assert_eq!(k.ship, Ship::Always, "{}: \"new\" is for drivers people get", k.name);
-            let src = fs::read_to_string(repo().join(&k.name).join(format!("{}.cpp", k.name))).unwrap();
+            let d = repo().join(&k.name);
+            let src: String = [d.clone(), d.join("src")]
+                .iter()
+                .filter_map(|d| fs::read_dir(d).ok())
+                .flat_map(|d| d.map(|f| f.unwrap().path()))
+                .filter(|f| f.extension().is_some_and(|e| e == "cpp"))
+                .map(|f| fs::read_to_string(f).unwrap())
+                .collect();
             let off = format!("anxOff(\"{}\")", k.id.rsplit('.').next().unwrap());
             assert!(src.contains(&off), "{} doesn't ask {off}", k.name);
             for (vendor, device) in pci_ids(&k.name) {

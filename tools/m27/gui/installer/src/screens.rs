@@ -1784,6 +1784,7 @@ pub fn describe(i: &CheckItem) -> Row {
         ("storage", Unknown, _) => "We don’t know yet whether macOS can use these drives.",
         ("storage", Unsupported, _) => "macOS can’t use the drives the way this PC is set up. In the PC’s setup screen (BIOS), switch the storage setting from RAID to AHCI, then start the installer again.",
         ("network", Supported, true) => "Wi-Fi works in macOS.",
+        ("network", Partial, true) if new => "New: nobody has used this Wi-Fi on a real PC yet. Keep an Ethernet cable at hand, and please tell us whether it works.",
         ("network", Partial, true) => "Wi-Fi should work in macOS. It hasn’t been tried on every PC yet.",
         ("network", Unsupported, true) => "Wi-Fi won’t work in macOS on this PC yet. Plan on an Ethernet cable.",
         ("network", Unknown, true) => "We don’t know yet whether this Wi-Fi works in macOS. Plan on an Ethernet cable.",
