@@ -83,6 +83,11 @@ assets=$stage/ours/opt/anathema/assets
 mkdir -p "$assets"
 for f in BOOTX64.EFI Anathema.app; do cp -a "$stage/bundle/assets/$f" "$assets/"; done
 cp -a "$stage/bundle"/assets/*.kext "$assets/"
+# NVClean's Vulkan driver (payload.rs GPU_NVK), checked with the kexts below
+nvk=anathema-nvk-macos-x86_64.tar.gz
+for d in "$metal" "$stage/bundle/assets"; do
+	if [ -n "$d" ] && [ -f "$d/$nvk" ]; then cp -a "$d/$nvk" "$assets/"; break; fi
+done
 # a driver of ours that the bundle lacks would only be missed by the user whose card it drives
 "$work/target-core/$t/release/anathema-core" assets --assets "$assets" ||
 	{ echo "build.sh: the bundle lacks kexts of crates/anathema-core/data/kexts.json: make them with tools/m27/kext/build-all.sh" >&2; exit 1; }

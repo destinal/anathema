@@ -348,8 +348,16 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
     }
     fs::create_dir_all(pay.join("gpu")).unwrap();
     // build-vulkan.sh's own tar line (GNU tar), uncompressed as payload::metal_layer leaves it
-    let st = std::process::Command::new("tar").args(["-C", pkg.to_str().unwrap(), "--owner=0", "--group=0", "--numeric-owner", "-cf"]).arg(pay.join("gpu/vulkan.tar")).arg(".").status().unwrap();
+    let st = std::process::Command::new("tar").args(["-C", pkg.to_str().unwrap(), "--format=ustar", "--owner=0", "--group=0", "--numeric-owner", "-cf"]).arg(pay.join("gpu/vulkan.tar")).arg(".").status().unwrap();
     assert!(st.success());
+    // NVK's package, which only a payload for NVIDIA cards has: here the --gpu one
+    let nvk = work.join("nvk");
+    put(&nvk, "Library/Anathema/Vulkan/lib/libvulkan_nouveau.dylib", b"nvk");
+    put(&nvk, "usr/local/share/vulkan/icd.d/anathema_nvk_icd.x86_64.json", b"{\"nvk\"}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(nvk.join("Library/Anathema/Vulkan/lib/libvulkan_nouveau.dylib"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
     put(&pay, "gpu/AnathemaMetal.bundle/Contents/Info.plist", b"info");
     put(&pay, "gpu/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal", b"gate");
     put(&pay, "aot/list.tsv", b"");
@@ -362,6 +370,8 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
     for gpu in [false, true] {
         if gpu {
             put(&pay, "gpu/iop", b"");
+            let st = std::process::Command::new("tar").args(["-C", nvk.to_str().unwrap(), "--format=ustar", "--owner=0", "--group=0", "--numeric-owner", "-cf"]).arg(pay.join("gpu/nvk.tar")).arg(".").status().unwrap();
+            assert!(st.success());
         }
         let tree = work.join(format!("tree-{gpu}"));
         fs::create_dir_all(tree.join("Library")).unwrap();
@@ -383,6 +393,10 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
         assert_eq!((e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["uid"].as_u64(), e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["mode"].as_u64().map(|m| m & 0o7777)), (Some(0), Some(0o755)));
         assert_eq!(e("/usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json")["uid"].as_u64(), Some(0));
         assert_eq!(e("/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal")["mode"].as_u64().map(|m| m & 0o7777), Some(0o755));
+        for (p, mode) in [("/Library/Anathema/Vulkan/lib/libvulkan_nouveau.dylib", 0o755), ("/usr/local/share/vulkan/icd.d/anathema_nvk_icd.x86_64.json", 0o644)] {
+            assert_eq!(tree.join(&p[1..]).is_file(), gpu, "{p}");
+            assert_eq!(m.get(p).map(|v| (v["uid"].as_u64(), v["gid"].as_u64(), v["mode"].as_u64().map(|m| m & 0o7777))), gpu.then_some((Some(0), Some(0), Some(mode))), "{p}");
+        }
         // the package's own /Library entry (0700 here) does not change the system's folder
         if let Some(l) = m.get("/Library") {
             assert_eq!((l["gid"].as_u64(), l["mode"].as_u64().map(|m| m & 0o7777)), (Some(80), Some(0o755)), "/Library changed: {l}");

@@ -328,7 +328,7 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
     // each one found is linked with its bundle id as a root; all of them start only for their own hardware
     let have: Vec<&kexts::Kext> = kexts::linkable().filter(|k| ctx.assets.join(k.folder()).join("Contents/Info.plist").is_file()).collect();
     kexts::no_rivals(&have.iter().map(|k| k.name.as_str()).collect())?;
-    for l in kexts::left_out(&ctx.assets)? {
+    for l in kexts::left_out(kexts::all(), &ctx.assets)? {
         ev::warn(l);
     }
     for k in &have {

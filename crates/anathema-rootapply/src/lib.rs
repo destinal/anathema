@@ -875,6 +875,11 @@ impl Applier {
             say("== metal: the Vulkan package and the Metal layer (AnathemaMetal.bundle)");
             let n = self.untar_root(&gpu.join("vulkan.tar"))?;
             say(&format!("metal: {n} entries of the Vulkan package"));
+            // NVK, where the collection has NVClean: beside the others, with a manifest of its own
+            if gpu.join("nvk.tar").is_file() {
+                let n = self.untar_root(&gpu.join("nvk.tar"))?;
+                say(&format!("metal: {n} entries of NVIDIA's Vulkan driver (NVK)"));
+            }
             let b = gpu.join("AnathemaMetal.bundle");
             let dir = "/System/Library/Extensions/AnathemaMetal.bundle";
             let mut files = Vec::new();

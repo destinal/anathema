@@ -3,6 +3,7 @@
 //! it, six finished network drivers and the laptop input drivers were in the repository and in no installer, and only
 //! users noticed.
 
+use crate::payload::GPU_NVK;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -73,13 +74,18 @@ fn has(assets: &Path, k: &Kext) -> bool {
     assets.join(k.folder()).join("Contents/Info.plist").is_file()
 }
 
+/// Whether the collection made from these assets has the kext.
+pub fn linked(assets: &Path, name: &str) -> bool {
+    linkable().any(|k| k.name == name && has(assets, k))
+}
+
 /// The kexts in the assets that no collection gets, and why: said aloud, a kext used to be ignored without a word.
-pub fn left_out(assets: &Path) -> Result<Vec<String>> {
+pub fn left_out(list: &[Kext], assets: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for e in fs::read_dir(assets).with_context(|| assets.display().to_string())? {
         let n = e?.file_name().to_string_lossy().into_owned();
         let Some(name) = n.strip_suffix(".kext") else { continue };
-        match all().iter().find(|k| k.name == name) {
+        match list.iter().find(|k| k.name == name) {
             None => out.push(format!("{n} is not in crates/anathema-core/data/kexts.json")),
             Some(k) if k.ship == Ship::No => out.push(format!("{n} is not linked: {}", k.why)),
             Some(_) => {}
@@ -91,12 +97,20 @@ pub fn left_out(assets: &Path) -> Result<Vec<String>> {
 
 /// `assets --assets DIR`: may an installer image be made with these? For the scripts that package one.
 pub fn check(assets: &Path) -> Result<()> {
-    let mut bad: Vec<String> = all()
+    check_against(all(), assets)
+}
+
+fn check_against(list: &[Kext], assets: &Path) -> Result<()> {
+    let mut bad: Vec<String> = list
         .iter()
         .filter(|k| matches!(k.ship, Ship::Required | Ship::Always) && !has(assets, k))
         .map(|k| format!("{} is missing", k.folder()))
         .collect();
-    bad.extend(left_out(assets)?);
+    bad.extend(left_out(list, assets)?);
+    // NVClean without its Vulkan driver: a card that is driven and draws nothing, and only its owner would notice
+    if list.iter().any(|k| k.name == "NVClean" && (k.ship == Ship::Always || k.ship == Ship::Carried && has(assets, k))) && !assets.join(GPU_NVK).is_file() {
+        bad.push(format!("{GPU_NVK} is missing, NVClean's Vulkan driver (tools/m27/kext/NVClean/tools/nvk/build.sh)"));
+    }
     ensure!(bad.is_empty(), "the bundle's kexts are not those of data/kexts.json:\n  {}", bad.join("\n  "));
     Ok(())
 }
@@ -216,6 +230,29 @@ mod tests {
         fs::remove_dir_all(d.join("AnathemaPlatform.kext")).unwrap();
         fs::remove_dir_all(d.join("AnathemaIGC.kext")).unwrap();
         assert!(check(&d).unwrap_err().to_string().contains("AnathemaIGC.kext is missing"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nvclean_needs_its_vulkan_driver() {
+        let d = std::env::temp_dir().join(format!("anathema-kexts-nvk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let list = |ship: &str| parse(&format!(r#"{{"kexts": [{{"kext": "NVClean", "id": "x", "ship": "{ship}", "why": "-"}}]}}"#)).unwrap();
+        fs::create_dir_all(&d).unwrap();
+        check_against(&list("no"), &d).unwrap();
+        check_against(&list("carried"), &d).unwrap();
+        fs::create_dir_all(d.join("NVClean.kext/Contents")).unwrap();
+        fs::write(d.join("NVClean.kext/Contents/Info.plist"), "").unwrap();
+        for ship in ["always", "carried"] {
+            assert!(check_against(&list(ship), &d).unwrap_err().to_string().contains(GPU_NVK), "{ship}");
+        }
+        fs::write(d.join(GPU_NVK), "").unwrap();
+        for ship in ["always", "carried"] {
+            check_against(&list(ship), &d).unwrap();
+        }
+        // and NVK goes into a system exactly when the collection has the kext
+        let ships = matches!(all().iter().find(|k| k.name == "NVClean").unwrap().ship, Ship::Always | Ship::Carried);
+        assert_eq!(crate::payload::has_nvk(&d), ships);
         fs::remove_dir_all(&d).unwrap();
     }
 

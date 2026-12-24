@@ -390,6 +390,9 @@ pub fn test_vm(out: &Path, adbd: &Path) -> Result<()> {
 /// gate gives processes Metal; on a CPU device or none it turns Metal and the display pipes off for the boot.
 pub const GPU_VULKAN: &str = "anathema-vulkan-macos-x86_64.tar.gz";
 pub const GPU_METAL: &str = "AnathemaMetal.bundle";
+/// NVK, Mesa's Vulkan driver for NVIDIA cards (tools/m27/kext/NVClean/tools/nvk/build.sh's tarball: the library in
+/// /Library/Anathema/Vulkan, its manifest for the loader, the licence texts)
+pub const GPU_NVK: &str = "anathema-nvk-macos-x86_64.tar.gz";
 /// fix40's site (CoreDisplay::UseIOPresentment, 26C62): `--gpu` leaves its own code there
 const FIX40_AT: u64 = 127225696;
 /// The CoreDisplay vendor byte (26C62, at 128084084): CoreDisplay classifies each framebuffer by its class name and
@@ -410,15 +413,25 @@ pub fn has_metal_layer(assets: &Path) -> bool {
     assets.join(GPU_VULKAN).is_file() && assets.join(GPU_METAL).join("Contents/Info.plist").is_file()
 }
 
+/// NVK works only over NVClean: a system whose collection doesn't get that kext doesn't get 12 MB for nothing.
+pub fn has_nvk(assets: &Path) -> bool {
+    assets.join(GPU_NVK).is_file() && crate::kexts::linked(assets, "NVClean")
+}
+
 /// For root-apply: the Vulkan package, unpacked from its gzip into gpu/vulkan.tar, and the Metal bundle
-/// (gpu/AnathemaMetal.bundle).
+/// (gpu/AnathemaMetal.bundle); NVK the same way as gpu/nvk.tar.
 pub fn metal_layer(out: &Path, assets: &Path) -> Result<()> {
     let g = out.join("gpu");
     let _ = fs::remove_dir_all(&g);
     fs::create_dir_all(&g)?;
-    let gz = fs::File::open(assets.join(GPU_VULKAN)).with_context(|| format!("assets/{GPU_VULKAN}"))?;
-    let mut tar = fs::File::create(g.join("vulkan.tar"))?;
-    std::io::copy(&mut flate2::read::GzDecoder::new(gz), &mut tar).with_context(|| format!("unpacking assets/{GPU_VULKAN}"))?;
+    for (from, to) in [(GPU_VULKAN, "vulkan.tar"), (GPU_NVK, "nvk.tar")] {
+        if from == GPU_NVK && !has_nvk(assets) {
+            continue;
+        }
+        let gz = fs::File::open(assets.join(from)).with_context(|| format!("assets/{from}"))?;
+        let mut tar = fs::File::create(g.join(to))?;
+        std::io::copy(&mut flate2::read::GzDecoder::new(gz), &mut tar).with_context(|| format!("unpacking assets/{from}"))?;
+    }
     copy_dir(&assets.join(GPU_METAL), &g.join(GPU_METAL))?;
     Ok(())
 }
@@ -524,6 +537,10 @@ mod tests {
         assert_eq!(fs::read(out.join("gpu/vulkan.tar")).unwrap(), b"tar bytes");
         assert_eq!(fs::read(out.join("gpu/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal")).unwrap(), b"gate");
         assert!(!out.join("gpu/iop").exists());
+        // NVK without the driver it needs stays out (NVClean in the collection: kexts.rs's tests)
+        fs::copy(assets.join(super::GPU_VULKAN), assets.join(super::GPU_NVK)).unwrap();
+        super::metal_layer(&out, &assets).unwrap();
+        assert!(!out.join("gpu/nvk.tar").exists());
         let _ = fs::remove_dir_all(&d);
     }
 
