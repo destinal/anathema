@@ -47,6 +47,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--no-bounds")) opt.boundsChecks = false;
 		else if (!strcmp(argv[i], "--no-float64")) opt.float64 = false;
 		else if (!strcmp(argv[i], "--no-float16")) opt.float16 = false;
+		else if (!strcmp(argv[i], "--unlinked")) opt.unlinked = true; // a fragment function without its vertex function
 		else if (!strcmp(argv[i], "--vs") && i + 2 < argc) { // fragment: link against this vertex function
 			std::ifstream vin(argv[i + 1], std::ios::binary);
 			std::vector<char> vd((std::istreambuf_iterator<char>(vin)), {});
