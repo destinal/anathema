@@ -78,8 +78,13 @@ pub const BOOT_FILES: [&str; 6] =
 /// Places of ours and of the installer outside the system's own folders: jobs and switches.
 const MORE_PLACES: [&str; 3] = ["/Library/LaunchDaemons/", "/Library/LaunchAgents/", "/Library/Preferences/FeatureFlags/"];
 
+/// What drivers are added with, there since 0.1.3: the parts the kext collection is joined from, which have to be of the same
+/// version as the collection, and the program that joins them. The only folders an update makes, the outer one first.
+const DRIVER_FOLDERS: [&str; 2] = ["/Library/Anathema/Drivers", "/Library/Anathema/Drivers/parts"];
+const DRIVER_FILES: [&str; 3] = ["/Library/Anathema/Drivers/parts/parts.tgz", "/Library/Anathema/Drivers/parts/parts.json", "/Library/Anathema/anathema-driver"];
+
 fn place_ok(p: &str) -> bool {
-    path_ok(p) || MORE_PLACES.iter().any(|d| p.strip_prefix(d).is_some_and(|r| path_ok(&format!("/usr/{r}"))))
+    path_ok(p) || DRIVER_FILES.contains(&p) || MORE_PLACES.iter().any(|d| p.strip_prefix(d).is_some_and(|r| path_ok(&format!("/usr/{r}"))))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -381,6 +386,16 @@ impl System<'_> {
         }
         let dir = self.prepared(&parts.version);
         let root = fs::canonicalize(self.paths.system("/")).map_err(fe)?;
+        if parts.files.iter().any(|p| p.new.is_some() && p.path.starts_with(DRIVER_FOLDERS[1])) {
+            for d in DRIVER_FOLDERS {
+                let d = self.paths.system(d);
+                if fs::symlink_metadata(&d).is_err() {
+                    (self.before_write)();
+                    fs::create_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+                    fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).map_err(fe)?;
+                }
+            }
+        }
         let mut files = Vec::new();
         for (i, p) in parts.files.iter().enumerate() {
             say(i as f64 / parts.files.len() as f64);
@@ -531,6 +546,12 @@ impl System<'_> {
         }
         self.save(j)?;
         self.move_all(j, false)?;
+        if j.files.iter().any(|f| f.old == 0 && f.path.starts_with(DRIVER_FOLDERS[1])) {
+            // one with something of the person's in it stays
+            for d in DRIVER_FOLDERS.iter().rev() {
+                let _ = fs::remove_dir(self.paths.system(d));
+            }
+        }
         if j.files.iter().any(|f| f.path == NAME_AND_PASSWORD && f.old == 0) {
             // switched on since the update, it would lock everybody out
             (self.login_list)();

@@ -18,6 +18,8 @@ const N: usize = 12;
 const PREFS: [&str; 3] = ["Library/Preferences/com.example.plist", "private/var/root/Library/Preferences/com.example.das.plist", "Library/Preferences/FeatureFlags/Domain/Example.plist"];
 const KC: &str = "Users/ada/Library/Keychains/login.keychain-db";
 
+const PARTS: &str = "Library/Anathema/Drivers/parts/parts.tgz";
+
 fn sha(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
 }
@@ -48,13 +50,15 @@ impl Mac {
         let dir = tempfile::tempdir().unwrap();
         // macOS's temp folder is behind a link
         let r = dir.path().canonicalize().unwrap();
-        for d in ["private/var/root/Library/Preferences", "Library/Preferences/FeatureFlags/Domain", "usr/bin", "usr/libexec", "Users/ada/Library/Keychains", "Users/Shared"] {
+        for d in ["private/var/root/Library/Preferences", "Library/Preferences/FeatureFlags/Domain", "usr/bin", "usr/libexec", "Library/Anathema", "Users/ada/Library/Keychains", "Users/Shared"] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
         let v = "0.1.3";
         let laid = Paths::new(&r).whole_system().join(v).join("files");
         fs::create_dir_all(laid.join("usr/bin")).unwrap();
         fs::create_dir_all(laid.join("usr/libexec")).unwrap();
+        fs::create_dir_all(laid.join(PARTS).parent().unwrap()).unwrap();
+        fs::write(laid.join(PARTS), "parts").unwrap();
         let mut files = Vec::new();
         for i in 0..N {
             let (o, n) = (format!("old {i}"), format!("new {i}"));
@@ -66,6 +70,7 @@ impl Mac {
         fs::write(laid.join("usr/libexec/added"), "new").unwrap();
         fs::write(r.join("usr/libexec/gone"), "old").unwrap();
         files.push(Part { path: "/usr/libexec/added".into(), old: vec![], new: Some(sha(b"new")), mode: 0o755, own: false });
+        files.push(Part { path: format!("/{PARTS}"), old: vec![], new: Some(sha(b"parts")), mode: 0o644, own: false });
         files.push(Part { path: "/usr/libexec/gone".into(), old: vec![sha(b"old")], new: None, mode: 0, own: false });
         fs::write(r.join(KC), "kc old").unwrap();
         before_prefs().to_file_xml(r.join(PREFS[0])).unwrap();
@@ -109,6 +114,7 @@ impl Mac {
         let mut all: Vec<bool> = (0..N).map(|i| fs::read_to_string(self.root().join(format!("usr/bin/p{i}"))).unwrap().starts_with("new")).collect();
         all.push(self.root().join("usr/libexec/added").exists());
         all.push(!self.root().join("usr/libexec/gone").exists());
+        all.push(self.root().join(PARTS).exists());
         let (p, first) = (self.pref(0).unwrap(), before_prefs().into_dictionary().unwrap());
         assert_eq!(p["mine"], first["mine"], "{at}");
         all.push(p["check"] == false.into() && p["more"] == 7.into() && !p.contains_key("gone"));
@@ -174,6 +180,29 @@ fn exchange_confirm_and_undo() {
     starts(&m, BootFiles::Old);
     assert_eq!(m.keychain(), "kc old");
     assert!(m.has_saved("kc new"));
+}
+
+/// 0.1.2 has no folder for the parts drivers are added with. The update makes it, and going back takes it away, but never
+/// with something in it that somebody else put there.
+#[test]
+fn the_folder_of_driver_parts_comes_and_goes() {
+    for added in [false, true] {
+        let m = Mac::new();
+        let drivers = m.root().join("Library/Anathema/Drivers");
+        assert!(!drivers.exists());
+        m.ready();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!(fs::read_to_string(m.root().join(PARTS)).unwrap(), "parts");
+        for d in [drivers.clone(), drivers.join("parts")] {
+            assert_eq!(fs::metadata(&d).unwrap().mode() & 0o777, 0o755);
+        }
+        if added {
+            fs::write(drivers.join("state.json"), "{}").unwrap();
+        }
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert!(!drivers.join("parts").exists());
+        assert_eq!(drivers.exists(), added);
+    }
 }
 
 #[test]
@@ -266,10 +295,10 @@ fn the_list_only_names_system_files() {
         Parts::parse(&serde_json::to_vec(&p).unwrap(), version)
     };
     parse("/usr/bin/a", "0.1.3").unwrap();
-    for p in ["/Library/LaunchDaemons/com.anathema.bootfix.plist", "/Library/Preferences/FeatureFlags/Domain/FuseBoard.plist"] {
+    for p in ["/Library/Anathema/Drivers/parts/parts.json", "/Library/Anathema/anathema-driver", "/Library/LaunchDaemons/com.anathema.bootfix.plist", "/Library/Preferences/FeatureFlags/Domain/FuseBoard.plist"] {
         parse(p, "0.1.3").unwrap();
     }
-    for p in ["/Library/LaunchDaemons/../../Users/ada/x", "/Library/LaunchDaemons", "/Library/Preferences/com.apple.loginwindow.plist", "/Users/ada/x", "/usr/../Users/ada/x", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/System/Volumes/Data/Users/x", "usr/bin/a"] {
+    for p in ["/Library/Anathema/Drivers/state.json", "/Library/Anathema/Drivers/added/x", "/Library/Anathema/install.json", "/Library/LaunchDaemons/../../Users/ada/x", "/Library/LaunchDaemons", "/Library/Preferences/com.apple.loginwindow.plist", "/Users/ada/x", "/usr/../Users/ada/x", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/System/Volumes/Data/Users/x", "usr/bin/a"] {
         assert!(parse(p, "0.1.3").is_err(), "{p}");
     }
     assert!(parse("/usr/bin/a", "0.1.4").is_err());
