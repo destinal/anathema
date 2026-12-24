@@ -62,7 +62,15 @@ fn main() {
         Some(p) => Box::new(FileEsp(p)),
         None => discovered(),
     };
-    let u = Updater::new(root, anathema_update::embedded_key(), &*opener);
+    // a test root is not this computer
+    let real = root == std::path::Path::new("/");
+    let restart = move || {
+        if real {
+            let _ = std::process::Command::new("/sbin/shutdown").args(["-r", "now"]).status();
+        }
+    };
+    let mut u = Updater::new(root, anathema_update::embedded_key(), &*opener);
+    u.restart = &restart;
     let outcomes = u.process_queue();
     if outcomes.contains(&Outcome::Failed) {
         std::process::exit(1);

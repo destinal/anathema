@@ -24,7 +24,7 @@ pub(crate) const PENDING: &str = "anathema/update-pending";
 /// the linked kext collection, which carries the install's trust cache (trustlist.rs)
 pub(crate) const KEXT_COLLECTION: &str = "anathema/xkc.bin";
 /// written by the loader after it put the old files back (anathema-xboot update.rs)
-const ROLLED_BACK: &str = "anathema/update-rolled-back";
+pub(crate) const ROLLED_BACK: &str = "anathema/update-rolled-back";
 /// "undoing" in the record: not the user's undo, but an update that was not installed whole
 const CUT: &str = "cut";
 /// The pending file of the last good update, kept beside its `.prev` files: the loader goes back to them when it finds
@@ -52,6 +52,8 @@ pub struct Updater<'a> {
     pub features_owner_ok: &'a dyn Fn(u32) -> bool,
     /// called before each change to the volume an update of programs makes: the tests cut the power there
     pub before_write: &'a dyn Fn(),
+    /// restarts the Mac: files under running programs have changed
+    pub restart: &'a dyn Fn(),
 }
 
 #[cfg(target_os = "macos")]
@@ -312,7 +314,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {} }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {}, restart: &|| {} }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -721,7 +723,7 @@ impl<'a> Updater<'a> {
     }
 
     /// Before the first write: files that a power cut left half removed would share their space with new ones.
-    fn mend(&self) {
+    pub(crate) fn mend(&self) {
         match self.esp.open().and_then(anathema_fat::Fat::open).and_then(|mut f| f.mend()) {
             Ok(names) if names.is_empty() => {}
             Ok(names) => self.log(&format!("half removed before a power cut, gone now: {}", names.join(", "))),
@@ -795,6 +797,7 @@ impl<'a> Updater<'a> {
         drop(root);
         fs.unmount().map_err(fe)?;
         // the programs first: the collection in use and the earlier one both list the old and the new ones
+        self.system_undone(applied["version"].as_str().unwrap_or(""))?;
         self.programs_undone(applied["version"].as_str().unwrap_or(""))?;
         self.settle_programs()?;
         self.forget_undone(applied["version"].as_str().unwrap_or(""))?;
@@ -952,7 +955,7 @@ impl<'a> Updater<'a> {
 
     /// An update or an undo that a power cut ended half way, on a system that starts all the same: its files are of two
     /// versions, which were never tried together. An update goes back, an undo goes on. None: neither is the case.
-    fn finish_cut(&self) -> Result<Option<Outcome>, String> {
+    pub(crate) fn finish_cut(&self) -> Result<Option<Outcome>, String> {
         let fs = open_fs(self.esp)?;
         let root = fs.root_dir();
         let applied: Value = fs::read(self.paths.applied()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -1015,6 +1018,17 @@ impl<'a> Updater<'a> {
     // ---------------------------------------------------------------- queue
 
     pub fn process_queue(&self) -> Vec<Outcome> {
+        let settled = self.settle_system();
+        match &settled {
+            // requests stay where they are until then
+            Ok(true) => {
+                self.log("system update: restarting");
+                (self.restart)();
+                return vec![Outcome::Done];
+            }
+            Ok(false) => {}
+            Err(e) => self.log(&format!("system update: {e}")),
+        }
         let dir = self.paths.requests();
         let mut reqs: Vec<(std::time::SystemTime, PathBuf, Vec<u8>)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&dir) {
@@ -1041,7 +1055,15 @@ impl<'a> Updater<'a> {
         }
         if reqs.is_empty() {
             self.recover_app();
-            return vec![self.confirm()];
+            // not confirmed while its files are not in order: the loader goes on counting and takes it back
+            if settled.is_err() {
+                return vec![Outcome::Failed];
+            }
+            let o = self.confirm();
+            if o != Outcome::Failed {
+                self.confirm_system();
+            }
+            return vec![o];
         }
         reqs.sort();
         let mut out = Vec::new();

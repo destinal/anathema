@@ -315,6 +315,7 @@ impl System<'_> {
         }
         if let Err(e) = self.move_all(&j, true) {
             log_line(&self.paths, &format!("system update {}: {e}, going back", j.version));
+            j.back_in = self.session.clone();
             self.go_back(&mut j)?;
             return Err(e);
         }
@@ -330,8 +331,10 @@ impl System<'_> {
     }
 
     /// The person wants the earlier version back. The keychains follow at the next start, before anybody logs in.
+    /// Goes on with one that was cut short.
     pub fn undo(&self) -> Result<(), String> {
-        let mut j = self.journal()?.filter(|j| matches!(j.stage, Stage::New | Stage::Confirmed)).ok_or("there is nothing to undo")?;
+        let there = |j: &Journal| !matches!(j.stage, Stage::Ready | Stage::Old);
+        let mut j = self.journal()?.filter(there).ok_or("there is nothing to undo")?;
         j.back_in = self.session.clone();
         self.go_back(&mut j)
     }
@@ -348,6 +351,8 @@ impl System<'_> {
                 Settled::Restart
             }
             (Stage::GoingBack, _) | (Stage::Exchanging | Stage::New | Stage::Confirmed, BootFiles::Old) => {
+                // what runs now may still store the keychains the new way, so they too wait for the next start
+                j.back_in = self.session.clone();
                 self.go_back(&mut j)?;
                 Settled::Restart
             }
@@ -369,6 +374,7 @@ impl System<'_> {
 
     fn move_all(&self, j: &Journal, forward: bool) -> Result<(), String> {
         let dir = self.prepared(&j.version);
+        let mut moved = 0;
         for f in &j.files {
             let (at, by) = (self.paths.system(&f.path), dir.join(&f.path[1..]));
             let now = (ino(&at)?, ino(&by)?);
@@ -380,6 +386,7 @@ impl System<'_> {
                     (_, 0) => fs::rename(&at, &by).map_err(|e| format!("{}: {e}", f.path))?,
                     _ => swap(&by, &at)?,
                 }
+                moved += 1;
             } else if now != to {
                 if forward {
                     return Err(format!("{} was changed by something else", f.path));
@@ -392,6 +399,7 @@ impl System<'_> {
                 flags(&by, &at)?;
             }
         }
+        log_line(&self.paths, &format!("system update {}: {moved} of {} files changed places, {}", j.version, j.files.len(), if forward { "forward" } else { "back" }));
         // one for the whole volume: a thousand single ones take minutes, and no order among the exchanges is needed
         #[cfg(target_os = "linux")]
         // SAFETY: an open folder

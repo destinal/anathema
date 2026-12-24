@@ -1,5 +1,5 @@
 //! For tests in macOS only, never shipped: one step of the system update at a time (tools/m27/test uses it in a VM).
-//! usage: system-by-hand ready LIST.json VERSION | exchange | confirm | undo | settle new|old | stage
+//! usage: system-by-hand ready LIST.json VERSION | exchange | confirm | undo | settle new|old | record new|old | stage
 //! ROOT: another root than /; SESSION: this start's id; SLOW_MS: wait before each change, so that a power cut can hit any of them.
 
 use anathema_update::state::Paths;
@@ -28,6 +28,12 @@ fn main() {
         ["confirm"] => s.confirm(),
         ["undo"] => s.undo(),
         ["settle", boot @ ("new" | "old")] => s.settle(if boot == "new" { BootFiles::New } else { BootFiles::Old }).map(|x| println!("settled {x:?}")),
+        // what the updater writes down once the new boot files are in place, and after its way back
+        ["record", way @ ("new" | "old")] => anathema_update::state::read_install(&s.paths).and_then(|i| {
+            use anathema_update::state::{install_after_apply, install_after_rollback, write_install};
+            let v = s.stage()?.ok_or("no update")?.0;
+            write_install(&s.paths, &if way == "new" { install_after_apply(&i, &v, &[]) } else { install_after_rollback(&i)? })
+        }),
         ["stage"] => Ok(()),
         _ => Err("see the top of the source for the usage".into()),
     };
