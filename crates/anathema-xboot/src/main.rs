@@ -53,7 +53,7 @@ mod uefi_app {
     };
     use core::fmt::Write;
     use anathema_xboot::patches::{
-        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, intel_needs_cpuid_spoof, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
+        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, intel_needs_cpuid_spoof, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
         commpage_enter_blob_fits, loadkexts_blob_fits, patch_tsc_ratio_site,
         relocate_marker_cave_in_place, relocate_placeholder, COMMPAGE_ENTER_PLACEHOLDER,
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
@@ -2407,6 +2407,10 @@ mod uefi_app {
                 let _ = writeln!(kext_note, "amd: pci 10-bit tag site found {} times, not patched", hits);
             }
         }
+        let hits = patch_analytics_hub(&mut kext_blob);
+        if hits != 1 {
+            println!("analytics hub site found {} times, not patched: it will fill the kernel log", hits);
+        }
         // xhcis with a single interrupt vector only signal interrupter 0, where apple's driver expects transfer
         // events on interrupters 1-7: make the driver use the INTx pin, which ORs all interrupters
         let mut vectors = Vec::new();
@@ -2430,6 +2434,8 @@ mod uefi_app {
         }
         print!("{}", kext_note);
         let xkc = parse_xkc_header(&kext_blob);
+        // misaligned sse accesses of programs (ssealign.rs): only if the collection has the kext that carries them out
+        let sse_cave = anathema_xboot::ssealign::find_handler(&kext_blob).and_then(anathema_xboot::ssealign::cave);
         checkpoint!("kext collection: {} bytes; header recognized: {}", kext_blob.len(), xkc.is_some());
         let have_kext = xkc.is_some();
         let cp_blob: Vec<u8> = fs.read(cstr16!("\\anathema\\xcp.bin")).unwrap_or_default();
@@ -3418,6 +3424,19 @@ mod uefi_app {
             }
             if !mark_blob.is_empty() {
                 install_markers(&mark_blob);
+            }
+            match &sse_cave {
+                Some(cave) => {
+                    use anathema_xboot::ssealign::{install, SSE_CAVE_PA, USER_TRAP_BYTES, USER_TRAP_PA};
+                    let site = core::slice::from_raw_parts_mut(USER_TRAP_PA as *mut u8, USER_TRAP_BYTES.len());
+                    let room = core::slice::from_raw_parts_mut(SSE_CAVE_PA as *mut u8, cave.len());
+                    com1(if install(site, room, cave) {
+                        "anathema-xboot: user_trap hooked for misaligned sse accesses of programs (anssealign=0 refuses them)\n"
+                    } else {
+                        "anathema-xboot: user_trap hook skipped (bytes differ)\n"
+                    });
+                }
+                None => com1("anathema-xboot: no misaligned sse handler in the kext collection, user_trap not hooked\n"),
             }
             for pt in &topo_patches {
                 let dst = core::slice::from_raw_parts_mut((pt.va - KBASE) as *mut u8, pt.expect.len());
