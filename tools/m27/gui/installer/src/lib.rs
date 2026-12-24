@@ -18,6 +18,7 @@ pub mod kept;
 pub mod keymap;
 pub mod model;
 pub mod platform;
+pub mod private;
 pub mod region;
 pub mod render;
 pub mod runner;
