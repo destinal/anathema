@@ -32,6 +32,10 @@ clang++ -std=gnu++17 $CF test/test_bc_entry_gen1.cpp -o "$t/test_bc_entry_gen1"
 "$t/test_bc_entry_gen1"
 clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 "$t/test_amrr"
+# WMM and 802.11n, shared by the drivers
+clang $CF -Isrc test/test_mlme.c -o "$t/test_mlme"
+"$t/test_mlme"
+bash test/mutants_mlme.sh
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
 "$t/test_mt76_diag"
