@@ -21,6 +21,8 @@ pub struct Signed {
     pub requirement: Option<Vec<u8>>,
     /// the entitlements, as the XML they were signed as
     pub entitlements: Option<Vec<u8>>,
+    /// the same rights in the form macOS goes by today; signatures from before about 2021 lack it
+    pub der: bool,
     pub adhoc: bool,
     pub cms: bool,
     /// every page matches its hash (false when the pages were not looked at)
@@ -136,6 +138,7 @@ pub fn read<R: Read + Seek>(r: &mut R, pages: bool) -> Option<Signed> {
                     }
                 }
                 (5, 0xfade_7171) if out.entitlements.is_none() => out.entitlements = Some(blob.get(8..)?.to_vec()),
+                (7, 0xfade_7172) => out.der = true,
                 (0x10000, 0xfade_0b01) if len > 8 => out.cms = true,
                 _ => {}
             }

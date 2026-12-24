@@ -100,6 +100,10 @@ pub fn read_app(at: &Path) -> Option<App> {
     let (id, exe) = (text("CFBundleIdentifier")?, text("CFBundleExecutable")?);
     let program = at.join("Contents/MacOS").join(&exe);
     let signed = macho::read(&mut File::open(&program).ok()?, false)?;
+    // an old signature without this form gives an app no box: it goes on where it was, and so must its data
+    if !signed.der {
+        return None;
+    }
     let rights = plist::Value::from_reader(std::io::Cursor::new(signed.entitlements?)).ok()?.into_dictionary()?;
     if rights.get("com.apple.security.app-sandbox").and_then(|v| v.as_boolean()) != Some(true) {
         return None;

@@ -246,14 +246,16 @@ fn links_are_not_followed() {
     assert!(!h.at("Library/Containers/com.apple.Stickies").exists());
 }
 
-/// A program for x86_64 with nothing but a signature: an identifier and these entitlements.
-fn program(rights: &str) -> Vec<u8> {
+/// A program for x86_64 with nothing but a signature: an identifier and these entitlements, `der`: in today's form too.
+fn program(rights: &str, der: bool) -> Vec<u8> {
     let be = |n: usize| (n as u32).to_be_bytes().to_vec();
     let le = |n: usize| (n as u32).to_le_bytes().to_vec();
     let id = b"org.example.Tool\0";
     let cd = [be(0xfade_0c02), be(44 + id.len()), be(0x20001), be(0), be(44 + id.len()), be(44), be(0), be(0), be(0), vec![32, 2, 0, 12], be(0), id.to_vec()].concat();
     let ent = [be(0xfade_7171), be(8 + rights.len()), rights.as_bytes().to_vec()].concat();
-    let sig = [be(0xfade_0cc0), be(28 + cd.len() + ent.len()), be(2), be(0), be(28), be(5), be(28 + cd.len()), cd, ent].concat();
+    let (old, new) = (36, [be(0xfade_7172), be(12), be(0)].concat());
+    let slot = if der { 7 } else { 9 };
+    let sig = [be(0xfade_0cc0), be(old + cd.len() + ent.len() + new.len()), be(3), be(0), be(old), be(5), be(old + cd.len()), be(slot), be(old + cd.len() + ent.len()), cd, ent, new].concat();
     [le(0xfeed_facf), le(0x0100_0007), le(3), le(2), le(1), le(16), le(0), le(0), le(0x1d), le(16), le(48), le(sig.len()), sig].concat()
 }
 
@@ -266,7 +268,7 @@ fn an_app_is_read_with_its_own_list() {
         fs::create_dir_all(a.join("Contents/Resources")).unwrap();
         let info = [("CFBundleIdentifier", id), ("CFBundleExecutable", "tool"), ("CFBundleName", "Tool")];
         plist::Value::Dictionary(info.into_iter().map(|(k, v)| (k.to_string(), plist::Value::from(v))).collect()).to_file_xml(a.join("Contents/Info.plist")).unwrap();
-        fs::write(a.join("Contents/MacOS/tool"), program(rights)).unwrap();
+        fs::write(a.join("Contents/MacOS/tool"), program(rights, name != "Old.app")).unwrap();
         fs::write(a.join("Contents/Resources/container-migration.plist"), list).unwrap();
         a
     };
@@ -279,6 +281,8 @@ fn an_app_is_read_with_its_own_list() {
     let two = |a: &str, b: &str| (a.to_string(), b.to_string());
     assert_eq!(a.list, [two("Library/Application Support/Tool", "Library/Application Support/Tool"), two("Library/A", "Library/B")]);
     assert_eq!(read_app(&make("U.app", "org.example.Tool", &dict(""), &list)), None);
+    // signed long ago, with its rights in the old form alone: macOS gives it no box
+    assert_eq!(read_app(&make("Old.app", "org.example.Tool", &boxed, &list)), None);
     // an id is used as the name of a folder
     assert_eq!(read_app(&make("V.app", "../../x", &boxed, &list)), None);
 }
