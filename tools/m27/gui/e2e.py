@@ -407,7 +407,12 @@ def install(a, out):
         # the drives are two cards with the same name (same size, same maker): the target is found by where its
         # card is, through the serial the state gives for each drive in the order they are drawn
         order = [x["serial"] for x in st["disks"]]
-        cards = [w for w in d.widgets() if w["kind"] == "choice"]
+        for _ in range(30):
+            # the state is ahead of the picture on a busy host
+            cards = [w for w in d.widgets() if w["kind"] == "choice"]
+            if len(cards) == len(order):
+                break
+            time.sleep(1)
         if len(cards) != len(order):
             raise SystemExit(f"{len(cards)} drive cards for {len(order)} drives")
         card = cards[order.index("ANATHEMAE2E01")]
