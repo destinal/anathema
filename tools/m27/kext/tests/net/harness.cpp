@@ -189,7 +189,7 @@ static void queueFrame(uint32_t n) { auto *m = new fake_mbuf; m->d = frame(true,
 static unsigned countGood(std::vector<std::vector<uint8_t>> &v, bool out, uint32_t from, uint32_t to) { unsigned k = 0; for (uint32_t n = from; n < to; n++) { auto f = frame(out, n); for (auto &g : v) if (g.size() >= f.size() && !memcmp(&g[0], &f[0], f.size())) { k++; break; } } return k; }
 static bool linkWait(unsigned ms) { for (unsigned i = 0; i < ms; i += 50) { if (drv->link & kIONetworkLinkActive) return true; go(50); } return drv->link & kIONetworkLinkActive; }
 static struct sockaddr_un peerAddr;
-static void inject(uint32_t n) { auto f = frame(false, n); sendto(net, &f[0], f.size(), 0, (sockaddr *)&peerAddr, sizeof(peerAddr)); }
+static void inject(uint32_t n) { auto f = frame(false, n); sendto(net, &f[0], f.size(), MSG_DONTWAIT, (sockaddr *)&peerAddr, sizeof(peerAddr)); }
 static void traffic(const char *what, unsigned n = 60) {
 	if (!linkWait(12000)) { check(false, "%s: no link", what); return; }
 	go(1200); wire.clear(); up.clear(); uint32_t a = serial; serial += n;

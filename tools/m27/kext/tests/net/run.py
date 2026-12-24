@@ -45,7 +45,7 @@ def build(tree, drv, tmp, edits=()):
     return tmp / "t"
 
 
-def run(exe, qemu, model, tmp, args=(), limit=600):
+def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
     drv, props, row = MODELS[model]; n = tmp / "n"; n.mkdir(exist_ok=True); ram = n / "ram"
     with open(ram, "wb") as f: f.truncate(256 << 20)
     dev = f"{model.split('-')[0]},netdev=n0,addr=04.0,mac=52:54:00:12:34:56,romfile=" + ("," + props if props else "")
