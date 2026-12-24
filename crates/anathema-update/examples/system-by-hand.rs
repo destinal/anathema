@@ -1,0 +1,36 @@
+//! For tests in macOS only, never shipped: one step of the system update at a time (tools/m27/test uses it in a VM).
+//! usage: system-by-hand ready LIST.json VERSION | exchange | confirm | undo | settle new|old | stage
+//! ROOT: another root than /; SESSION: this start's id; SLOW_MS: wait before each change, so that a power cut can hit any of them.
+
+use anathema_update::state::Paths;
+use anathema_update::system::{BootFiles, Parts, System};
+use std::time::{Duration, Instant};
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let var = |k: &str| std::env::var(k).ok();
+    let slow = var("SLOW_MS").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let writes = std::cell::Cell::new(0u32);
+    let pause = || {
+        writes.set(writes.get() + 1);
+        std::thread::sleep(Duration::from_millis(slow));
+    };
+    let s = System {
+        paths: Paths::new(var("ROOT").unwrap_or_else(|| "/".into())),
+        session: var("SESSION").unwrap_or_default(),
+        first_uid: anathema_update::home::FIRST_UID,
+        before_write: &pause,
+    };
+    let t = Instant::now();
+    let r = match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["ready", list, version] => std::fs::read(list).map_err(|e| e.to_string()).and_then(|b| s.ready(&Parts::parse(&b, version)?)),
+        ["exchange"] => s.exchange(),
+        ["confirm"] => s.confirm(),
+        ["undo"] => s.undo(),
+        ["settle", boot @ ("new" | "old")] => s.settle(if boot == "new" { BootFiles::New } else { BootFiles::Old }).map(|x| println!("settled {x:?}")),
+        ["stage"] => Ok(()),
+        _ => Err("see the top of the source for the usage".into()),
+    };
+    println!("{} {:?} in {:.2} s, {} writes, stage {:?}", a.join(" "), r, t.elapsed().as_secs_f64(), writes.get(), s.stage());
+    std::process::exit(r.is_err() as i32);
+}
