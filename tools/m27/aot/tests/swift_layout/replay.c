@@ -62,6 +62,10 @@ int main(int argc, char **argv) {
     expect("an odd word is a value on x86_64, not an inhabitant", swl_convert(&env, layout("(o 5 (h))"), &v, SWL_X86, SWL_ARM) == SWL_CONVERTED && v == 5);
     v = 0;
     expect("T? is the same on both", swl_is_same(layout("(o 1 (h))")) && !swl_is_same(layout("(o 1 (o 1 (h)))")));
+    v = 0x100001000;
+    expect("a reference needs no write", swl_look(&env, layout("(o 1 (o 1 (h)))"), &v, SWL_ARM, 0) == SWL_SAME && swl_look(&env, layout("(o 1 (o 1 (h)))"), &v, SWL_X86, 0) == SWL_SAME);
+    v = 1;
+    expect("the nil inside an optional does", swl_look(&env, layout("(o 1 (o 1 (h)))"), &v, SWL_ARM, 0) == SWL_CONVERTED && v == 1);
     v = 9;
     expect("no case #9: refused, bytes kept", swl_convert(&env, layout("(o 5 (h))"), &v, SWL_ARM, SWL_X86) == SWL_REFUSED && v == 9 && env.refused[SWL_VALUE] == 1);
     big[0] = 1, big[1] = 0x600000000000, big[4] = 1000;

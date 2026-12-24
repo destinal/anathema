@@ -47,7 +47,14 @@ enum { PIN_NO, PIN_ARM, PIN_X86 }; // both sides read this type's own bits by on
 
 static void *zalloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) abort(); return p; }
 static u32 words(u32 bytes) { return (bytes + 7) / 8; }
-static u64 rd(const void *p, u32 n) { u64 v = 0; memcpy(&v, p, n > 8 ? 8 : n); return v; }
+static u64 rd(const void *p, u32 n) { // the usual sizes without a call of memcpy: every look at a value comes here
+    u64 v = 0;
+    if (n >= 8) memcpy(&v, p, 8);
+    else if (n == 1) v = *(const uint8_t *)p;
+    else if (n == 4) memcpy(&v, p, 4);
+    else memcpy(&v, p, n);
+    return v;
+}
 static void wr(void *p, u64 v, u32 n) { if (n > 8) { memset((char *)p + 8, 0, n - 8); n = 8; } memcpy(p, &v, n); }
 static u32 min32(u32 a, u32 b) { return a < b ? a : b; }
 static u32 log2up(u32 n) { return n < 2 ? 0 : 32 - (u32)__builtin_clz(n - 1); } // bits for n different tags
@@ -178,20 +185,23 @@ static void multi_put_empty(const swl_type *t, uint8_t *v, u32 c, int sd) {
     if (s->xbytes) wr(v + ps, s->ntag < 32 ? tag >> s->ntag : 0, s->xbytes);
 }
 
-// ---- the rewriter. With write = 0 it only checks. Returns 0 or the reason it can't. ----
+// ---- the rewriter. With write = 0 it only looks. Returns the reason it can't, 0 if the value has the same bytes on both sides
+// (most have: only empty cases differ, and tags in spare bits), else DIFFERS. ----
+#define DIFFERS (-1)
 static int rewrite(swl_env *e, const swl_type *t, uint8_t *v, int from, int to, int write, int depth) {
     if (t->same) return 0;
     if (depth > MAX_DEPTH) return SWL_DEEP;
-    int f = eff(t, from), g = eff(t, to), r;
+    int f = eff(t, from), g = eff(t, to), r, all = 0;
     const side_t *sf = &t->s[f], *sg = &t->s[g];
     switch (t->kind) {
     case K_BAD: return t->reason;
     case K_PROD:
         for (u32 i = 0; i < t->nactive; i++) {
             const kid_t *k = &t->kids[t->active[i]];
-            if ((r = rewrite(e, k->t, v + k->off, from, to, write, depth + 1))) return r;
+            if ((r = rewrite(e, k->t, v + k->off, from, to, write, depth + 1)) > 0) return r;
+            all |= r;
         }
-        return 0;
+        return all;
     case K_OPT: {
         const swl_type *p = t->kids[0].t;
         u32 tag = sf->xbytes ? (u32)rd(v + p->size, sf->xbytes) : 0;
@@ -201,7 +211,7 @@ static int rewrite(swl_env *e, const swl_type *t, uint8_t *v, int from, int to, 
         if (c < 0) return rewrite(e, p, v, from, to, write, depth + 1);
         if (c >= t->nempty) return SWL_VALUE;
         if (write && (f != g)) opt_put_empty(t, v, (u32)c, g);
-        return 0;
+        return f != g ? DIFFERS : 0;
     }
     case K_MULTI: {
         u32 ps = multi_payload_size(t, f);
@@ -213,7 +223,7 @@ static int rewrite(swl_env *e, const swl_type *t, uint8_t *v, int from, int to, 
             if (sf->casebits < 32) c |= (tag - t->nkids) << sf->casebits;
             if (c >= t->nempty) return SWL_VALUE;
             if (write && f != g) multi_put_empty(t, v, c, g);
-            return 0;
+            return f != g ? DIFFERS : 0;
         }
         const swl_type *p = t->kids[tag].t;
         if (!sf->ncommon && !sg->ncommon) return rewrite(e, p, v, from, to, write, depth + 1);
@@ -232,7 +242,7 @@ static int rewrite(swl_env *e, const swl_type *t, uint8_t *v, int from, int to, 
             scatter(v, ps, sg->tagm, 0, tag, 32);
             if (sg->xbytes) wr(v + ps, sg->ntag < 32 ? tag >> sg->ntag : 0, sg->xbytes);
         }
-        return r;
+        return r > 0 ? r : DIFFERS;
     }
     case K_ANY: {
         const void *md = (const void *)rd(v + 24, 8);
@@ -296,12 +306,19 @@ void swl_defined(swl_env *e, const swl_type *t, const void *val, int side, uint8
     memset(mask, 0xff, t->size);
 }
 
+static int rewrite_own(swl_env *e, const swl_type *t, uint8_t *v, int from, int to, int write, int depth);
+int swl_look(swl_env *e, const swl_type *t, const void *v, int from, int own) {
+    if (t->same) return SWL_SAME;
+    int r = own && t->kind == K_BAD ? t->reason : (own ? rewrite_own : rewrite)(e, t, (uint8_t *)v, from, !from, 0, 0);
+    if (r > 0) __atomic_fetch_add(&e->refused[r], 1, __ATOMIC_RELAXED);
+    return r > 0 ? SWL_REFUSED : r ? SWL_CONVERTED : SWL_SAME;
+}
+void swl_write(swl_env *e, const swl_type *t, void *v, int from, int own) { (own ? rewrite_own : rewrite)(e, t, v, from, !from, 1, 0); }
 int swl_convert(swl_env *e, const swl_type *t, void *v, int from, int to) {
     if (t->same || from == to) return SWL_SAME;
-    int r = rewrite(e, t, v, from, to, 0, 0); // look first, so that a refusal leaves the value whole
-    if (r) { __atomic_fetch_add(&e->refused[r], 1, __ATOMIC_RELAXED); return SWL_REFUSED; }
-    rewrite(e, t, v, from, to, 1, 0);
-    return SWL_CONVERTED;
+    int r = swl_look(e, t, v, from, 0); // first, so that a refusal leaves the value whole
+    if (r == SWL_CONVERTED) swl_write(e, t, v, from, 0);
+    return r == SWL_REFUSED ? r : SWL_CONVERTED;
 }
 int swl_convert_copy(swl_env *e, const swl_type *t, void *dst, const void *src, int from, int to) {
     memmove(dst, src, t->size);
@@ -318,21 +335,16 @@ static int rewrite_own(swl_env *e, const swl_type *t, uint8_t *v, int from, int 
     if (t->same || t->form == FORM_X86) return 0;
     if (t->form == FORM_ARM) return rewrite(e, t, v, from, to, write, depth);
     u32 only = ~0u;
+    int all = 0;
     if (t->kind == K_MULTI && (only = multi_tag(t, v, &t->s[from])) >= t->nkids) return 0; // the tag has bytes of its own here
     for (u32 i = 0; i < (t->kind == K_MULTI ? 1 : t->nactive); i++) {
         const kid_t *k = &t->kids[t->kind == K_MULTI ? only : t->active[i]];
         if (k->how == HOW_X86 || k->t->same) continue;
         int r = (k->how == HOW_OWN ? rewrite_own : rewrite)(e, k->t, v + k->off, from, to, write, depth + 1);
-        if (r) return r;
+        if (r > 0) return r;
+        all |= r;
     }
-    return 0;
-}
-int swl_convert_own(swl_env *e, const swl_type *t, void *v, int from, int to) {
-    if (t->same || from == to) return SWL_SAME;
-    int r = t->kind == K_BAD ? t->reason : rewrite_own(e, t, v, from, to, 0, 0);
-    if (r) { __atomic_fetch_add(&e->refused[r], 1, __ATOMIC_RELAXED); return SWL_REFUSED; }
-    rewrite_own(e, t, v, from, to, 1, 0);
-    return SWL_CONVERTED;
+    return all;
 }
 
 // ---- what the wrapped witnesses of a program type need: a value in x86_64 form, seen as an enum ----

@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 typedef struct { u32 off, conf; u64 op; } aot_swdoor; // image offsets of the function and of its conformance; see swiftdoors.rs
@@ -29,6 +28,7 @@ void aot_enter_arm(cpu_t *c, eframe *f);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 u32 notify_register_check(const char *, int *);
 u32 notify_set_state(int, u64);
+u64 mach_absolute_time(void);
 
 enum { D_IB, D_DE, D_IC, D_AC, D_IT, D_AT, D_GS, D_SS, D_GT, D_PJ, D_IN, D_COPIES, D_NOTHING, D_NVW, D_SIG = 16 };
 typedef struct { const char *req, *proto; char self; const char *args; char result; const char *assoc; } swsig;
@@ -49,9 +49,8 @@ static void publish(void) {
     static u64 last;
     static int tokens[N_COUNT], ready;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    u64 now = (u64)ts.tv_sec + 1, old = __atomic_load_n(&last, __ATOMIC_RELAXED);
+    // the plain counter: clock_gettime costs more than converting most values does. Its unit is a nanosecond on x86_64
+    u64 now = mach_absolute_time() / 1000000000 + 1, old = __atomic_load_n(&last, __ATOMIC_RELAXED);
     if (now <= old || !__atomic_compare_exchange_n(&last, &old, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     if (pthread_mutex_trylock(&mu)) return;
     if (!ready) {
@@ -65,9 +64,9 @@ static void publish(void) {
     if (ready > 0) for (int i = 0; i < N_COUNT; i++) notify_set_state(tokens[i], __atomic_load_n(&counts[i], __ATOMIC_RELAXED));
     pthread_mutex_unlock(&mu);
 }
-static void count(int k) {
-    __atomic_fetch_add(&counts[k], 1, __ATOMIC_RELAXED);
-    if (k != N_SKIPPED) publish();
+static void count(int k) { // the first 64, then every 64th looks at the clock
+    u64 n = __atomic_fetch_add(&counts[k], 1, __ATOMIC_RELAXED);
+    if (k != N_SKIPPED && (n < 64 || !(n & 63))) publish();
 }
 
 // ---- the runtime behind the converter ----
@@ -200,15 +199,18 @@ static void refused(const void *md, int why) {
     count(N_REFUSED);
     if (verbose) say("refused", md, 100 * swl_where(swl_type_of(&env, md)) + why); // the line, then the reason's two digits
 }
-// v from one layout to the other, in place; own: to or from the form for the type's own witnesses
+// Would v change if it went to the other layout? Most values don't, and then nothing has to be copied or written.
+// own: to or from the form for the type's own witnesses
+static int changes(const void *md, const swl_type *t, const void *v, int from, int own) {
+    int r = swl_look(&env, t, v, from, own);
+    if (r == SWL_REFUSED) refused(md, swl_reason(t));
+    count(r == SWL_CONVERTED ? N_CONVERTED : N_SKIPPED);
+    if (r == SWL_CONVERTED && verbose > 1) say(from ? "converted to arm64" : "converted to x86_64", md, 0);
+    return r == SWL_CONVERTED;
+}
 static void convert_as(const void *md, void *v, int from, int own) {
     const swl_type *t = swl_type_of(&env, md);
-    if (swl_is_same(t)) { count(N_SKIPPED); return; }
-    if ((own ? swl_convert_own : swl_convert)(&env, t, v, from, !from) == SWL_REFUSED) refused(md, swl_reason(t));
-    else {
-        count(N_CONVERTED);
-        if (verbose > 1) say(from ? "converted to arm64" : "converted to x86_64", md, 0);
-    }
+    if (changes(md, t, v, from, own)) swl_write(&env, t, v, from, own);
 }
 
 static void convert(const void *md, void *v, int from) { convert_as(md, v, from, 0); }
@@ -226,13 +228,13 @@ typedef struct { void *v; const void *md; int undo, own; void *at; } view;
         const swl_type *t_ = swl_type_of(&env, m); \
         view *w_ = &(w); \
         w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->own = (o), w_->at = w_->v; \
-        if (swl_is_same(t_)) count(N_SKIPPED); \
-        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert_as(m, w_->v, SWL_X86, o), w_->undo = 1; \
+        if (!changes(m, t_, w_->v, SWL_X86, o)) {} \
+        else if (md_flags(m) & NOT_BITWISE_TAKABLE) swl_write(&env, t_, w_->v, SWL_X86, o), w_->undo = 1; \
         else { \
             size_t n_ = swl_size(t_); \
             void *p_ = n_ <= 4096 ? __builtin_alloca_with_align(n_ + 16, 128) : (w_->undo = 2, malloc(n_ + 16)); \
             if (!p_) abort(); \
-            memcpy(p_, w_->v, n_), convert_as(m, p_, SWL_X86, o), w_->at = p_, *(a) = (u64)p_; \
+            memcpy(p_, w_->v, n_), swl_write(&env, t_, p_, SWL_X86, o), w_->at = p_, *(a) = (u64)p_; \
         } \
     } while (0)
 static void unview(view *w) {
@@ -395,7 +397,6 @@ static int started(void) { // is it on?
     return s > 0;
 }
 static void door(cpu_t *c, eframe *f) {
-    if (!started() || CTRY(c)) { aot_enter_arm(c, f); return; }
     // where a witness of each signature has its type: after its arguments
     static const u8 self_at[] = {
 #define S(req, proto, self, args, result, assoc) sizeof(args) - 1,
@@ -404,7 +405,8 @@ static void door(cpu_t *c, eframe *f) {
     };
     const aot_swdoor *d = &aot_swdoors[f->entry >> 48];
     u64 md = f->gpr[d->op < D_NVW ? md_at[d->op] : self_at[d->op - D_SIG]];
-    if (is_nothing(f->entry >> 48, md)) { aot_enter_arm(c, f); return; } // a table that isn't this conformance's: nothing to do either
+    // first, as this is most calls; a table that isn't this conformance's: nothing to do either
+    if (is_nothing(f->entry >> 48, md) || !started() || CTRY(c)) { aot_enter_arm(c, f); return; }
     if (d->op < D_NVW) own_witness(c, f, (int)d->op);
     else witness(c, f, d);
 }

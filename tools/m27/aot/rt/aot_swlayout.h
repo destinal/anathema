@@ -73,13 +73,17 @@ size_t swl_size(const swl_type *t);
 // A type of the program whose own witnesses (arm64 code) can't read the x86_64 form. The witnesses that native code gets to
 // see have to convert around them; those about enum cases are answered from the layout. Values are in x86_64 form.
 int swl_wrapped(const swl_type *t);
-int swl_convert_own(swl_env *e, const swl_type *t, void *v, int from, int to);     // between x86_64 and the form that those witnesses take
 unsigned swl_get_single(const swl_type *t, const void *v, unsigned nempty);          // getEnumTagSinglePayload
 void swl_store_single(const swl_type *t, void *v, unsigned tag, unsigned nempty);    // storeEnumTagSinglePayload
 unsigned swl_case(const swl_type *t, const void *v);                                 // getEnumTag
 void swl_project(const swl_type *t, void *v);                                        // destructiveProjectEnumData
 void swl_inject(const swl_type *t, void *v, unsigned c);                             // destructiveInjectEnumTag
 
+// What rewriting the value at v to the other side's layout would do: SWL_SAME (nothing, its bytes are right for both),
+// SWL_CONVERTED or SWL_REFUSED; and doing it, after a look said SWL_CONVERTED. own: to or from the form that the wrapped
+// witnesses take, instead of the arm64 one.
+int swl_look(swl_env *e, const swl_type *t, const void *v, int from, int own);
+void swl_write(swl_env *e, const swl_type *t, void *v, int from, int own);
 // Rewrite the value at v from one side's layout to the other, in place. On SWL_REFUSED the bytes are untouched.
 int swl_convert(swl_env *e, const swl_type *t, void *v, int from, int to);
 // The same, into dst (a bitwise copy: no reference is retained).
