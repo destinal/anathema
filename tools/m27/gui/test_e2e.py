@@ -91,5 +91,27 @@ class LooksLike(unittest.TestCase):
             self.assertEqual(Screen(colour=back).login(ink).look(), "login window")
 
 
+class ReadyFiles(unittest.TestCase):
+    def test_no_drive_unless_asked(self):
+        self.assertEqual(e2e.ready_drive(None, False), [])
+
+    def test_the_drive_is_read_only_unless_it_is_filled(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Path(d, "store")
+            with self.assertRaises(OSError):
+                e2e.ready_drive(store, False)
+            self.assertIn("cache=writeback", " ".join(e2e.ready_drive(store, True)))
+            self.assertIn("readonly=on", " ".join(e2e.ready_drive(store, False)))
+            store.write_bytes(bytes(512))
+            with self.assertRaises(SystemExit):
+                e2e.ready_drive(store, True)
+
+    def test_the_line_says_whether_ready_files_were_used(self):
+        r = {"seconds": 900.5, "smp": 14, "stages": [{"id": "download", "secs": 100.2}, {"id": "write", "secs": None}]}
+        self.assertEqual(e2e.seconds_line(r, "x\n"), "SECONDS 900.5: download 100; 14 processors, no ready files")
+        log = "1.0 core warn TEST: uses ready files: /dev/vda with 9 programs\n2.0 core info TEST: uses ready files: 1072 programs taken from the store, 0 added to it\n"
+        self.assertIn("READY FILES (1072 programs taken", e2e.seconds_line(r, log))
+
+
 if __name__ == "__main__":
     unittest.main()

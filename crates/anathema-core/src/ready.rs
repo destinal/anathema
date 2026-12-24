@@ -43,7 +43,7 @@ fn padded(n: u64) -> u64 {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
-        let rw = OpenOptions::new().read(true).write(true).open(path);
+        let rw = OpenOptions::new().read(true).write(true).create(!path.exists()).open(path);
         let writable = rw.is_ok();
         let file = match rw {
             Ok(f) => f,

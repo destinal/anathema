@@ -302,6 +302,37 @@ def digest(path):
     return h.hexdigest()
 
 
+READY_MAGIC = b"ANATHEMA-TEST ready files 1\n"  # crates/anathema-core/src/ready.rs
+
+
+def ready_drive(store, fill):
+    """The drive with ready files for a TEST image (image/ready-image.py): read-only, or writable while it is filled.
+    QEMU's own lock keeps a run that fills it apart from every other one."""
+    if store is None:
+        return []
+    if fill and not store.exists():
+        with open(store, "xb") as f:
+            f.write(READY_MAGIC.ljust(512, b"\0"))
+            f.truncate(READY_SIZE)
+    with open(store, "rb") as f:
+        if f.read(len(READY_MAGIC)) != READY_MAGIC:
+            raise SystemExit(f"{store} is not a store of ready files")
+    mode = "cache=writeback" if fill else "readonly=on"
+    return ["-drive", f"if=none,id=ready,format=raw,file={store},{mode}", "-device", "virtio-blk-pci,serial=ANATHEMA-TEST,drive=ready"]
+
+
+# room for the programs of a few versions of m27aot; the file is sparse. Too small to be offered as an installation target
+READY_SIZE = 20 << 30
+
+
+def seconds_line(result, log):
+    """What an installation took, step by step, and whether it used ready files: one line for a table of runs."""
+    steps = ", ".join(f"{s['id']} {s['secs']:.0f}" for s in result.get("stages", []) if s.get("secs") is not None)
+    ready = [l.split("ready files: ", 1)[1] for l in log.splitlines() if "ready files: " in l and " taken from the store" in l]
+    how = "READY FILES (" + ready[-1].strip() + ")" if ready else "no ready files"
+    return f"SECONDS {result.get('seconds')}: {steps}; {result.get('smp')} processors, {how}"
+
+
 def install(a, out):
     dbg = client()
     token = secrets.token_urlsafe(18)
@@ -327,6 +358,7 @@ def install(a, out):
              # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
              "-drive", f"if=none,id=other,format=raw,file={bystander},cache=none,aio=native", "-device", "nvme,serial=BYSTANDER0001,drive=other",
              "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:7000", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
+    disks += ready_drive(a.ready, a.ready_fill)
     shots = out / "shots"
     shots.mkdir(exist_ok=True)
     t_power = time.monotonic()
@@ -442,7 +474,8 @@ def install(a, out):
         result["translator"] = st["translator"]
         result.update({"ok": i["phase"] == "Done", "phase": i["phase"], "failure": i["failure"], "seconds": round(i["elapsed"], 1), "peak_ram_mib": i["peak_ram_mib"],
                        "peak_build_area_mib": i["peak_scratch_mib"], "stages": [{k: s[k] for k in ("id", "title", "state", "secs", "done", "total", "unit")} for s in i["stages"]],
-                       "user": i["user"]})
+                       "user": i["user"], "smp": a.smp})
+        print(seconds_line(result, (out / "install.log").read_text()), flush=True)
         if result["ok"]:
             time.sleep(1.5)  # a click in the first second of the page is not taken
             try:
@@ -552,6 +585,8 @@ def main():
     ap.add_argument("--size-gib", type=int, default=200)
     ap.add_argument("--mem", type=int, default=8192)
     ap.add_argument("--smp", type=int, default=8)
+    ap.add_argument("--ready", type=Path, metavar="STORE", help="TEST images only: a drive with ready files, used instead of translating")
+    ap.add_argument("--ready-fill", action="store_true", help="the run may add to STORE (made when it is not there)")
     ap.add_argument("--boot-mem", type=int, default=8192)
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900, help="how long the first start may take")
