@@ -103,6 +103,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -252,8 +253,14 @@ public:
 	IOReturn disable(IONetworkInterface *netif) override;
 	IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
 	IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+	void systemWillShutdown(IOOptionBits specifier) override {
+		anaNetShutdown(this, workLoop, specifier);
+		IOEthernetController::systemWillShutdown(specifier);
+	}
 	bool asleep;
 	void configureChip();
+	void restartChip();
+	AnaTxWatch txWatch;
 	UInt32 outputPacket(mbuf_t m, void *param) override;
 
 	IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -1335,6 +1342,7 @@ void AnathemaAQ::rxRingReset(bool start) {
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DCAD_REG(0), RX_DMA_DCAD_HEADER_EN, 0);
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DCAD_REG(0), RX_DMA_DCAD_PAYLOAD_EN, 0);
 
+	anaPCIMaster(pci, true);   /* the chip was reset, or stopped by down(), and holds the addresses of both our rings */
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DESC_REG(0), RX_DMA_DESC_EN, 1);
 }
 
@@ -1433,6 +1441,9 @@ void AnathemaAQ::down() {
 	txRingReset(false);
 	rxRingReset(false);
 	invalidateRxDescCache();
+	IODelay(100);
+	/* no reset here: it restarts the chip's firmware, which takes seconds and the link */
+	anaPCIQuiet(pci);
 }
 
 /* ---- data path */
@@ -1599,6 +1610,14 @@ void AnathemaAQ::tick(IOTimerEventSource *src) {
 	if (enabled) {
 		txeof();
 		rxeof();
+		/* pause frames are not negotiated (AQ_FC_NONE), so only a missing link may hold frames back */
+		if (txWatch.stalled(txProd != txCons, txCons, !linkActive)) {
+			LOG("watchdog: nothing sent for %d s, tail %u head %u: chip reset", ANA_TX_TIMEOUT, txProd, txCons);
+			if (stats) stats->outputErrors++;
+			down();
+			restartChip();
+			up();
+		}
 		if (queue && txFree() > 0)
 			queue->service(IOBasicOutputQueue::kServiceAsync);
 	}
@@ -1659,7 +1678,7 @@ bool AnathemaAQ::start(IOService *provider) {
 	if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
 	if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-	pci->setBusMasterEnable(true);
+	anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1818,6 +1837,16 @@ IOReturn AnathemaAQ::disable(IONetworkInterface *) {
 	return kIOReturnSuccess;
 }
 
+/* the chip from nothing, firmware included, as start() does it */
+void AnathemaAQ::restartChip() {
+	int irqmode = intrMode == kIntrMSIX ? AQ_INTR_CTRL_IRQMODE_MSIX :
+	    intrMode == kIntrMSI ? AQ_INTR_CTRL_IRQMODE_MSI : AQ_INTR_CTRL_IRQMODE_LEGACY;
+	if ((product->aq2 ? aq2FwReboot() : fwReboot()) != 0 || hwReset() != 0 || hwInit(irqmode) != 0)
+		LOG("the chip did not start again");
+	else
+		configureChip();
+}
+
 /*
  * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
  * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again.
@@ -1834,13 +1863,7 @@ IOReturn AnathemaAQ::registerWithPolicyMaker(IOService *policyMaker) {
 IOReturn AnathemaAQ::setPowerState(unsigned long state, IOService *) {
 	if (state && asleep) {
 		pci->setMemoryEnable(true);
-		pci->setBusMasterEnable(true);
-		int irqmode = intrMode == kIntrMSIX ? AQ_INTR_CTRL_IRQMODE_MSIX :
-		    intrMode == kIntrMSI ? AQ_INTR_CTRL_IRQMODE_MSI : AQ_INTR_CTRL_IRQMODE_LEGACY;
-		if ((product->aq2 ? aq2FwReboot() : fwReboot()) != 0 || hwReset() != 0 || hwInit(irqmode) != 0)
-			LOG("the chip did not start again");
-		else
-			configureChip();
+		restartChip();
 		LOG("awake");
 	} else if (!state && !asleep) {
 		LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
