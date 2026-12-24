@@ -153,7 +153,7 @@ def ask_firmware():
     """One question per maker; no is a fine answer. The digests of the accepted licences."""
     accepted = []
     for e in firmware_terms():
-        maker = {"8086": "Intel", "14c3": "MediaTek", "17cb": "Qualcomm", "10de": "NVIDIA"}.get(e["cards"][0][:4], "a maker")
+        maker = {"8086": "Intel", "14c3": "MediaTek", "17cb": "Qualcomm", "10ec": "Realtek", "10de": "NVIDIA"}.get(e["cards"][0][:4], "a maker")
         print(f"\nThe {maker} card in this PC ({', '.join(e['cards'])}) needs firmware from {maker}, "
               f"a download of {e['bytes'] / 1e6:.0f} MB. It has a licence of its own.")
         without = "the desktop is drawn without the graphics card" if maker == "NVIDIA" else "Wi-Fi doesn't work"

@@ -13,7 +13,7 @@ for n in WIFI_MT7961_patch_mcu_1_2_hdr WIFI_RAM_CODE_MT7961_1 WIFI_MT7922_patch_
 	echo dummy >"$T/mt76/$n.bin"
 done
 for c in WCN6855 QCA6390; do for f in amss m3 board-2 regdb; do echo dummy >"$T/qwx/$c/hw2.0/$f.bin"; done; done
-export IWL_FW="$T/iwlwifi-cc-a0-77.ucode" MT76_FW_DIR="$T/mt76" QWX_FW_DIR="$T/qwx"
+export IWL_FW="$T/iwlwifi-cc-a0-77.ucode" MT76_FW_DIR="$T/mt76" QWX_FW_DIR="$T/qwx" RTW89_FW_DIR=none
 
 failed=
 build() {

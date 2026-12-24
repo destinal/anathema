@@ -215,6 +215,14 @@ mod tests {
         assert_eq!(bcm.0, "partial");
         let other = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x14e4, "device": 0x1657}));
         assert_eq!(other.0, "unsupported");
+        // Realtek Wi-Fi: only the RTL8852CE has a driver; a sister of it and an RTL8822CE are named as not there yet
+        let wifi = |d: u32| judge(&rules, "network", &json!({"class": 0x280, "vendor": 0x10ec, "device": d}));
+        assert_eq!(wifi(0xc852).0, "partial");
+        for sister in [0x8852, 0xb852, 0xb851, 0x8922] {
+            let (status, detail) = wifi(sister);
+            assert!(status == "unsupported" && detail.contains("only the RTL8852CE has one"), "{sister:x}: {detail}");
+        }
+        assert_eq!(wifi(0xc822).0, "unsupported");
         // an older table said "no sound" while the driver was in every installation
         let sound = judge(&rules, "audio", &json!({"class": 0x403, "progif": 0, "vendor": 0x8086, "device": 0xa348}));
         assert_eq!(sound.0, "partial");

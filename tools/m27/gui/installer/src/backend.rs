@@ -925,6 +925,7 @@ fn firmware_terms(sh: &Arc<Shared>, cache: &std::path::Path) -> Vec<FirmwareTerm
                 Some("8086") => "Intel",
                 Some("14c3") => "MediaTek",
                 Some("17cb") => "Qualcomm",
+                Some("10ec") => "Realtek",
                 Some("10de") => "NVIDIA",
                 _ => "The maker",
             };

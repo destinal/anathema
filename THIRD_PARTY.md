@@ -193,9 +193,9 @@ the notice, conditions and disclaimer. Nothing from mac80211, cfg80211 or any ot
 used: the names these files expect from there are declared in this project's own `src/rtw89` layer, after IEEE 802.11 and
 the way rtw89 uses them.
 
-Realtek's firmware (`rtw89/rtw8852c_fw-2.bin` in linux-firmware) is not in this repository. A build with `RTW89_FW_DIR`
-embeds it in the kext; a built kext or stick that is handed out must carry Realtek's licence
-(`LICENCE.rtlwifi_firmware.txt`).
+Realtek's firmware (`rtw89/rtw8852c_fw-2.bin` in linux-firmware) is not in this repository and not in a release: the person's
+PC fetches it after Realtek's licence was shown and accepted. A build with `RTW89_FW_DIR` embeds it in the kext; a built kext
+or stick that is handed out that way must carry the licence (`LICENCE.rtlwifi_firmware.txt`).
 
 ## OpenBSD crypto and net80211 (Wi-Fi drivers)
 

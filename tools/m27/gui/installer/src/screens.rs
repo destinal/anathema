@@ -26,6 +26,7 @@ impl App {
                 Some("Intel") => "Intel’s terms.",
                 Some("MediaTek") => "MediaTek’s terms.",
                 Some("Qualcomm") => "Qualcomm’s terms.",
+                Some("Realtek") => "Realtek’s terms.",
                 Some("NVIDIA") => "NVIDIA’s terms.",
                 Some(_) => "One more license.",
             },
