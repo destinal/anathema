@@ -18,6 +18,25 @@
     <key>NSAllowsLocalNetworking</key><true/>
   </dict>
   <key>NSAppleEventsUsageDescription</key><string>Anathema asks macOS to restart after an update is installed.</string>
+  <!-- Opening a driver shows what it is, nothing more. No CFBundleURLTypes: a web page must not be able to open this app. -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Driver</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Default</string>
+      <key>LSTypeIsPackage</key><true/>
+      <key>LSItemContentTypes</key><array><string>com.apple.kernel-extension</string></array>
+      <key>CFBundleTypeExtensions</key><array><string>kext</string></array>
+    </dict>
+    <dict>
+      <!-- Only for a drop on the Dock icon and "Open With": both stay with macOS' own apps. -->
+      <key>CFBundleTypeName</key><string>Driver download</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.zip-archive</string><string>com.apple.disk-image</string></array>
+    </dict>
+  </array>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>

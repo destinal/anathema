@@ -17,6 +17,8 @@ struct CompanionApp: App {
             RootView()
                 .environment(model)
         }
+        // an opened file goes to the window that is there, not to a new one
+        .handlesExternalEvents(matching: [])
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 900, height: 680)
         .windowResizability(.contentMinSize)
@@ -24,6 +26,13 @@ struct CompanionApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// A driver file from Finder or dropped on the Dock icon. It is only shown: adding it takes a click and a password.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let model = AppContext.model, urls.contains(where: \.isFileURL) else { return }
+        model.section = .drivers
+        Task { await model.driverPage.open(urls) }
+    }
+
     /// Closing the window must not cut an update off halfway.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         let model = AppContext.model

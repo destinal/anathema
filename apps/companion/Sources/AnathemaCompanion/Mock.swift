@@ -144,22 +144,23 @@ enum MockUpdates {
 @MainActor
 enum CompanionBuild {
     /// The one place the model is put together. In mock mode `network` is never used.
-    static func make(mock: MockUpdateVariant?, defaults: UserDefaults = .standard,
+    static func make(mock: MockUpdateVariant?, drivers mockDrivers: MockDriverVariant = .none, defaults: UserDefaults = .standard,
                      network: UpdateTransport = .network, version: String? = AppVersion.current,
-                     paths: HelperPaths = .system, services: UpdateServices? = nil) -> CompanionModel {
+                     paths: HelperPaths = .system, services: UpdateServices? = nil, driverPage: DriverModel? = nil) -> CompanionModel {
         // The hardware list is read from the copy inside the app: the app itself never downloads it.
         let offline = CompatProvider(fetch: { _ in throw URLError(.notConnectedToInternet) }, cacheFile: nil)
         let prefs = Preferences(defaults: defaults)
         func model(_ v: String, _ p: any SystemInfoProvider, _ c: UpdateChecker?, _ s: UpdateServices, app: UpdateChecker? = nil,
-                   drivers: UpdateChecker? = nil) -> CompanionModel {
+                   drivers: UpdateChecker? = nil, page: DriverModel? = nil) -> CompanionModel {
             CompanionModel(appVersion: v, provider: p, compatProvider: offline, checker: c, appChecker: app, driversChecker: drivers,
-                           prefs: prefs, services: s)
+                           prefs: prefs, services: s, driverPage: page)
         }
         if let mock {
             let checker = UpdateChecker(appVersion: MockUpdates.appVersion, bundle: BundleInfo(installer: MockUpdates.appVersion),
                                         transport: MockUpdates.transport(mock), cacheFile: nil, flavor: .system,
                                         key: MockRelease.shared.key.publicKey.rawRepresentation, serials: SerialStore(load: { 0 }, save: { _ in }))
-            let m = model(MockUpdates.appVersion, MockSystemInfo(hasPrevious: mock == .undo), checker, services ?? MockUpdates.services())
+            let m = model(MockUpdates.appVersion, MockSystemInfo(hasPrevious: mock == .undo), checker, services ?? MockUpdates.services(),
+                          page: driverPage ?? DriverModel(engine: MockDriverEngine(mockDrivers), defaults: defaults, restarter: MockRestarter(), isAdministrator: true))
             MockUpdates.preset(mock, on: m)
             return m
         }

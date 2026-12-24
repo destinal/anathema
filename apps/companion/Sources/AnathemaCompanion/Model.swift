@@ -3,13 +3,14 @@ import Observation
 import AnathemaKit
 
 enum Pane: Int, CaseIterable, Identifiable, Hashable, Sendable {
-    case thisMac, updates, report, links
+    case thisMac, updates, drivers, report, links
     var id: Int { rawValue }
 
     var title: String {
         switch self {
         case .thisMac: return "This Mac"
         case .updates: return "Updates"
+        case .drivers: return "Drivers"
         case .report: return "Report"
         case .links: return "Links"
         }
@@ -19,6 +20,7 @@ enum Pane: Int, CaseIterable, Identifiable, Hashable, Sendable {
         switch self {
         case .thisMac: return "What this PC runs."
         case .updates: return "Staying current."
+        case .drivers: return "Try a driver."
         case .report: return "Tell us."
         case .links: return "Find us."
         }
@@ -151,7 +153,7 @@ final class CompanionModel {
     /// macOS would not open the installer.
     var installerOpenFailed = false
     /// Anything the root helper is being asked to do, or about to be.
-    var busy: Bool { install.busy || appInstall.busy || driversPhase.busy || buildPhase.busy }
+    var busy: Bool { driverPage.busy || install.busy || appInstall.busy || driversPhase.busy || buildPhase.busy }
     /// Something that went wrong while the app was closed, shown on the Updates screen.
     var notice: String?
     @ObservationIgnored private var readLastResult = false
@@ -162,6 +164,8 @@ final class CompanionModel {
     let desktop: URL
     let now: () -> Date
     var services: UpdateServices?
+    /// Drivers the user added.
+    let driverPage: DriverModel
 
     var section: Pane = .thisMac
     var info: SystemInfo = .empty
@@ -195,10 +199,12 @@ final class CompanionModel {
          home: URL = FileManager.default.homeDirectoryForCurrentUser,
          desktop: URL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop"),
-         now: @escaping () -> Date = { Date() }, services: UpdateServices? = nil) {
+         now: @escaping () -> Date = { Date() }, services: UpdateServices? = nil,
+         driverPage: DriverModel? = nil) {
         self.appVersion = appVersion; self.provider = provider; self.compatProvider = compatProvider; self.checker = checker
         self.appChecker = appChecker; self.driversChecker = driversChecker
         self.prefs = prefs; self.reveal = reveal; self.home = home; self.desktop = desktop; self.now = now; self.services = services
+        self.driverPage = driverPage ?? DriverModel(engine: DriverSocket(), defaults: prefs.defaults, restarter: services?.restarter ?? LoginWindowRestarter())
     }
 
     // MARK: hardware
@@ -207,7 +213,7 @@ final class CompanionModel {
         compat.map { HwdbVerdicts(compat: $0, host: FixedHostCPU(info.host)) } ?? EventStatusVerdicts()
     }
     var rows: [CheckRow] { verdicts.rows(for: info.parts) }
-    var hardwareText: String { Summary.hardware(info: info, appVersion: appVersion, rows: rows) }
+    var hardwareText: String { Summary.hardware(info: info, appVersion: appVersion, rows: rows, added: driverPage.added) }
 
     /// The registry and sysctl reads run off the main actor, so the window never waits for them.
     func loadHardware() async {
@@ -225,6 +231,9 @@ final class CompanionModel {
         confirmLaunch()
         showLastResult()
         resetBuild()
+        await driverPage.refresh()
+        // the question of a trial start, or that a driver was turned off
+        if driverPage.needsAttention { section = .drivers }
         if autoCheck { await checkForUpdates(manual: false) }
     }
 
@@ -449,7 +458,7 @@ final class CompanionModel {
         if case .available(let u) = update { return u.page }
         return Links.releaseNotes
     }
-    var problemURL: URL { IssueURLs.problem(appVersion: appVersion, info: info, rows: rows) }
+    var problemURL: URL { IssueURLs.problem(appVersion: appVersion, info: info, rows: rows, added: driverPage.added) }
     var hardwareIssueURL: URL { IssueURLs.hardware(info: info, parts: verdicts.parts(for: info.parts)) }
 
     func openPage(_ url: URL, hasBrowser: (URL) -> Bool = { NSWorkspace.shared.urlForApplication(toOpen: $0) != nil },

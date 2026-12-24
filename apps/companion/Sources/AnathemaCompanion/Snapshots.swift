@@ -84,7 +84,50 @@ enum Snapshots {
         await updates("19-updates-rolled-back", .undo) { $0.install = .rolledBack }
         await updates("20-updates-checking", check: false) { $0.update = .checking }
 
+        await driverShots(into: &made)
+
         for shot in made { write(shot, to: dir + "/" + shot.name + ".png") }
+    }
+
+    private static func driverShots(into made: inout [Shot]) async {
+        func page(_ name: String, _ variant: MockDriverVariant, admin: Bool = true, _ set: (DriverModel) -> Void = { _ in }) async {
+            let defaults = UserDefaults(suiteName: "snap-\(UUID().uuidString)")!
+            let d = DriverModel(engine: MockDriverEngine(variant), defaults: defaults, restarter: MockRestarter(), isAdministrator: admin)
+            let m = CompanionBuild.make(mock: .available, defaults: defaults, driverPage: d)
+            await m.loadHardware(); await d.refresh()
+            set(d); m.section = .drivers
+            made.append(Shot(name: name, view: AnyView(RootView(autoload: false).environment(m)), size: nil))
+        }
+        func dialog(_ name: String, _ dialog: DriverDialog) {
+            let d = DriverModel(engine: MockDriverEngine(), defaults: UserDefaults(suiteName: "snap-\(UUID().uuidString)")!, restarter: MockRestarter(), isAdministrator: true)
+            d.dialog = dialog
+            made.append(Shot(name: name, view: AnyView(DriverDialogView().environment(d).padding(24).background(Theme.desk)), size: nil))
+        }
+        await page("30-drivers-empty", .none)
+        await page("31-drivers-waiting", .waiting)
+        await page("32-drivers-on-trial", .trial)
+        await page("33-drivers-on-trial-no-administrator", .trial, admin: false)
+        await page("34-drivers-did-not-start", .failed)
+        await page("35-drivers-kept", .kept)
+        await page("36-drivers-off-after-update", .off)
+        await page("37-drivers-rejoined", .rejoined)
+        await page("38-drivers-too-old", .old)
+        await page("39-drivers-problem", .kept) {
+            $0.problem = DriverProblem(message: DriverTexts.couldNotRemove, todo: DriverTexts.reason(DriverReason(code: "password")))
+        }
+        var ours = MockDriverEngine.sample
+        ours.fromAnathema = true; ours.fits = nil; ours.replaces = []
+        var plain = MockDriverEngine.sample
+        plain.signer = nil; plain.fits = false; plain.replaces = []
+        dialog("40-driver-checking", .checking(file: "ExampleNetwork.zip"))
+        dialog("41-driver-offer", .offer(MockDriverEngine.sample))
+        dialog("42-driver-offer-no-device", .offer(plain))
+        dialog("43-driver-offer-anathema", .offer(ours))
+        dialog("44-driver-password", .adding(MockDriverEngine.sample, .password))
+        dialog("45-driver-restart", .restart(name: "ExampleNetwork"))
+        dialog("46-driver-refused", .refused(name: "ExampleNetwork", DriverReason(code: "missing-functions", count: 3, names: ["_one", "_two", "_three"])))
+        dialog("47-driver-failed", .failed(DriverProblem(message: DriverTexts.couldNotAdd, todo: DriverTexts.reason(DriverReason(code: "no-room", neededMB: 34, freeMB: 12)))))
+        dialog("48-driver-report", .report(MockDriverEngine.report))
     }
 
     static func write(_ shot: Shot, to path: String) {

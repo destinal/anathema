@@ -36,14 +36,22 @@ struct RootView: View {
         }
         .frame(minWidth: 900, minHeight: 640)
         .sheet(item: $model.attachLogs) { _ in AttachLogsView().frame(minWidth: 560, minHeight: 420) }
+        .sheet(isPresented: Binding(get: { model.driverPage.dialog != nil }, set: { if !$0 { model.driverPage.close() } })) {
+            DriverDialogView().environment(model.driverPage).presentationBackground(.clear)
+        }
+        .environment(model.driverPage)
         .task {
             guard autoload else { return }
             await model.launch()
         }
+        .task {
+            guard autoload else { return }
+            await model.driverPage.follow()
+        }
     }
 }
 
-/// The four sections. Plain buttons inside the split view's sidebar column rather than a List: the kit's
+/// The sections. Plain buttons inside the split view's sidebar column rather than a List: the kit's
 /// square markers and fonts replace the List's own selection highlight, which cannot be restyled.
 struct Sidebar: View {
     @Environment(CompanionModel.self) private var model
@@ -117,6 +125,7 @@ struct SectionBody: View {
         switch model.section {
         case .thisMac: ThisMacView()
         case .updates: UpdatesView()
+        case .drivers: DriversPage()
         case .report: ReportView()
         case .links: LinksView()
         }

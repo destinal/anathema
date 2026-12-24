@@ -2,15 +2,21 @@ import AppKit
 import AnathemaUI
 
 /// --mock and --mock-update=none|available|fail|installing|installed|failed|undo. Mock mode never touches the network.
+/// --mock-drivers=none|waiting|trial|failed|kept|off|rejoined|too-old: what is on the Drivers page.
 /// --snapshots DIR (with --mock) writes every screen as a PNG and quits.
 struct LaunchOptions {
     var mock: MockUpdateVariant?
+    var drivers = MockDriverVariant.none
     var snapshotDir: String?
 
     init(_ arguments: [String]) {
         if arguments.contains("--mock") { mock = .available }
         for a in arguments where a.hasPrefix("--mock-update=") {
             mock = MockUpdateVariant(rawValue: String(a.dropFirst("--mock-update=".count))) ?? .available
+        }
+        for a in arguments where a.hasPrefix("--mock-drivers=") {
+            mock = mock ?? .available
+            drivers = MockDriverVariant(rawValue: String(a.dropFirst("--mock-drivers=".count))) ?? .none
         }
         if let i = arguments.firstIndex(of: "--snapshots"), i + 1 < arguments.count { snapshotDir = arguments[i + 1] }
     }
@@ -37,6 +43,6 @@ if let dir = options.snapshotDir {
     }
     RunLoop.main.run()
 } else {
-    AppContext.model = CompanionBuild.make(mock: options.mock)
+    AppContext.model = CompanionBuild.make(mock: options.mock, drivers: options.drivers)
     CompanionApp.main()
 }

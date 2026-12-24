@@ -20,7 +20,7 @@ enum Links {
 
 /// The text of the dashboard, for issues and for hardware.txt.
 enum Summary {
-    static func hardware(info: SystemInfo, appVersion: String, rows: [CheckRow]) -> String {
+    static func hardware(info: SystemInfo, appVersion: String, rows: [CheckRow], added: [AddedDriver] = []) -> String {
         // the installed system, not the app: they are different things with their own versions
         let system = info.install.map { InstallInfo.shown($0.system) } ?? "version not known"
         let build = info.install?.build.flatMap { $0.isEmpty ? nil : $0 } ?? "not known"
@@ -32,6 +32,10 @@ enum Summary {
             lines.append("\(Texts.partTitle(r.item)): \(r.displayName), \(r.verdict.spokenLabel)\(note)")
             for t in r.technical { lines.append("    \(t)") }
         }
+        // a problem may come from a driver that isn't ours
+        if !added.isEmpty {
+            lines += ["", "Added drivers:"] + added.map { "    \($0.name) \($0.version ?? "") (\($0.id)), \($0.state.rawValue)" }
+        }
         return lines.joined(separator: "\n") + "\n"
     }
 }
@@ -40,7 +44,7 @@ enum IssueURLs {
     static let repo = "https://github.com/summythq/anathema"
 
     /// A prefilled new issue in summythq/anathema. The user reads and edits it in the browser.
-    static func problem(appVersion: String, info: SystemInfo, rows: [CheckRow]) -> URL {
+    static func problem(appVersion: String, info: SystemInfo, rows: [CheckRow], added: [AddedDriver] = []) -> URL {
         let body = """
         **What happened?**
 
@@ -51,7 +55,7 @@ enum IssueURLs {
         **About this Mac** (you can delete anything you do not want to share)
 
         ```
-        \(Summary.hardware(info: info, appVersion: appVersion, rows: rows))```
+        \(Summary.hardware(info: info, appVersion: appVersion, rows: rows, added: added))```
         """
         let s = "\(repo)/issues/new?title=\(Hwdb.urlEncode("Problem: "))&body=\(Hwdb.urlEncode(body))"
         return URL(string: s)!
