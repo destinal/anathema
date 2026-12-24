@@ -458,11 +458,14 @@ fn the_release_script_checks_the_same_and_its_update_goes_in() {
     let d = m.env.dir.path().to_path_buf();
     std::fs::write(d.join("key.pem"), key().to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
     std::fs::write(d.join("xkc.bin"), collection(12, &[])).unwrap();
+    // the script takes a collection only with its loader
+    std::fs::write(d.join("BOOTX64.EFI"), fake_loader(11, 4000)).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/system-update.sh");
     let run = |new: &str, out: &str| {
         std::process::Command::new("bash").arg(&script).env("PACK_PROGRAMS", env!("CARGO_BIN_EXE_pack-programs"))
             .arg("--programs").arg(d.join(new)).arg(m.env.root()).arg("0.3.0").arg(d.join(out)).arg(d.join("key.pem"))
-            .arg(format!("{}=esp:anathema/xkc.bin:kexts", d.join("xkc.bin").display())).output().unwrap()
+            .arg(format!("{}=esp:anathema/xkc.bin:kexts", d.join("xkc.bin").display()))
+            .arg(format!("{}=esp:EFI/BOOT/BOOTX64.EFI:loader", d.join("BOOTX64.EFI").display())).output().unwrap()
     };
     put(&d.join("other"), A, &program("com.apple.sharingd", 1, "anchor apple x"));
     let o = run("other", "o1");
