@@ -218,10 +218,12 @@ fn draw(what: What, sizes: &[(i32, i32)], threads: usize, stop: &(dyn Fn() -> bo
     !stopped.load(Relaxed)
 }
 
-/// Keeps what root's index has by now, for the accounts and for an installation.
+/// Adds what root's index has by now to ours, for the accounts and for an installation.
 fn publish() -> Result<usize, Box<dyn std::error::Error>> {
     let from = cache_folder()?;
-    let all = index::read(&fs::read(from.join(INDEX))?)?;
+    let mut all = index::read(&fs::read(from.join(INDEX))?)?;
+    // the service writes its index through a mapping: a power cut takes what was drawn last out of it, not out of ours
+    all.extend(fs::read(home("shared.index")).ok().and_then(|b| index::read(&b).ok()).unwrap_or_default());
     let drawn: Vec<Bundle> = [What::Apps, What::Pages, What::Extensions].into_iter().flat_map(bundles).collect();
     let shared = plan::shared(&all, &drawn, |p| fs::metadata(picture(p)).is_ok_and(|m| m.len() > 0));
     put(&home("shared.index"), &index::write(&shared), 0o600)?;
