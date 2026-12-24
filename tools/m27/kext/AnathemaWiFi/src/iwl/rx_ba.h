@@ -59,6 +59,15 @@ static inline void anx_rx_ba_drain(struct anx_rx_ba *b, uint64_t now, anx_rx_fn 
 	}
 }
 
+/* the last part of the A-MSDU before is missing: it won't come any more */
+static inline void anx_rx_ba_close(struct anx_rx_ba *b, uint64_t now, anx_rx_fn fn, void *ctx)
+{
+	if (b->open) {
+		b->open = 0;
+		anx_rx_ba_drain(b, now, fn, ctx);
+	}
+}
+
 /* the frames before NSSN have come or never will */
 static inline void anx_rx_ba_release(struct anx_rx_ba *b, uint16_t nssn, uint64_t now, anx_rx_fn fn, void *ctx)
 {
@@ -82,10 +91,7 @@ static inline void anx_rx_ba_frame(struct anx_rx_ba *b, uint64_t now, const uint
 		}
 		b->idx = (uint8_t)idx;
 	} else {
-		if (b->open) {                  /* the last part of the one before is missing */
-			b->open = 0;
-			anx_rx_ba_drain(b, now, fn, ctx);
-		}
+		anx_rx_ba_close(b, now, fn, ctx);
 		while ((b->at = anx_reorder_rx(&b->r, sn, now)) == ANX_REORDER_MOVED)
 			anx_rx_ba_drain(b, now, fn, ctx);
 		b->sn = sn;
@@ -118,6 +124,17 @@ static inline void anx_rx_ba_frame(struct anx_rx_ba *b, uint64_t now, const uint
 	if (nssn >= 0)
 		anx_reorder_move(&b->r, (uint16_t)nssn);
 	anx_rx_ba_drain(b, now, fn, ctx);
+}
+
+/* A frame (or a first part) that the driver itself refuses: no place, no number for it, and the parts after it go the same way */
+static inline void anx_rx_ba_refuse(struct anx_rx_ba *b, uint64_t now, int part, uint16_t sn, uint64_t pn, anx_rx_fn fn, void *ctx)
+{
+	anx_rx_ba_close(b, now, fn, ctx);
+	b->at = ANX_REORDER_DROP;
+	b->sn = sn & 0xfff;
+	b->pn = pn;
+	b->idx = 0;
+	b->open = part >= 0 && !(part & ANX_PART_LAST);
 }
 
 /* every few ms while something waits */

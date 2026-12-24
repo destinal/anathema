@@ -1118,6 +1118,9 @@ void IwlBackend::rxHandle()
 	 * run on past the ring's end */
 	uint32_t closed = ((iwl_rb_status *)rxStatus.va)->closed_rb_num & (kRxQueueSize - 1);
 	uint32_t n = 0;
+	if (rxRead == closed)
+		return;
+	client->wifiRxPass(true);
 	while (rxRead != closed && n < kRxQueueSize) {
 		uint32_t slot = rxRead & (kRxQueueSize - 1);
 		uint32_t vid = rxVid(slot);
@@ -1141,6 +1144,7 @@ void IwlBackend::rxHandle()
 		rxRead = (rxRead + 1) & (kRxQueueSize - 1);
 		n++;
 	}
+	client->wifiRxPass(false);
 	if (n) {
 		__sync_synchronize();
 		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
@@ -1543,6 +1547,7 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 					bool old = pn <= rxPtk.last[0];
 					IOSimpleLockUnlock(pnLock);
 					if (old) {
+						anx_rx_ba_refuse(&rxBa, now, part, sn, pn, handOn, this);
 						stats.rxDropped++;
 						stats.dropReplayed++;
 						break;

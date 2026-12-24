@@ -60,6 +60,7 @@ public:
 	void wifiFatalError(int code) override;
 	void wifiRadioBlocked(int why) override;
 	void wifiTxSpace() override;
+	void wifiRxPass(bool on) override;
 };
 
 class AnathemaWiFi : public IOEthernetController {
@@ -108,6 +109,7 @@ public:
 
 	void linkChanged(uint32_t state, int reason);
 	void rxPacket(const uint8_t *frame, size_t len);
+	void rxPass(bool on);
 	void joinTick(IOTimerEventSource *t);
 	void eapolTick(IOTimerEventSource *t);
 	void setupExtSup();
@@ -136,6 +138,7 @@ private:
 	IOPCIDevice *pci = nullptr;
 	IOWorkLoop *workLoop = nullptr;
 	IOEthernetInterface *netif = nullptr;
+	bool inRxPass = false, rxQueued = false;    /* rxPass(): packets are collected; some wait */
 	IOOutputQueue *queue = nullptr;
 	IONetworkStats *netStats = nullptr;
 	OSDictionary *media = nullptr;
@@ -188,6 +191,7 @@ void AnxWiFiClient::wifiRxPacket(const uint8_t *frame, size_t len) { ctl->rxPack
 void AnxWiFiClient::wifiFatalError(int code) { ctl->fatalError(code); }
 void AnxWiFiClient::wifiRadioBlocked(int why) { ctl->radioBlocked(why); }
 void AnxWiFiClient::wifiTxSpace() { ctl->txSpace(); }
+void AnxWiFiClient::wifiRxPass(bool on) { ctl->rxPass(on); }
 
 bool AnathemaWiFi::createWorkLoop()
 {
@@ -508,12 +512,23 @@ void AnathemaWiFi::rxPacket(const uint8_t *frame, size_t len)
 		freePacket(m);
 		return;
 	}
-	netif->inputPacket(m, (UInt32)len);
+	netif->inputPacket(m, (UInt32)len, inRxPass ? IONetworkInterface::kInputOptionQueuePacket : 0);
+	rxQueued |= inRxPass;
 	if (netStats) netStats->inputPackets++;
 	/* IONetworkStats is not what netstat/if_data report, and the direct inputPacket path does not count the
 	 * packet on the ifnet (seen: Ipkts 0 after a 10 MiB download), so count it there */
 	if (ifnet_t ifp = netif->getIfnet())
 		ifnet_stat_increment_in(ifp, 1, (u_int32_t)len, 0);
+}
+
+/* the packets of one receive pass go to the stack together: it wakes up once, and TCP sees them in one piece */
+void AnathemaWiFi::rxPass(bool on)
+{
+	inRxPass = on;
+	if (!on && rxQueued && netif)
+		netif->flushInputQueue();
+	if (!on)
+		rxQueued = false;
 }
 
 UInt32 AnathemaWiFi::outputPacket(mbuf_t m, void *)

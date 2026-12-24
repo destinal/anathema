@@ -20,6 +20,8 @@ m $R '	if (b->open)
 		return;' ''
 m $R 'if (nssn >= 0)' 'if (nssn > 0 && 0)'
 m $R 'if (b->open) {' 'if (0) {'
+m $R 'b->at = ANX_REORDER_DROP;' 'b->at = ANX_REORDER_PASS;'
+m $R 'b->sn = sn & 0xfff;' ''
 m $R 'window > ANX_HOLD_PLACES ? ANX_HOLD_PLACES : window' 'window'
 m $R 'b->holes++;' ''
 m $R 'anx_reorder_flush(&b->r);' ''

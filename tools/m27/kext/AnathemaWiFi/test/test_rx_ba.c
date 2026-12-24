@@ -69,6 +69,10 @@ static void steps(void)
 	uint8_t z[50] = { 0 }; uint32_t v = 4120; memcpy(z, &v, 4); z[49] = (uint8_t)(v + 50);
 	anx_rx_ba_frame(&B, 0, z, 50, v ^ 0x5555, 0, 24, 4121, -1, take, 0); v = B.orphans;
 	anx_rx_ba_frame(&B, 0, z, 50, 0, 1, 25, 4121, -1, take, 0); anx_rx_ba_frame(&B, 0, z, 50, 0, 1, 24, 4122, -1, take, 0); CHECK(ngot == 4 && B.orphans == v + 2);
+	/* one the driver refuses, with all its parts; what waited behind the one before goes on */
+	start(8); v = B.orphans; put(9, -1, 50, -1, 0); put(8, 0, 50, -1, 0); anx_rx_ba_refuse(&B, 0, 0, 11, 77, take, 0); CHECK(ngot == 2);
+	anx_rx_ba_frame(&B, 0, z, 50, 0, 1, 11, 77, -1, take, 0); anx_rx_ba_frame(&B, 0, z, 50, 0, 2 | 0x80, 11, 77, -1, take, 0); CHECK(ngot == 2 && B.orphans == v && !B.open);
+	put(11, -1, 50, -1, 0); CHECK(B.r.kept == 1);
 	/* the end: handed on, or thrown away */
 	start(4114);
 	put(4116, -1, 50, 4114, 400); anx_rx_ba_stop(&B, 400, take, 0); CHECK(ngot == 1 && !B.r.on);
@@ -138,6 +142,7 @@ static void junk(void)
 		case 1: anx_rx_ba_stop(&B, (uint64_t)i, rand() % 2 ? nothing : 0, &sum); break;
 		case 2: anx_rx_ba_release(&B, (uint16_t)rand(), (uint64_t)i, nothing, &sum); break;
 		case 3: anx_rx_ba_tick(&B, (uint64_t)i, nothing, &sum); break;
+		case 5: anx_rx_ba_refuse(&B, (uint64_t)i, rand() % 256, (uint16_t)rand(), 0, nothing, &sum); break;
 		case 4: anx_rx_ba_flush(&B, (uint64_t)i, nothing, &sum); break;
 		default: anx_rx_ba_frame(&B, (uint64_t)i, f, len, 0, rand() % 2 ? -1 : rand() % 256, rand() % 3 ? (uint16_t)(B.r.head + rand() % 80) : (uint16_t)rand(),
 			    (uint64_t)(rand() % 3), rand() % 2 ? -1 : rand() % 4096, nothing, &sum);

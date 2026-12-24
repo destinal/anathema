@@ -191,6 +191,9 @@ public:
 	 * still wants the card. powerOn() itself answers kWiFiErrRadioOff while the switch is off; the backend then
 	 * listens for it, and reports kRadioFree. Called from the backend's control thread. */
 	virtual void wifiRadioBlocked(int why) { (void)why; }
+	/* (1.8) a receive pass begins (true) or is over (false): in between a front end may collect the packets of wifiRxPacket() and hand them
+	 * to the stack together. A backend that never calls this gets each packet handed on at once */
+	virtual void wifiRxPass(bool on) { (void)on; }
 };
 
 class WiFiBackend {
