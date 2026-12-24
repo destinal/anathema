@@ -82,6 +82,14 @@ if [ "${1:-}" = report ]; then
     ioreg -l -w0 | grep -m1 '"ACPI Tables" = ' | tr ',' '\n' | grep -oE '"(DSDT|SSDT(-[0-9]+)?|APIC|FACP|ECDT)"=<[0-9a-f]*>' >"$here/acpi.txt" || true
     sync; say "wrote $(basename "$r") and acpi.txt"; exit 0
 fi
+# what an installed collection has that this folder can't give back; nothing if it fits
+foreign() {
+    LC_ALL=C grep -aqF net.summyt.anathema.acpi "$1" || { echo "no known drivers"; return; }
+    ! LC_ALL=C grep -aqF AnathemaTCSlot1 "$1" || { echo "newer"; return; }
+    for id in $(LC_ALL=C grep -aoE 'net\.summyt\.(anathema\.[a-z0-9]+|nvclean)' "$1" | sort -u); do
+        grep -qF "<string>$id</string>" "$here"/assets/*/Contents/Info.plist || { echo "it uses $id"; return; }
+    done
+}
 new=$here/xkc-try.bin
 if [ "${1:-try}" = try ] && [ -f "$here/SHA256SUMS" ]; then
     (cd "$here" && shasum -a 256 -c SHA256SUMS >"$w/sums" 2>&1) ||
@@ -93,8 +101,11 @@ if [ "${1:-try}" = try ] && [ ! -s "$new" ]; then
     [ -n "$kdk" ] || { say "Kernel_Debug_Kit_27.3_build_26C60.dmg is not on the drive; nothing was changed"; exit 1; }
     [ "$(stat -f %z "$kdk")" = 1258773035 ] || { say "$(basename "$kdk") is not complete (it must be 1258773035 bytes). Download it again; nothing was changed"; exit 1; }
     [ "$(df -m "$w" | awk 'NR == 2 {print $4}')" -ge 6000 ] || { say "this needs 6 GB of free space on the macOS drive; nothing was changed"; exit 1; }
-    # before the long wait
-    mountesp -r && closeesp || { say "${why:-the boot partition is busy}; nothing was changed"; exit 1; }
+    # before the long wait. A collection with drivers that aren't in this folder, or with a list of system programs (0.2.0 on),
+    # belongs to another version, or somebody added a driver: one made from this folder would lose them
+    mountesp -r && cp "$a/xkc.bin" "$w/installed.bin" && closeesp || { say "${why:-the boot partition is busy}; nothing was changed"; exit 1; }
+    odd=$(foreign "$w/installed.bin")
+    [ -z "$odd" ] || { say "this folder is made for Anathema 0.1.0, 0.1.1 and 0.1.2, and yours is another one ($odd). Nothing was changed. Please tell us your version"; exit 1; }
     say "making the kernel collection. This takes 2 to 30 minutes and shows nothing meanwhile"
     mkdir -p "$w/cache/kdk"
     ln -s "$kdk" "$w/cache/kdk/26C60.dmg"
