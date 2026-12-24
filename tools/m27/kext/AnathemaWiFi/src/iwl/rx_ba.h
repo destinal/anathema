@@ -29,12 +29,13 @@ struct anx_rx_ba {
 	uint8_t *hold;                      /* ANX_HOLD_PLACES * ANX_HOLD_SIZE, the driver's */
 	uint16_t fill[ANX_HOLD_PLACES];
 	uint8_t bad[ANX_HOLD_PLACES];       /* did not fit: all of this frame is lost */
+	uint64_t pns[ANX_HOLD_PLACES];      /* the packet number of the frame in this place */
 	/* the A-MSDU whose parts are coming in */
 	uint8_t open, idx;
 	int at;
 	uint16_t sn;
 	uint64_t pn;
-	uint32_t waited, twice, orphans, holes;
+	uint32_t waited, twice, orphans, holes, replays;
 };
 
 static inline void anx_rx_ba_start(struct anx_rx_ba *b, uint16_t ssn, uint16_t window)
@@ -76,6 +77,20 @@ static inline void anx_rx_ba_release(struct anx_rx_ba *b, uint16_t nssn, uint64_
 	anx_rx_ba_drain(b, now, fn, ctx);
 }
 
+/* Is a frame with this packet number waiting? The sequence number is not protected: whoever repeats a waiting frame under another one would take a
+ * genuine frame's place with it, or move the window far ahead. What was handed on already is the caller's to know */
+static inline int anx_rx_ba_waits(const struct anx_rx_ba *b, uint16_t sn, uint64_t pn)
+{
+	if (!pn || !b->r.kept)
+		return 0;
+	for (uint32_t i = 0; i < ANX_HOLD_PLACES; i++)
+		if ((b->r.have[i / 32] >> (i % 32) & 1) && b->pns[i] == pn)
+			return i != (sn & b->r.mask);   /* sent again as it was: a duplicate like any other */
+	return 0;
+}
+
+static inline void anx_rx_ba_refuse(struct anx_rx_ba *b, uint64_t now, int part, uint16_t sn, uint64_t pn, anx_rx_fn fn, void *ctx);
+
 /* A frame of the session's, SN its number, PN its packet number (0 without encryption), NSSN what the card waits for next (-1: it did not say).
  * What can be handed on goes to FN, this frame or others */
 static inline void anx_rx_ba_frame(struct anx_rx_ba *b, uint64_t now, const uint8_t *f, uint32_t len, uint32_t status, int part, uint16_t sn,
@@ -84,6 +99,11 @@ static inline void anx_rx_ba_frame(struct anx_rx_ba *b, uint64_t now, const uint
 	int idx = part < 0 ? 0 : part & ANX_PART_INDEX;
 
 	sn &= 0xfff;
+	if (!idx && anx_rx_ba_waits(b, sn, pn)) {
+		b->replays++;
+		anx_rx_ba_refuse(b, now, part, sn, pn, fn, ctx);
+		return;
+	}
 	if (idx) {
 		if (!b->open || sn != b->sn || pn != b->pn || idx != b->idx + 1) {
 			b->orphans++;           /* the parts before it did not come */
@@ -99,6 +119,7 @@ static inline void anx_rx_ba_frame(struct anx_rx_ba *b, uint64_t now, const uint
 		b->idx = 0;
 		if (b->at >= 0) {
 			b->fill[b->at] = b->bad[b->at] = 0;
+			b->pns[b->at] = pn;
 			b->waited++;
 		} else if (b->at == ANX_REORDER_DROP) {
 			b->twice++;

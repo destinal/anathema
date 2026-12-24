@@ -53,6 +53,11 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/test_alloc.cpp $O -o "$t/test_alloc"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_alloc"
+# what strangers can send, against the driver itself
+for x in test_attack fuzz_driver; do
+	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl test/host/$x.cpp $O -o "$t/$x"
+	ASAN_OPTIONS=detect_leaks=0 "$t/$x"; done
+OBJS=$O INC=$t/inc bash test/mutants_driver.sh
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
 "$t/test_mt76_diag"

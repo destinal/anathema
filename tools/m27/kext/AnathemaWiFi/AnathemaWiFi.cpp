@@ -753,10 +753,10 @@ int AnathemaWiFi::ctlStatus(char *buf, size_t len)
 	WiFiStats st;
 	be->getLinkInfo(&li);
 	be->getStats(&st);
-	char kinds[96] = {};
-	if (st.dropTwice | st.dropReplayed | st.dropClear | st.dropPieces)
-		snprintf(kinds, sizeof kinds, " (%u sent twice, %u replayed, %u unencrypted, %u in pieces)", st.dropTwice,
-		    st.dropReplayed, st.dropClear, st.dropPieces);
+	char kinds[128] = {};
+	if (st.dropTwice | st.dropReplayed | st.dropClear | st.dropPieces | st.dropAmsdu)
+		snprintf(kinds, sizeof kinds, " (%u sent twice, %u replayed, %u unencrypted, %u in pieces, %u packed)", st.dropTwice,
+		    st.dropReplayed, st.dropClear, st.dropPieces, st.dropAmsdu);
 	snprintf(buf, len,
 	    "state %s, target \"%.*s\" (%s)%s\n"
 	    "bssid %02x:%02x:%02x:%02x:%02x:%02x, ssid \"%.*s\", channel %u, rssi %d dBm, aid %u\n"

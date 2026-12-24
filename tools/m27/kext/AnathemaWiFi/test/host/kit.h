@@ -25,7 +25,7 @@ typedef int IOReturn; typedef UInt32 IOOptionBits; typedef unsigned long vm_size
 inline uint64_t kitNs = 1000000000ull;          /* the clock */
 inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
-inline char kitLastLog[512];
+inline char kitLastLog[512]; inline long kitLogLines = 0;
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
 inline long kitDmaLive = 0, kitMallocLive = 0;  /* what is not given back */
 inline uint8_t *kitRegs = nullptr; inline size_t kitRegsLen = 0;
@@ -36,6 +36,7 @@ static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 
 static inline void IOLog(const char *fmt, ...)
 {
 	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a);
+	kitLogLines++;
 	if (!kitQuiet) fputs(kitLastLog, stdout);
 }
 static inline void kitMayBlock(const char *what) { KIT_CHECK(!kitSpin, "%s with a spin lock held", what); }
@@ -90,7 +91,7 @@ static inline int thread_terminate(thread_t) { return 0; }
 static inline void thread_deallocate(thread_t) {}
 
 /* ---- objects ---- */
-enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources };
+enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources, kIOReturnAborted };
 enum { kIOMessageSystemWillSleep = 0x280, kIOMessageSystemWillPowerOff = 0x250, kIOMessageSystemWillRestart = 0x310,
 	kIOMessageSystemHasPoweredOn = 0x300, kIOMessageCanSystemSleep = 0x270 };
 enum { kIOInterruptTypePCIMessaged = 0x10000, kIOInterruptTypePCIMessagedX = 0x20000 };

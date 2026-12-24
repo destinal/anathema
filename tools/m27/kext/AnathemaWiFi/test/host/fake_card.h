@@ -4,6 +4,7 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#include <vector>
 struct FakeCard { const char *name; uint16_t device; uint32_t hwRev, rfId; };
 static const FakeCard kCards[] = {
 	{ "9260", 0x2526, 0x321, 0x105110 }, { "AX200", 0x2723, 0x340, 0x10a100 }, { "AX210", 0x2725, 0x420, 0x10d000 },
@@ -50,10 +51,11 @@ static IOPCIDevice *fakePci(const FakeCard &c)
 
 struct FakeClient : WiFiBackendClient {
 	unsigned packets = 0, fatal = 0; uint32_t state = 0; int reason = 0; uint8_t last[4096]; size_t lastLen = 0;
+	bool keep = false; std::vector<std::vector<uint8_t>> all;
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
 	void wifiLinkChanged(uint32_t s, int r) override { state = s; reason = r; }
-	void wifiRxPacket(const uint8_t *f, size_t n) override { packets++; lastLen = n; memcpy(last, f, n < sizeof last ? n : sizeof last); }
+	void wifiRxPacket(const uint8_t *f, size_t n) override { packets++; if (keep) all.emplace_back(f, f + n); lastLen = n; memcpy(last, f, n < sizeof last ? n : sizeof last); }
 	void wifiFatalError(int) override { fatal++; }
 };
 

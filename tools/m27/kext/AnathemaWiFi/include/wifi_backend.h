@@ -166,6 +166,7 @@ struct WiFiStats {
 	uint32_t dropReplayed;        /* a packet number that is not new */
 	uint32_t dropClear;           /* unencrypted in a protected network */
 	uint32_t dropPieces;          /* fragments, aggregates and split buffers nobody asked for */
+	uint32_t dropAmsdu;           /* (1.8) frames with several packets in them (A-MSDU), which we said we don't take */
 };
 
 /* Implemented by the front end. */

@@ -59,6 +59,12 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
 
+/* A-MSDUs, several packets in one frame, are off: no gain was measured with them, and the card takes them apart by itself, so that a forged one
+ * (CVE-2020-24588: the bit that marks them is not protected) shows only in part. 1: take them, with the checks there are */
+#ifndef ANX_WIFI_AMSDU
+#define ANX_WIFI_AMSDU 0
+#endif
+
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
 using namespace anxwifi;
@@ -330,6 +336,9 @@ public:
 	uint8_t eapolFrame[512];
 	uint32_t eapolLen = 0;
 	bool assocDone = false;     /* the AP answered the association: EAPOL from it may come from now on */
+	uint8_t answerWanted = 0;   /* the management frame a join waits for (its subtype): no other is taken, anybody can write one. evLock */
+	bool openNet = false;       /* the network joined has no encryption */
+	uint32_t baSaid = 0;        /* log lines about block ack sessions of this association: strangers can cause them */
 	uint8_t earlyEapol[14 + 512];   /* external supplicant: message 1 that came before kLinkKeying */
 	uint32_t earlyEapolLen = 0;
 	uint16_t deauthReason = 0;
@@ -409,6 +418,7 @@ public:
 		((IwlBackend *)self)->handleData(f, len, status, part);
 	}
 	bool inOrder(const uint8_t *f, uint32_t len, uint32_t status) const;
+	bool baSay() { return baSaid < 16 && ++baSaid; }
 	void handlePacketUp(const uint8_t *da, const uint8_t *sa, const uint8_t *llc, uint32_t len, bool sealed);
 	int baidConfig(const anx_ba *add);
 	void sendBaAnswer(const anx_ba &q, uint16_t status);
@@ -1563,6 +1573,14 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 		}
 		{
 			const int part = p[RX_MPDU_MAC_FLAGS2_OFF] & IWL_RX_MPDU_MFLG2_AMSDU ? p[RX_MPDU_AMSDU_INFO_OFF] : -1;
+			if (!ANX_WIFI_AMSDU && (part >= 0 || ((f[0] & 0x8c) == 0x88 && mpduLen >= 26 && (f[24] & 0x80)))) {
+				/* before it takes a place in the order: an attacker's bit must not cost the genuine frame its number */
+				if (part < 0 || !(part & ANX_PART_INDEX)) {
+					stats.rxDropped++;
+					stats.dropAmsdu++;
+				}
+				break;
+			}
 			if (!rxBa.r.on || !inOrder(f, mpduLen, status)) {
 				handleData(f, mpduLen, status, part);
 				break;
@@ -1585,13 +1603,14 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 					}
 				}
 			}
-			const uint32_t twice = rxBa.twice, orphans = rxBa.orphans;
+			const uint32_t twice = rxBa.twice, orphans = rxBa.orphans, replays = rxBa.replays;
 			const uint16_t kept = rxBa.r.kept;
 			anx_rx_ba_frame(&rxBa, now, f, mpduLen, status, part, sn, pn,
 			    rxBaid >= 0 && (ro >> 24 & 0x7f) == (uint32_t)rxBaid ? (int)(ro & 0xfff) : -1, handOn, this);
 			stats.dropTwice += rxBa.twice - twice;
 			stats.dropPieces += rxBa.orphans - orphans;
-			stats.rxDropped += rxBa.twice - twice + rxBa.orphans - orphans;
+			stats.dropReplayed += rxBa.replays - replays;
+			stats.rxDropped += rxBa.twice - twice + rxBa.orphans - orphans + rxBa.replays - replays;
 			if (!kept && rxBa.r.kept && irq && poller)
 				poller->setTimeoutMS(kHoleTickMs);
 		}
@@ -1599,15 +1618,15 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 	}
 }
 
-/* a frame that the session puts in order: QoS data for us alone from our access point, whole, on TID 0, and genuine: with keys set, one that did not
- * decrypt may not move the window */
+/* a frame that the session puts in order: QoS data for us alone from our access point, whole, on TID 0, and genuine: in a network with encryption
+ * one that did not decrypt may not move the window, not even before there are keys, when only key messages count (they go straight on) */
 bool IwlBackend::inOrder(const uint8_t *f, uint32_t len, uint32_t status) const
 {
 	const uint32_t hl = f[1] & 0x80 ? 30 : 26, ok = IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK;
 	if (len < hl + 8 || (f[0] & 0xcc) != 0x88 || (f[1] & 3) != 2 || (f[1] & 4) || (f[22] & 15) || (f[24] & 15) || memcmp(f + 4, mac, 6) ||
 	    memcmp(f + 10, cur.r.bssid, 6))
 		return false;
-	return f[1] & 0x40 ? (status & ok) == ok : !keysSet;
+	return f[1] & 0x40 ? (status & ok) == ok : openNet;
 }
 
 static uint32_t parseSecurity(const uint8_t *ies, uint32_t n, uint16_t cap)
@@ -1708,6 +1727,10 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		return;
 	if (sub == 0xb0 || sub == 0x10 || sub == 0x30) {   /* authentication, (re)association response */
 		IOLockLock(evLock);
+		if (answerWanted != (sub == 0x30 ? 0x10 : sub)) {
+			IOLockUnlock(evLock);
+			return;
+		}
 		mgmtLen = len < sizeof mgmtFrame ? len : sizeof mgmtFrame;
 		memcpy(mgmtFrame, f, mgmtLen);
 		events |= sub == 0xb0 ? EV_AUTH : EV_ASSOC;
@@ -1715,7 +1738,7 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 			assocDone = true;                       /* status 0: message 1 of the 4-way handshake follows */
 		IOLockWakeup(evLock, &events, false);
 		IOLockUnlock(evLock);
-	} else if (sub == 0xc0 || sub == 0xa0) {           /* deauthentication, disassociation */
+	} else if ((sub == 0xc0 || sub == 0xa0) && linkState != kLinkDown) {    /* deauthentication, disassociation */
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
 		LOG("%s by the access point, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
@@ -1738,13 +1761,13 @@ void IwlBackend::handleBaAction(const uint8_t *body, uint32_t len)
 		sendBaAnswer(q, ANX_BA_DECLINED);       /* it has to be told something, else it waits and asks again */
 		return;
 	}
-	if (kind != ANX_ADDBA_REQ && !(kind == ANX_DELBA && q.initiator && !q.tid))
+	if (kind != ANX_ADDBA_REQ && !(kind == ANX_DELBA && q.initiator && !q.tid && rxBa.r.on))
 		return;
 	anx_rx_ba_stop(&rxBa, nowMs(), handOn, this);
 	rxBaid = -1;
 	if (kind == ANX_ADDBA_REQ)
 		anx_rx_ba_start(&rxBa, q.ssn, anx_ba_window(&q, ANX_BA_WINDOW));
-	else
+	else if (baSay())
 		LOG("block ack session ended by the access point, reason %u", q.status);
 	IOLockLock(evLock);
 	baAsked = kind == ANX_ADDBA_REQ;
@@ -1763,9 +1786,11 @@ void IwlBackend::sendBaAnswer(const anx_ba &q, uint16_t status)
 	memcpy(hdr + 4, cur.r.bssid, 6);
 	memcpy(hdr + 10, mac, 6);
 	memcpy(hdr + 16, cur.r.bssid, 6);
-	uint32_t n = anx_addba_answer(b, &q, status, anx_ba_window(&q, ANX_BA_WINDOW), 1);
+	uint32_t n = anx_addba_answer(b, &q, status, anx_ba_window(&q, ANX_BA_WINDOW), ANX_WIFI_AMSDU);
 	int r = sendFrame(hdr, 24, b, n, false, true);
-	LOG("block ack session for TID %u asked for by the access point: %s%s", q.tid, status ? "declined" : "made", r ? ", but the answer was not sent" : "");
+	if (baSay())
+		LOG("block ack session for TID %u asked for by the access point: %s%s", q.tid, status ? "declined" : "made",
+		    r ? ", but the answer was not sent" : "");
 }
 
 /* the firmware's half of the session: ADD's number, or -1. Without ADD: remove it */
@@ -1841,7 +1866,9 @@ void IwlBackend::endBlockAck(bool tell)
 			anx_rx_ba_stop(&b->rxBa, 0, nullptr, nullptr);
 			b->rxBaid = -1;
 			b->rxParts.ok = 0;
+			b->assocDone = b->htOn = false;         /* no request is taken after this */
 			IOLockLock(b->evLock);
+			b->answerWanted = 0;
 			b->baAsked = b->baEnded = false;
 			IOLockUnlock(b->evLock);
 			return kIOReturnSuccess;
@@ -1860,7 +1887,8 @@ uint32_t IwlBackend::waitServing(uint32_t mask, uint32_t ms)
 		uint32_t got = waitEvents(mask | EV_BLOCK_ACK, now < end ? (uint32_t)(end - now) : 0);
 		if (got & EV_BLOCK_ACK)
 			serveBlockAck();
-		if ((got & mask) || !got)
+		/* the end counts whatever comes in: anybody can send requests without end in the access point's name */
+		if ((got & mask) || !got || nowMs() >= end)
 			return got & mask;
 	}
 }
@@ -3085,9 +3113,12 @@ void IwlBackend::setLink(uint32_t state, int reason)
 {
 	if (linkState == state)
 		return;
-	if (linkState == kLinkUp)
+	if (linkState == kLinkUp) {
 		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
 		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
+		if (stats.dropAmsdu)
+			LOG("%u frames with several packets in them (A-MSDU) not taken", stats.dropAmsdu);
+	}
 	linkState = state;
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
@@ -3141,6 +3172,8 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	anx_ht_parse(&ht, cur.ies, cur.r.iesLen);
 	htAsked = canHt() && anx_ht_usable(&ht, 1);
 	qosOn = htOn = false;
+	openNet = p.security == kWiFiSecOpen;
+	baSaid = 0;
 	if (htAsked && !rxBa.hold)              /* without it the access point is told no */
 		rxBa.hold = (uint8_t *)IOMalloc(ANX_HOLD_PLACES * ANX_HOLD_SIZE);
 	IOLockLock(evLock);
@@ -3180,6 +3213,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	IOLockLock(evLock);
 	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
 	assocDone = false;
+	answerWanted = 0xb0;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
 	sessionOn = true;
@@ -3214,6 +3248,9 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	LOG("authenticated");
 	ok = false;
+	IOLockLock(evLock);
+	answerWanted = 0x10;
+	IOLockUnlock(evLock);
 	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
 		if (sendAssoc(p) == kWiFiErrInval) {
 			LOG("association request: its elements (%u bytes from the system) do not fit", (unsigned)p.extraIEsLen);
@@ -3241,6 +3278,9 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		return kWiFiErrTimeout;
 	}
 	LOG("associated, AID %u", aid);
+	IOLockLock(evLock);
+	answerWanted = 0;
+	IOLockUnlock(evLock);
 	assocDone = true;
 	setAssociated();
 	if (qosOn && addDataQueue(1) != kWiFiOK) {
