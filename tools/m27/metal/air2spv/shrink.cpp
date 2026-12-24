@@ -57,9 +57,13 @@ private:
 	const std::vector<ArgRole> &roles;
 	std::map<Function *, Facts> facts;
 	std::set<Function *> open; // on the path from the entry: recursion
+	std::map<std::pair<Function *, std::vector<Constant *>>, size_t> sizes;
 
 	const Facts &look(Function *g);
 	const Value *origin(const Value *p) const;
+	size_t sizeWith(Function *g, const std::vector<Constant *> &known);
+	size_t sizeAt(ArrayRef<CallInst *> sites);
+	long saved(ArrayRef<CallInst *> sites);
 	std::vector<CallInst *> calls(Function &in, Function *of);
 	unsigned mergeGroups(Function *g);
 	void mergeSites(ArrayRef<CallInst *> sites);
@@ -119,6 +123,52 @@ std::vector<CallInst *> Merger::calls(Function &in, Function *of)
 			if (ci->getCalledFunction() == of)
 				r.push_back(ci);
 	return r;
+}
+
+// Instructions of one copy of g when these arguments are constants (nullptr: not known). Inlining folds them and drops
+// what they switch off, which can be nearly everything: a merged call must not be judged by the whole function. The
+// same cloning as the inliner's, thrown away again; the functions g calls likewise
+size_t Merger::sizeWith(Function *g, const std::vector<Constant *> &known)
+{
+	auto key = std::make_pair(g, known);
+	if (auto it = sizes.find(key); it != sizes.end())
+		return it->second;
+	Function *tmp = Function::Create(g->getFunctionType(), GlobalValue::InternalLinkage, "ana.size", &M);
+	ValueToValueMapTy map;
+	for (Argument &a : g->args())
+		map[&a] = known[a.getArgNo()] ? (Value *)known[a.getArgNo()] : tmp->getArg(a.getArgNo());
+	SmallVector<ReturnInst *, 4> rets;
+	ClonedCodeInfo info;
+	CloneAndPruneFunctionInto(tmp, g, map, false, rets, "", info);
+	size_t n = 0;
+	for (Instruction &in : instructions(*tmp)) {
+		n++;
+		auto *ci = dyn_cast<CallInst>(&in);
+		if (ci && ci->getCalledFunction() && !ci->getCalledFunction()->isDeclaration())
+			n += sizeAt(ci);
+	}
+	tmp->eraseFromParent();
+	return sizes[key] = n;
+}
+
+// ... of one copy for all of `sites`: only what they agree on is known in it
+size_t Merger::sizeAt(ArrayRef<CallInst *> sites)
+{
+	std::vector<Constant *> known;
+	for (unsigned a = 0; a < sites[0]->arg_size(); a++) {
+		auto *k = dyn_cast<Constant>(sites[0]->getArgOperand(a));
+		known.push_back(k && all_of(sites, [&](CallInst *c) { return c->getArgOperand(a) == k; }) ? k : nullptr);
+	}
+	return sizeWith(sites[0]->getCalledFunction(), known);
+}
+
+// what goes away when `sites` get one copy together
+long Merger::saved(ArrayRef<CallInst *> sites)
+{
+	long n = -(long)sizeAt(sites);
+	for (CallInst *c : sites)
+		n += (long)sizeAt(c);
+	return n;
 }
 
 // one copy of the called function for all of `sites` (same function, same loop, arguments that may be joined)
@@ -225,10 +275,28 @@ unsigned Merger::mergeGroups(Function *g)
 		}
 		if (group.empty())
 			return merged;
-		for (CallInst *c : group)
-			done.insert(c);
-		if (group.size() < 2 || (group.size() - 1) * facts.at(g).size < kMergeSaved)
+		// a call that is small on its own, thanks to its constants, stays out when the others are better off without it
+		std::vector<CallInst *> all = group;
+		long gain = saved(group);
+		while (group.size() > 2) {
+			size_t out = group.size();
+			for (size_t i = 0; i < group.size(); i++) {
+				std::vector<CallInst *> less = group;
+				less.erase(less.begin() + i);
+				if (long k = saved(less); k > gain) {
+					gain = k;
+					out = i;
+				}
+			}
+			if (out == group.size())
+				break;
+			group.erase(group.begin() + out);
+		}
+		if (group.size() < 2 || gain < (long)kMergeSaved) {
+			done.insert(all.begin(), all.end());
 			continue;
+		}
+		done.insert(group.begin(), group.end());
 		mergeSites(group);
 		repairDominance();
 		merged += (unsigned)group.size() - 1;

@@ -238,6 +238,27 @@ sops = np.stack([np.abs(SA) & 0xffffffff, np.maximum(SA, SB), np.minimum(SA, SB)
 case("t1_int_signed", "convert.metal", "int_signed_ops", ("threads", 64, 1, 1), (64, 1, 1),
      [inp(0, sa), inp(1, sb), out(2, (sops & 0xffffffff).astype(np.uint32).view(np.int32).reshape(-1), "i32")])
 
+# ---- shrink.cpp: one copy of a large function for several calls ----
+rng2 = np.random.default_rng(77) # their own numbers: the cases below keep theirs
+mk = (rng2.integers(-8, 9, 40) / 8).astype(np.float32); ma = (rng2.integers(-64, 65, 64) / 16).astype(np.float32)
+def large(x, mode):
+    f = np.float32
+    if mode in (1, 2, 3): return f(x * f(2)) if mode == 1 else f(x + f(3)) if mode == 2 else f(x * x)
+    for n in range(24):
+        x = f(f(x * mk[n]) + mk[n + 1]); x = f(x - f(mk[n + 3] * f(n + 1))) if x > mk[n + 2] else f(x + mk[n + 4])
+    return x
+def merge_want(modes, before):
+    r = []
+    for i, x in enumerate(ma):
+        for k in range(3):
+            if i >> k & 1: x = large(before[k](x), modes[k])
+        r.append(x)
+    return np.array(r, np.float32)
+same = lambda x: x
+case("merge_same", "shrink.metal", "merge_same", ("threads", 64, 1, 1), (64, 1, 1),
+     [inp(0, ma), inp(1, mk), inp(2, np.array([0], np.uint32)), out(3, merge_want((0, 0, 0), (same, lambda x: np.float32(x + 1), lambda x: np.float32(x * np.float32(0.5)))), "f32r", 1e-4)])
+case("merge_modes", "shrink.metal", "merge_modes", ("threads", 64, 1, 1), (64, 1, 1), [inp(0, ma), inp(1, mk), out(2, merge_want((1, 2, 3), (same,) * 3), "f32r", 1e-6)])
+
 # ---- 03-T1-18..23 math ----
 dv = np.array([[3, 3], [1, 3], [1e30, 2.0**127], [-7, 0.1]], np.float32)
 case("t1_18_fdiv", "math.metal", "fdiv", ("threads", 4, 1, 1), (4, 1, 1), [inp(0, dv), out(1, (dv[:, 0] / dv[:, 1]).astype(np.float32), "f32r", 3e-7)])
