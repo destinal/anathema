@@ -17,12 +17,13 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "ps2_decode.h"
 #include "../shared/input_watch.h"
 
 enum { kData = 0x60, kStatus = 0x64, kOutputFull = 1, kInputFull = 2, kFromMouse = 0x20 };
-enum { kPollMs = 8 };
+enum { kPollMs = 8, kPacketMs = 50 };
 
 static inline uint8_t inb_(uint16_t port) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 static inline void outb_(uint16_t port, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
@@ -147,6 +148,7 @@ class AnathemaPS2 : public IOService {
     InputWatch watch[2];
     const char *why;                        // it is polled, or did not start
     uint32_t bytes[2];
+    uint64_t lastByte;                      // of the mouse, in absolute time
 
     AnathemaPS2HID *publish(bool mouse) {
         AnathemaPS2HID *h = OSTypeAlloc(AnathemaPS2HID);
@@ -179,6 +181,7 @@ class AnathemaPS2 : public IOService {
             bytes[mouse]++;
             if (mouse) {
                 uint8_t r[4];
+                clock_get_uptime(&lastByte);
                 if (pointer && ps2_mouse_byte(&packets, b, r)) pointer->send(r, sizeof(r));
                 continue;
             }
@@ -191,6 +194,12 @@ class AnathemaPS2 : public IOService {
                 uint8_t r[2] = {2, keys.consumer};
                 keyboard->send(r, sizeof(r));
             }
+        }
+        if (!n && packets.have) {
+            uint64_t now, ns;
+            clock_get_uptime(&now);
+            absolutetime_to_nanoseconds(now - lastByte, &ns);
+            if (ns >= kPacketMs * 1000000ULL) ps2_mouse_quiet(&packets);
         }
         full = n == 32;                         // an edge interrupt does not come again for what is left
         if (full) timer->setTimeoutMS(1);
@@ -237,6 +246,7 @@ class AnathemaPS2 : public IOService {
         } else if (first && data) {
             self->report();
         }
+        if (self->packets.have && !self->full) self->timer->setTimeoutMS(kPacketMs + 5);     // is the rest coming?
     }
 
     /* the first present device in the ACPI plane with one of these ids, one with an interrupt before others; retained */

@@ -126,6 +126,10 @@ struct PS2Mouse {
     int size() const { return id == PS2_BASIC ? 3 : 4; }
 };
 
+/* Nothing came for a while. A packet's bytes come within a few ms of each other, so one begun has lost a byte: without
+ * this the first byte of the next packet would complete it, and bit 3 alone finds the way back only by luck. */
+static inline void ps2_mouse_quiet(PS2Mouse *m) { m->have = 0; }
+
 /* feeds one byte from the mouse; 1 when report[4] = buttons, x, y, wheel is ready */
 static inline int ps2_mouse_byte(PS2Mouse *m, uint8_t b, uint8_t report[4]) {
     if (!m->have && !(b & 0x08)) return 0;                       /* the first byte always has bit 3: resync */

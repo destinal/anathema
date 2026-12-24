@@ -131,5 +131,12 @@ int main() {
     m.id = PS2_WHEEL;
     ps2_mouse_byte(&m, 0x08, r); ps2_mouse_byte(&m, 0, r); ps2_mouse_byte(&m, 0, r);
     assert(ps2_mouse_byte(&m, 0xff, r) && (int8_t)r[3] == 1);                 // wheel up
+
+    // a packet that lost a byte, a pause, then the next one: it is read from its own first byte on
+    PS2Mouse lost = {};
+    assert(!ps2_mouse_byte(&lost, 0x08, r) && !ps2_mouse_byte(&lost, 0x01, r) && lost.have == 2);
+    ps2_mouse_quiet(&lost);
+    assert(!ps2_mouse_byte(&lost, 0x28, r) && !ps2_mouse_byte(&lost, 0x01, r));
+    assert(ps2_mouse_byte(&lost, 0xff, r) && r[0] == 0 && r[1] == 1 && r[2] == 1);
     puts("ps2: ok");
 }
