@@ -102,6 +102,16 @@ static NSString *const kT2Source = @"#include <metal_stdlib>\n"
 	"struct SI { float v [[attribute(0)]]; };\n"
 	"vertex VId v_step(SI in [[stage_in]], uint iid [[instance_id]], uint vid [[vertex_id]], device float *out [[buffer(1)]]) {\n"
 	"  out[(iid % 8) * 4 + vid % 4] = in.v; VId o; o.pos = float4(2, 2, 0, 1); o.size = 1; return o; }\n"
+	// a multisampled texture averaged in a shader, as ANGLE (WebGL) brings an antialiased canvas onto its surface
+	"struct RsParams { float4 rect; int level; int layer; bool gray; uchar pad[7]; };\n"
+	"struct RsOut { float4 pos [[position, center_no_perspective]]; float2 uv [[center_no_perspective, user(locn1)]]; };\n"
+	"vertex RsOut rs_vs(uint vid [[vertex_id]], constant RsParams &o [[buffer(0)]]) { const float2 c[4] = {float2(-1, 1), float2(-1, -1), float2(3, 1), float2(3, -1)};\n"
+	"  RsOut r; r.pos = float4(c[vid], 0, 1); r.uv = (c[vid] * float2(.5, -.5) + .5) * (o.rect.zw - o.rect.xy) + o.rect.xy; return r; }\n"
+	"fragment float4 rs_flat(RsOut in [[stage_in]]) { return float4(1, 1, 0, 1); }\n"
+	"fragment float4 rs_one(RsOut in [[stage_in]], texture2d_ms<float> t [[texture(0)]]) { return t.read(uint2(in.uv * float2(t.get_width(), t.get_height())), 0); }\n"
+	"fragment float4 rs_all(RsOut in [[stage_in]], texture2d_ms<float> t [[texture(0)]], constant RsParams &o [[buffer(0)]]) {\n"
+	"  uint2 p = uint2(in.uv * float2(t.get_width(), t.get_height())); uint n = t.get_num_samples(); float4 c = 0; for (uint i = 0; i < n; i++) c += t.read(p, i);\n"
+	"  c /= float(n); if (o.gray) c = float4(c.rrr, c.a); return c; }\n"
 	"kernel void k_cmp(depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]], device float *out [[buffer(0)]]) {\n"
 	"  out[0] = d.sample_compare(s, float2(0.5), 0.25, level(0)); float4 g = d.gather(s, float2(0.5));\n"
 	"  out[1] = g.x; out[2] = g.y; out[3] = g.z; out[4] = g.w; }\n";
@@ -2307,6 +2317,48 @@ int main(int argc, char **argv)
 			double ms = (CACurrentMediaTime() - t0) / n * 1e3;
 			printf("time %d frames 1280x800 IOSurface: %.2f ms per frame\n", n, ms);
 			CFRelease(s);
+		}
+
+		for (NSString *fs in @[@"rs_flat", @"rs_one", @"rs_all"]) {
+			if (!want(only, @"msaa-shader-resolve")) break;
+			const NSUInteger W = 64, H = 48;
+			MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO], *td = [md copy];
+			md.textureType = MTLTextureType2DMultisample;
+			md.sampleCount = 4;
+			md.storageMode = MTLStorageModePrivate;
+			md.usage = td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+			if (getenv("RS_USAGE")) md.usage = td.usage = strtoul(getenv("RS_USAGE"), NULL, 0);
+			id<MTLTexture> ms = [dev newTextureWithDescriptor:md], out = [dev newTextureWithDescriptor:td];
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			for (int i = 0; i < 2; i++) { // the source yellow, the target cyan
+				MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+				rp.colorAttachments[0].texture = i ? out : ms;
+				rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+				rp.colorAttachments[0].clearColor = i ? MTLClearColorMake(0, 1, 1, 1) : MTLClearColorMake(1, 1, 0, 1);
+				rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+				[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+			}
+			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			rp.colorAttachments[0].texture = out;
+			rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+			rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+			struct { float rect[4]; int level, layer; uint8_t gray, pad[7]; } o = {{0, 0, 1, 1}};
+			[e setRenderPipelineState:pipeline(@"rs_vs", fs, MTLPixelFormatRGBA8Unorm, nil, 1, MTLPixelFormatInvalid)];
+			[e setViewport:(MTLViewport){0, 0, W, H, 0, 1}];
+			[e setScissorRect:(MTLScissorRect){0, 0, W, H}];
+			[e setVertexBytes:&o length:sizeof o atIndex:0];
+			[e setFragmentBytes:&o length:sizeof o atIndex:0];
+			[e setFragmentTexture:ms atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			[e endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			uint32_t px[W * H];
+			[out getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+			int bad = 0;
+			for (NSUInteger i = 0; i < W * H; i++) bad += px[i] != 0xff00ffff;
+			result([@"msaa-shader-resolve-" stringByAppendingString:fs].UTF8String, !bad, @"%d of %d pixels wrong, the middle one %08x (want ff00ffff)", bad, (int)(W * H), px[W * H / 2 + W / 2]);
 		}
 
 		if (want(only, @"perf")) { // per pass: clear + one triangle, 64x64, many passes in one command buffer; compare with vkdraw -n
