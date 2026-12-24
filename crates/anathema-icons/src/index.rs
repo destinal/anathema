@@ -9,6 +9,8 @@
 use crate::ident::Id;
 
 const VERSION: u32 = 11;
+/// Where the file says that it is the one in use (1) or was replaced by a new one (0).
+pub const VALID: u64 = 4;
 const HEADER: usize = 20;
 pub const ENTRY: usize = 172;
 /// What the icon service itself starts with. A chain in a fuller table is only longer, so this need not grow with us.

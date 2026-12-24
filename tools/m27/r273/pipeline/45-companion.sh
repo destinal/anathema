@@ -118,9 +118,6 @@ icons = """<?xml version="1.0" encoding="UTF-8"?>
   <key>StartInterval</key><integer>300</integer>
   <key>WatchPaths</key>
   <array><string>/private/var/db/dslocal/nodes/Default/users</string></array>
-  <key>ProcessType</key><string>Background</string>
-  <key>LowPriorityIO</key><true/>
-  <key>Nice</key><integer>10</integer>
   <key>StandardErrorPath</key><string>/Library/Logs/Anathema/icons.log</string>
   <key>StandardOutPath</key><string>/Library/Logs/Anathema/icons.log</string>
 </dict>

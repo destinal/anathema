@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{chown, DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 /// Root's own folder: `shared.index`, `list.tsv`, `info` (the service's note of language and system build), `stamp`,
-/// `passes` (how many are done) and `placed/UID` (what an account was given).
+/// `passes` (which are done, a bit each) and `placed/UID` (what an account was given).
 const HOME: &str = "/Library/Anathema/Icons";
 const STORE: &str = "/Library/Caches/com.apple.iconservices.store";
 /// On the installer stick only. There the drawing goes on while somebody is logged in: it's the installer's user, and the
@@ -64,6 +64,15 @@ const PASSES: &[(What, &[(i32, i32)])] = &[
     (What::Apps, &[(128, 2), (32, 2), (16, 2)]),
     (What::Folders, &[(16, 2), (32, 2), (128, 2)]),
 ];
+/// So many of them are what the first look at a desktop needs: some 70 pictures, 20 to 40 s of a processor. They are drawn
+/// at once and to the end, even when somebody logs in meanwhile: otherwise the account's own icon service draws the same,
+/// behind some 300 others.
+const FIRST: usize = 3;
+/// The apps in the Dock of a new account, drawn before all others.
+const DOCK: &[&str] = &[
+    "Finder", "Apps", "Safari", "Messages", "Mail", "Maps", "Photos", "FaceTime", "Phone", "Calendar", "Contacts", "Reminders", "Notes", "TV", "Music", "News", "Games", "App Store",
+    "iPhone Mirroring", "System Settings",
+];
 const FOLDERS: &[&str] = &["public.folder", "com.apple.applications-folder", "com.apple.utilities-folder", "com.apple.downloads-folder", "com.apple.unknown-object"];
 /// The sidebar of System Settings.
 const SYMBOLS: &[&str] = &[
@@ -107,6 +116,8 @@ fn bundles(what: What) -> Vec<Bundle> {
             v.extend(inside("/System/Applications/Utilities", "app"));
             v.extend(["/System/Library/CoreServices/Finder.app", "/System/Cryptexes/App/System/Applications/Safari.app", "/Applications/Anathema.app"].map(Into::into));
             // named by their path only, as Finder and the Dock do
+            // the Dock's first, the rest stays in the order Finder and the launcher show it
+            v.sort_by_key(|p| Path::new(p).file_stem().and_then(|n| DOCK.iter().position(|d| OsStr::new(d) == n)).unwrap_or(DOCK.len()));
             v.iter().filter_map(|p| bundle(p)).map(|(b, _)| Bundle { id: String::new(), ..b }).collect()
         }
         What::Pages => inside("/System/Library/ExtensionKit/Extensions", "appex").iter().filter_map(|p| bundle(p)).filter(|(_, point)| point == "com.apple.Settings.extension.ui").map(|(b, _)| b).collect(),
@@ -162,7 +173,7 @@ fn stamp() -> String {
 
 /// Draws one pass; false when it stopped because somebody logged in. Calls `meanwhile` every few seconds: a login can come
 /// at any time, and then every icon the account already has counts.
-fn draw(what: What, sizes: &[(i32, i32)], stop: &(dyn Fn() -> bool + Sync), meanwhile: impl Fn()) -> bool {
+fn draw(what: What, sizes: &[(i32, i32)], threads: usize, stop: &(dyn Fn() -> bool + Sync), meanwhile: impl Fn()) -> bool {
     let names: Vec<(CString, i32)> = match what {
         What::Folders => FOLDERS.iter().map(|t| (CString::new(*t).unwrap(), 1)).collect(),
         What::Symbols => SYMBOLS.iter().map(|t| (CString::new(format!("com.apple.graphic-icon.{t}")).unwrap(), 1)).chain([(c"com.apple.application-icon.siri".into(), 1)]).collect(),
@@ -170,7 +181,6 @@ fn draw(what: What, sizes: &[(i32, i32)], stop: &(dyn Fn() -> bool + Sync), mean
     };
     let work: Vec<_> = sizes.iter().flat_map(|s| names.iter().map(move |n| (n, s))).collect();
     let (next, stopped) = (AtomicUsize::new(0), AtomicBool::new(false));
-    let threads = thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
     let left = AtomicUsize::new(threads);
     thread::scope(|s| {
         let run = || {
@@ -251,11 +261,9 @@ fn place_all() -> Result<(), Box<dyn std::error::Error>> {
     let sum = sha(&file);
     let _ = fs::DirBuilder::new().mode(0o700).create(home("placed"));
     for (uid, gid) in accounts() {
-        // its icon service has the index open: too late, and it draws what is missing
-        let busy = Command::new("/usr/bin/pgrep").args(["-x", "-U", &uid.to_string(), "iconservicesagent"]).stdout(Stdio::null()).status()?.code() != Some(1);
         let note = home("placed").join(uid.to_string());
         let before = fs::read_to_string(&note).unwrap_or_default();
-        if busy || before == sum {
+        if before == sum {
             continue;
         }
         // as the account itself: root never writes into a folder that belongs to somebody else
@@ -275,6 +283,9 @@ fn place_all() -> Result<(), Box<dyn std::error::Error>> {
 /// Runs as the account: adds the entries from root to the account's own index. What the account has stays in front. An index
 /// of another system build or language, or a broken one, is replaced: macOS itself would go on finding old pictures after a
 /// system update, and throw the index away after a change of language.
+/// The account may be logged in: the old file is then marked as replaced, the way the icon service does it itself when it
+/// makes a larger one, and everybody who has it open turns to the new one. An entry written into the old one in between is
+/// lost, and that one icon is drawn again.
 pub fn receive() -> Result<(), Box<dyn std::error::Error>> {
     let mut all = Vec::new();
     io::stdin().take(64 << 20).read_to_end(&mut all)?;
@@ -288,7 +299,11 @@ pub fn receive() -> Result<(), Box<dyn std::error::Error>> {
     }
     entries.extend(ours);
     let _ = fs::DirBuilder::new().mode(0o711).create(&to);
+    let old = fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(to.join(INDEX));
     put(&to.join(INDEX), &index::write(&entries), 0o600)?;
+    if let Ok(old) = old {
+        old.write_at(&[0], index::VALID)?;
+    }
     put(&to.join(INFO), info, 0o644)?;
     Ok(())
 }
@@ -305,33 +320,73 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else if home("shared.index").exists() {
         place_all()?;
     }
-    let done = || fs::read_to_string(home("passes")).ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+    let mut done = fs::read_to_string(home("passes")).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
     let installer = Path::new(INSTALLER).exists();
     // SAFETY: no arguments
-    let stop = || !installer && unsafe { icons_logged_in() != 0 || icons_on_battery() != 0 };
-    while let Some((what, sizes)) = PASSES.get(done()) {
-        let n = done();
-        if stop() {
-            return Ok(());
+    let somebody = || !installer && unsafe { icons_logged_in() != 0 };
+    let battery = || !installer && unsafe { icons_on_battery() != 0 };
+    let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+    // installed or updated while somebody works: nothing is urgent then
+    if somebody() && uptime() > Duration::from_secs(900) {
+        background();
+    }
+    for (n, (what, sizes)) in PASSES.iter().enumerate() {
+        if done & 1 << n != 0 {
+            continue;
+        }
+        let working = somebody();
+        if n >= FIRST {
+            if battery() || working && !idle(cpus) {
+                return Ok(());
+            }
+            if working {
+                // the account's own icon service was asked for these long ago
+                if *what == What::Extensions {
+                    continue;
+                }
+                background();
+            }
         }
         let t = Instant::now();
-        let whole = draw(*what, sizes, &stop, || {
+        let whole = draw(*what, sizes, if n >= FIRST && working { 1 } else { cpus.min(4) }, &|| n >= FIRST && (battery() || somebody() != working), || {
             // the service writes its index while we read it: a try that fails is simply followed by the next
             if publish().is_ok() {
                 let _ = place_all();
             }
         });
         let have = publish()?;
-        say(format!("pass {} of {}: {:.0} s, {have} pictures, {}", n + 1, PASSES.len(), t.elapsed().as_secs_f32(), if whole { "done" } else { "stopped at a login" }));
+        say(format!("pass {} of {}: {:.0} s, {have} pictures, {}, {:.0} s after the start", n + 1, PASSES.len(), t.elapsed().as_secs_f32(), if whole { "done" } else { "stopped" }, uptime().as_secs_f32()));
         if whole {
-            put(&home("passes"), (n + 1).to_string().as_bytes(), 0o600)?;
+            done |= 1 << n;
+            put(&home("passes"), done.to_string().as_bytes(), 0o600)?;
         }
         place_all()?;
-        if !whole {
+        // beside somebody's work one at a time: launchd starts the job again in a few minutes
+        if !whole || n >= FIRST && working {
             break;
         }
     }
     Ok(())
+}
+
+fn uptime() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: writes one timespec
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    Duration::from_secs(t.tv_sec as u64)
+}
+
+/// Processor, disk and network only when nobody else wants them, from now on; the icon service follows its caller.
+fn background() {
+    // SAFETY: numbers only
+    unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG) };
+}
+
+/// Whether the last minute left most of the processors free.
+fn idle(cpus: usize) -> bool {
+    let mut load = [0f64; 1];
+    // SAFETY: room for the one number asked for
+    unsafe { libc::getloadavg(load.as_mut_ptr(), 1) == 1 && load[0] < cpus as f64 / 4.0 }
 }
 
 /// For install-to-disk.sh, after the copy: the pictures and the list drawn meanwhile go to the new disk. Its own first start
