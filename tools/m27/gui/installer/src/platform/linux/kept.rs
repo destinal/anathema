@@ -90,8 +90,12 @@ pub(super) fn open_stretch(build: &File, scratch: u64, again: bool, note: Note) 
     }
 }
 
+/// Written through to the drive here and now. The note itself goes through the whole drive's cache, not this partition's: zeros
+/// that still waited in this one went to the drive half a minute later, over a note that was there by then, and a power
+/// cut before the next note took the offer to go on with it (seen in QEMU, 2026-12-24).
 fn zero_note(build: &File, scratch: u64) -> Result<(), String> {
-    zero(build, scratch - kept::NOTE_SIZE, kept::NOTE_SIZE)
+    zero(build, scratch - kept::NOTE_SIZE, kept::NOTE_SIZE)?;
+    build.sync_data().map_err(|e| format!("flushing the note's place: {e}"))
 }
 
 /// Writes down how much of the download is there. `count` goes up by one each time.
