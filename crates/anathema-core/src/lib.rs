@@ -154,6 +154,8 @@ fn run(argv: &[String]) -> Result<i32> {
         // the update helper (anathema-update): the files of an update of the whole system
         #[cfg(unix)]
         "prepare" => prepare::run(&a)?,
+        #[cfg(unix)]
+        "kit-index" => prepare::kit_index(&a)?,
         _ => bail!("{USAGE}"),
     }
     Ok(0)

@@ -19,8 +19,8 @@ import argparse, hashlib, json, os, re, struct, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
 SYSTEM = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/LaunchDaemons/", "/Library/LaunchAgents/", "/Library/Preferences/FeatureFlags/", "/Library/Extensions/")
-# caches macOS writes, views of other volumes, and the link the installer makes for the Rosetta image
-NOT = ("/System/Library/Caches/", "/System/Volumes/", "/System/Cryptexes/Rosetta/")
+# caches macOS writes, what it downloads for itself, views of other volumes, and the link the installer makes for the Rosetta image
+NOT = ("/System/Library/Caches/", "/System/Library/AssetsV2/", "/System/Volumes/", "/System/Cryptexes/Rosetta/")
 CACHE = "/System/Library/dyld/dyld_shared_cache_x86_64"
 STRINGS = "/System/Library/ExtensionKit/Extensions/SoftwareUpdateSettingsExtension.appex/Contents/Resources/Localizable.loctable"
 # Apple's programs the installer keeps under a name of its own

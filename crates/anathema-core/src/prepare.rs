@@ -203,6 +203,29 @@ fn from_app_image(source: &str, paths: &[&str], work: &Path, put: &mut dyn FnMut
     Ok(())
 }
 
+/// `kit-index --source PACKAGE --build B --recipe recipe-part.json --out files.txt`, for whoever makes the update: where every
+/// program of the recipe is in Apple's package. One that is not found stops the release, not each Mac.
+pub fn kit_index(a: &crate::Args) -> Result<()> {
+    let source = a.need("source")?;
+    let recipe: Value = serde_json::from_slice(&fs::read(a.need("recipe")?)?)?;
+    let want: Vec<&str> = recipe["translate"].as_object().context("the recipe has no programs")?.keys().map(String::as_str).collect();
+    let mut ix = anathema_media::sysindex::make(anathema_media::m27::open_any(source)?, a.need("build")?, &|p| want.contains(&p))?;
+    let app: Vec<&str> = want.iter().copied().filter(|p| p.starts_with(APP)).collect();
+    let out = PathBuf::from(a.need("out")?);
+    if !app.is_empty() {
+        from_app_image(source, &app, &out.with_extension("app"), &mut |p, from| {
+            let sha256 = hash_of(from)?.with_context(|| format!("{p} is not in the App image"))?;
+            ix.files.insert(p.to_string(), anathema_media::sysindex::Place { at: 0, size: fs::metadata(from)?.len(), sha256 });
+            Ok(())
+        })?;
+    }
+    let lost: Vec<&&str> = want.iter().filter(|p| !ix.files.contains_key(**p)).collect();
+    ensure!(lost.is_empty(), "not in Apple's package: {lost:?}");
+    fs::write(&out, ix.format())?;
+    println!("{} programs, {} chunks", ix.files.len(), ix.chunks.len());
+    Ok(())
+}
+
 /// Apple's files that are missing or damaged in `dir`. The server or the line may fail for a while: what came is kept.
 fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: u64) -> Result<()> {
     let total: u64 = paths.iter().map(|p| index.files.get(*p).map_or(0, |f| f.size)).sum();

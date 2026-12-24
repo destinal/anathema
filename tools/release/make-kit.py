@@ -9,7 +9,7 @@ those of the installation that started.
   --bin     anathema-core of this branch and m27aot, both for macOS on Intel. m27aot and --rt have to be built from the
             tree the installation was made with, or no program gets the hash that is in the list
   --assets  the kexts that installation was linked with (the installer's assets folder)
-  --index   `anathema-media system-index` for the programs in recipe-part.json"""
+  --index   `anathema-core kit-index --source PACKAGE --build B --recipe recipe-part.json --out FILES.txt`"""
 import argparse, json, os, shutil, subprocess, sys, tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
