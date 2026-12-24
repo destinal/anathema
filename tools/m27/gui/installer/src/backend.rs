@@ -779,16 +779,25 @@ fn kernel_watch(sh: &Arc<Shared>) {
 /// Follows cables being plugged in and pulled out and a Wi-Fi network going and coming back, so the user never has to
 /// press "try again" for that. A router that restarts brings the link back long before it hands out addresses: after the
 /// one attempt somebody waits for, the question stays open, and an answer that comes later is taken then.
+/// True the first time an interface (by the kernel's number, so a phone plugged in again counts anew) is seen.
+fn first_sight(seen: &mut std::collections::HashSet<u32>, i: &Iface) -> bool {
+    seen.insert(i.index)
+}
+
 fn net_watch(sh: &Arc<Shared>) {
     // settings by hand are used again when their link comes back
     let mut by_hand: Option<(String, Ipv4)> = None;
+    let mut seen: std::collections::HashSet<u32> = Default::default();
     loop {
         std::thread::sleep(Duration::from_secs(2));
         // An adapter or a phone that was plugged in just now is switched off, and one that is off shows no link. (Before
         // this, a phone that was unplugged and plugged in again was never seen again.) An iPhone's is told to ask the
         // phone for one only while it is on.
         for i in refresh_ifaces(sh).iter().filter(|i| i.kind != IfKind::Wifi && !i.up) {
-            sh.log("info", format!("network: {} appeared ({})", i.name, i.driver));
+            // an interface that stays down is switched on at every look, but it appeared once
+            if first_sight(&mut seen, i) {
+                sh.log("info", format!("network: {} appeared ({})", i.name, i.driver));
+            }
             sh.platform.link_up(&i.name);
         }
         let ifs = refresh_ifaces(sh);
@@ -1708,7 +1717,17 @@ fn ticker(run: &Run, done: &AtomicBool) {
 
 #[cfg(test)]
 mod tests {
-    use super::most_likely_stops;
+    use super::{first_sight, most_likely_stops};
+
+    #[test]
+    fn an_interface_that_stays_down_appears_once() {
+        use crate::model::{Iface, IfKind};
+        let mut seen = Default::default();
+        let mk = |index| Iface { name: "usb0".into(), kind: IfKind::Wired, carrier: false, driver: "x".into(), up: false, index };
+        assert!(first_sight(&mut seen, &mk(7)));
+        assert!(!first_sight(&mut seen, &mk(7)), "the second look two seconds later");
+        assert!(first_sight(&mut seen, &mk(9)), "plugged in again: another interface under the same name");
+    }
 
     #[test]
     fn low_power_and_12th_to_14th_generation_processors_get_the_warning() {
