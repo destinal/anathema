@@ -1,0 +1,7 @@
+# Libraries that count as missing when the programs of an update are translated (prepare.rs, `absent`): Apple has them for
+# arm64 only and some program imports them weakly. The installer looks at Apple's volume and leaves such an import out; on
+# an installed Mac their translations are in place, and the program would come out with another hash. make-kit.py's trial
+# finds a new one: a program that is not the installation's.
+/usr/lib/libLaunchServicesSupport.dylib
+/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/MobileDevice
+/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/Versions/A/PlugInKitDaemon

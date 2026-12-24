@@ -675,8 +675,15 @@ fn run(args: Vec<String>) -> Result<()> {
             }
         }
         "fsmanifest" => {
-            let img = a.pos.first().context("usage: fsmanifest <image> [--volume N] [--snapshot live|XID]")?;
-            let c = apfs::Container::open(open_source(img)?)?;
+            let img = a.pos.first().context("usage: fsmanifest <image>[@pN] [--volume N] [--snapshot live|XID]")?;
+            let source = match img.rsplit_once("@p") {
+                Some((_, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                    let (disk, base, _) = anathema_media::apfs_edit::dev::locate(img)?;
+                    Box::new(anathema_media::readat::Offset { inner: open_source(&disk.to_string_lossy())?, base }) as Box<dyn ReadAt>
+                }
+                _ => open_source(img)?,
+            };
+            let c = apfs::Container::open(source)?;
             let v = pick_volume(&c, &a)?;
             let out = std::io::stdout();
             let mut out = BufWriter::new(out.lock());
@@ -1010,7 +1017,7 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         _ => {
             eprintln!(
-                "usage: anathema-media <command>\n  list [--product P]\n  products\n  resolve [--product P] [--build B]\n  download [--product P] [--build B] [--out DIR]\n  kdk fetch <25G342|26C60> [--out DIR]\n  kdk extract <dmg> <outdir>\n  ls [ipsw|url]\n  manifest [ipsw|url] [--product P] [--class C] [--variant V]\n  im4p <ipsw|url> <member> [out]\n  aea-info <ipsw|url> <member>\n  decrypt <ipsw|url> <member> --out FILE\n  extract-member <ipsw|url> <member> --out FILE\n  tahoe-extract --dmg <dmg|pkg|app> --manifest-dir DIR --out DIR [--build 25G342|any]\n  basesystem-extract --dmg <dmg|pkg|app> --out FILE [--build 25G342|any]\n  m27-untar <tar|-> --out DIR [--meta meta.json]\n  m27-apply <tree> --payload DIR [--meta meta.json] [--donor-dslocal DIR] [--uuid U] [--creation-time SECS] [--autologin (test builds only)]\n  m27-trust-cache <tree> --uuid UUID --aot-list list.tsv --orig-root DIR --out FILE [--report FILE] [--jobs N]\n  trust-cache-info <file> [--uuid UUID]\n  m27-headless <tree> [--meta meta.json] [--adbd BIN --adbd-on /dev/cu.X|ADDR:PORT [--adbd-verbose 1]]\n  apfs-edit IMAGE[@BYTES|@pN] [--volume NAME|ROLE] [--dry-run] [put|mkdir|rm|chmod|chown|xattr|stat|ls|get ...] (apfs-edit --help)\n  apfs-mkfs <out.img> [--blocks N] [--name M27] [--uuid U] [--preboot no] [--demo | --from-dir DIR [--owner U:G|keep] [--meta meta.json]]\n  volumes <image>\n  fsls <image> [path]\n  fsmanifest <image>\n  m27-extract <ipsw|url|image> --out DIR [--parts system,cryptex-os,cryptex-rosetta] [--as PART] [--work DIR] [--keep-going 1] [--systemos MEMBER] [--plan 1] [--filter PREFIX[,PREFIX...]]\n  apfs-mkimage <tree> <manifest|-> <out.img> [--size 40G] [--uuid UUID] [--name M27] [--role none|system|data] [--container-only 1]\n  apfs-export <image> <outdir> <manifest.jsonl> [--volume N] [--snapshot live|XID]\n  extract <image> <path> --out FILE"
+                "usage: anathema-media <command>\n  list [--product P]\n  products\n  resolve [--product P] [--build B]\n  download [--product P] [--build B] [--out DIR]\n  kdk fetch <25G342|26C60> [--out DIR]\n  kdk extract <dmg> <outdir>\n  ls [ipsw|url]\n  manifest [ipsw|url] [--product P] [--class C] [--variant V]\n  im4p <ipsw|url> <member> [out]\n  aea-info <ipsw|url> <member>\n  decrypt <ipsw|url> <member> --out FILE\n  extract-member <ipsw|url> <member> --out FILE\n  tahoe-extract --dmg <dmg|pkg|app> --manifest-dir DIR --out DIR [--build 25G342|any]\n  basesystem-extract --dmg <dmg|pkg|app> --out FILE [--build 25G342|any]\n  m27-untar <tar|-> --out DIR [--meta meta.json]\n  m27-apply <tree> --payload DIR [--meta meta.json] [--donor-dslocal DIR] [--uuid U] [--creation-time SECS] [--autologin (test builds only)]\n  m27-trust-cache <tree> --uuid UUID --aot-list list.tsv --orig-root DIR --out FILE [--report FILE] [--jobs N]\n  trust-cache-info <file> [--uuid UUID]\n  m27-headless <tree> [--meta meta.json] [--adbd BIN --adbd-on /dev/cu.X|ADDR:PORT [--adbd-verbose 1]]\n  apfs-edit IMAGE[@BYTES|@pN] [--volume NAME|ROLE] [--dry-run] [put|mkdir|rm|chmod|chown|xattr|stat|ls|get ...] (apfs-edit --help)\n  apfs-mkfs <out.img> [--blocks N] [--name M27] [--uuid U] [--preboot no] [--demo | --from-dir DIR [--owner U:G|keep] [--meta meta.json]]\n  volumes <image>\n  fsls <image> [path]\n  fsmanifest <image>[@pN]\n  m27-extract <ipsw|url|image> --out DIR [--parts system,cryptex-os,cryptex-rosetta] [--as PART] [--work DIR] [--keep-going 1] [--systemos MEMBER] [--plan 1] [--filter PREFIX[,PREFIX...]]\n  apfs-mkimage <tree> <manifest|-> <out.img> [--size 40G] [--uuid UUID] [--name M27] [--role none|system|data] [--container-only 1]\n  apfs-export <image> <outdir> <manifest.jsonl> [--volume N] [--snapshot live|XID]\n  extract <image> <path> --out FILE"
             );
         }
     }
