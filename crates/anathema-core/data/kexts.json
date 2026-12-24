@@ -30,7 +30,7 @@
     {"kext": "AnathemaAMDGPIO", "id": "net.summyt.anathema.amdgpio", "ship": "always", "for": "interrupts of AMD laptops' touchpads", "tested": "model"},
     {"kext": "AnathemaGbE", "id": "net.summyt.anathema.gbe", "ship": "carried", "net": true, "for": "Intel gigabit Ethernet, the older driver", "tested": "model", "why": "AnathemaEM drives the same cards"},
     {"kext": "AnathemaWiFi", "id": "net.summyt.anathema.wifi", "ship": "carried", "net": true, "for": "Wi-Fi as an Ethernet interface: Intel, MediaTek, Qualcomm", "tested": "model", "why": "for trying a card; AnxWiFi80211 is the one with Wi-Fi in System Settings, and both match the same cards"},
-    {"kext": "AnxWiFi80211", "id": "net.summyt.anathema.io80211", "ship": "always", "net": true, "for": "Wi-Fi: Intel, MediaTek, Qualcomm; the firmware is fetched on the person's PC", "tested": "card", "new": true},
+    {"kext": "AnxWiFi80211", "id": "net.summyt.anathema.io80211", "ship": "always", "net": true, "for": "Wi-Fi: Intel, MediaTek; the firmware is fetched on the person's PC", "tested": "card", "new": true},
     {"kext": "NVClean", "id": "net.summyt.anathema.nvclean", "ship": "no", "for": "NVIDIA graphics: Turing, Ampere, Blackwell", "tested": "pc", "why": "the installer doesn't fetch its firmware and Vulkan driver yet"},
     {"kext": "AnathemaMetalNub", "id": "net.summyt.anathema.metalnub", "ship": "no", "for": "test route from programs to an NVIDIA card", "tested": "pc", "why": "NVClean needs no second route in an installation"},
     {"kext": "AnathemaPlatform", "id": "net.summyt.anathema.platform", "ship": "no", "for": "laptop battery, lid and brightness", "tested": "model", "why": "needs the boot argument anacpi_events=1"},

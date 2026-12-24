@@ -66,8 +66,8 @@
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:30dc", "8086:31dc", "8086:9df0", "8086:a370"], "files": ["iwlwifi-9000-pu-b0-jf-b0-46.ucode"]},
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["14c3:7961", "14c3:0608"], "files": ["WIFI_MT7961_patch_mcu_1_2_hdr.bin", "WIFI_RAM_CODE_MT7961_1.bin"]},
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["14c3:7922", "14c3:0616"], "files": ["WIFI_MT7922_patch_mcu_1_1_hdr.bin", "WIFI_RAM_CODE_MT7922_1.bin"]},
-    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["17cb:1103"], "files": ["wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin"]},
-    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["17cb:1101"], "files": ["qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin"]},
+    {"on": false, "kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["17cb:1103"], "files": ["wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin"]},
+    {"on": false, "kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["17cb:1101"], "files": ["qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin"]},
     {"cards": "RTX 30 (GA104, GA107), RTX 50", "on": true, "kexts": ["NVClean"], "pci": ["10de:2480-24ff", "10de:2580-25ff", "10de:2b80-2bff", "10de:2c00-2c7f", "10de:2d00-2dff", "10de:2f00-2fff"], "files": ["gsp_ga10x.bin", "ucodes_ga10x.bin"]},
     {"cards": "GTX 16 (TU116, TU117)", "on": false, "kexts": ["NVClean"], "pci": ["10de:1f80-1fff", "10de:2180-21ff"], "files": ["gsp_tu10x.bin", "ucodes_tu10x.bin"]},
     {"cards": "RTX 20 (TU102, TU104, TU106)", "on": false, "kexts": ["NVClean"], "pci": ["10de:1e00-1f7f"], "files": ["gsp_tu10x.bin", "ucodes_tu10x.bin"]}

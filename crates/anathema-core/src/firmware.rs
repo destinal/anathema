@@ -305,8 +305,9 @@ mod tests {
         assert_eq!(names(&w), ["iwlwifi-cc-a0-77.ucode"]);
         assert_eq!((s(w[0].licence, "name"), w[0].cards.as_slice()), ("LICENCE.iwlwifi_firmware", &["8086:2723".to_string()][..]));
         assert!(wanted(&l, Some(&[(0x8086, 0x2723)]), &|k| k == "NVClean").is_empty(), "no Wi-Fi driver, no question");
-        let two = wanted(&l, Some(&[(0x14c3, 0x0616), (0x17cb, 0x1103)]), &|_| true);
+        let two = wanted(&l, Some(&[(0x14c3, 0x0616), (0x8086, 0x2723)]), &|_| true);
         assert_eq!(two.len(), 2, "two makers, two licences");
+        assert!(wanted(&l, Some(&[(0x17cb, 0x1103)]), &|_| true).is_empty(), "Qualcomm's driver is left out for now, so nobody is asked");
         // an unknown PC gets the files of every generation that is on
         let off = |f: &Value| !l.rows("cards").any(|c| c["on"] != false && c["files"].as_array().unwrap().contains(&f["file"]));
         assert_eq!(names(&wanted(&l, None, &|_| true)).len(), l.rows("files").filter(|f| !off(f)).count());
