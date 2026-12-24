@@ -36,6 +36,8 @@ clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 clang $CF -Isrc test/test_mlme.c -o "$t/test_mlme"
 "$t/test_mlme"
 bash test/mutants_mlme.sh
+clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
+"$t/test_scan_plan"
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
 "$t/test_mt76_diag"
