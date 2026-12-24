@@ -84,6 +84,25 @@ enum Snapshots {
         await updates("19-updates-rolled-back", .undo) { $0.install = .rolledBack }
         await updates("20-updates-checking", check: false) { $0.update = .checking }
 
+        // an update of the whole system
+        func whole(_ name: String, free: Int = 200_000_000_000, app: Bool = false, _ set: (CompanionModel) -> Void) async {
+            let m = model(); await m.loadHardware(); await m.checkForUpdates(manual: true)
+            m.services?.stager.freeSpace = { _ in free }
+            m.manifest = MockUpdates.wholeManifest
+            if app { m.appStatus = .available(AvailableUpdate(version: "1.1.0", page: Links.releaseNotes, assetName: "", assetURL: nil, sumsURL: nil)) }
+            set(m)
+            window(name, m, .updates)
+        }
+        await whole("21-whole-offer") { _ in }
+        await whole("22-whole-no-room", free: 4_000_000_000) { _ in }
+        await whole("23-whole-app-first", app: true) { _ in }
+        await whole("24-whole-making") { $0.install = .makingFiles(message: "Downloading from Apple: 1.2 of 3.5 GB.", progress: 0.13) }
+        await whole("25-whole-stopping") { $0.install = .makingFiles(message: "Preparing the new system. You can keep using your Mac.", progress: 0.6); $0.stopping = true }
+        await whole("26-whole-paused") { $0.install = .paused(version: MockRelease.version) }
+        await whole("27-whole-ready") { $0.install = .ready(version: MockRelease.version) }
+        await whole("28-whole-restarting") { $0.install = .installed(version: MockRelease.version) }
+        await whole("29-whole-went-back") { $0.notice = "The last update did not start, so Anathema went back to version 1.0.0. Your files were not touched." }
+
         for shot in made { write(shot, to: dir + "/" + shot.name + ".png") }
     }
 

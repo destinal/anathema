@@ -46,6 +46,9 @@ fn unpack(tar: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// Words and overall progress for one line of the kit's program.
+/// The app counts ten minutes from the last change of status.json, or 90 seconds when it finds a job nobody watched.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(30);
+
 fn words(v: &Value) -> Option<(&'static str, f64, String)> {
     let (done, total) = (v["done"].as_f64()?, v["total"].as_f64()?);
     let part = if total > 0.0 { (done / total).clamp(0.0, 1.0) } else { 1.0 };
@@ -182,6 +185,11 @@ impl Updater<'_> {
                         said = std::time::Instant::now();
                     }
                     now = new.unwrap_or(now);
+                }
+                // one big file can take minutes: the app gives up on a helper that says nothing at all
+                Err(RecvTimeoutError::Timeout) if said.elapsed() > SIGN_OF_LIFE => {
+                    self.set("working", "prepare", version, now.0, now.1, &now.2);
+                    said = std::time::Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,

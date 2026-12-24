@@ -69,7 +69,8 @@ fn release_script_output_verifies_with_the_library() {
     // a loader for systems whose update helper may not know where the loader is (before 0.1.1) is refused: 0.2.0, the
     // floor for every boot file, covers it
     for extra in [&[][..], &["--min-from", "0.1.0"][..], &["--min-from", "0.1.1"][..]] {
-        let out = Command::new("bash").arg(&script).args(extra).arg("0.3.0").arg(p("o3")).arg(p("key.pem")).arg(format!("{}=esp:EFI/BOOT/BOOTX64.EFI:loader", p("BOOTX64.EFI").display())).output().unwrap();
+        let out = Command::new("bash").arg(&script).args(extra).arg("0.3.0").arg(p("o3")).arg(p("key.pem")).arg(format!("{}=esp:EFI/BOOT/BOOTX64.EFI:loader", p("BOOTX64.EFI").display()))
+            .arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display())).output().unwrap();
         if extra.is_empty() {
             // left out: the script fills 0.2.0 in
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -200,7 +201,8 @@ fn system_release_script_records_a_macos_build() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/system-update.sh");
     let run = |extra: &[&str], out: &str| {
         Command::new("bash").arg(&script).args(extra).arg("0.3.0").arg(p(out)).arg(&key)
-            .arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display())).output().unwrap()
+            .arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display()))
+            .arg(format!("{}=esp:EFI/BOOT/BOOTX64.EFI:loader", key.display())).output().unwrap()
     };
     let out = run(&["--macos-version", "27.3", "--macos-build", "26C62"], "out");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -224,10 +226,18 @@ fn boot_files_are_only_for_installs_that_can_start_them() {
     let p = |n: &str| t.path().join(n);
     let (key, _) = throwaway_key(t.path());
     std::fs::write(p("f"), b"x").unwrap();
+    std::fs::write(p("g"), b"y").unwrap();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/system-update.sh");
     let min_from = |extra: &[&str], version: &str, target: &str| -> Result<Option<String>, String> {
-        let o = Command::new("bash").arg(&script).args(extra).arg(version).arg(p("out")).arg(&key)
-            .arg(format!("{}={target}", p("f").display())).output().unwrap();
+        let mut c = Command::new("bash");
+        c.arg(&script).args(extra).arg(version).arg(p("out")).arg(&key).arg(format!("{}={target}", p("f").display()));
+        // the loader and the kext collection only go together
+        for (one, other) in [("BOOTX64", "esp:anathema/xkc.bin:kexts"), ("xkc", "esp:EFI/BOOT/BOOTX64.EFI:loader")] {
+            if target.contains(one) && !target.ends_with("alone") {
+                c.arg(format!("{}={other}", p("g").display()));
+            }
+        }
+        let o = c.output().unwrap();
         if !o.status.success() {
             return Err(String::from_utf8_lossy(&o.stderr).into_owned());
         }
@@ -240,6 +250,9 @@ fn boot_files_are_only_for_installs_that_can_start_them() {
         assert!(min_from(&[], "0.2.0", target).unwrap_err().contains("no install could take"));
     }
     assert_eq!(min_from(&[], "0.2.0", "esp:anathema/xargs.txt:boot-args"), Ok(None));
+    for target in ["esp:EFI/BOOT/BOOTX64.EFI:alone", "esp:anathema/xkc.bin:alone"] {
+        assert!(min_from(&[], "0.2.1", target).unwrap_err().contains("only change together"), "{target}");
+    }
 
     // with the whole system the list of system programs comes along, for installs that have none
     let list = p("list.json");
@@ -295,7 +308,8 @@ fn a_kit_goes_out_without_the_kext_collection() {
         if with_list {
             c.arg("--system").arg(p("parts.json"));
         }
-        let o = c.arg("0.1.3").arg(p("out")).arg(&key).arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display())).output().unwrap();
+        let o = c.arg("0.1.3").arg(p("out")).arg(&key).arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display()))
+            .arg(format!("{}=esp:EFI/BOOT/BOOTX64.EFI:loader", key.display())).output().unwrap();
         if !o.status.success() {
             return Err(String::from_utf8_lossy(&o.stderr).into_owned());
         }

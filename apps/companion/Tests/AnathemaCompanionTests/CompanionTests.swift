@@ -245,7 +245,7 @@ final class UpdateBehaviourTests: XCTestCase {
         let m = CompanionBuild.make(mock: .available, defaults: defaults())
         XCTAssertEqual(m.releasePageURL, Links.releaseNotes, "nothing found yet: the plain releases page")
         await m.checkForUpdates(manual: true)
-        XCTAssertEqual(m.releasePageURL.absoluteString, "https://github.com/summythq/anathema/releases/tag/system-v1.1.0")
+        XCTAssertEqual(m.releasePageURL.absoluteString, "https://github.com/summythq/anathema/releases/tag/system-update-v1.1.0")
     }
 
     func testMockModeNeverTouchesTheRealNetwork() async {

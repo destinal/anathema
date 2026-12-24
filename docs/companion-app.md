@@ -27,7 +27,7 @@ There is no settings sprawl. The only setting is the update check switch.
 
 ### Release files
 
-[System release tooling](../tools/release/system-update.sh) produces a manifest, its Ed25519 signature and the individual payload files for a `system-vX.Y.Z` release. The [companion](../apps/companion/README.md) verifies the manifest and checks each download's size and SHA-256 before submitting an installation request.
+[System release tooling](../tools/release/system-update.sh) produces a manifest, its Ed25519 signature and the individual payload files for a `system-update-vX.Y.Z` release. The [companion](../apps/companion/README.md) verifies the manifest and checks each download's size and SHA-256 before submitting an installation request.
 
 The [helper](../crates/anathema-update/src/lib.rs) handles files on the FAT32 EFI system partition (ESP). The allowed targets are `EFI/BOOT/BOOTX64.EFI` and individual files under `anathema/`. Other files on the APFS system volume are outside that scope; the app itself has [its own update](#app-self-update). Keep Apple binaries out of release assets.
 
@@ -52,6 +52,10 @@ An update is refused, with the program's name, if a program would lose its place
 ### The whole system
 
 An update from 0.1.2 replaces over a thousand files, among them the shared cache (`parts.json`, `system-update.sh --system`; [system.rs](../crates/anathema-update/src/system.rs), [whole.rs](../crates/anathema-update/src/whole.rs)). It holds no Apple files: it names each file with the hashes it may have before and the one it has after, and the Mac makes the new ones first. The helper of 0.1.2 doesn't know this kind, so the app's own update comes before it.
+
+Its releases carry the tag `system-update-vX.Y.Z`. The app of 0.1.2 looks for `system-v`, takes the newest without reading what it needs, and can install none of these, so that prefix is not used any more. An update from 0.1.2 has two steps: the app updates itself and its helper (`app-v`), opens again on Updates, and offers the system.
+
+This Mac makes the new files itself ([prepare.rs](../crates/anathema-update/src/prepare.rs)): the release holds the list, the boot files and a kit (`kit.tar`, `--kit`), the originals come from Apple, and the kext collection is linked here and only accepted with the hash in the signed manifest. The manifest's `prepare` says how much is downloaded and how much room is needed, and the app shows both before anything starts. Preparing runs at low priority, can be stopped and continued, and goes on when the app is closed. The app gives up on a helper that has said nothing for ten minutes, however long the work takes. Then "Restart and install" does the following, and the app restarts the Mac at once, because old and new programs are mixed until then:
 
 1. The new files lie beside the old ones. Every old and new file is read and compared with the list. The update's collection must list the old and the new programs, or nothing is changed.
 2. The login keychains are copied, and a journal says that the update has begun. This comes before the first change to the boot partition.

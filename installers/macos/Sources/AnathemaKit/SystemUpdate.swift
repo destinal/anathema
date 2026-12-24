@@ -21,6 +21,12 @@ public enum SystemUpdate {
     /// System programs a system update replaces (crates/anathema-update/src/programs.rs).
     static let programsTar = "programs.tar"
     static let programsTarget = "programs:programs.tar"
+    /// An update of the whole system: the list of its files, and what this Mac makes them with (crates/anathema-update/src/prepare.rs).
+    static let partsList = "parts.json"
+    static let partsTarget = "system:parts.json"
+    public static let kitTar = "kit.tar"
+    static let kitTarget = "system:kit.tar"
+    static let systemComponent = "system"
     public static let maxFileSize = 256 * 1024 * 1024
     static let maxManifestBytes = 1024 * 1024
 
@@ -75,6 +81,17 @@ public struct MacOSBuild: Equatable, Sendable {
     public init(version: String, build: String) { self.version = version; self.build = build }
 }
 
+/// What making the files of a whole update takes, said before it starts.
+public struct PrepareNeeds: Equatable, Sendable {
+    /// Bytes that come from Apple.
+    public var download: Int
+    /// Bytes that have to be free on the system drive.
+    public var room: Int
+    /// About how long, when it has been measured.
+    public var minutes: Int?
+    public init(download: Int, room: Int, minutes: Int? = nil) { self.download = download; self.room = room; self.minutes = minutes }
+}
+
 public struct UpdateManifest: Equatable, Sendable {
     /// nil for a system update.
     public var kind: String? = nil
@@ -84,7 +101,13 @@ public struct UpdateManifest: Equatable, Sendable {
     public var minFrom: String?
     public var files: [UpdateFile]
     public var macos: MacOSBuild? = nil
-    public var totalSize: Int { files.reduce(0) { $0 + $1.size } }
+    public var prepare: PrepareNeeds? = nil
+    /// The new system files are made on this Mac first.
+    public var whole: Bool { files.contains { $0.target == SystemUpdate.kitTarget } }
+    /// What the release itself holds. The kext collection of a whole update isn't in it: this Mac links it, the manifest has its hash.
+    public var served: [UpdateFile] { files.filter { !whole || $0.target.lowercased() != "esp:anathema/xkc.bin" } }
+    /// Everything that is downloaded, from us and from Apple.
+    public var totalSize: Int { served.reduce(0) { $0 + $1.size } + (prepare?.download ?? 0) }
 }
 
 public enum ManifestError: Error, Equatable, Sendable, CustomStringConvertible {
@@ -185,6 +208,13 @@ public enum ManifestRules {
         return MacOSBuild(version: version, build: build)
     }
 
+    static func prepareNeeds(_ v: Any) -> PrepareNeeds? {
+        // more fields may come later, and the helper doesn't read any of them
+        guard let o = v as? [String: Any], let download = integer(o["download"]), download >= 0, let room = integer(o["room"]), room >= 0,
+              download < 1 << 40, room < 1 << 40 else { return nil }
+        return PrepareNeeds(download: download, room: room, minutes: integer(o["minutes"]).flatMap { (1...1440).contains($0) ? $0 : nil })
+    }
+
     public static func parse(_ data: Data) throws -> UpdateManifest {
         func bad(_ s: String) -> ManifestError { .invalid(s) }
         guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw bad("not a JSON object") }
@@ -207,12 +237,19 @@ public enum ManifestRules {
             guard let b = macOSBuild(raw) else { throw bad("bad macos") }
             macos = b
         }
+        var prepare: PrepareNeeds?
+        if let raw = o["prepare"], !(raw is NSNull) {
+            guard kind == nil, let p = prepareNeeds(raw) else { throw bad("bad prepare") }
+            prepare = p
+        }
         guard let list = o["files"] as? [[String: Any]] else { throw bad("files must be a list") }
         guard (1...32).contains(list.count) else { throw bad("files must have 1 to 32 entries, has \(list.count)") }
         guard !app || list.count == 1 else { throw bad("an app update has exactly one file") }
         var files: [UpdateFile] = []
         var names = Set<String>(), targets = Set<String>()
         let collection = list.contains { ($0["target"] as? String)?.lowercased() == "esp:anathema/xkc.bin" }
+        let listsSystem = list.contains { $0["target"] as? String == SystemUpdate.partsTarget }
+        let bringsPrograms = list.contains { $0["target"] as? String == SystemUpdate.programsTarget }
         for (i, f) in list.enumerated() {
             guard let name = f["name"] as? String, matches(name, max: 64),
                   ![RevocationList.listName, RevocationList.signatureName].contains(name.lowercased()) else { throw bad("file \(i + 1): bad name") }
@@ -227,19 +264,23 @@ public enum ManifestRules {
             }
             // the list of system programs, which has to name them, is in the kext collection
             let programs = kind == nil && collection && name == SystemUpdate.programsTar && f["target"] as? String == SystemUpdate.programsTarget
+            // system files, their list and the kext collection only change together
+            let system = kind == nil && collection && listsSystem && !bringsPrograms
+                && (name == SystemUpdate.partsList && f["target"] as? String == SystemUpdate.partsTarget
+                    || name == SystemUpdate.kitTar && f["target"] as? String == SystemUpdate.kitTarget)
             guard let target = f["target"] as? String,
                   app ? name == SystemUpdate.appTar && target == SystemUpdate.appTarget
-                      : drivers ? target == SystemUpdate.driversTarget + name : programs || validTarget(target) else { throw bad("file \(name): bad target") }
+                      : drivers ? target == SystemUpdate.driversTarget + name : programs || system || validTarget(target) else { throw bad("file \(name): bad target") }
             guard let size = integer(f["size"]), size >= 0, size <= SystemUpdate.maxFileSize else { throw bad("file \(name): bad size") }
             guard let sha = f["sha256"] as? String, sha.utf8.count == 64,
                   sha.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) else { throw bad("file \(name): bad sha256") }
-            guard let comp = f["component"] as? String, app ? comp == SystemUpdate.appKind : drivers ? comp == "kexts" : programs ? comp == "programs" : components.contains(comp) else { throw bad("file \(name): bad component") }
+            guard let comp = f["component"] as? String, app ? comp == SystemUpdate.appKind : drivers ? comp == "kexts" : programs ? comp == "programs" : system ? comp == SystemUpdate.systemComponent : components.contains(comp) else { throw bad("file \(name): bad component") }
             guard names.insert(name.lowercased()).inserted else { throw bad("file \(name): listed twice") }
             guard targets.insert(target.lowercased()).inserted else { throw bad("file \(name): target used twice") }
             files.append(UpdateFile(name: name, target: target, sha256: sha, size: size, component: comp, match: match))
         }
         return UpdateManifest(kind: kind, version: version, released: o["released"] as? String ?? "", notes: o["notes"] as? String ?? "",
-                              minFrom: minFrom, files: files, macos: macos)
+                              minFrom: minFrom, files: files, macos: macos, prepare: prepare)
     }
 }
 
@@ -417,26 +458,38 @@ public struct UpdateStager: Sendable {
     }
 
     /// Fresh folder `dir`: manifest, signature, then every file with its size and sha256 checked while it arrives and again at the end.
-    /// `only` limits the files to those names (matched drivers, or none at all).
-    public func stage(assets: [ReleaseAsset], expectedVersion: String, installed: String?, kind: String? = nil, into dir: URL, only: Set<String>? = nil,
+    /// `only` limits the files to those names (matched drivers, or none at all). `keep`: a file that is already there and right,
+    /// from an earlier try, isn't downloaded again.
+    public func stage(assets: [ReleaseAsset], expectedVersion: String, installed: String?, kind: String? = nil, into dir: URL, only: Set<String>? = nil, keep: Bool = false,
                       progress: @Sendable (StageProgress) async -> Void) async throws -> StagedUpdate {
         await progress(.verifyingManifest)
         let (manifest, raw, sig) = try await loadManifest(assets: assets, expectedVersion: expectedVersion, installed: installed, kind: kind)
         let fm = FileManager.default
+        let wanted = manifest.served.filter { only?.contains($0.name) ?? true }
         do {
-            try? fm.removeItem(at: dir)
+            if keep {
+                let names = Set(manifest.served.map(\.name))
+                for n in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where !names.contains(n) { try? fm.removeItem(at: dir.appendingPathComponent(n)) }
+            } else {
+                try? fm.removeItem(at: dir)
+            }
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try raw.write(to: dir.appendingPathComponent(SystemUpdate.manifestName))
             try sig.write(to: dir.appendingPathComponent(SystemUpdate.signatureName))
         } catch { throw StageError.write(error) }
 
-        let wanted = manifest.files.filter { only?.contains($0.name) ?? true }
-        let total = wanted.reduce(0) { $0 + $1.size }
+        var there = Set<String>()
+        for f in wanted where keep {
+            let p = dir.appendingPathComponent(f.name)
+            if (try? fm.attributesOfItem(atPath: p.path)[.size] as? Int) == f.size, (try? FileHash.sha256Hex(of: p)) == f.sha256 { there.insert(f.name) }
+        }
+        let missing = wanted.filter { !there.contains($0.name) }
+        let total = missing.reduce(0) { $0 + $1.size }
         let room = Self.room(kind: kind, total: total)
         if let free = freeSpace(dir), free < room { throw StageError.full(needs: room) }
         var done = 0, reported = -1
-        await progress(.downloading(done: 0, total: total))
-        for f in wanted {
+        if !missing.isEmpty { await progress(.downloading(done: 0, total: total)) }
+        for f in missing {
             guard let a = assets.first(where: { $0.name == f.name }), let url = URL(string: a.url) else { throw StageError.missingAsset(f.name) }
             let (status, body): (Int, AsyncThrowingStream<Data, Error>)
             do { (status, body) = try await transport.open(url) } catch { throw StageError.network(error.localizedDescription) }
@@ -461,7 +514,7 @@ public struct UpdateStager: Sendable {
             guard got == f.size else { throw StageError.sizeMismatch(f.name, expected: f.size, got: got) }
             guard hasher.finalize().map({ String(format: "%02x", $0) }).joined() == f.sha256 else { throw StageError.hashMismatch(f.name) }
         }
-        await progress(.downloading(done: total, total: total))
+        if !missing.isEmpty { await progress(.downloading(done: total, total: total)) }
 
         // A last look at what is on disk, so a bad write cannot slip through.
         await progress(.verifyingFiles)
@@ -478,7 +531,8 @@ public struct UpdateStager: Sendable {
 // MARK: the root helper's files
 
 public enum HelperAction: String, Codable, Sendable { case apply, rollback, confirm, applyApp = "apply-app", stageDrivers = "stage-drivers",
-    unstageDrivers = "unstage-drivers", wantBuild = "want-build", cancelBuild = "cancel-build" }
+    unstageDrivers = "unstage-drivers", wantBuild = "want-build", cancelBuild = "cancel-build",
+    prepare, stopPrepare = "stop-prepare" }
 
 public enum HelperState: String, Sendable {
     case idle, working, done, failed, rolledBack = "rolled-back", confirmed, relaunch, unknown
@@ -614,15 +668,17 @@ public struct HelperChannel: Sendable {
     }
 
     /// Polls until the job for `action` ends. Statuses from before the request or from another action are ignored.
+    /// `timeout` counts from the last sign of life: a job may take an hour, but a helper at work says something every half minute.
     public func wait(for action: HelperAction, since requested: Date, timeout: TimeInterval = HelperChannel.timeout,
                      onStatus: @Sendable (HelperStatus) async -> Void) async throws -> HelperStatus {
-        let started = now()
+        var alive = now(), last: HelperStatus?
         while true {
             if let s = readStatus(action, requested), !s.isStale(since: requested), s.action == nil || s.action == action {
+                if s != last { last = s; alive = now() }
                 if s.state != .idle { await onStatus(s) }
                 if s.finished { return s }
             }
-            if now().timeIntervalSince(started) >= timeout { throw HelperError.timedOut }
+            if now().timeIntervalSince(alive) >= timeout { throw HelperError.timedOut }
             await sleep(Self.interval)
             if Task.isCancelled { throw CancellationError() }
         }

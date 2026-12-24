@@ -12,7 +12,7 @@ enum MockUpdateVariant: String {
 final class MockRelease: @unchecked Sendable {
     static let shared = MockRelease()
     static let version = "1.1.0"
-    static let base = "https://github.com/summythq/anathema/releases/download/system-v\(version)/"
+    static let base = "https://github.com/summythq/anathema/releases/download/system-update-v\(version)/"
 
     let key = Curve25519.Signing.PrivateKey()
     private(set) var served: [String: Data] = [:]
@@ -81,14 +81,14 @@ enum MockUpdates {
     static var availableJSON: String {
         let assets = MockRelease.shared.assets.map { #"{"name":"\#($0.name)","browser_download_url":"\#($0.url)"}"# }.joined(separator: ",")
         return """
-        [{"tag_name":"system-v1.1.0","draft":false,"prerelease":false,"html_url":"https://github.com/summythq/anathema/releases/tag/system-v1.1.0",
+        [{"tag_name":"system-update-v1.1.0","draft":false,"prerelease":false,"html_url":"https://github.com/summythq/anathema/releases/tag/system-update-v1.1.0",
           "body":"Better support for Intel graphics. A fix for the login window on slow disks.",
           "assets":[\(assets)]}]
         """
     }
 
     static let currentJSON = """
-    [{"tag_name":"system-v1.0.0","draft":false,"prerelease":false,"html_url":"https://github.com/summythq/anathema/releases/tag/system-v1.0.0","assets":[]}]
+    [{"tag_name":"system-update-v1.0.0","draft":false,"prerelease":false,"html_url":"https://github.com/summythq/anathema/releases/tag/system-update-v1.0.0","assets":[]}]
     """
 
     static func transport(_ variant: MockUpdateVariant) -> UpdateTransport {
@@ -124,6 +124,14 @@ enum MockUpdates {
                               channel: HelperChannel(paths: paths, readStatus: { helperStatus($0, $1) }),
                               cacheRoot: dir.appendingPathComponent("updates"))
     }
+
+    static let wholeManifest: UpdateManifest? = {
+        let sha = String(repeating: "0", count: 64)
+        let files = [("BOOTX64.EFI", "esp:EFI/BOOT/BOOTX64.EFI", "loader", 480_000), ("xkc.bin", "esp:anathema/xkc.bin", "kexts", 90_000_000),
+                     ("parts.json", "system:parts.json", "system", 400_000), ("kit.tar", "system:kit.tar", "system", 60_000_000)]
+            .map { #"{"name":"\#($0.0)","target":"\#($0.1)","component":"\#($0.2)","size":\#($0.3),"sha256":"\#(sha)"}"# }.joined(separator: ",")
+        return try? ManifestRules.parse(Data(#"{"format":1,"version":"\#(MockRelease.version)","released":"2026-12-15","notes":"Better support for Intel graphics.","prepare":{"download":3500000000,"room":12000000000,"minutes":50},"files":[\#(files)]}"#.utf8))
+    }()
 
     static let sampleFailure = UpdateFailure(
         message: "A downloaded file did not match what was announced, so nothing was installed.",

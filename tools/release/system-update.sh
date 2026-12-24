@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the assets of a system update release (tag system-vX.Y.Z): manifest.json, its Ed25519
+# Builds the assets of a system update release (tag system-update-vX.Y.Z; 0.1.2's app looks for system-v and can install none of these): manifest.json, its Ed25519
 # signature manifest.json.sig and a copy of every file. Upload everything in <out-dir> to the release.
 #
 #   system-update.sh [--notes FILE] [--min-from V] [--macos-version V --macos-build B]
@@ -124,6 +124,12 @@ for spec in "${specs[@]}"; do
     printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$rest" "$(sha "$path")" "$(wc -c < "$path" | tr -d ' ')" "$component" >> "$rows"
 done
 
+# half of the repair for misaligned SSE accesses is in the loader, half in a kext, and the loader checks the collection it
+# starts: one without the other is a system where Maps crashes, or none at all
+has() { cut -f2 "$rows" | grep -qix "$1"; }
+if has esp:anathema/xkc.bin; then has esp:EFI/BOOT/BOOTX64.EFI || die "a kext collection without its loader: the two only change together"
+elif has esp:EFI/BOOT/BOOTX64.EFI; then die "a loader without its kext collection: the two only change together"; fi
+
 if [ -n "$programs_new" ]; then
     for n in ${names[@]+"${names[@]}"}; do [ "$n" != programs.tar ] || die "two files are named programs.tar"; done
     [ "${#specs[@]}" -lt 32 ] || die "at most 32 files"
@@ -237,7 +243,7 @@ openssl pkey -in "$key" -pubout -out "$tmp/pub.pem"
 openssl pkeyutl -verify -pubin -inkey "$tmp/pub.pem" -rawin -in "$out/manifest.json" -sigfile "$tmp/sig.bin" >/dev/null \
     || die "the signature does not verify"
 
-echo "system-v$version assets in $out (signature verified):"
+echo "system-update-v$version assets in $out (signature verified):"
 { echo manifest.json; echo manifest.json.sig; for n in "${names[@]}"; do [ "$n" = "$linked" ] || echo "$n"; done; } | while read -r f; do
     printf '  %s (%s bytes)\n' "$f" "$(wc -c < "$out/$f" | tr -d ' ')"
 done

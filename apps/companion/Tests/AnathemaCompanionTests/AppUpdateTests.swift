@@ -24,7 +24,7 @@ final class TestAppRelease: @unchecked Sendable {
 
     var feedJSON: String {
         let a = served.keys.sorted().map { #"{"name":"\#($0)","browser_download_url":"https://github.com/summythq/anathema/releases/download/app-v\#(version)/\#($0)"}"# }.joined(separator: ",")
-        return #"[{"tag_name":"system-v7.0.0","html_url":"https://github.com/summythq/anathema/releases/tag/system-v7.0.0","assets":[]},"#
+        return #"[{"tag_name":"system-update-v7.0.0","html_url":"https://github.com/summythq/anathema/releases/tag/system-update-v7.0.0","assets":[]},"#
             + #"{"tag_name":"app-v\#(version)","html_url":"https://github.com/summythq/anathema/releases/tag/app-v\#(version)","body":"App fixes.","assets":[\#(a)]}]"#
     }
 
@@ -99,11 +99,11 @@ final class AppUpdateTests: XCTestCase {
     // MARK: releases and manifests
 
     func testAppAndSystemTagsAreNeverMistakenForEachOther() {
-        let releases = ["system-v9.0.0", "app-v0.2.0", "installer-v8.0.0", "app-v0.1.5"].map { Release(tag: $0, page: "p") }
+        let releases = ["system-update-v9.0.0", "app-v0.2.0", "installer-v8.0.0", "app-v0.1.5"].map { Release(tag: $0, page: "p") }
         XCTAssertEqual(UpdateLogic.newest(releases, prefix: UpdateFlavor.app.tagPrefix)?.release.tag, "app-v0.2.0")
-        XCTAssertEqual(UpdateLogic.newest(releases, prefix: UpdateFlavor.system.tagPrefix)?.release.tag, "system-v9.0.0")
-        XCTAssertNil(SemVer(tag: "app-v1.0.0", prefix: "system-v"))
-        XCTAssertNil(SemVer(tag: "system-v1.0.0", prefix: "app-v"))
+        XCTAssertEqual(UpdateLogic.newest(releases, prefix: UpdateFlavor.system.tagPrefix)?.release.tag, "system-update-v9.0.0")
+        XCTAssertNil(SemVer(tag: "app-v1.0.0", prefix: "system-update-v"))
+        XCTAssertNil(SemVer(tag: "system-update-v1.0.0", prefix: "app-v"))
     }
 
     func testTheManifestRulesMirrorTheHelpers() throws {
@@ -316,7 +316,7 @@ final class AppUpdateTests: XCTestCase {
     func testASystemUpdateTheLoaderUndidIsTold() async throws {
         let m = try await launched(statusJSON("rolled-back", "rollback", "0.2.0", "Update 0.2.0 did not start, so Anathema went back to 0.1.0."), runs: 2)
         XCTAssertEqual(m[0].section, .updates)
-        XCTAssertEqual(m[0].notice, "The last update did not start, so Anathema went back to version 0.1.0 or 0.1.1.")
+        XCTAssertEqual(m[0].notice, "The last update did not start, so Anathema went back to version 0.1.0 or 0.1.1. Your files were not touched.")
         XCTAssertNil(m[1].notice)
         let undo = try await launched(statusJSON("rolled-back", "rollback", "0.1.0", "Went back to version 0.1.0. Restart to use it."))
         XCTAssertNil(undo[0].notice, "an undo the user asked for")

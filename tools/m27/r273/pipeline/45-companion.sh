@@ -15,7 +15,7 @@
 #                                                  writes the same job for users of older installations: DailyCheck.swift)
 #   81-install-host.sh unpacks it after the overlay and signed tars. Without COMPANION_APP the step only warns, so a
 #   build without a Mac-built app still works (no companion in that image).
-# Version facts: SYSTEM_VERSION (default 0.2.0, as anathema-rootapply's) names the whole system and is what system-vX.Y.Z releases compare to;
+# Version facts: SYSTEM_VERSION (default 0.2.0, as anathema-rootapply's) names the whole system and is what system-update-vX.Y.Z releases compare to;
 # the loader version is anathema-xboot's crate version; the kernel is the source tree's SystemVersion.plist.
 set -euo pipefail
 . "$(dirname "$0")/config.sh"

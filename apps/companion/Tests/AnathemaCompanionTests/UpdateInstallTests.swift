@@ -24,7 +24,7 @@ final class TestRelease: @unchecked Sendable {
     let hits = Hits()
     var onOpen: (@Sendable (String) async -> Void)?
 
-    init(version: String = "0.2.0", minFrom: String = "0.1.0", key: Curve25519.Signing.PrivateKey = .init()) {
+    init(version: String = "0.2.0", minFrom: String = "0.1.0", key: Curve25519.Signing.PrivateKey = .init(), whole: Bool = false) {
         self.key = key
         self.version = version
         let loader = Data(repeating: 1, count: 70_000), kexts = Data((0..<150_000).map { UInt8($0 % 253) })
@@ -32,13 +32,22 @@ final class TestRelease: @unchecked Sendable {
         let manifest = Data(#"{"format":1,"version":"\#(version)","released":"2026-12-15","notes":"Fixes.","min_from":"\#(minFrom)","files":[{"name":"BOOTX64.EFI","target":"esp:EFI/BOOT/BOOTX64.EFI","sha256":"\#(hex(loader))","size":\#(loader.count),"component":"loader"},{"name":"xkc.bin","target":"esp:anathema/xkc.bin","sha256":"\#(hex(kexts))","size":\#(kexts.count),"component":"kexts"}]}"#.utf8)
         served = ["BOOTX64.EFI": loader, "xkc.bin": kexts, "manifest.json": manifest,
                   "manifest.json.sig": Data(try! key.signature(for: manifest).base64EncodedString().utf8)]
+        if whole {
+            let parts = Data(repeating: 5, count: 3_000), kit = Data(repeating: 6, count: 90_000)
+            let more = [("parts.json", parts), ("kit.tar", kit)].map { #","# + #"{"name":"\#($0.0)","target":"system:\#($0.0)","sha256":"\#(hex($0.1))","size":\#($0.1.count),"component":"system"}"# }.joined()
+            let text = String(decoding: manifest, as: UTF8.self).dropLast(2) + more + #"],"prepare":{"download":3500000,"room":9000000,"minutes":50}}"#
+            let m = Data(text.utf8)
+            // as our releases are: the kext collection is named and not there
+            served = ["BOOTX64.EFI": loader, "parts.json": parts, "kit.tar": kit, "manifest.json": m,
+                      "manifest.json.sig": Data(try! key.signature(for: m).base64EncodedString().utf8)]
+        }
     }
 
-    var assets: [ReleaseAsset] { served.keys.sorted().map { ReleaseAsset(name: $0, url: "https://github.com/summythq/anathema/releases/download/system-v\(version)/\($0)") } }
+    var assets: [ReleaseAsset] { served.keys.sorted().map { ReleaseAsset(name: $0, url: "https://github.com/summythq/anathema/releases/download/system-update-v\(version)/\($0)") } }
 
     var feedJSON: String {
         let a = assets.map { #"{"name":"\#($0.name)","browser_download_url":"\#($0.url)"}"# }.joined(separator: ",")
-        return #"[{"tag_name":"system-v\#(version)","html_url":"https://github.com/summythq/anathema/releases/tag/system-v\#(version)","body":"b","assets":[\#(a)]}]"#
+        return #"[{"tag_name":"system-update-v\#(version)","html_url":"https://github.com/summythq/anathema/releases/tag/system-update-v\#(version)","body":"b","assets":[\#(a)]}]"#
     }
 
     var transport: DownloadTransport {
@@ -97,12 +106,12 @@ final class InstallFlowTests: XCTestCase {
 
     /// `script` is asked for the status on every poll, with the action and the time of the request.
     func rig(version: String = "0.2.0", minFrom: String = "0.1.0", install: InstallInfo? = InstallInfo(system: "0.1.0"),
-             helper: FakeHelper = FakeHelper(), restart: Bool = true, onPoll: (@Sendable () async -> Void)? = nil,
+             helper: FakeHelper = FakeHelper(), restart: Bool = true, whole: Bool = false, free: Int = 1_000_000_000, onPoll: (@Sendable () async -> Void)? = nil,
              script: @escaping @Sendable (HelperAction, Date, Int) -> HelperStatus? = { a, at, n in
                  n < 2 ? HelperStatus(state: .working, action: a, step: "copy", progress: 0.4, at: at)
                        : HelperStatus(state: a == .rollback ? .rolledBack : .done, action: a, progress: 1, at: at)
              }) async -> Rig {
-        let release = TestRelease(version: version, minFrom: minFrom)
+        let release = TestRelease(version: version, minFrom: minFrom, whole: whole)
         let clock = TestClock()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("flow-\(UUID().uuidString)")
         let paths = HelperPaths(requests: dir.appendingPathComponent("requests"), status: dir.appendingPathComponent("status.json"),
@@ -111,7 +120,7 @@ final class InstallFlowTests: XCTestCase {
         let channel = HelperChannel(paths: paths, now: { clock.now }, sleep: { await onPoll?(); clock.advance($0) },
                                     readStatus: { a, at in let n = polls.value; polls.mutate { $0 += 1 }; return script(a, at, n) })
         let services = UpdateServices(helper: helper, restarter: FakeRestarter(works: restart),
-                                      stager: UpdateStager(transport: release.transport, key: release.key.publicKey.rawRepresentation),
+                                      stager: UpdateStager(transport: release.transport, key: release.key.publicKey.rawRepresentation, freeSpace: { _ in free }),
                                       channel: channel, cacheRoot: dir.appendingPathComponent("updates"))
         let revocations = TestRevocations(key: release.key)
         let checker = UpdateChecker(appVersion: install?.system ?? "0.1.0", bundle: BundleInfo(installer: "0.1.0"),
@@ -362,6 +371,181 @@ final class InstallFlowTests: XCTestCase {
 }
 
 @MainActor
+/// An update of the whole system, with a pretend helper.
+final class WholeUpdateTests: XCTestCase {
+    typealias Script = @Sendable (HelperAction, Date, Int) -> HelperStatus?
+    func rig(free: Int = 1_000_000_000, restart: Bool = true, onPoll: (@Sendable () async -> Void)? = nil, script: @escaping Script = { a, at, _ in
+        HelperStatus(state: .done, action: a, step: "check", progress: 1, at: at)
+    }) async -> InstallFlowTests.Rig {
+        let r = await InstallFlowTests().rig(restart: restart, whole: true, free: free, onPoll: onPoll, script: script)
+        await r.model.checkForUpdates(manual: true)
+        return r
+    }
+    func actions(_ r: InstallFlowTests.Rig) -> [String] {
+        r.requestFiles().compactMap { (try? Data(contentsOf: $0)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["action"] as? String }.sorted()
+    }
+    func writeStatus(_ r: InstallFlowTests.Rig, _ state: String, step: String, version: String = "0.2.0", action: String = "prepare") throws {
+        try FileManager.default.createDirectory(at: r.dir, withIntermediateDirectories: true)
+        try Data(#"{"state":"\#(state)","action":"\#(action)","version":"\#(version)","message":"Words.","step":"\#(step)","progress":0.5,"at":"\#(RFC3339.string(r.clock.now))"}"#.utf8)
+            .write(to: r.dir.appendingPathComponent("status.json"))
+    }
+
+    func testTheOfferSaysWhatItTakesWithoutDownloadingIt() async {
+        let r = await rig()
+        XCTAssertEqual(r.model.wholeOffer?.prepare, PrepareNeeds(download: 3_500_000, room: 9_000_000, minutes: 50))
+        XCTAssertEqual(r.model.manifest?.totalSize, 70_000 + 3_000 + 90_000 + 3_500_000)
+        XCTAssertNil(r.model.roomToFree)
+        XCTAssertFalse(r.release.hits.all.contains("kit.tar"))
+    }
+
+    func testTooLittleRoomIsSaidBeforeAnythingStarts() async {
+        let r = await rig(free: 5_000_000)
+        XCTAssertEqual(r.model.roomToFree, 4_000_000)
+        await r.model.installUpdate()
+        XCTAssertEqual(r.model.install, .idle)
+        XCTAssertTrue(r.requestFiles().isEmpty)
+        // half done: what is there takes room already, and the helper knows how much
+        r.model.prefs.startedWhole = "0.2.0"
+        XCTAssertNil(r.model.roomToFree)
+    }
+
+    func testPrepareThenReadyThenInstallAndRestartAtOnce() async throws {
+        let r = await rig(restart: false)
+        await r.model.installUpdate()
+        XCTAssertEqual(r.model.install, .ready(version: "0.2.0"))
+        XCTAssertEqual(actions(r), ["prepare"])
+        XCTAssertFalse(r.release.hits.all.contains("xkc.bin"))
+        XCTAssertFalse(r.model.restartFailed)
+        await r.model.finishWhole()
+        XCTAssertEqual(r.model.install, .installed(version: "0.2.0"))
+        XCTAssertEqual(actions(r), ["apply", "prepare"])
+        // asked for by itself, and this rig's Mac refuses
+        XCTAssertTrue(r.model.restartFailed)
+        XCTAssertNil(r.model.prefs.startedWhole)
+        for f in ["BOOTX64.EFI", "kit.tar", "parts.json"] { XCTAssertEqual(r.release.hits.all.filter { $0 == f }.count, 1) }
+        let staged = r.dir.appendingPathComponent("updates/0.2.0")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.appendingPathComponent(RevocationList.listName).path))
+    }
+
+    func testABrokenFileFromAnEarlierTryIsDownloadedAgain() async throws {
+        let r = await rig()
+        await r.model.installUpdate()
+        let loader = r.dir.appendingPathComponent("updates/0.2.0/BOOTX64.EFI")
+        try Data(repeating: 9, count: 70_000).write(to: loader)
+        await r.model.finishWhole()
+        XCTAssertEqual(r.model.install, .installed(version: "0.2.0"))
+        XCTAssertEqual(try Data(contentsOf: loader), r.release.served["BOOTX64.EFI"])
+    }
+
+    func testStopAndContinue() async {
+        let model = Box<CompanionModel?>(nil), stopped = Box(false)
+        let r = await rig(onPoll: {
+            await MainActor.run {
+                guard !stopped.value, case .makingFiles = model.value?.install else { return }
+                model.value?.stopPreparing(); model.value?.stopPreparing()
+                XCTAssertEqual(model.value?.stopping, true)
+                stopped.mutate { $0 = true }
+            }
+        }, script: { a, at, n in
+            if n < 3 { return HelperStatus(state: .working, action: a, message: "Downloading from Apple: 1.2 of 3.5 GB.", step: "fetch", progress: 0.1, at: at) }
+            return HelperStatus(state: .done, action: a, step: n == 3 ? "stopped" : "check", at: at)
+        })
+        model.mutate { $0 = r.model }
+        await r.model.installUpdate()
+        XCTAssertEqual(r.model.install, .paused(version: "0.2.0"))
+        XCTAssertEqual(actions(r), ["prepare", "stop-prepare"])
+        XCTAssertFalse(r.model.stopping)
+        await r.model.installUpdate()
+        XCTAssertEqual(r.model.install, .ready(version: "0.2.0"))
+        XCTAssertEqual(r.release.hits.all.filter { $0 == "kit.tar" }.count, 1)
+    }
+
+    func testTwoHoursOfWorkAreNotATimeout() async {
+        // the pretend helper moves on once a minute, or stops saying anything
+        func script(until: Int) -> Script {
+            { a, at, n in
+                n < 14_400 ? HelperStatus(state: .working, action: a, progress: Double(min(n, until) / 120) / 200, at: at)
+                    : HelperStatus(state: .done, action: a, step: "check", progress: 1, at: at)
+            }
+        }
+        let r = await rig(script: script(until: 14_400))
+        await r.model.installUpdate()
+        XCTAssertEqual(r.model.install, .ready(version: "0.2.0"))
+        let silent = await rig(script: script(until: 1_200))
+        await silent.model.installUpdate()
+        guard case .failed(let f) = silent.model.install else { return XCTFail("\(silent.model.install)") }
+        XCTAssertEqual(f.retry, .apply)
+    }
+
+    func testAFailureKeepsTheHelpersWordsAndTryAgainGoesOn() async {
+        let r = await rig(script: { a, at, n in
+            n == 0 ? HelperStatus(state: .failed, action: a, message: "Not enough free space. Your system is unchanged.", at: at)
+                : HelperStatus(state: .done, action: a, step: "check", at: at)
+        })
+        await r.model.installUpdate()
+        guard case .failed(let f) = r.model.install else { return XCTFail("\(r.model.install)") }
+        XCTAssertEqual(f.message, "Not enough free space. Your system is unchanged.")
+        await r.model.tryAgain()
+        XCTAssertEqual(r.model.install, .ready(version: "0.2.0"))
+    }
+
+    func testAnAppThatOpensAgainFindsTheWorkAsItIs() async throws {
+        for (state, step, expected) in [("done", "check", InstallPhase.ready(version: "0.2.0")), ("done", "stopped", .paused(version: "0.2.0")),
+                                        ("working", "translate", .paused(version: "0.2.0"))] {
+            // "working" and never a word again: the Mac was switched off in the middle
+            let r = await rig(script: { a, at, _ in HelperStatus(state: .working, action: a, message: "Words.", progress: 0.5, at: at) })
+            try writeStatus(r, state, step: step)
+            await r.model.resumeWhole()
+            XCTAssertEqual(r.model.install, .idle, "nothing was begun here")
+            r.model.prefs.startedWhole = "0.2.0"
+            await r.model.resumeWhole()
+            XCTAssertEqual(r.model.install, expected)
+        }
+        let r = await rig()
+        r.model.prefs.startedWhole = "0.2.0"
+        try writeStatus(r, "done", step: "check", version: "9", action: "apply-app")
+        await r.model.resumeWhole()
+        XCTAssertEqual(r.model.install, .paused(version: "0.2.0"))
+    }
+
+    func testTheAppComesFirst() async {
+        let r = await rig()
+        XCTAssertFalse(r.model.appFirst)
+        r.model.appStatus = .available(AvailableUpdate(version: "0.2.0", page: Links.releaseNotes, assetName: "", assetURL: nil, sumsURL: nil))
+        XCTAssertTrue(r.model.appFirst)
+    }
+
+    func testTheOldAppsReleasesAndAnswersAreNotOurs() async throws {
+        XCTAssertNil(SemVer(tag: "system-update-v0.1.3", prefix: "system-v"))
+        XCTAssertEqual(UpdateFlavor.system.tagPrefix, "system-update-v")
+        // the app of 0.1.2 left "nothing new" behind an hour ago
+        let release = TestRelease(whole: true), now = Date(timeIntervalSince1970: 1_800_000_000)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("old-\(UUID().uuidString).json")
+        try Data(#"{"checkedAt":\#(now.timeIntervalSince1970 - 3600),"appVersion":"0.1.0"}"#.utf8).write(to: file)
+        let checker = UpdateChecker(appVersion: "0.1.0", bundle: BundleInfo(installer: "0.1.0"), transport: TestRevocations(key: release.key).transport(release.feedJSON),
+                                    now: { now }, cacheFile: file, flavor: .system, key: release.key.publicKey.rawRepresentation, serials: memorySerials())
+        guard case .available(let u) = await checker.outcome() else { return XCTFail("not offered") }
+        XCTAssertEqual(u.version, "0.2.0")
+    }
+
+    func testOnlyAWholeManifestNamesSystemFiles() throws {
+        let good = String(decoding: TestRelease(whole: true).served["manifest.json"]!, as: UTF8.self)
+        XCTAssertTrue(try ManifestRules.parse(Data(good.utf8)).whole)
+        let sha = String(repeating: "0", count: 64)
+        for (a, b) in [("esp:anathema/xkc.bin", "esp:anathema/other.bin"), ("system:parts.json", "system:other.json"), ("system:kit.tar", "system:../kit.tar"),
+                       (#""component":"system""#, #""component":"other""#), (#""room":9000000"#, #""room":-1"#), (#""format":1"#, #""format":1,"kind":"drivers""#),
+                       (#""files":["#, #""files":[{"name":"programs.tar","target":"programs:programs.tar","sha256":"\#(sha)","size":1,"component":"programs"},"#)] {
+            XCTAssertTrue(good.contains(a))
+            XCTAssertThrowsError(try ManifestRules.parse(Data(good.replacingOccurrences(of: a, with: b).utf8)), b)
+        }
+    }
+
+    func testDurations() {
+        XCTAssertEqual([1, 48, 89, 95, 121, 180].map(UpdateText.duration), ["about 5 minutes", "about 50 minutes", "about 90 minutes", "about 2 hours", "about 2½ hours", "about 3 hours"])
+    }
+}
+
+@MainActor
 final class MockAndDashboardTests: XCTestCase {
     func defaults() -> UserDefaults { UserDefaults(suiteName: "t-\(UUID().uuidString)")! }
 
@@ -400,7 +584,7 @@ final class MockAndDashboardTests: XCTestCase {
                                 installJSON: dir.appendingPathComponent("install.json"), preinstalledDaemon: dir.appendingPathComponent("p"))
         try Data(#"{"format":1,"system":"0.5.0","build":"abc1234","built":"2026-12-14","components":{"loader":"0.5.0","kexts":"0.4.0"},"previous":null,"updated":null}"#.utf8).write(to: paths.installJSON)
         let seen = Hits()
-        let feed = #"[{"tag_name":"system-v0.5.0","html_url":"http://10.0.2.2:8000/x","assets":[]}]"#
+        let feed = #"[{"tag_name":"system-update-v0.5.0","html_url":"http://10.0.2.2:8000/x","assets":[]}]"#
         let m = CompanionBuild.make(mock: nil, defaults: d, network: UpdateTransport { r in seen.add(r.url!.absoluteString); return (Data(feed.utf8), 200) },
                                     version: "9.9.9", paths: paths)
         await m.loadHardware()
@@ -472,7 +656,7 @@ final class InBetweenUpdateTests: XCTestCase {
         let revocations = TestRevocations(key: key).transport("[\(one)]")
         let transport = UpdateTransport { r in
             let url = r.url!
-            if let release = releases.first(where: { url.path.contains("/system-v\($0.version)/") }) {
+            if let release = releases.first(where: { url.path.contains("/system-update-v\($0.version)/") }) {
                 guard let d = release.served[url.lastPathComponent] else { return (Data(), 404) }
                 return (d, 200)
             }

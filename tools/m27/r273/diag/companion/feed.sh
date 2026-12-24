@@ -22,9 +22,9 @@ for ver in sorted(os.listdir(d), key=lambda s: [int(x) for x in s.split('.')] if
     p = os.path.join(d, ver)
     if not os.path.isdir(p): continue
     m = json.load(open(os.path.join(p, 'manifest.json')))
-    rels.append({"tag_name": f"system-v{ver}", "name": f"Anathema {ver}", "body": m.get("notes", ""), "draft": False,
+    rels.append({"tag_name": f"system-update-v{ver}", "name": f"Anathema {ver}", "body": m.get("notes", ""), "draft": False,
                  "prerelease": False, "published_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                 "html_url": f"https://github.com/summythq/anathema/releases/tag/system-v{ver}",
+                 "html_url": f"https://github.com/summythq/anathema/releases/tag/system-update-v{ver}",
                  "assets": [{"name": a, "size": os.path.getsize(os.path.join(p, a)),
                              "browser_download_url": f"http://10.0.2.2:8088/{ver}/{a}"} for a in sorted(os.listdir(p))]})
 json.dump(rels, open(os.path.join(d, 'releases.json'), 'w'), indent=1)

@@ -19,7 +19,7 @@ It is a real macOS 27 app: Swift 6, SwiftUI with Observation, arm64, deployment 
 
 The Updates screen downloads, verifies and installs signed system updates:
 
-1. Check: one call to the GitHub Releases API (tags `system-vX.Y.Z`), then `manifest.json` and `manifest.json.sig` of the newest release, for the size and notes.
+1. Check: one call to the GitHub Releases API (tags `system-update-vX.Y.Z`), then `manifest.json` and `manifest.json.sig` of the newest release, for the size and notes.
 2. Install update: registers the daemon (`SMAppService`, once, only on a system without the preinstalled one; it runs `/Library/Anathema/anathema-update-helper`, which has to be there already), downloads the files into `~/Library/Caches/Anathema/updates/<version>/`, checks the Ed25519 signature on the manifest (project key embedded in `AnathemaKit`) and every file's size and sha256, then writes a request into `/Library/Anathema/Updates/requests/`.
 3. The root helper (`anathema-update-helper`, copied into the app by `make-app.sh` from `HELPER_BIN`) re-verifies and installs. The app polls `/Library/Anathema/Updates/status.json` for progress. Then Restart now (a native restart Apple event).
 4. Undo last update shows whenever `/Library/Anathema/install.json` has a `previous` set.

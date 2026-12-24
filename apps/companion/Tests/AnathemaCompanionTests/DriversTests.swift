@@ -32,7 +32,7 @@ final class SignedRelease: @unchecked Sendable {
     static func system(build: String) -> SignedRelease {
         let data = Data(repeating: 1, count: 1000)
         let manifest = #"{"format":1,"version":"0.2.0","macos":{"version":"27.3","build":"\#(build)"},"files":[{"name":"xkc.bin","target":"esp:anathema/xkc.bin","component":"kexts","sha256":"\#(hex(data))","size":1000}]}"#
-        return SignedRelease(tag: "system-v0.2.0", manifest: manifest, files: ["xkc.bin": data])
+        return SignedRelease(tag: "system-update-v0.2.0", manifest: manifest, files: ["xkc.bin": data])
     }
 
     var feedJSON: String {
@@ -162,7 +162,7 @@ final class DriverFlowTests: XCTestCase {
         try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let features = FeatureFile(url: dir.appendingPathComponent("features.json"), ownerOK: { $0 == getuid() })
         writeFeatures(#"{"EnableDriverUpdates":\#(drivers),"EnableMacOSBuildUpdates":\#(builds)}"#, to: features.url)
-        let system = release.tag.hasPrefix("system-v")
+        let system = release.tag.hasPrefix("system-update-v")
         let model = CompanionModel(appVersion: "0.1.0", provider: BuildInfo(build: "27D5105a"),
                                    compatProvider: CompatProvider(fetch: { _ in throw URLError(.notConnectedToInternet) }, cacheFile: nil),
                                    checker: system ? checker(.system, "0.1.0") : nil,

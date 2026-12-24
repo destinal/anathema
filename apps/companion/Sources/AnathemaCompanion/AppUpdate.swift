@@ -133,15 +133,17 @@ extension CompanionModel {
     }
 
     /// After an app update the helper keeps the new app only if it says it started.
-    func confirmLaunch() {
+    /// True when this is that start.
+    @discardableResult func confirmLaunch() -> Bool {
         guard let paths = services?.channel.paths, let data = try? Data(contentsOf: paths.appPending),
               let pending = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              pending["version"] as? String == appVersion else { return }
+              pending["version"] as? String == appVersion else { return false }
         // written under another dot name and renamed, so the helper reads all of it or nothing
         let tmp = paths.requests.appendingPathComponent(".\(UUID().uuidString.lowercased()).tmp")
-        guard (try? Data(appVersion.utf8).write(to: tmp)) != nil else { return }
-        guard rename(tmp.path, paths.launchedMarker.path) == 0 else { try? FileManager.default.removeItem(at: tmp); return }
+        guard (try? Data(appVersion.utf8).write(to: tmp)) != nil else { return true }
+        guard rename(tmp.path, paths.launchedMarker.path) == 0 else { try? FileManager.default.removeItem(at: tmp); return true }
         Task { await startNewHelper() }
+        return true
     }
 
     /// The old helper puts the new one in place as its last step and ends. What the new one has to repair on this Mac

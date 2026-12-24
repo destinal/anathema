@@ -367,7 +367,7 @@ mod tests {
             release("installer-v0.10.0", false, false),
             release("installer-v0.11.0", false, true),
             release("installer-v0.13.0-test", false, false),
-            release("system-v9.0.0", false, false),
+            release("system-update-v9.0.0", false, false),
         ];
         assert_eq!(picked(&list, "0.1.0"), Some(("0.10.0".into(), None)));
         assert_eq!(picked(&list, "0.10.0"), Some(("0.10.0".into(), None)));
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn an_installer_far_down_the_list_is_found() {
         // 40 releases of other things come first: the old request for 30 did not reach the installer
-        let mut list: Vec<_> = (0..39).map(|i| release(&format!("system-v0.1.{i}"), false, false)).collect();
+        let mut list: Vec<_> = (0..39).map(|i| release(&format!("system-update-v0.1.{i}"), false, false)).collect();
         list.push(release("installer-v0.2.0", false, false));
         let mut asked = vec![];
         let got = all_pages(|p| {
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!((got.len(), asked), (40, vec![1]));
         assert_eq!(picked(&got, "0.1.0"), Some(("0.2.0".into(), None)));
         // and on the third page
-        let full: Vec<_> = (0..PER_PAGE).map(|i| release(&format!("system-v0.1.{i}"), false, false)).collect();
+        let full: Vec<_> = (0..PER_PAGE).map(|i| release(&format!("system-update-v0.1.{i}"), false, false)).collect();
         let got = all_pages(|p| Ok(if p < 3 { full.clone() } else { list.clone() })).unwrap();
         assert_eq!(got.len(), 2 * PER_PAGE + 40);
         assert_eq!(picked(&got, "0.1.0"), Some(("0.2.0".into(), None)));
