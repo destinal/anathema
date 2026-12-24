@@ -1132,12 +1132,14 @@ fn real_main() -> Result<(), String> {
     files.push(work.join("ftab.c"));
     files.push(work.join("entries.s"));
     files.push(work.join("bridges.s"));
+    // the converter of Swift values, for calls in either direction
+    let need_layouts = doors.len() > 0 || m.imports.iter().any(|i| swiftxi::next_call(&i.name).is_some());
     if !portable {
         files.push(rtdir.join("aot_rt.c"));
         files.push(rtdir.join("aot_abi.c"));
         files.push(rtdir.join("aot_eh.c"));
         files.push(rtdir.join("aot_x86.s"));
-        if doors.len() > 0 {
+        if need_layouts {
             files.push(rtdir.join("aot_swlayout.c"));
             files.push(rtdir.join("aot_swhook.c"));
         }
@@ -1185,7 +1187,7 @@ fn real_main() -> Result<(), String> {
         report_set(|r| r.rt_stamp = stamp_txt.trim().to_string());
         inc_dir = resolve_inc_dir(Some(&dir), &rtdir)?;
         for f in RT_FILES {
-            if (f == "aot_cxx.cpp" && !need_cxx) || (matches!(f, "aot_swlayout.c" | "aot_swhook.c") && doors.len() == 0) {
+            if (f == "aot_cxx.cpp" && !need_cxx) || (matches!(f, "aot_swlayout.c" | "aot_swhook.c") && !need_layouts) {
                 continue;
             }
             let o = dir.join(format!("{f}.o"));

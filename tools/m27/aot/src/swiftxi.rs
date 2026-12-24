@@ -11,18 +11,26 @@
 //! (a word below 4 GB is an extra inhabitant, never an object: Darwin keeps the low 4 GB unmapped). Only a small grammar
 //! is read: anything it does not know ends the walk, and the registers after an argument of unknown size are left alone,
 //! so an unknown name never converts anything.
+//!
+//! `Data?` is the other case (KNOWN-ISSUES E11): Data is an enum of several references and keeps its tag in their spare
+//! bits, 0xF000000000000007 on arm64 and 0xFF00000000000007 on x86_64, so its nil is 0xF000000000000000 in the second word
+//! there and 0xFF00000000000000 here. No Data has either value, nor does anything else in practice, so for a function with
+//! a `Data?` among its parameters (or results) the runtime looks for them in all registers: that works behind an argument
+//! of unknown size too. Freeform's boards need it (Coherence's Capsule.serializedData(_:version:allowedAppFormats:fileSignature:)).
 
 /// Registers to convert: bit k of `args` is arm x(k) before the call, bit k of `res` is x(k) after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XiCall {
     pub args: u8,
     pub res: u8,
+    /// a `Data?` among the arguments, among the results
+    pub data: (bool, bool),
 }
 
 impl XiCall {
     /// The `how` argument of aot_call_swiftxi.
     pub fn how(self) -> u32 {
-        self.args as u32 | (self.res as u32) << 8
+        self.args as u32 | (self.res as u32) << 8 | (self.data.0 as u32) << 13 | (self.data.1 as u32) << 14
     }
 }
 
@@ -38,9 +46,11 @@ struct Ty {
     /// how many of the slot's extra inhabitants the type's own cases take: from 2 on, #1 is among them, the first one
     /// whose bits differ (a class 0, `K?` 1, `K??` 2)
     used: u8,
+    /// Foundation.Data
+    data: bool,
 }
 
-const UNKNOWN: Ty = Ty { words: None, slots: 0, xi: false, used: 0 };
+const UNKNOWN: Ty = Ty { words: None, slots: 0, xi: false, used: 0, data: false };
 
 #[derive(Clone, Debug, PartialEq)]
 enum Node {
@@ -62,6 +72,8 @@ struct P<'a> {
     i: usize,
     stack: Vec<Node>,
     subst: Vec<Node>,
+    /// the words of the identifiers so far, for `0`
+    words: Vec<String>,
 }
 
 impl P<'_> {
@@ -79,6 +91,54 @@ impl P<'_> {
             self.i += 1;
         }
         std::str::from_utf8(&self.s[st..self.i]).ok()?.parse().ok()
+    }
+    /// An identifier, at its first digit; `0` puts words of earlier ones in (the demangler's demangleIdentifier).
+    fn identifier(&mut self) -> Option<String> {
+        let mut substs = false;
+        if self.peek() == Some(b'0') {
+            self.i += 1;
+            if self.peek() == Some(b'0') {
+                return None; // punycode
+            }
+            substs = true;
+        }
+        let mut id = String::new();
+        loop {
+            while substs {
+                let Some(c) = self.peek().filter(u8::is_ascii_alphabetic) else { break };
+                self.i += 1;
+                substs = c.is_ascii_lowercase();
+                id += self.words.get((c.to_ascii_lowercase() - b'a') as usize)?;
+            }
+            if self.peek() == Some(b'0') {
+                self.i += 1;
+                break;
+            }
+            let n = self.natural()?;
+            let t = std::str::from_utf8(self.s.get(self.i..self.i.checked_add(n)?)?).ok()?;
+            self.i += n;
+            id += t;
+            let b = t.as_bytes();
+            let mut start = None;
+            for k in 0..=b.len() {
+                let c = b.get(k).copied().unwrap_or(0);
+                if let Some(st) = start {
+                    if c == b'_' || c == 0 || (!b[k - 1].is_ascii_uppercase() && c.is_ascii_uppercase()) {
+                        if k - st >= 2 && self.words.len() < 26 {
+                            self.words.push(t[st..k].to_string());
+                        }
+                        start = None;
+                    }
+                }
+                if start.is_none() && !c.is_ascii_digit() && c != b'_' && c != 0 {
+                    start = Some(k);
+                }
+            }
+            if !substs {
+                break;
+            }
+        }
+        Some(id)
     }
     fn pop_ty(&mut self) -> Option<Ty> {
         match self.stack.pop()? {
@@ -127,11 +187,11 @@ impl P<'_> {
             return Some(());
         }
         let n = match c {
-            b'i' | b'u' => Node::Ty(Ty { words: Some(1), slots: 0, xi: false, used: 0 }),
-            b'b' => Node::Ty(Ty { words: Some(1), slots: 0, xi: true, used: 0 }),
-            b'd' | b'f' => Node::Ty(Ty { words: Some(0), slots: 0, xi: false, used: 0 }),
-            b'S' => Node::Ty(Ty { words: Some(2), slots: 0b10, xi: true, used: 0 }),
-            b'v' | b'V' | b'O' => Node::Ty(Ty { words: Some(1), slots: 0, xi: true, used: 0 }),
+            b'i' | b'u' => Node::Ty(Ty { words: Some(1), slots: 0, xi: false, used: 0, data: false }),
+            b'b' => Node::Ty(Ty { words: Some(1), slots: 0, xi: true, used: 0, data: false }),
+            b'd' | b'f' => Node::Ty(Ty { words: Some(0), slots: 0, xi: false, used: 0, data: false }),
+            b'S' => Node::Ty(Ty { words: Some(2), slots: 0b10, xi: true, used: 0, data: false }),
+            b'v' | b'V' | b'O' => Node::Ty(Ty { words: Some(1), slots: 0, xi: true, used: 0, data: false }),
             b'a' | b'D' | b'h' | b'p' | b'P' | b'q' => Node::Generic(c as char),
             b'o' if count == 1 => Node::Module("__C"),
             b'C' if count == 1 => Node::Module("__C_Synthesized"),
@@ -147,12 +207,13 @@ impl P<'_> {
         let Node::Ident(name) = self.stack.pop()? else { return None };
         let ctx = self.stack.pop()?;
         let ty = match (kind, &ctx) {
-            (b'C', _) => Ty { words: Some(1), slots: 1, xi: true, used: 0 },
+            (b'C', _) => Ty { words: Some(1), slots: 1, xi: true, used: 0, data: false },
             (b'V', Node::Module("Swift")) => match name.as_str() {
-                "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => Ty { words: Some(1), slots: 0, xi: false, used: 0 },
+                "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => Ty { words: Some(1), slots: 0, xi: false, used: 0, data: false },
                 _ => UNKNOWN,
             },
-            (b'V', Node::Ident(m)) if m == "CoreGraphics" && name == "CGFloat" => Ty { words: Some(0), slots: 0, xi: false, used: 0 },
+            (b'V', Node::Ident(m)) if m == "CoreGraphics" && name == "CGFloat" => Ty { words: Some(0), slots: 0, xi: false, used: 0, data: false },
+            (b'V', Node::Ident(m)) if m == "Foundation" && name == "Data" => Ty { words: Some(2), slots: 0, xi: true, used: 0, data: true },
             _ => UNKNOWN,
         };
         if !matches!(ctx, Node::Ident(_) | Node::Module(_) | Node::Ty(_)) {
@@ -172,8 +233,8 @@ impl P<'_> {
             }
         }
         let ty = match self.stack.pop()? {
-            Node::Generic('a' | 'D' | 'h') => Ty { words: Some(1), slots: 1, xi: true, used: 0 },
-            Node::Generic('p' | 'P') => Ty { words: Some(1), slots: 0, xi: true, used: 0 },
+            Node::Generic('a' | 'D' | 'h') => Ty { words: Some(1), slots: 1, xi: true, used: 0, data: false },
+            Node::Generic('p' | 'P') => Ty { words: Some(1), slots: 0, xi: true, used: 0, data: false },
             Node::Generic('q') if args.len() == 1 => optional(args[0]),
             Node::Ty(_) => UNKNOWN,
             _ => return None,
@@ -209,7 +270,7 @@ fn optional(t: Ty) -> Ty {
         Ty { used: t.used.saturating_add(1), ..t }
     } else {
         // no extra inhabitants: a tag byte after the value
-        Ty { words: t.words.map(|w| w + 1), slots: t.slots, xi: true, used: 0 }
+        Ty { words: t.words.map(|w| w + 1), slots: t.slots, xi: true, used: 0, data: false }
     }
 }
 
@@ -258,31 +319,71 @@ pub fn xi_call(name: &str) -> Option<XiCall> {
     let s = name.strip_prefix('_').unwrap_or(name);
     // the runtime gives every generic class libswiftCore's own witness table (rt aot_call_swiftxi, bit 12)
     if matches!(s, "swift_allocateGenericClassMetadata" | "swift_allocateGenericClassMetadataWithLayoutString") {
-        return Some(XiCall { args: 0, res: 0x10 });
+        return Some(XiCall { args: 0, res: 0x10, data: (false, false) });
     }
     let s = s.strip_prefix("$s")?;
     // the entity's own suffix: a function (maybe throwing), an allocating init, a getter or setter (maybe static).
     // `KF` is tried after `F`: a K before F can be the last letter of a substitution (`AK`).
     let body = s.strip_suffix('Z').unwrap_or(s);
-    for (suffix, what) in [("cfC", 'f'), ("F", 'f'), ("KF", 'f'), ("vg", 'g'), ("vs", 's')] {
+    for (suffix, what) in [("cfC", 'f'), ("KcfC", 'f'), ("F", 'f'), ("KF", 'f'), ("YaF", 'a'), ("YaKF", 'a'), ("vg", 'g'), ("vs", 's')] {
         if let Some(b) = body.strip_suffix(suffix) {
             if let Some(c) = read(b.as_bytes(), what) {
-                return (c.args | c.res != 0).then_some(c);
+                return (c.args | c.res != 0 || c.data.0 || c.data.1).then_some(c);
             }
         }
     }
     None
 }
 
+/// Native functions that hand out the next element of a sequence as an `Element?`, in memory. An element that is itself an
+/// Optional of a reference makes that a `T??`, and the end of the sequence is then extra inhabitant 1: a loop in translated
+/// code took the native 2 for an object (Podcasts died at the end of an AsyncPublisher of optional objects). Only the call
+/// knows the type, so the runtime asks its metadata (rt/aot_swhook.c next_call).
+///
+/// The number: bit 0 async (the result is there when the continuation runs, and its address was in x0; else in x8), bit 1
+/// throwing (async: an error in the continuation's x20), bits 4-6 where the element type comes from, bits 8-10 the argument
+/// register that says it.
+const NEXT: &[(&str, u32)] = &[
+    // AsyncIteratorProtocol.next(), next(isolation:); IteratorProtocol.next(): Self's metadata, then its witness table
+    ("$sScI4next7ElementQzSgyYaKFTj", 1 | 2 | N_ASYNC_ITERATOR | 1 << 8),
+    ("$sScI4next9isolation7ElementQzSgScA_pSgYi_tYa7FailureQzYKFTj", 1 | 2 | N_ASYNC_ITERATOR | 4 << 8),
+    ("$sSt4next7ElementQzSgyFTj", N_ITERATOR),
+    // the iterators of AsyncStream, AsyncThrowingStream, the task groups and Observations: Self's metadata, whose first
+    // argument is the element
+    ("$sScS8IteratorV4nextxSgyYaF", 1 | N_ARGUMENT | 1 << 8),
+    ("$sScS8IteratorV4next9isolationxSgScA_pSgYi_tYaF", 1 | N_ARGUMENT | 3 << 8),
+    ("$sScs8IteratorV4nextxSgyYaKF", 1 | 2 | N_ARGUMENT | 1 << 8),
+    ("$sScs8IteratorV4next9isolationxSgScA_pSgYi_tYaq_YKF", 1 | 2 | N_ARGUMENT | 3 << 8),
+    ("$sScG4next9isolationxSgScA_pSgYi_tYaF", 1 | N_ARGUMENT | 3 << 8),
+    ("$sScG8IteratorV4next9isolationxSgScA_pSgYi_tYaF", 1 | N_ARGUMENT | 3 << 8),
+    ("$sScg4next9isolationxSgScA_pSgYi_tYaKF", 1 | 2 | N_ARGUMENT | 3 << 8),
+    ("$sScg8IteratorV4next9isolationxSgScA_pSgYi_tYaq_YKF", 1 | 2 | N_ARGUMENT | 3 << 8),
+    ("$s11Observation12ObservationsV8IteratorV4next9isolationxSgScA_pSgYi_tYaq_YKF", 1 | 2 | N_ARGUMENT | 3 << 8),
+    // AsyncPublisher.Iterator, AsyncThrowingPublisher.Iterator: the first argument is a Publisher, its Output the element
+    ("$s7Combine14AsyncPublisherV8IteratorV4next6OutputQzSgyYaF", 1 | N_PUBLISHER | 1 << 8),
+    ("$s7Combine22AsyncThrowingPublisherV8IteratorV4next6OutputQzSgyYaKF", 1 | 2 | N_PUBLISHER | 1 << 8),
+    // AnyIterator's box: the class of the object in x20
+    ("$ss19_AnyIteratorBoxBaseC4nextxSgyFTj", N_BOX),
+];
+const N_ASYNC_ITERATOR: u32 = 0;
+const N_ITERATOR: u32 = 1 << 4;
+const N_ARGUMENT: u32 = 2 << 4;
+const N_PUBLISHER: u32 = 3 << 4;
+const N_BOX: u32 = 4 << 4;
+
+/// The `how` of rt aot_call_next for a function of NEXT (a Mach-O symbol).
+pub fn next_call(name: &str) -> Option<u32> {
+    let s = name.strip_prefix('_').unwrap_or(name);
+    NEXT.iter().find(|e| e.0 == s).map(|e| e.1)
+}
+
 fn read(s: &[u8], what: char) -> Option<XiCall> {
-    let mut p = P { s, i: 0, stack: vec![], subst: vec![] };
+    let mut p = P { s, i: 0, stack: vec![], subst: vec![], words: vec![] };
     while let Some(c) = p.next() {
         match c {
-            b'1'..=b'9' => {
+            b'0'..=b'9' => {
                 p.i -= 1;
-                let n = p.natural()?;
-                let id = std::str::from_utf8(p.s.get(p.i..p.i + n)?).ok()?.to_string();
-                p.i += n;
+                let id = p.identifier()?;
                 p.push_subst(Node::Ident(id));
             }
             b'A' => p.substitution()?,
@@ -290,31 +391,41 @@ fn read(s: &[u8], what: char) -> Option<XiCall> {
             b's' => p.stack.push(Node::Module("Swift")),
             b'C' | b'V' | b'O' => p.nominal(c)?,
             b'y' => p.stack.push(Node::Empty),
+            // the first type parameter of the context
+            b'x' => p.stack.push(Node::Ty(UNKNOWN)),
             b'_' => p.stack.push(Node::Marker),
             b'G' => p.bound_generic()?,
+            b'E' => {
+                // an extension: the type, then the module it is in
+                let (Node::Ident(_) | Node::Module(_)) = p.stack.pop()? else { return None };
+                p.pop_ty()?;
+                p.stack.push(Node::Ty(UNKNOWN));
+            }
             b't' => p.tuple()?,
             b'X' if p.peek() == Some(b'l') && p.stack.last() == Some(&Node::Empty) => {
                 // `y Xl`: AnyObject, not a substitution of its own
                 p.i += 1;
                 p.stack.pop();
-                p.stack.push(Node::Ty(Ty { words: Some(1), slots: 1, xi: true, used: 0 }));
+                p.stack.push(Node::Ty(Ty { words: Some(1), slots: 1, xi: true, used: 0, data: false }));
             }
             // word substitutions (`0`), generics, closures, existentials, async, typed throws ...: not read
             _ => return None,
         }
     }
     let (args, res) = match what {
-        'f' => {
+        'f' | 'a' => {
             let params = list(p.stack.pop()?)?;
             let result = list(p.stack.pop()?)?;
-            (params, result)
+            // an async function's results come to its continuation, not back to the call
+            (params, if what == 'a' { vec![] } else { result })
         }
         'g' => (vec![], list(p.stack.pop()?)?),
         _ => (list(p.stack.pop()?)?, vec![]),
     };
     // more than four result words come back in memory
     let res_mask = if words(&res).is_some_and(|w| w <= 4) { mask(&res, 4) } else { 0 };
-    Some(XiCall { args: mask(&args, 8), res: res_mask })
+    let data = |t: &[Ty]| t.iter().any(|t| t.data && t.used >= 1);
+    Some(XiCall { args: mask(&args, 8), res: res_mask, data: (data(&args), data(&res)) })
 }
 
 #[cfg(test)]
@@ -322,7 +433,7 @@ mod tests {
     use super::{xi_call, XiCall};
 
     fn x(args: u8, res: u8) -> Option<XiCall> {
-        Some(XiCall { args, res })
+        Some(XiCall { args, res, data: (false, false) })
     }
 
     // The names and register layouts are from swiftc 6.4.4's IR for these declarations (both targets agree on the
@@ -367,11 +478,32 @@ mod tests {
         assert_eq!(xi_call("_$s1T2g5ySiSb_s4Int8Vs5Int32VSuAA1KCSgSgSSAJtF"), x(0b1001_0000, 0));
         // g6(Error??, Any.Type??): existentials are not read
         assert_eq!(xi_call("_$s1T2g6ySis5Error_pSgSg_ypXpSgSgtF"), None);
-        // g7(Data, K??): Data's size is unknown
-        assert_eq!(xi_call("_$s1T2g7ySi10Foundation4DataV_AA1KCSgSgtF"), None);
+        // g7(Data, K??): Data takes two registers
+        assert_eq!(xi_call("_$s1T2g7ySi10Foundation4DataV_AA1KCSgSgtF"), x(0b100, 0));
         // n1() -> String??, n4() -> K???
         assert_eq!(xi_call("_$s1T2n1SSSgSgyF"), x(0, 0b10));
         assert_eq!(xi_call("_$s1T2n4AA1KCSgSgSgyF"), x(0, 0b1));
+    }
+
+    #[test]
+    fn optional_data() {
+        let d = |args, res| Some(XiCall { args: 0, res: 0, data: (args, res) });
+        // Capsule.serializedData(_: CRContext, version: CRCodableVersion, allowedAppFormats: [Int16]?, fileSignature: Data?)
+        // throws -> Data: `0D0` is the word Data, AJ is Data?, and nobody knows the size of a CRCodableVersion
+        let n = "_$s9Coherence7CapsuleV14serializedData_7version17allowedAppFormats13fileSignature10Foundation0D0VAA9CRContextC_AA16CRCodableVersionOSays5Int16VGSgAJSgtKF";
+        assert_eq!(xi_call(n), d(true, false));
+        // Capsule.init(serializedData: Data, allowedAppFormats: [Int16]?, fileSignature: Data?) throws
+        assert_eq!(xi_call("_$s9Coherence7CapsuleV14serializedData17allowedAppFormats13fileSignatureACyxG10Foundation0D0V_Says5Int16VGSgAJSgtKcfC"), d(true, false));
+        // URLRequest.httpBody, both ways
+        assert_eq!(xi_call("_$s10Foundation10URLRequestV8httpBodyAA4DataVSgvs"), d(true, false));
+        assert_eq!(xi_call("_$s10Foundation10URLRequestV8httpBodyAA4DataVSgvg"), d(false, true));
+        // String.data(using: String.Encoding, allowLossyConversion: Bool) -> Data?
+        assert_eq!(xi_call("_$sSS10FoundationE4data5using20allowLossyConversionAA4DataVSgSSAAE8EncodingV_SbtF"), d(false, true));
+        // NSFileHandle.read(upToCount: Int) throws -> Data?; and a Data that is always there
+        assert_eq!(xi_call("_$sSo12NSFileHandleC10FoundationE4read9upToCountAC4DataVSgSi_tKF"), d(false, true));
+        assert_eq!(xi_call("_$s1T1fyy10Foundation4DataVF"), None);
+        // f(_: Data?) async throws -> Data?: the result doesn't come back to the call
+        assert_eq!(xi_call("_$s1T1fy10Foundation4DataVSgAFYaKF"), d(true, false));
     }
 
     #[test]

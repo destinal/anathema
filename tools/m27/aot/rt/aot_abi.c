@@ -2321,9 +2321,14 @@ static inline u64 xi_to_arm(u64 v) { return v && v < XI_LEAST && !(v & 1) ? v >>
 
 static void xi_class_witnesses(u64 md);
 
+/* nil of a Data? (and of a Data??) in its second word; see swiftxi.rs */
+static inline u64 xi_data_to_x86(u64 v) { return v == 0xf000000000000000ull || v == 0xb000000000000000ull ? v | 0x0f00000000000000ull : v; }
+static inline u64 xi_data_to_arm(u64 v) { return v == 0xff00000000000000ull || v == 0xbf00000000000000ull ? v & ~0x0f00000000000000ull : v; }
+
 /* A call to a native Swift function with such a reference in argument registers (how bits 0-7) or result registers
  * (bits 8-11), known from its mangled name (swiftxi.rs). Another translated image uses the arm rule itself.
- * Bit 12: the result is the new metadata of a generic class of the program. */
+ * Bit 12: the result is the new metadata of a generic class of the program. Bit 13: a Data? is among the arguments, bit 14:
+ * among the results. */
 void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
     if (aot_is_entry(target)) {
         aot_call_generic(c, target);
@@ -2331,9 +2336,13 @@ void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
     }
     for (int i = 0; i < 8; i++)
         if (how >> i & 1) c->x[i] = xi_to_x86(c->x[i]);
+    if (how >> 13 & 1)
+        for (int i = 0; i < 8; i++) c->x[i] = xi_data_to_x86(c->x[i]);
     aot_call_generic(c, target);
     for (int i = 0; i < 4; i++)
         if (how >> (8 + i) & 1) c->x[i] = xi_to_arm(c->x[i]);
+    if (how >> 14 & 1)
+        for (int i = 0; i < 4; i++) c->x[i] = xi_data_to_arm(c->x[i]);
     if (how >> 12 & 1) xi_class_witnesses(c->x[0]);
 }
 

@@ -5,7 +5,10 @@
 // marks their entries; a native call of one comes here (aot_enter_c). Values are turned into the arm64 layout on the way in
 // and back on the way out, so that native memory holds x86_64 layouts only. Calls within the program don't pass here.
 //
-// Only linked into programs that have such functions. M27AOT_SWIFT_LAYOUT=0 or the boot argument m27aot_swift=0 turns it off.
+// The other direction, a call from the program into native code, is swiftxi.rs's where the function's name tells the type of
+// its values. For the next element of a sequence only the metadata at the call does: next_call below.
+//
+// Only linked into programs that have such functions or calls. M27AOT_SWIFT_LAYOUT=0 or the boot argument m27aot_swift=0 turns it off.
 #include "aot.h"
 #include "aot_swlayout.h"
 #include "aot_swtypes.h"
@@ -408,6 +411,98 @@ static void door(cpu_t *c, eframe *f) {
 
 // for aot_enter_c. Not from a constructor: that takes another section header, and small libraries have no room for it
 __attribute__((visibility("hidden"))) void (*aot_sw_door)(cpu_t *c, eframe *f) = door;
+
+// ---- the next element of a sequence, from native code ----
+void aot_call_generic(cpu_t *c, u64 target);
+#ifdef __APPLE__
+#define AOT_CSYM(n) "_" #n
+#else
+#define AOT_CSYM(n) #n
+#endif
+enum { NX_ASYNC = 1, NX_THROWS = 2 }; // `how`, see swiftxi.rs NEXT
+enum { NX_ASYNC_ITERATOR, NX_ITERATOR, NX_ARGUMENT, NX_PUBLISHER, NX_BOX };
+
+static const void *assoc_of(const void *wt, const void *self, const char *base, const char *which) {
+    const void *b = dlsym(RTLD_DEFAULT, base), *w = dlsym(RTLD_DEFAULT, which);
+    return b && w ? assoc_type(0, wt, self, b, w).md : NULL;
+}
+static const void *element_of(int kind, const void *const *md, const void *wt) {
+    u32 flags;
+    switch (kind) {
+    case NX_ASYNC_ITERATOR: case NX_ITERATOR:
+        if (translated(*(const void *const *)wt)) return NULL; // the program's own iterator writes the arm64 form
+        return kind == NX_ITERATOR ? assoc_of(wt, md, "$sStTL", "$s7ElementStTl") : assoc_of(wt, md, "$sScITL", "$s7ElementScITl");
+    case NX_BOX: return md[10]; // the first word after what every Swift class's metadata has
+    }
+    if ((u64)md[0] != 0x200) return NULL; // a struct, a generic one: its arguments follow
+    memcpy(&flags, md[1], 4);
+    if (!(flags & 0x80)) return NULL;
+    return kind == NX_PUBLISHER ? assoc_of(md[3], md[2], "$s7Combine9PublisherTL", "$s6Output7Combine9PublisherPTl") : md[2];
+}
+
+// An async function's result is there when it jumps to the continuation in its context, which is the caller's. While such a
+// call is on its way, next_back stands there and the real one waits here, found by the context's address.
+typedef struct waiting { struct waiting *next; u64 ctx, back, out; const void *md; int throws; } waiting;
+static waiting *all_waiting[256];
+static pthread_mutex_t waiting_lock = PTHREAD_MUTEX_INITIALIZER;
+static waiting **waiting_at(u64 ctx) { return &all_waiting[(ctx >> 4 ^ ctx >> 12) & 255]; }
+static waiting *take_waiting(u64 ctx) { // with the lock held
+    for (waiting **p = waiting_at(ctx), *w; (w = *p); p = &w->next) if (w->ctx == ctx) { *p = w->next; return w; }
+    return NULL;
+}
+__attribute__((visibility("hidden"), used)) u64 aot_next_back_c(u64 ctx, u64 error) {
+    pthread_mutex_lock(&waiting_lock);
+    waiting *w = take_waiting(ctx);
+    pthread_mutex_unlock(&waiting_lock);
+    if (!w) abort();
+    u64 back = w->back;
+    if (!w->throws || !error) convert(w->md, (void *)w->out, SWL_X86);
+    free(w);
+    return back;
+}
+// swifttailcc: the context is in r14, the error of a throwing function in r13
+__attribute__((naked)) static void next_back(void) {
+    __asm__("pushq %rbp\n movq %rsp, %rbp\n pushq %r13\n pushq %r14\n movq %r14, %rdi\n movq %r13, %rsi\n"
+            "callq " AOT_CSYM(aot_next_back_c) "\n popq %r14\n popq %r13\n popq %rbp\n jmpq *%rax");
+}
+
+static void next_call(cpu_t *c, u64 target, u32 how) {
+    static u64 same[256]; // the type and `how` of calls that need nothing, as in `nothing`
+    static md_resp (*optional)(size_t, const void *);
+    if (!started()) { aot_call_generic(c, target); return; }
+    int kind = how >> 4 & 7, reg = how >> 8 & 7;
+    const void *md = kind == NX_BOX ? *(const void *const *)c->x[20] : (const void *)c->x[reg], *el, *opt;
+    u64 key = (u64)md ^ (u64)how << 48, *s = &same[((u64)md >> 4 ^ how) & 255];
+    if (__atomic_load_n(s, __ATOMIC_RELAXED) == key) { aot_call_generic(c, target); return; }
+    if (!optional) *(void **)&optional = dlsym(RTLD_DEFAULT, "$sSqMa");
+    el = optional ? element_of(kind, md, (const void *)c->x[reg + 1]) : NULL;
+    opt = el ? optional(0, el).md : NULL;
+    const swl_type *t = opt ? swl_type_of(&env, opt) : NULL;
+    if (!t || swl_is_same(t) || swl_reason(t)) {
+        if (t && swl_reason(t)) refused(opt, swl_reason(t));
+        __atomic_store_n(s, key, __ATOMIC_RELAXED);
+        aot_call_generic(c, target);
+        return;
+    }
+    if (!(how & NX_ASYNC)) {
+        void *out = (void *)c->x[8];
+        aot_call_generic(c, target);
+        if (!CEXC(c)) convert(opt, out, SWL_X86);
+        return;
+    }
+    u64 *ctx = (u64 *)c->x[22];
+    waiting *w = malloc(sizeof *w), *old;
+    if (!w) abort();
+    *w = (waiting){NULL, (u64)ctx, ctx[1], c->x[0], opt, how & NX_THROWS};
+    ctx[1] = (u64)next_back;
+    pthread_mutex_lock(&waiting_lock);
+    old = take_waiting((u64)ctx); // of a call that never came back
+    w->next = *waiting_at((u64)ctx), *waiting_at((u64)ctx) = w;
+    pthread_mutex_unlock(&waiting_lock);
+    free(old);
+    aot_call_generic(c, target);
+}
+__attribute__((visibility("hidden"))) void (*aot_sw_next)(cpu_t *c, u64 target, u32 how) = next_call;
 
 // for tests: what a native reader is given, and the counters
 swl_env *aot_sw_env(void) { return &env; }

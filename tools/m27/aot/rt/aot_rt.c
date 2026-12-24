@@ -1357,6 +1357,14 @@ int aot_is_entry(u64 target) {
     return p[0] == 0x4c && p[1] == 0x8d && p[2] == 0x1d;
 }
 
+/* A native Swift function that returns the next element of a sequence (swiftxi.rs NEXT). Another translated image hands out
+ * the arm64 form itself. */
+__attribute__((weak, visibility("hidden"))) void (*aot_sw_next)(cpu_t *c, u64 target, u32 how); /* set by aot_swhook.c */
+void aot_call_next(cpu_t *c, u64 target, u32 how) {
+    if (aot_sw_next && !aot_is_entry(target)) aot_sw_next(c, target, how);
+    else aot_call_generic(c, target);
+}
+
 /* Registers as aot_call_generic; x86 stack words st[0..n). */
 static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n) {
     xframe f;
