@@ -570,12 +570,20 @@ pub const PV_LOCK_PATCHES: &[Patch] = &[Patch {
     why: "has_lock_pv: this kvm wakes halted lock waiters, so they halt instead of spinning",
 }];
 
+// On AMD the kernel's wake-up (one `vmcall`, inlined in hw_lck_ticket_unlock_kick_pv) has to be `vmmcall`: vmcall faults
+// there, and KVM's repair, rewriting it in place, fails on the kernel's read-only text.
+pub const PV_KICK_VMCALL_PA: u64 = 0x3f_5a5c;
+pub const PV_LOCK_AMD_PATCHES: &[Patch] = &[Patch {
+    va: KBASE + PV_KICK_VMCALL_PA - 5,
+    expect: &[0x31, 0xdb, 0x48, 0x89, 0xd1, 0x0f, 0x01, 0xc1, 0x48, 0x83, 0xc4],
+    replace: &[0x31, 0xdb, 0x48, 0x89, 0xd1, 0x0f, 0x01, 0xd9, 0x48, 0x83, 0xc4],
+    why: "hw_lck_ticket_unlock_kick_pv: vmmcall, amd's hypercall instruction, wakes the waiter",
+}];
+
 /// Whether the kernel's KVM locks may be used: `vendor` is CPUID 0x40000000's, `features` CPUID 0x40000001's eax.
-/// Intel only: the kernel wakes a waiter with `vmcall`, and on AMD KVM rewrites that into `vmmcall` in place, which
-/// faults in the kernel's read-only text.
-pub fn pv_locks_wanted(hypervisor: bool, vendor: &[u8; 12], features: u32, amd: bool) -> bool {
+pub fn pv_locks_wanted(hypervisor: bool, vendor: &[u8; 12], features: u32) -> bool {
     const KVM_FEATURE_PV_UNHALT: u32 = 1 << 7;
-    hypervisor && !amd && vendor == b"KVMKVMKVM\0\0\0" && features & KVM_FEATURE_PV_UNHALT != 0
+    hypervisor && vendor == b"KVMKVMKVM\0\0\0" && features & KVM_FEATURE_PV_UNHALT != 0
 }
 
 /// The patches only a VM gets: `hypervisor` is CPUID.1:ECX bit 31, as the loader reads it before xmark hides it.
