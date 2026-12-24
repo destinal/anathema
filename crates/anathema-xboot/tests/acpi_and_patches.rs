@@ -4,7 +4,7 @@ use anathema_xboot::acpi::{
 use anathema_xboot::macho::KBASE;
 use anathema_xboot::patches::{
     apply_patch_in_buf, build_amd_cpuid_spoof_cave, cpuid_family_model, intel_needs_cpuid_spoof, commpage_enter_blob_fits, loadkexts_blob_fits,
-    patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
+    patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
     EARLY_VM_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
@@ -247,7 +247,7 @@ fn csr_internal_patch_stacks_on_the_csrctl_standin() {
 
 #[test]
 fn patches_pci_10bit_tags_tsc_ratio_and_jumps() {
-    const SIG: [u8; 12] = [0x0f, 0xba, 0xe3, 0x11, 0x73, 0x4a, 0x48, 0x8b, 0x41, 0x78, 0x48, 0x8b];
+    const SIG: [u8; 12] = [0x0f, 0xba, 0xe3, 0x11, 0x73, 0x4d, 0x48, 0x8b, 0x81, 0x80, 0x00, 0x00];
 
     // Zero hits -> untouched
     let mut none = vec![0u8; 64];
@@ -419,19 +419,34 @@ fn relocates_stub_blobs_amd_cpuid_cave_and_markers() {
 
 #[test]
 fn xhci_intx_patch_skips_the_msi_branch_once() {
-    let site = [0xf6, 0x45, 0xce, 0x01, 0x75, 0x37, 0x45, 0x8d, 0x74, 0x24, 0x01];
-    let index = [0x41, 0x89, 0xd8, 0xe8, 1, 2, 3, 4, 0x49, 0x89, 0x85, 0x80, 0x0e, 0, 0, 0x48, 0x85, 0xc0];
+    let site = [0xf6, 0x45, 0xce, 0x01, 0x75, 0x2a, 0x41, 0x8d, 0x77, 0x02];
+    let index = [0x45, 0x89, 0xf8, 0xe8, 1, 2, 3, 4, 0x49, 0x89, 0x85, 0xf8, 0x0e, 0, 0, 0x48, 0x85, 0xc0];
     let mut one = vec![0u8; 96];
-    one[20..31].copy_from_slice(&site);
+    one[20..30].copy_from_slice(&site);
     one[50..68].copy_from_slice(&index);
     assert_eq!(patch_xhci_intx(&mut one), 1);
     assert_eq!(&one[24..26], &[0x66, 0x90]);
     assert_eq!(&one[50..53], &[0x45, 0x31, 0xc0]);
     // the branch alone, without the index site: nothing changes
     let mut half = vec![0u8; 96];
-    half[20..31].copy_from_slice(&site);
+    half[20..30].copy_from_slice(&site);
     assert_ne!(patch_xhci_intx(&mut half), 1);
-    assert_eq!(&half[24..26], &[0x75, 0x37]);
+    assert_eq!(&half[24..26], &[0x75, 0x2a]);
+}
+
+#[test]
+fn analytics_hub_stays_closed_when_the_site_is_unique() {
+    let site = [0xc6, 0x83, 0x40, 0x01, 0x00, 0x00, 0x01, 0x48, 0x8d, 0x3d];
+    let mut one = vec![0u8; 64];
+    one[20..30].copy_from_slice(&site);
+    assert_eq!(patch_analytics_hub(&mut one), 1);
+    assert_eq!(&one[20..30], &[0xc6, 0x83, 0x40, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x3d]);
+    let mut two = vec![0u8; 64];
+    two[10..20].copy_from_slice(&site);
+    two[40..50].copy_from_slice(&site);
+    let before = two.clone();
+    assert_eq!(patch_analytics_hub(&mut two), 2);
+    assert_eq!(two, before);
 }
 
 #[test]

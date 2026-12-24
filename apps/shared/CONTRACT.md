@@ -84,7 +84,8 @@ Erase warning (M27Installer's wording):
 
 Sizes are decimal (1 GB = 10^9 bytes).
 
-Next steps: boot the PC's firmware setup (Del or F2) and set UEFI boot, Secure Boot off, CSM off. SATA mode: AHCI,
+Next steps: if Windows on the PC uses BitLocker, save its recovery key first (Windows can ask for it afterwards). Then
+boot the PC's firmware setup (Del or F2) and set UEFI boot, Secure Boot off, CSM off. SATA mode: AHCI,
 except Intel RAID mode, which works as it is (if `check` marked a storage item `unsupported`, say to switch to
 AHCI). Open the boot menu (F12 Dell/Lenovo, F11 MSI/ASRock, F8 ASUS, F9 HP) and pick the stick. If it fails: plug
 the stick back into this computer, make the report, and post the zip in #hardware-reports on the Discord.
@@ -121,6 +122,8 @@ nothing.
 - `SHA256SUMS.sig`: base64 of the raw 64 byte Ed25519 signature over the exact bytes of `SHA256SUMS`, made on the
   machine that holds the release key with `tools/release/sign-sums.sh <tag>`, while the release is still a draft.
 - `installer-manifest.json`: `{"installer":"1.2.3","core":"<core version string>","assets":"<assets version string>","notes":"..."}`.
+  Optional: `min_app` (the oldest app that may write this installer) and `macos_copy` (SHA-256 of the list of the copy of
+  macOS the installer knows). `anathema-flash fetch` stops before the download when they do not fit.
 
 Each app carries `bundle.json` in its resources, written at build time: `{"installer":"1.2.3","core":"...","assets":"..."}`
 (`"unknown"` when a version is not known). A new core always arrives as an installer update. It is never fetched

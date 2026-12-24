@@ -3,6 +3,7 @@
 //! Set `ANATHEMA_KERNEL` to the kernel Mach-O the stick carries as `xkernel` (the KDK
 //! `System/Library/Kernels/kernel` is byte-identical). Without it every test prints a note and passes, so a plain
 //! `cargo test` stays offline. Set `ANATHEMA_XMARK` too to check an early-marker blob (`tools/m27/debian/xmark-273.bin`).
+//! Set `ANATHEMA_XKC` to a stick's `xkc.bin` to check the patches of Apple's kexts the same way.
 //! The tables in this tree are for the macOS 27.3 kernel of KDK 26C60 (26C62's xnu); a bump to another kernel starts by
 //! running these.
 //! `ADDRESSES` ties every address to a symbol and an offset: add an entry with every new patch or hook.
@@ -19,6 +20,8 @@ use anathema_xboot::patches::{
     WORK_INTERVAL_PATCHES, AMD_BACK_PA, AMD_SITE_PA, CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA,
     PLATFORM_UUID_DONE_PA, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES,
 };
+
+use anathema_xboot::ssealign::{SSE_CAVE_LEN, SSE_CAVE_PA, USER_TRAP_BYTES, USER_TRAP_PA};
 
 /// Every kernel address the loader and its stubs use: (physical address, symbol, offset into it). Many patches expect a
 /// bare function prologue, which matches wherever a function starts, so the address is checked against the symbol
@@ -67,6 +70,7 @@ const ADDRESSES: &[(u64, &str, u64)] = &[
     (0x3f28b4, "_pstate_trace", 0x4),
     (0x3f56c0, "_copyin", 0x0),
     (0x3f5870, "_copyout", 0x0),
+    (0x400880, "_user_trap", 0x0),
     (0x403b19, "_tsc_init", 0x1f9),
     (0x403b55, "_tsc_init", 0x235),
     (0x403b5e, "_tsc_init", 0x23e),
@@ -162,7 +166,7 @@ fn addresses_in_use() -> Vec<u64> {
         [
             VM_MAP_EXEC_PA, FIXED_LOCATOR_PA, LOAD_INIT_PA, CP_INIT_PA, CP_TEXT_INIT_PA, AMD_SITE_PA, AMD_BACK_PA,
             TSC_RATIO_SITE_PA, KPUTC_SITE_PA, PE_KPUTC_PA, MSGBUF_PA, DEBUG_BUF_BASE_PA, PLATFORM_UUID_DONE_PA,
-            CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA,
+            CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA, USER_TRAP_PA,
         ]
         .map(|pa| KBASE + pa),
     );
@@ -308,6 +312,8 @@ fn hook_sites_match_and_caves_are_empty() {
         [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x38, 0x4c, 0x8b, 0x57, 0x18]
     );
     assert_eq!(at(LOAD_INIT_PA, 8), [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56]);
+    assert_eq!(at(USER_TRAP_PA, 6), USER_TRAP_BYTES);
+    assert!(is_zero(&img, SSE_CAVE_PA, SSE_CAVE_LEN), "misaligned sse cave is not empty");
     assert_eq!(at(CP_INIT_PA, 5), [0x55, 0x48, 0x89, 0xe5, 0x83]);
     assert_eq!(at(CP_TEXT_INIT_PA, 5), [0x55, 0x48, 0x89, 0xe5, 0x83]);
     let mut site = at(TSC_RATIO_SITE_PA, 7).to_vec();
@@ -327,6 +333,7 @@ fn hook_sites_match_and_caves_are_empty() {
     assert_eq!(rd64(&img, DEBUG_BUF_BASE_PA as usize), DEBUG_BUF_INIT_VA);
     assert_eq!(rd64(&img, DEBUG_BUF_BASE_PA as usize + 8), DEBUG_BUF_INIT_VA);
     disjoint(&[
+        ("misaligned sse cave", SSE_CAVE_PA, SSE_CAVE_PA + SSE_CAVE_LEN as u64),
         ("kprintf cave", KPUTC_CAVE_PA, KPUTC_CAVE_PA + 51),
         ("early vm stubs", 0xc4_d700, 0xc4_d800 + 197),
         ("commpage stub", CP_PA, CP_PA + cp.len() as u64),
@@ -362,7 +369,7 @@ fn xmark_sites_match_and_caves_are_empty() {
     }
     // and none of them sits on a stub the loader writes itself (the 0xc4d700 early vm stubs, the commpage stubs)
     let (cp, cp2) = (asset("xcp.bin"), asset("xcp2.bin"));
-    let loader = [(KPUTC_CAVE_PA, KPUTC_CAVE_PA + 51), (0xc4_d700u64, 0xc4_d800 + 197), (CP_PA, CP_PA + cp.len() as u64), (CP2_PA, CP2_PA + cp2.len() as u64), (AMD_CAVE_PA, AMD_CAVE_PA + 26)];
+    let loader = [(SSE_CAVE_PA, SSE_CAVE_PA + SSE_CAVE_LEN as u64), (KPUTC_CAVE_PA, KPUTC_CAVE_PA + 51), (0xc4_d700u64, 0xc4_d800 + 197), (CP_PA, CP_PA + cp.len() as u64), (CP2_PA, CP2_PA + cp2.len() as u64), (AMD_CAVE_PA, AMD_CAVE_PA + 26)];
     for (lo, hi, i) in &caves {
         for (a, z) in &loader {
             assert!(hi <= a || z <= lo, "entry {i}: cave {lo:#x} overlaps a loader stub at {a:#x}");
@@ -423,4 +430,18 @@ fn interface_slots_are_the_offsets_the_kernel_calls() {
     let has = (find_symbols(&k, &["_IOTaskHasEntitlement"])[0].unwrap() + 0x42 - KBASE) as usize;
     assert_eq!(&img[has..has + 6], &[0x48, 0x89, 0xc7, 0x48, 0x89, 0xde]);
     assert_eq!(&img[has + 12..has + 21], &[0x45, 0x31, 0xf6, 0x85, 0xc0, 0x41, 0x0f, 0x94, 0xc6]);
+}
+
+/// The sites in Apple's kexts are found by their bytes alone, so a new KDK can lose them without any error: the xhci one
+/// was that of macOS 26's driver and matched nothing in 27.3's.
+#[test]
+fn kext_patches_match_once() {
+    use anathema_xboot::patches::{patch_pci_10bit_tags, patch_xhci_intx};
+    let Ok(path) = std::env::var("ANATHEMA_XKC") else {
+        println!("ANATHEMA_XKC not set, kext patches not checked");
+        return;
+    };
+    let mut kc = std::fs::read(path).unwrap();
+    assert_eq!(patch_xhci_intx(&mut kc), 1, "AppleUSBXHCIPCI::start");
+    assert_eq!(patch_pci_10bit_tags(&mut kc), 1, "IOPCIFamily probeBusGated");
 }
