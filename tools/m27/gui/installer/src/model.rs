@@ -493,6 +493,17 @@ pub fn unread_line(on: &str, old: bool) -> String {
     }
 }
 
+/// The line a system is offered with where there are several. `files_on`: the drive its files are on, if that is another
+/// one. `unread`: what is there isn't recognised, so nobody but the person knows whether this system still works.
+pub fn system_line(name: &str, files_on: Option<&str>, unread: bool) -> String {
+    match (files_on, unread) {
+        (Some(files), false) => format!("{name}. Its files are on the {files}."),
+        (Some(files), true) => format!("{name}. Its files should be on the {files}, but we can’t read them. Choose it only if you still use it."),
+        (None, true) => format!("{name}. We can’t read its files. Choose it only if you still use it."),
+        (None, false) => name.to_string(),
+    }
+}
+
 /// The Done screen, where the other system keeps starting first: said before what the first start of macOS is like.
 /// Picking “Anathema” in the boot menu opens our start menu, which goes on to the other system after ten seconds.
 /// None in every other case, where `start_text` is what is said.
@@ -523,6 +534,16 @@ pub fn start_text(o: &Outcome, vendor: &str) -> String {
         (true, Start::MacOs) => format!("The boot order is set so that macOS starts when you turn on this PC. For {other}, {key} and choose it. {FROM_FILE} {}", anyway_line(other)),
         (false, _) => format!("This PC did not keep the boot order, so which system starts is not certain. Set it in the BIOS boot order. To pick one at start, {key}. {FROM_FILE}"),
     }
+}
+
+/// Said beside another system where a partition here is encrypted by BitLocker (device encryption is the same). Windows
+/// asks for the recovery key when anything but its own boot entry starts it, as the start menu's last line does; it was
+/// seen to start without it by its own entry afterwards, unless the key had been typed: then it is bound to that way, and
+/// its own entry asks (Windows 11 26300 with a TPM, in a VM).
+pub fn locked_windows(disks: &[Disk]) -> Option<&'static str> {
+    disks.iter().flat_map(|d| &d.parts).any(|p| p.fs == "BitLocker").then_some(
+        "Windows on this PC is encrypted with BitLocker. If it asks for its recovery key, don’t type it: switch the PC off, start it again and choose the first line with Windows in the start menu, or Windows in the boot menu. Type the key only if it asks there too. Save the key in any case: aka.ms/myrecoverykey.",
+    )
 }
 
 /// "Change which system starts first", or the way back: what was found and can be done.
@@ -1243,6 +1264,13 @@ pub(crate) mod place_tests {
         assert_eq!(layout_beside(REGION_MIN, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
         assert!(layout_beside(REGION_MIN, Some(MACOS_MIN + 5 * GIB)).is_none(), "more than fits");
         assert_eq!(macos_room_beside(REGION_MIN), Some(41 * GIB));
+    }
+
+    #[test]
+    fn an_encrypted_windows_is_named_and_a_plain_one_is_not() {
+        let with = |fs: &str| [gpt_disk(vec![], 64 * GIB), gpt_disk(vec![part(1, 0, 1, "EFI system", "", "FAT32"), part(3, 1, 200, "Microsoft basic data", "", fs)], 256 * GIB)];
+        assert_eq!(locked_windows(&with("NTFS")), None);
+        assert!(locked_windows(&with("BitLocker")).unwrap().contains("recovery key"));
     }
 
     #[test]

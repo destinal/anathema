@@ -1338,6 +1338,9 @@ impl App {
                         }
                         BootMove::Done(said) => {
                             w::para(ui, Type::Body, INK, said.as_str());
+                            if let Some(t) = crate::model::locked_windows(&self.snap.disks) {
+                                w::para(ui, Type::Body, INK, t);
+                            }
                             w::para(ui, Type::Body, INK2, "What the settings were before is in the logs folder on this USB drive.");
                             done(self, ui, &mut close);
                         }

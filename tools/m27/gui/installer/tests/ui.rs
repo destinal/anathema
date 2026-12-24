@@ -1408,6 +1408,11 @@ fn another_system_is_named_and_the_person_chooses_which_one_starts() {
             assert!(said.starts_with("When you restart, this PC starts Windows on Samsung SSD 870, as before. To start macOS: turn on the PC, press Esc, then F9, choose Anathema, and then choose macOS before the ten seconds are over."), "{said}");
         }
         assert_eq!(said.contains("If your PC starts Windows on Samsung SSD 870 anyway"), pick_mac, "only with macOS first: {said}");
+        // Windows encrypted by BitLocker is said on the same screen, and only then
+        let plain = st.canvas.png();
+        st.app.backend.sh.set(|s| s.disks.iter_mut().flat_map(|d| &mut d.parts).for_each(|p| p.fs = "BitLocker".into()));
+        st.settle();
+        assert_ne!(plain, st.canvas.png());
     }
 }
 
@@ -1427,6 +1432,19 @@ fn with_two_windows_that_cannot_be_told_apart_the_person_says_which() {
     st.settle();
     assert!(st.click("Continue"));
     assert!(matches!(st.app.dialog, Dialog::Beside(..)), "{:?}", st.app.dialog);
+}
+
+#[test]
+fn a_windows_that_is_not_recognised_is_offered_and_says_so() {
+    use anathema_installer::model::OtherSystem;
+    let mut st = stage("speed=900,room,oddwindows");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    st.wait("the look for other systems", |s| matches!(s.other, OtherSystem::Several(_))).unwrap();
+    st.settle();
+    assert!(st.click("Install…"));
+    assert!(st.click("Windows on 1 TB Samsung drive. Its files should be on the 2 TB WDC drive, but we can’t read them. Choose it only if you still use it."));
+    st.wait("the chosen one", |s| matches!(s.other, OtherSystem::Named { .. })).unwrap();
 }
 
 #[test]
