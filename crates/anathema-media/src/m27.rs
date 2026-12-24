@@ -140,6 +140,10 @@ impl AssetLayout {
         Ok(out)
     }
 
+    pub(crate) fn zip_file(&self) -> Src {
+        self.zip.clone()
+    }
+
     pub fn entry(&self, name: &str) -> Option<&zip::Entry> {
         self.entries.iter().find(|e| e.name == name)
     }

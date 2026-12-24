@@ -28,6 +28,7 @@ pub mod plist_io;
 pub mod progress;
 pub mod readat;
 pub mod sparse;
+pub mod sysindex;
 pub mod ridiff;
 pub mod zip;
 pub mod tahoe;

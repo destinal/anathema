@@ -741,6 +741,34 @@ fn run(args: Vec<String>) -> Result<()> {
             let need: u64 = ix.chunks.iter().filter(|c| c.need).map(|c| c.stored + 16).sum();
             println!("{} chunks, {} needed ({:.3} GB of {:.3} GB)", ix.chunks.len(), ix.chunks.iter().filter(|c| c.need).count(), need as f64 / 1e9, ix.size as f64 / 1e9);
         }
+        "system-index" => {
+            // where single files of the system volume are in Apple's package (sysindex.rs)
+            let usage = "usage: system-index <InstallAssistant.pkg|SharedSupport.dmg> --build BUILD --paths FILE --out FILE";
+            let src = anathema_media::m27::open_any(a.pos.first().context(usage)?)?;
+            let list = std::fs::read_to_string(a.opt("paths").context(usage)?)?;
+            let want: std::collections::BTreeSet<&str> = list.lines().map(|l| l.trim_start_matches('/')).filter(|l| !l.is_empty()).collect();
+            let ix = anathema_media::sysindex::make(src, a.opt("build").context(usage)?, &|e| want.contains(e.path.trim_start_matches('/')))?;
+            std::fs::write(a.opt("out").context(usage)?, ix.format())?;
+            let chunks = ix.needed(ix.files.keys().map(String::as_str))?;
+            let bytes = anathema_media::sysindex::Files::open(anathema_media::m27::open_any(&a.pos[0])?, &ix)?.cost(&chunks)?;
+            println!("{} of {} files, {:.3} GB; {} chunks, {:.3} GB to fetch", ix.files.len(), want.len(), ix.files.values().map(|p| p.size).sum::<u64>() as f64 / 1e9, chunks.len(), bytes as f64 / 1e9);
+        }
+        "system-files" => {
+            // those files, fetching only the chunks they are in
+            let usage = "usage: system-files <InstallAssistant.pkg|SharedSupport.dmg|url> --index FILE --out DIR [PATH...]";
+            let src = anathema_media::m27::open_any(a.pos.first().context(usage)?)?;
+            let ix = anathema_media::sysindex::Index::parse(&std::fs::read_to_string(a.opt("index").context(usage)?)?)?;
+            let out = PathBuf::from(a.opt("out").context(usage)?);
+            let paths: Vec<&str> = if a.pos.len() > 1 { a.pos[1..].iter().map(|p| p.trim_start_matches('/')).collect() } else { ix.files.keys().map(String::as_str).collect() };
+            let files = anathema_media::sysindex::Files::open(src, &ix)?;
+            let chunks = ix.needed(paths.iter().copied())?;
+            eprintln!("{} files from {} chunks, {:.1} MB", paths.len(), chunks.len(), files.cost(&chunks)? as f64 / 1e6);
+            files.read(paths, &mut |path, data| {
+                let to = out.join(path);
+                std::fs::create_dir_all(to.parent().context("no folder")?)?;
+                std::fs::write(&to, data).with_context(|| to.display().to_string())
+            })?;
+        }
         "kdk-index" => {
             let usage = "usage: kdk-index <KDK.dmg> --build BUILD --out FILE";
             let dmg = a.pos.first().context(usage)?;

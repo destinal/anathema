@@ -74,7 +74,7 @@ pub fn fail<T>(code: &'static str, text: impl Into<String>, hint: impl Into<Stri
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 16] = ["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "gpu"];
+const FLAGS: [&str; 17] = ["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "gpu", "discard"];
 
 pub struct Args {
     opts: HashMap<String, String>,
@@ -147,6 +147,8 @@ fn run(argv: &[String]) -> Result<i32> {
         "media-manifest" => media_manifest::run(&a)?,
         // development: the volume from the entry lists against the host tree (compare.rs)
         "compare-direct" => compare::run(&a)?,
+        // development: do two machines translate the same programs to the same bytes (root.rs)
+        "translate" => root::translate(&a)?,
         _ => bail!("{USAGE}"),
     }
     Ok(0)
