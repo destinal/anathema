@@ -50,18 +50,18 @@ enum What {
     Symbols,
 }
 
-/// In order of use: Finder's windows, the Apps launcher and the Dock, then System Settings, then screens at scale 2 and the
-/// sizes only lists show. A picture of 128 points serves 33 to 128. The last ones are asked for once, by secinitd, when an
-/// account's app containers are set up: 14 sizes of each, the big ones the dearest of a first login.
+/// In order of use: Finder's windows, the Apps launcher and the Dock, then System Settings, then small sizes for lists. A
+/// picture of 128 points serves 33 to 128. The extensions are asked for once, by secinitd, when an account's app containers
+/// are set up: 14 sizes of each, the big ones the dearest of a first login. Apps at scale 2, for few screens, come last.
 const PASSES: &[(What, &[(i32, i32)])] = &[
     (What::Apps, &[(128, 1)]),
     (What::Folders, &[(16, 1), (32, 1), (128, 1)]),
     (What::Symbols, &[(24, 2)]),
     (What::Pages, &[(24, 2), (32, 2), (128, 2)]),
     (What::Apps, &[(32, 1), (16, 1)]),
+    (What::Extensions, &[(16, 1), (18, 1), (24, 1), (32, 1), (128, 1), (16, 2), (18, 2), (24, 2), (32, 2), (128, 2), (256, 1), (512, 1), (256, 2), (512, 2)]),
     (What::Apps, &[(128, 2), (32, 2), (16, 2)]),
     (What::Folders, &[(16, 2), (32, 2), (128, 2)]),
-    (What::Extensions, &[(16, 1), (18, 1), (24, 1), (32, 1), (128, 1), (16, 2), (18, 2), (24, 2), (32, 2), (128, 2), (256, 1), (512, 1), (256, 2), (512, 2)]),
 ];
 const FOLDERS: &[&str] = &["public.folder", "com.apple.applications-folder", "com.apple.utilities-folder", "com.apple.downloads-folder", "com.apple.unknown-object"];
 /// The sidebar of System Settings.
@@ -316,6 +316,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 pub fn hand_over(to: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let (home_to, store_to) = (to.join(&HOME[1..]), to.join(&STORE[1..]));
     let _ = fs::DirBuilder::new().mode(0o700).create(&home_to);
+    // the copy has no indexes yet, whatever the accounts here were given
+    let _ = fs::remove_dir_all(home_to.join("placed"));
     let shared = index::read(&fs::read(home("shared.index"))?)?;
     let mut copied = 0;
     for id in shared.iter().map(|e| e.picture()) {

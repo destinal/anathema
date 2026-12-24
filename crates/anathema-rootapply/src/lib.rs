@@ -52,6 +52,27 @@ const UPDATER_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </dict>
 </plist>
 "#;
+// Draws the icons of macOS's own apps before anybody logs in and gives each account an index of them (crates/anathema-icons).
+// At boot, when an account is made, and now and then for what a login interrupted.
+const ICONS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>net.summyt.anathema.icons</string>
+  <key>ProgramArguments</key>
+  <array><string>/Library/Anathema/anathema-icons</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>WatchPaths</key>
+  <array><string>/private/var/db/dslocal/nodes/Default/users</string></array>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardErrorPath</key><string>/Library/Logs/Anathema/icons.log</string>
+  <key>StandardOutPath</key><string>/Library/Logs/Anathema/icons.log</string>
+</dict>
+</plist>
+"#;
 /// Names the whole system; system-vX.Y.Z releases compare to it. 0.2.0: the first system whose kext collection's
 /// AnathemaAMFI takes over the AMFI interface (the trust cache, #269). Loaders from then on refuse a collection without
 /// that, so their updates must not be offered to 0.1.0 installs (beta1, which never relink xkc.bin): their manifests
@@ -1103,9 +1124,15 @@ impl Applier {
             let bytes = self.t.read(&helper)?;
             self.t.write_bytes("/Library/Anathema/anathema-update-helper", &bytes, 0o755, 0, Some(0))?;
         }
+        let icons = format!("{dir}/Contents/MacOS/anathema-icons");
+        if self.t.key_exists(&self.t.resolve(&icons, false)) {
+            let bytes = self.t.read(&icons)?;
+            self.t.write_bytes("/Library/Anathema/anathema-icons", &bytes, 0o755, 0, Some(0))?;
+            self.t.write_bytes("/Library/LaunchDaemons/net.summyt.anathema.icons.plist", ICONS_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        }
         self.t.write_bytes("/Library/Anathema/install.json", info.as_bytes(), 0o644, 0, Some(0))?;
         self.t.write_bytes("/Library/LaunchDaemons/net.summyt.anathema.updater.plist", UPDATER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
-        say("installed Applications/Anathema.app, install.json and the updater daemon");
+        say("installed Applications/Anathema.app, install.json and the updater and icon daemons");
         Ok(())
     }
 

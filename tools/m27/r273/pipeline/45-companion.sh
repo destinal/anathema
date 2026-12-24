@@ -26,13 +26,14 @@ if [ ! -x "$COMPANION_APP/Contents/MacOS/Anathema" ]; then
 	log "WARNING: no companion app at $COMPANION_APP (build it with apps/companion/make-app.sh); this image ships without it"
 	rm -f "$OUT"; exit 0
 fi
+[ -x "$COMPANION_APP/Contents/MacOS/anathema-icons" ] || die "$COMPANION_APP has no anathema-icons (build it with today's make-app.sh)"
 [ -x "$COMPANION_APP/Contents/MacOS/anathema-update-helper" ] || die "$COMPANION_APP has no anathema-update-helper (make-app.sh without --no-helper)"
 AOT=${M27AOT:-$WORK/aot-target/release/m27aot}
 [ -x "$AOT" ] || die "no m27aot at $AOT (run 40-aot-portable.sh first or set M27AOT)"
 O=$WORK/companion-aot; rm -rf "$O"; mkdir -p "$O"
 cp -R "$COMPANION_APP" "$O/Anathema.app"
 rm -rf "$O/Anathema.app/Contents/_CodeSignature"
-for exe in Anathema anathema-update-helper; do
+for exe in Anathema anathema-update-helper anathema-icons; do
 	src=$COMPANION_APP/Contents/MacOS/$exe
 	[ "$("$AOT" --arch "$src")" = arm64 ] || die "$src is not thin arm64"
 	"$AOT" --dump-ents "$src" > "$O/$exe.ents" 2>/dev/null || true
@@ -44,11 +45,11 @@ for exe in Anathema anathema-update-helper; do
 	rm -rf "$O/$exe.work"
 done
 # weaken what the x86 dyld cache lacks, like 40 does for Apple's binaries
-mkdir -p "$O/ic"; cp "$O/Anathema.x86" "$O/anathema-update-helper.x86" "$O/ic/"
-printf 'Applications/Anathema.app/Contents/MacOS/Anathema\tAnathema.x86\nApplications/Anathema.app/Contents/MacOS/anathema-update-helper\tanathema-update-helper.x86\n' > "$O/ic/list.tsv"
+mkdir -p "$O/ic"; cp "$O/Anathema.x86" "$O/anathema-update-helper.x86" "$O/anathema-icons.x86" "$O/ic/"
+printf 'Applications/Anathema.app/Contents/MacOS/Anathema\tAnathema.x86\nApplications/Anathema.app/Contents/MacOS/anathema-update-helper\tanathema-update-helper.x86\nApplications/Anathema.app/Contents/MacOS/anathema-icons\tanathema-icons.x86\n' > "$O/ic/list.tsv"
 SRC_ROOT=$SRC_ROOT M27AOT=$AOT PATH="$P/portable/bin:$PATH" python3 "$M27T/importcheck.py" aot "$O/ic" > "$O/importcheck.log" 2> "$O/importcheck.err" \
 	|| { cat "$O/importcheck.err" >&2; die "importcheck failed"; }
-for exe in Anathema anathema-update-helper; do cp "$O/ic/$exe.x86" "$O/Anathema.app/Contents/MacOS/$exe"; done
+for exe in Anathema anathema-update-helper anathema-icons; do cp "$O/ic/$exe.x86" "$O/Anathema.app/Contents/MacOS/$exe"; done
 KERNEL=$(python3 - "$SRC_ROOT/System/Library/CoreServices/SystemVersion.plist" <<'EOF'
 import plistlib, sys
 try:
@@ -104,6 +105,28 @@ entry('Library/Anathema/app-version', tarfile.REGTYPE, 0o600, data=(version + '\
 # root runs this copy, never the one in /Applications
 entry('Library/Anathema/anathema-update-helper', tarfile.REGTYPE, 0o755,
       data=open(os.path.join(app, 'Contents/MacOS/anathema-update-helper'), 'rb').read())
+entry('Library/Anathema/anathema-icons', tarfile.REGTYPE, 0o755,
+      data=open(os.path.join(app, 'Contents/MacOS/anathema-icons'), 'rb').read())
+icons = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>net.summyt.anathema.icons</string>
+  <key>ProgramArguments</key>
+  <array><string>/Library/Anathema/anathema-icons</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>WatchPaths</key>
+  <array><string>/private/var/db/dslocal/nodes/Default/users</string></array>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardErrorPath</key><string>/Library/Logs/Anathema/icons.log</string>
+  <key>StandardOutPath</key><string>/Library/Logs/Anathema/icons.log</string>
+</dict>
+</plist>
+"""
+entry('Library/LaunchDaemons/net.summyt.anathema.icons.plist', tarfile.REGTYPE, 0o644, data=icons.encode())
 for base, dirs, files in os.walk(app):
     dirs.sort()
     rel = 'Applications/Anathema.app' + base[len(app):]

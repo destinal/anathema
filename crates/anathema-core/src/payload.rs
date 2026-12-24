@@ -779,7 +779,7 @@ mod tests {
             anathema_rootapply::run(&args).unwrap();
             assert!(tree.join("usr/local/m27/M27Installer.app/Contents/MacOS/M27Installer").is_file());
             assert!(tree.join("usr/local/m27/installer-mode").is_file());
-            for f in ["Contents/Info.plist", "Contents/MacOS/Anathema", "Contents/MacOS/anathema-update-helper"] {
+            for f in ["Contents/Info.plist", "Contents/MacOS/Anathema", "Contents/MacOS/anathema-update-helper", "Contents/MacOS/anathema-icons"] {
                 assert!(tree.join("Applications/Anathema.app").join(f).is_file(), "{f}");
             }
             assert!(!tree.join("Applications/Anathema.app/Contents/_CodeSignature").exists());
