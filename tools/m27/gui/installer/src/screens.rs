@@ -1342,6 +1342,10 @@ impl App {
         w::para(ui, Type::Title, INK2, format!("It took {}.{on} Your login on the new system is “{user}”.", spoken_duration(i.elapsed)));
         w::text(ui, Type::SysLabel, MUTED, self.snap.versions.plain_line());
         w::rule(ui);
+        // above the steps: whoever restarts without scrolling down has to have seen it
+        if let Some(t) = i.outcome.as_ref().and_then(|_| locked_windows(&self.snap.disks)) {
+            w::notice(ui, Tone::Note, "", t, |_| {});
+        }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             if i.disk.as_ref().is_some_and(|d| d.bus == Bus::Usb) {
