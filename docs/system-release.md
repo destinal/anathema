@@ -14,7 +14,7 @@ For installed 0.1.2 and later. The background is in [Companion app](companion-ap
 
 **1. Install the new version** from the image that will be published, on an empty disk (a raw file). Start it once, log in, shut it down.
 
-**2. Make the update.** One command reads the disks, writes the lists, makes every file and the kext collection the way a Mac makes them, and compares each with the installation. A run that is stopped goes on where it was; about an hour and 45 GB.
+**2. Make the update.** One command reads the disks, writes the lists, makes every file and the kext collection the way a Mac makes them, and compares each with the installation. A run that is stopped goes on where it was; about an hour and 25 GB.
 
     tools/release/make-kit.py --version 0.1.3 --new NEW.qcow2 --old OLD.raw [--also OLDER.raw] \
       --assets ASSETS --rt RT --bin MAC-PROGRAMS --tools PROGRAMS-FOR-THIS-MACHINE --kdk KDK/26C60 \

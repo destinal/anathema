@@ -21,7 +21,7 @@ way a Mac makes them and have to be the installation's, or there is no release. 
   --key      the Ed25519 key. Without it the run ends with OUT/to-sign, a small folder with sign.sh for the computer
              that has the key. OUT and to-sign hold Apple's kexts: only what is in the release folder may go out
 
-Linux needs qemu-storage-daemon for a qcow2 disk, and mtools. About 45 GB for OUT and an hour. OUT/mac.tar is what a Mac needs to make the
+Linux needs qemu-storage-daemon for a qcow2 disk, and mtools. About 25 GB for OUT and an hour. OUT/mac.tar is what a Mac needs to make the
 programs with --bin's own tools (`sh try.sh` in the unpacked folder): do that before a release for everybody."""
 import argparse, hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
 
