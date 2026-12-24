@@ -193,7 +193,15 @@ impl Sim {
             let _ = std::fs::remove_file(&self.no_internet);
         } else {
             std::fs::write(&self.no_internet, b"").expect("the simulated PC's folder");
+            // the cut is there before the download goes on
+            let _ = std::fs::remove_file(self.dir.join("hold-download"));
         }
+    }
+
+    /// Tests that cut the connection during the download: call before it starts. The pretend download stands still after
+    /// its first progress until `set_internet(false)`, however slow or fast the machine is.
+    pub fn hold_download(&self) {
+        std::fs::write(self.dir.join("hold-download"), b"").expect("the simulated PC's folder");
     }
 
     /// Tests: the phone is plugged in, or unplugged (and the internet with it, unless there is a cable).
@@ -516,6 +524,7 @@ impl Platform for Sim {
     fn core(&self) -> CoreCmd {
         let me = std::env::current_exe().unwrap_or_default();
         let mut env = vec![("FAKE_CORE_SPEED".to_string(), self.sc.speed.to_string())];
+        env.push(("FAKE_CORE_HOLD".into(), self.dir.join("hold-download").display().to_string()));
         env.push(("FAKE_CORE_NO_INTERNET".into(), self.no_internet.display().to_string()));
         if let Some(f) = &self.sc.fail {
             env.push(("FAKE_CORE_FAIL".into(), f.clone()));

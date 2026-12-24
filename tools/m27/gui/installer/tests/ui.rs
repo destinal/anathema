@@ -588,6 +588,7 @@ fn a_download_outlasts_a_lost_connection_without_a_click() {
             st.app.go(Screen::Welcome);
         }
         to_disk_screen(&mut st);
+        st.sim.hold_download();
         confirm_and_fill_account(&mut st);
         st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
         st.sim.set_internet(false);
@@ -616,6 +617,7 @@ fn a_phone_that_is_plugged_in_again_is_used_again_and_the_download_goes_on() {
         let mut st = stage("net=phone,speed=100");
         st.wait("the phone's connection", |s| s.net.ready()).unwrap();
         to_disk_screen(&mut st);
+        st.sim.hold_download();
         confirm_and_fill_account(&mut st);
         st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
         st.sim.set_internet(false);
@@ -665,6 +667,7 @@ fn a_cable_takes_over_from_a_phone_that_is_gone() {
 fn a_connection_without_an_answer_is_given_up_after_a_while() {
     let mut st = stage("speed=100");
     to_disk_screen(&mut st);
+    st.sim.hold_download();
     confirm_and_fill_account(&mut st);
     st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
     st.sim.set_internet(false);
@@ -686,6 +689,7 @@ fn a_connection_without_an_answer_is_given_up_after_a_while() {
 fn an_installation_that_waits_for_the_network_can_be_stopped() {
     let mut st = stage("speed=100");
     to_disk_screen(&mut st);
+    st.sim.hold_download();
     confirm_and_fill_account(&mut st);
     st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
     st.sim.set_internet(false);
