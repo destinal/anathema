@@ -500,6 +500,16 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The parts of the kernel collection (kc::parts), for the installed system's Library/Anathema/Drivers/parts.
+pub fn collection_parts(out: &Path, parts: &Path) -> Result<()> {
+    let to = out.join("drivers");
+    fs::create_dir_all(&to)?;
+    for f in [anathema_kc::parts::ARCHIVE, anathema_kc::parts::RECORD] {
+        fs::copy(parts.join(f), to.join(f)).with_context(|| format!("the parts of the kernel collection lack {f}"))?;
+    }
+    Ok(())
+}
+
 /// `app` is the on-stick disk installer (assets/M27Installer.app) and `companion` the companion app
 /// (assets/Anathema.app), built from commit `build`. `app` is None for a volume written straight to its disk
 /// (`build --installed`), which gets no disk installer.

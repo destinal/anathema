@@ -759,6 +759,18 @@ pub fn embed(image: &mut [u8], list: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Takes the list out of a kernel collection, which leaves the same bytes for every installation. One that has no place
+/// for a list stays as it is.
+pub fn clear(image: &mut [u8]) -> Result<()> {
+    let mut at = image.windows(SLOT_MARK.len()).enumerate().filter(|(_, w)| w == SLOT_MARK).map(|(i, _)| i);
+    let Some(start) = at.next() else { return Ok(()) };
+    ensure!(at.next().is_none(), "more than one place for a trust cache");
+    let head = start + SLOT_MARK.len();
+    let cap = le32(image, head).context("cut short")? as usize;
+    image.get_mut(head + 4..head + 8 + cap).context("the room for the trust cache is cut short")?.fill(0);
+    Ok(())
+}
+
 /// The list inside a kernel collection (or an AnathemaAMFI), checked. None: it has no place for one (a system from before
 /// 0.1.3). An empty or damaged one is an error: a collection made with it would not start.
 pub fn embedded(image: &[u8]) -> Result<Option<Vec<u8>>> {

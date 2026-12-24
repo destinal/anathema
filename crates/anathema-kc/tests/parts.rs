@@ -1,0 +1,141 @@
+//! The parts of a collection: packed at the installation, they give the very same collection again on the installed system.
+mod support;
+
+use anathema_kc::{link, parts, Config};
+use anathema_media::trustcache as tc;
+use std::fs;
+use std::path::{Path, PathBuf};
+use support::*;
+
+const BASE: u64 = 0xffff_ff80_0200_0000;
+
+fn bundle(root: &Path, name: &str, id: &str, exe: Option<&[u8]>, libs: &[&str], extra: &str) -> PathBuf {
+    let dir = root.join(format!("{name}.kext"));
+    fs::create_dir_all(dir.join("Contents/MacOS")).unwrap();
+    let libs: String = libs.iter().map(|l| format!("<key>{l}</key><string>1.0</string>")).collect();
+    let exe_key = if exe.is_some() { format!("<key>CFBundleExecutable</key><string>{name}</string>") } else { String::new() };
+    let info = format!("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string>{exe_key}<key>OSBundleLibraries</key><dict>{libs}</dict>{extra}</dict></plist>\n");
+    fs::write(dir.join("Contents/Info.plist"), info).unwrap();
+    if let Some(bin) = exe {
+        fs::write(dir.join("Contents/MacOS").join(name), bin).unwrap();
+    }
+    dir
+}
+
+fn slot() -> Vec<u8> {
+    let mut data = vec![0u8; 0x200];
+    data.extend_from_slice(b"AnathemaTCSlot1\0");
+    data.extend_from_slice(&1024u32.to_le_bytes());
+    data.resize(data.len() + 4 + 1024, 0);
+    data
+}
+
+fn list(n: u8) -> Vec<u8> {
+    tc::encode(&[n; 16], &[tc::Entry { cdhash: [n; 20], hash_type: tc::HASH_SHA256, flags: tc::FLAG_M27AOT }]).unwrap()
+}
+
+/// Two folders of kexts, one kext inside another, an override, a fat file, a codeless kext and a KPI kext with a symbol list.
+fn system(d: &Path) -> Config {
+    let (ours, apple) = (d.join("in/ours"), d.join("in/apple"));
+    let k = build_kext(&KextSpec { exports: vec![("_kernel_fn", 0xffff_ff80_0010_0000)], ..Default::default() });
+    let kernel = d.join("in/kernel");
+    fs::create_dir_all(&ours).unwrap();
+    fs::write(&kernel, k).unwrap();
+    let kext = |exports: Vec<(&'static str, u64)>, imports: Vec<&'static str>, data: Vec<u8>| {
+        build_kext(&KextSpec { ext_relocs: (0..imports.len() as u32).map(|i| (0x4100 + 8 * i as i32, exports.len() as u32 + 1 + i, 0, 3, false)).collect(), exports, imports, data, kmod_info_at: Some(0x4000), ..Default::default() })
+    };
+    bundle(&ours, "Guard", "net.summyt.anathema.guard", Some(&kext(vec![], vec!["_kernel_fn"], slot())), &["com.apple.kpi.iokit"], "");
+    let fam = bundle(&apple, "Family", "com.apple.family", Some(&fat(&[(CPU_ARM64, b"other"), (CPU_X86_64, &kext(vec![("_family", 0x1010)], vec![], vec![0; 0x200]))])), &[], "");
+    bundle(&fam.join("Contents/PlugIns"), "Inner", "com.apple.family.inner", Some(&kext(vec![], vec!["_family"], vec![0; 0x200])), &["com.apple.family"], "");
+    bundle(&apple, "Unused", "com.apple.unused", Some(b"never linked"), &[], "");
+    bundle(&apple, "Net", "com.apple.net", Some(b"replaced by the override"), &[], "");
+    bundle(&apple, "Pseudo", "com.apple.kpi.iokit", Some(&kext(vec![], vec!["_kernel_fn"], vec![0; 8])), &[], "<key>OSKernelResource</key><true/>");
+    bundle(&apple, "Quiet", "com.apple.quiet", Some(b"left out by the options"), &[], "");
+    let net = bundle(&d.join("in/changed"), "Net", "com.apple.net", Some(&kext(vec![], vec!["_kernel_fn"], vec![7; 0x200])), &[], "");
+    Config {
+        kernel,
+        ext: vec![ours, apple],
+        base: BASE,
+        roots: ["net.summyt.anathema.guard", "com.apple.family.inner", "com.apple.net", "com.apple.quiet"].map(String::from).to_vec(),
+        overrides: vec![("com.apple.net".into(), net)],
+        codeless: vec!["com.apple.quiet".into()],
+        personality_string: vec![("com.apple.net".into(), "a".into(), "b".into(), "c".into())],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_parts_make_the_same_collection_again() {
+    let d = temp_dir("parts-same");
+    let cfg = system(&d);
+    // as it was before there were parts: the list goes into the kext, then the link
+    let guard = cfg.ext[0].join("Guard.kext/Contents/MacOS/Guard");
+    let clean = fs::read(&guard).unwrap();
+    let mut with_list = clean.clone();
+    tc::embed(&mut with_list, &list(5)).unwrap();
+    fs::write(&guard, with_list).unwrap();
+    let before = link(&cfg).unwrap().xkc;
+    fs::write(&guard, clean).unwrap();
+
+    let (rec, linked) = parts::pack(&cfg, &d.join("parts")).unwrap();
+    assert_eq!(linked.missing.len(), 0);
+    // nothing of the build is needed after this
+    fs::remove_dir_all(d.join("in")).unwrap();
+    assert_eq!(parts::unpack(&d.join("parts"), &d.join("un")).unwrap(), rec);
+    let again = parts::complete(link(&parts::config(&d.join("un")).unwrap()).unwrap(), &list(5)).unwrap();
+    assert!(again == before, "another collection");
+    // the record knows an installation's collection whatever its list is
+    assert_eq!(parts::bare(&again).unwrap(), rec.collection);
+    let other = parts::complete(link(&parts::config(&d.join("un")).unwrap()).unwrap(), &list(6)).unwrap();
+    assert!(other != again && parts::bare(&other).unwrap() == rec.collection);
+    let names: Vec<String> = walk(&d.join("un"));
+    assert!(names.iter().any(|n| n == "ext1/Family.kext/Contents/PlugIns/Inner.kext/Contents/MacOS/Inner"), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains("Unused") || n.contains("Quiet.kext/Contents/MacOS")), "only what the link read: {names:?}");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+fn walk(d: &Path) -> Vec<String> {
+    fn go(d: &Path, root: &Path, out: &mut Vec<String>) {
+        for e in fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() { go(&e.path(), root, out) } else { out.push(e.path().strip_prefix(root).unwrap().to_string_lossy().into()) }
+        }
+    }
+    let mut v = Vec::new();
+    go(d, d, &mut v);
+    v
+}
+
+#[test]
+fn packing_is_the_same_twice_and_carries_no_list() {
+    let d = temp_dir("parts-twice");
+    let cfg = system(&d);
+    parts::pack(&cfg, &d.join("a")).unwrap();
+    parts::pack(&cfg, &d.join("b")).unwrap();
+    for f in [parts::ARCHIVE, parts::RECORD] {
+        assert!(fs::read(d.join("a").join(f)).unwrap() == fs::read(d.join("b").join(f)).unwrap(), "{f}");
+    }
+    let guard = cfg.ext[0].join("Guard.kext/Contents/MacOS/Guard");
+    let mut x = fs::read(&guard).unwrap();
+    tc::embed(&mut x, &list(5)).unwrap();
+    fs::write(&guard, x).unwrap();
+    assert!(parts::pack(&cfg, &d.join("c")).unwrap_err().to_string().contains("own list"));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn damaged_parts_are_refused() {
+    let d = temp_dir("parts-bad");
+    let cfg = system(&d);
+    let p = d.join("parts");
+    assert!(parts::record(&p).unwrap().is_none());
+    parts::pack(&cfg, &p).unwrap();
+    let mut a = fs::read(p.join(parts::ARCHIVE)).unwrap();
+    let half = a.len() / 2;
+    a[half] ^= 1;
+    fs::write(p.join(parts::ARCHIVE), &a).unwrap();
+    assert!(parts::unpack(&p, &d.join("un")).unwrap_err().to_string().contains("damaged"));
+    assert!(!d.join("un").exists(), "nothing is unpacked from a damaged archive");
+    fs::write(p.join(parts::RECORD), "{}").unwrap();
+    assert!(parts::unpack(&p, &d.join("un")).is_err());
+    fs::remove_dir_all(&d).unwrap();
+}

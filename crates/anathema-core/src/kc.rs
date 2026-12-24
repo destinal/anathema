@@ -5,6 +5,7 @@ use crate::build::Ctx;
 use crate::ev;
 use anathema_kc::link::{link, Config};
 use anathema_kc::macho::{x86_64_slice, Macho};
+use anathema_kc::parts;
 use anathema_media::kdk::extract::{extract, MARKER};
 use anathema_media::kdk::pin::{Kdk, KDK_27, KERNEL_PATH, KERNEL_SHA256};
 use anathema_media::{download, hash};
@@ -354,7 +355,6 @@ fn overrides(k27: &Path, out: &Path, extra: &[&str]) -> Result<Vec<(String, Path
     Ok(list)
 }
 
-/// OUT gets xkernel and xkc.bin.
 /// `--test-vm`: what the engine's headless sticks add for a shell over the VirtIO console (M27_HEADLESS).
 pub const TEST_VM_ROOTS: [&str; 3] = ["com.apple.iokit.IOSerialFamily", "com.apple.driver.AppleVirtIO", "com.apple.driver.ApplePVPanic"];
 
@@ -394,7 +394,8 @@ pub fn try_once(a: &crate::Args) -> Result<()> {
     ensure!(!held.exists(), "{} exists already: use an empty folder for --out", held.display());
     fs::write(&held, list)?;
     let work = out.join("collection-work");
-    let made = build(&ctx, &work);
+    let made = parts(&ctx, &out.join("collection-parts")).and_then(|()| build(&ctx, &out.join("collection-parts"), &work));
+    let _ = fs::remove_dir_all(out.join("collection-parts"));
     fs::remove_file(&held)?;
     let new = made.and_then(|()| read(&work.join("xkc.bin")));
     let ok = new.and_then(|new| fits(&old, &new));
@@ -436,10 +437,11 @@ fn installed_list(image: &[u8], xkc: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("{} has no list of system programs: that system is older than {} and needs a test kit made for it", xkc.display(), anathema_rootapply::FIRST_WITH_LIST))
 }
 
-pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
-    // without its list AnathemaAMFI marks nothing as a platform program: a kernel collection without one is not made,
-    // and that is known before the KDK is touched
-    let list = usable_trust_list(&ctx.out.join(crate::build::TRUST_CACHE)).context("AnathemaAMFI would go in without the trust cache")?;
+/// OUT gets parts.tgz and parts.json: the patched kernel and kexts of the collection, all but the volume's list of system
+/// programs. They are made before the volume, which takes them along (Library/Anathema/Drivers/parts): with them the
+/// installed system can add a driver by itself. They stay on this PC, they are mostly Apple's.
+pub fn parts(ctx: &Ctx, out: &Path) -> Result<()> {
+    let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out)?;
     let k27 = kdk(&ctx.cache, &KDK_27)?;
     let kernel = fs::read(k27.join(KERNEL_PATH)).context("reading the kernel")?;
@@ -459,7 +461,6 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         ensure!(ctx.assets.join(k).join("Contents/Info.plist").is_file(), "the assets lack the prebuilt {k} (build it with tools/m27/kext/*/build.sh on macOS)");
         copy_dir(&ctx.assets.join(k), &accel.join(k))?;
     }
-    put_trust_cache(&list, &accel.join("AnathemaAMFI.kext/Contents/MacOS/AnathemaAMFI"))?;
     let have: Vec<(&str, &str)> = OPTIONAL_KEXTS.iter().copied().filter(|(k, _)| ctx.assets.join(k).join("Contents/Info.plist").is_file()).collect();
     realtek_notice(&ctx.assets)?;
     for (k, _) in &have {
@@ -527,15 +528,33 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         ..Default::default()
     };
     ev::log("linking the kernel collection");
-    let mut linked = link(&cfg).context("linking the kexts")?;
+    let (record, linked) = parts::pack(&cfg, out).context("linking the kexts")?;
     for l in &linked.report.lines {
         eprintln!("{l}");
     }
     keystore_answered(&linked.report.lines)?;
-    // IONDRV waits on a timestamp that never comes
-    let n = replace_all(&mut linked.xkc, &[0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0xaa, 0xaa, 0xaa, 0xaa], &[0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0, 0, 0, 0]);
-    ensure!(n == 2, "expected 2 IONDRV timing sites, found {n}");
-    fs::write(out.join("xkc.bin"), linked.xkc)?;
+    let waits = linked.xkc.windows(parts::IONDRV_WAITS.len()).filter(|w| *w == parts::IONDRV_WAITS).count();
+    ensure!(waits == 2, "expected 2 IONDRV timing sites, found {waits}");
+    ev::log(format!("the parts of the kernel collection: {} kexts, {} bytes packed", record.kexts, out.join(parts::ARCHIVE).metadata()?.len()));
+    fs::remove_file(out.join("xkernel"))?;
+    fs::remove_dir_all(work)?;
+    Ok(())
+}
+
+/// OUT gets xkernel and xkc.bin, linked from the `made` parts: the very files the installed system keeps.
+pub fn build(ctx: &Ctx, made: &Path, out: &Path) -> Result<()> {
+    // without its list AnathemaAMFI marks nothing as a platform program: a kernel collection without one is not made
+    let list = usable_trust_list(&ctx.out.join(crate::build::TRUST_CACHE)).context("AnathemaAMFI would go in without the trust cache")?;
+    fs::create_dir_all(out)?;
+    let work = out.join("work");
+    let _ = fs::remove_dir_all(&work);
+    let record = parts::unpack(made, &work)?;
+    let cfg = parts::config(&work)?;
+    let xkc = parts::complete(link(&cfg).context("linking the kexts")?, &list)?;
+    ensure!(parts::bare(&xkc)? == record.collection, "the parts did not make the collection they are for");
+    ev::log("the kernel collection is linked from the parts, with the trust cache in AnathemaAMFI");
+    fs::copy(&cfg.kernel, out.join("xkernel"))?;
+    fs::write(out.join("xkc.bin"), xkc)?;
     fs::remove_dir_all(work)?;
     Ok(())
 }
@@ -554,15 +573,6 @@ fn usable_trust_list(list: &Path) -> Result<Vec<u8>> {
         .count();
     ensure!(marks > 0, "the trust cache lists no program that would be marked as part of the system");
     Ok(list)
-}
-
-/// The list (checked by [`usable_trust_list`]) goes into the copy of AnathemaAMFI that is linked.
-fn put_trust_cache(list: &[u8], kext: &Path) -> Result<()> {
-    let mut exe = fs::read(kext).with_context(|| format!("reading {}", kext.display()))?;
-    anathema_media::trustcache::embed(&mut exe, list)?;
-    fs::write(kext, exe)?;
-    ev::log("the trust cache is in AnathemaAMFI");
-    Ok(())
 }
 
 /// A second copy of the kext collection, where an update would leave the one it replaced, with the record the loader
@@ -681,7 +691,10 @@ mod tests {
             if let Some(e) = entries {
                 fs::write(&list, tc::encode(&[7; 16], e).unwrap()).unwrap();
             }
-            put_trust_cache(&usable_trust_list(&list)?, &kext)
+            let mut exe = fs::read(&kext)?;
+            tc::embed(&mut exe, &usable_trust_list(&list)?)?;
+            fs::write(&kext, exe)?;
+            Ok::<_, anyhow::Error>(())
         };
         assert!(put(None).is_err(), "no list");
         // the option takes a value: `--installed` is a switch of `check`, and a clash only showed on a real command line

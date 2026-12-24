@@ -18,6 +18,8 @@ pub const MAGIC: u64 = 0x434b_5841_4e41;
 pub const PAGE: u64 = 0x4000;
 pub const PLIST_RESERVE: u64 = 0x80000;
 pub const SPARE: u64 = 0x2000;
+/// How the error starts when the descriptions of all kexts have no room.
+pub const PLIST_FULL: &str = "plist larger than the reserved";
 const MH_DYLIB_IN_CACHE: u32 = 0x8000_0000;
 
 /// The options of kcbuild.py, one field per flag.
@@ -57,6 +59,21 @@ pub struct Output {
     pub xkc: Vec<u8>,
     pub map: String,
     pub report: Report,
+    /// every kext that went in, in link order
+    pub chosen: Vec<Chosen>,
+    /// every symbol nothing defines (it points at a stand-in that answers 0), with the kexts that ask for it
+    pub missing: BTreeMap<String, BTreeSet<String>>,
+    /// imports outside the KPI sets and libraries of their kexts
+    pub private: Vec<kpi::Violation>,
+}
+
+/// A kext of the collection and the files it came from.
+#[derive(Debug, Clone)]
+pub struct Chosen {
+    pub id: String,
+    pub bundle: Bundle,
+    /// its program, or the symbol list of a KPI kext; none for a codeless one
+    pub exe: Option<PathBuf>,
 }
 
 /// What kcbuild.py prints, line by line, in its order.
@@ -72,6 +89,12 @@ impl fmt::Display for Report {
         }
         Ok(())
     }
+}
+
+/// The file CFBundleExecutable names, where the linker looks for it.
+pub fn program(b: &Bundle) -> Option<PathBuf> {
+    let name = b.info.get("CFBundleExecutable").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    [b.path.join("Contents").join("MacOS").join(name), b.path.join(name)].into_iter().filter(|c| c.exists()).last()
 }
 
 struct Exe {
@@ -174,7 +197,8 @@ pub fn link(cfg: &Config) -> Result<Output> {
         }
     }
     for (bid, path) in &cfg.overrides {
-        let plist = path.join("Contents").join("Info.plist");
+        let flat = path.join("Info.plist");
+        let plist = Some(path.join("Contents").join("Info.plist")).filter(|p| p.exists() || !flat.exists()).unwrap_or(flat);
         let info = read_info(&plist)?;
         let root = path.parent().map(PathBuf::from).unwrap_or_default();
         replace(&mut bundles, bid, Bundle { path: path.clone(), plist, info, root });
@@ -508,15 +532,16 @@ pub fn link(cfg: &Config) -> Result<Output> {
         }
     }
 
-    let mut non_kpi = Vec::new();
+    let mut private = Vec::new();
     for e in &entries {
         let Some(x) = &e.exe else { continue };
         // the closure only holds libraries in the collection; com.apple.kernel never is one
         let mut reach = libs_of(&e.bid);
         reach.extend(deps_closure(&e.bid));
         let found = kpi::check(&e.bid, &kpi::imports(&x.m)?, &reach, &libs, &ksyms);
-        non_kpi.extend(found.into_iter().filter(|v| !missing.contains_key(&v.symbol)).map(|v| v.line()));
+        private.extend(found.into_iter().filter(|v| !missing.contains_key(&v.symbol)));
     }
+    let non_kpi: Vec<String> = private.iter().map(|v| v.line()).collect();
     if cfg.kpi_error && !non_kpi.is_empty() {
         bail!("{} imports outside the KPI sets and libraries of their kexts (--kpi error):\n{}", non_kpi.len(), non_kpi.join("\n"));
     }
@@ -618,7 +643,7 @@ pub fn link(cfg: &Config) -> Result<Output> {
     let plist = document(&infos);
     let plist_off = (total + PAGE - 1) & !(PAGE - 1);
     if plist.len() as u64 > PLIST_RESERVE {
-        bail!("plist larger than the reserved {PLIST_RESERVE:#x} bytes");
+        bail!("{PLIST_FULL} {PLIST_RESERVE:#x} bytes");
     }
     let mut blob = vec![0u8; plist_off as usize];
     blob[..total as usize].copy_from_slice(&block);
@@ -661,5 +686,13 @@ pub fn link(cfg: &Config) -> Result<Output> {
             report.lines.push(format!("   {name} {}", py_str_list(&who)));
         }
     }
-    Ok(Output { xkc, map, report })
+    let chosen = entries
+        .iter()
+        .map(|e| {
+            let bundle = bundles[e.bundle].1.clone();
+            let exe = if cfg.codeless.contains(&e.bid) { None } else { program(&bundle) };
+            Chosen { id: e.bid.clone(), bundle, exe }
+        })
+        .collect();
+    Ok(Output { xkc, map, report, chosen, missing, private })
 }

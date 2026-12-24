@@ -501,6 +501,8 @@ mod tests {
         w("companion/Anathema.app/Contents/Info.plist", b"companion info");
         w("companion/Anathema.app/Contents/Resources/bundle.json", b"bundle");
         w("companion/build", b"0123abcd");
+        w("drivers/parts.tgz", b"parts of the collection");
+        w("drivers/parts.json", b"their record");
         w("aot/usr_bin_armonly.x86", b"x86 build");
         w("Index.plist", b"bplist00");
         // written 0644, as a Windows host would: the volume's modes do not come from here
@@ -741,6 +743,9 @@ mod tests {
         assert_eq!(back["/Applications/Anathema.app/Contents/Resources/bundle.json"], "f bundle n1 0:0 644");
         let info = "{\n  \"format\": 1,\n  \"system\": \"VERSION\",\n  \"build\": \"0123abcd\",\n  \"built\": \"2026-12-06\",\n  \"components\": {\n    \"loader\": \"0.1.0\",\n    \"kexts\": \"VERSION\",\n    \"kernel\": \"27.3\"\n  },\n  \"previous\": null,\n  \"updated\": null\n}\n".replace("VERSION", anathema_rootapply::SYSTEM_VERSION);
         assert_eq!(back["/Library/Anathema/install.json"], format!("f {info} n1 0:0 644"));
+        // what the driver manager joins drivers from
+        assert_eq!(back["/Library/Anathema/Drivers/parts/parts.tgz"], "f parts of the collection n1 0:0 644");
+        assert_eq!(back["/Library/Anathema/Drivers/parts/parts.json"], "f their record n1 0:0 644");
         let daemon = &back["/Library/LaunchDaemons/net.summyt.anathema.updater.plist"];
         assert!(daemon.contains("<string>/Library/Anathema/anathema-update-helper</string>") && daemon.ends_with(" 0:0 644"), "{daemon}");
         // nothing named by Apple was written on the host: only the blobs and our own files

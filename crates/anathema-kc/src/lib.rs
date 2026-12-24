@@ -6,6 +6,7 @@ pub mod kextld;
 pub mod kpi;
 pub mod link;
 pub mod macho;
+pub mod parts;
 pub mod plistxml;
 
 pub use link::{link, Config, Output, Report};

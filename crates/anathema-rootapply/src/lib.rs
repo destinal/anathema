@@ -1122,6 +1122,18 @@ impl Applier {
             let bytes = self.t.read(&helper)?;
             self.t.write_bytes("/Library/Anathema/anathema-update-helper", &bytes, 0o755, 0, Some(0))?;
         }
+        // what the kernel collection was linked from: with it the driver manager can link it again with one more driver
+        let parts = self.pay.join("drivers");
+        if parts.is_dir() {
+            for d in ["/Library/Anathema/Drivers", "/Library/Anathema/Drivers/parts"] {
+                self.t.mkdir_p(d)?;
+                self.t.chown(d, 0, 0);
+                self.t.chmod(d, 0o755);
+            }
+            for f in ["parts.tgz", "parts.json"] {
+                self.t.place(&format!("/Library/Anathema/Drivers/parts/{f}"), 0o644, 0, Some(0), Content::Copy(parts.join(f)))?;
+            }
+        }
         self.t.write_bytes("/Library/Anathema/install.json", info.as_bytes(), 0o644, 0, Some(0))?;
         self.t.write_bytes("/Library/LaunchDaemons/net.summyt.anathema.updater.plist", UPDATER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
         say("installed Applications/Anathema.app, install.json and the updater daemon");

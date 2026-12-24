@@ -354,7 +354,7 @@ pub fn run(a: &Args) -> Result<()> {
     }
     let mut steps = Steps { done: ctx.out.join(".done"), key: env!("CARGO_PKG_VERSION").into() };
     // the kernel collection holds the trust cache, which is made from the finished volume, so it is linked after the
-    // volume; the Kernel Debug Kit it is made from (the long part) is fetched beside the extraction and translation
+    // volume, and its parts, which the volume holds, are made before it; the Kernel Debug Kit it is made from (the long part) is fetched beside the extraction and translation
     let kdk_job = {
         let ctx = ctx.clone();
         std::thread::spawn(move || kc::fetch_kdk(&ctx))
@@ -504,6 +504,9 @@ pub fn run(a: &Args) -> Result<()> {
     }
     let root_params = if metal { format!("{root_params} metal {} {}", fingerprint(&ctx.assets.join(payload::GPU_VULKAN)), fingerprint(&ctx.assets.join(payload::GPU_METAL))) } else { root_params };
     let root_params = if ctx.gpu { format!("{root_params} gpu") } else { root_params };
+    // the volume takes the parts of the kernel collection along, so they are made before it. The Debug Kit is long here
+    let parts_params = kernel_params(&ctx.assets, ctx.test_vm);
+    let root_params = format!("{root_params} {parts_params}");
     if ctx.gpu {
         for a in [payload::GPU_VULKAN, payload::GPU_METAL, "AnathemaFB.kext"] {
             if !ctx.assets.join(a).exists() {
@@ -514,12 +517,16 @@ pub fn run(a: &Args) -> Result<()> {
     if ctx.test_vm && !ctx.assets.join("nocry-adbd").is_file() {
         return fail("assets", "--test-vm needs assets/nocry-adbd (tools/m27/adbd)", "");
     }
+    let parts = ctx.out.join("kernel-parts");
+    kdk_job.join().map_err(|_| anyhow::anyhow!("fetching the Kernel Debug Kit panicked"))??;
+    steps.run("kernel-parts", "Preparing the drivers", &parts_params, || kc::parts(&ctx, &parts))?;
     steps.run("root", "Assembling and patching the system", &root_params, || {
         let _ = std::fs::remove_dir_all(&tree);
         let _ = std::fs::remove_file(&manifest);
         if from_entries {
             // the root is put together in memory when the volume is written; only the payload goes to disk
             payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build, true, ctx.gpu)?;
+            payload::collection_parts(&pay, &parts)?;
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
@@ -534,6 +541,7 @@ pub fn run(a: &Args) -> Result<()> {
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;
         payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build, false, ctx.gpu)?;
+        payload::collection_parts(&pay, &parts)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
         }
@@ -668,10 +676,9 @@ pub fn run(a: &Args) -> Result<()> {
         Ok(())
     })?;
 
-    // the kernel step (the KDK's kernel and kexts, the kernel collection with the trust cache of the volume)
+    // the kernel step (the kernel collection, from the parts the volume took along and with its trust cache)
     let kernel = ctx.out.join("kernel");
-    kdk_job.join().map_err(|_| anyhow::anyhow!("fetching the Kernel Debug Kit panicked"))??;
-    let kc_params = kernel_step(&ctx, &mut steps, &kernel)?;
+    let kc_params = kernel_step(&ctx, &mut steps, &parts, &kernel)?;
 
     let esp = ctx.out.join("esp");
     let vol_uuid_now = std::fs::read_to_string(&uuid_file).unwrap_or_default();
@@ -707,9 +714,9 @@ fn placed_room(target: u64, scratch: Option<u64>) -> Option<String> {
 
 /// The kernel step: the kernel and the kernel collection, which carries the volume's trust list. Without a usable list
 /// it fails, and so does the build. Returns the step's parameters (the boot partition's step builds on them).
-fn kernel_step(ctx: &Ctx, steps: &mut Steps, kernel: &Path) -> Result<String> {
+fn kernel_step(ctx: &Ctx, steps: &mut Steps, parts: &Path, kernel: &Path) -> Result<String> {
     let kc_params = kernel_params(&ctx.assets, ctx.test_vm) + &fingerprint(&ctx.out.join(TRUST_CACHE));
-    steps.run("kernel", "Preparing the kernel", &kc_params, || kc::build(ctx, kernel))?;
+    steps.run("kernel", "Preparing the kernel", &kc_params, || kc::build(ctx, parts, kernel))?;
     Ok(kc_params)
 }
 
@@ -842,7 +849,7 @@ mod tests {
                 std::fs::write(ctx.out.join(TRUST_CACHE), l).unwrap();
             }
             let mut steps = Steps { done: ctx.out.join(".done"), key: "k".into() };
-            let e = kernel_step(&ctx, &mut steps, &ctx.out.join("kernel")).expect_err(what);
+            let e = kernel_step(&ctx, &mut steps, &ctx.out.join("kernel-parts"), &ctx.out.join("kernel")).expect_err(what);
             assert!(format!("{e:#}").contains("without the trust cache"), "{what}: {e:#}");
             assert!(!ctx.out.join(".done/kernel").exists() && !ctx.out.join("kernel").exists(), "{what}");
         }
