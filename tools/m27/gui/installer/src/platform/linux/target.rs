@@ -1068,6 +1068,8 @@ struct Found {
     bcd: Option<Vec<u8>>,
     /// the drive with the files this Windows starts, when its BCD names one that is there
     files_on: Option<String>,
+    /// what is there isn't recognised, so it may be this Windows or not
+    unread: bool,
 }
 
 #[derive(Clone)]
@@ -1154,7 +1156,7 @@ fn scan(target: &Disk, place: &Place) -> Scan {
                 let loader = efi::Loader { label: label.to_string(), partition: e.number, first_lba: e.first, sectors: e.sectors, unique: e.unique, path, mbr: e.mbr };
                 let windows = rank == efi::WINDOWS && !e.mbr;
                 let bcd = windows.then(|| fs::read(at.join("EFI/Microsoft/Boot/BCD")).ok()).flatten();
-                found.push(Found { name: format!("{system} on {}", name(d)), on: name(d), loader, rank, bcd, files_on: None });
+                found.push(Found { name: format!("{system} on {}", name(d)), on: name(d), loader, rank, bcd, files_on: None, unread: false });
             };
             // several systems can share one boot partition
             for (i, (path, system, label)) in KNOWN.iter().enumerate().filter(|(_, k)| there(k.0)) {
@@ -1176,18 +1178,21 @@ fn scan(target: &Disk, place: &Place) -> Scan {
     let mut notes = vec![];
     // Windows installations that are there: asked only when there is more than one Windows to tell apart
     let behind: Vec<Behind> = if found.iter().filter(|f| f.rank == efi::WINDOWS).count() > 1 {
-        let (volumes, all_read) = windows_volumes(target, place);
+        let Volumes { windows, unread, all_read } = windows_volumes(target, place);
         if !all_read {
             notes.push("a drive could not be read: no Windows is called gone".to_string());
         }
-        let present: Vec<[u8; 16]> = volumes.iter().map(|(id, _)| *id).collect();
+        let ids = |of: &[([u8; 16], String)]| -> Vec<[u8; 16]> { of.iter().map(|(id, _)| *id).collect() };
+        let (present, odd) = (ids(&windows), ids(&unread));
         found
             .iter_mut()
             .map(|f| {
                 let Some(bcd) = f.bcd.take() else { return Behind::Unknown };
                 let named = bcd::partitions(&bcd);
-                f.files_on = volumes.iter().find(|(id, _)| named.contains(id)).map(|(_, drive)| drive.clone());
-                match bcd::behind(&bcd, &present) {
+                let on = |of: &[([u8; 16], String)]| of.iter().find(|(id, _)| named.contains(id)).map(|(_, drive)| drive.clone());
+                f.files_on = on(&windows).or_else(|| on(&unread));
+                f.unread = on(&windows).is_none() && f.files_on.is_some();
+                match bcd::behind(&bcd, &present, &odd) {
                     // it could be on the drive that was not read
                     Behind::Gone if !all_read => Behind::Unknown,
                     known => known,
@@ -1202,7 +1207,9 @@ fn scan(target: &Disk, place: &Place) -> Scan {
     let ranks: Vec<usize> = found.iter().map(|f| f.rank).collect();
     let (seen, first) = with_efivars(|vars| efi::seen(vars, &loaders, &ranks, &behind)).unwrap_or_else(|| (ranks.iter().zip(&behind).map(|(r, b)| efi::Seen { rank: *r, behind: *b, listed: false }).collect(), None));
     for (i, f) in found.iter().enumerate() {
-        notes.push(format!("found {} (partition {}, {}), in the boot order: {}, its Windows: {:?}{}", f.name, f.loader.partition, f.loader.path, seen[i].listed, behind[i], if efi::left_over(&seen, i) { "; left over from a Windows that is gone, not offered" } else { "" }));
+        notes.push(format!("found {} (partition {}, {}), in the boot order: {}, its Windows: {:?}{}", f.name, f.loader.partition, f.loader.path, seen[i].listed, behind[i], if f.unread {
+            "; its partition is there, what is on it is not recognised"
+        } else if efi::left_over(&seen, i) { "; left over from a Windows that is gone, not offered" } else { "" }));
     }
     let picked = PICKED.lock().unwrap().clone();
     let result = match efi::the_one(&seen, first, KNOWN.len()) {
@@ -1232,32 +1239,45 @@ pub fn pick_other(index: Option<usize>) {
     *PICKED.lock().unwrap() = index.and_then(|i| OFFERED.lock().unwrap().get(i).cloned());
 }
 
-/// Every partition with Windows on it that will still be there, with its drive's name as `scan` gives it (the two are
-/// compared). A recovery partition does not
-/// count: a left-over BCD can still name one.
-fn windows_volumes(target: &Disk, place: &Place) -> (Vec<([u8; 16], String)>, bool) {
-    const RECOVERY: &str = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC";
-    let (mut found, mut all_read) = (vec![], true);
+/// The partitions a Windows could start from, with their drive's name as `scan` gives it (the two are compared).
+struct Volumes {
+    windows: Vec<([u8; 16], String)>,
+    /// what is on them isn't recognised
+    unread: Vec<([u8; 16], String)>,
+    all_read: bool,
+}
+
+impl Volumes {
+    /// A recovery partition does not count: a left-over BCD can still name one.
+    fn add(&mut self, dev: &File, entries: Vec<gpt::Entry>, drive: &str) {
+        const RECOVERY: &str = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC";
+        for e in entries.into_iter().filter(|e| e.kind != ESP_GUID && e.kind != RECOVERY) {
+            match holds(dev, e.first * SECTOR) {
+                Ok(Holds::Windows) => self.windows.push((e.unique, drive.to_string())),
+                Ok(Holds::Unread) => self.unread.push((e.unique, drive.to_string())),
+                Ok(Holds::Other) => {}
+                Err(_) => self.all_read = false,
+            }
+        }
+    }
+}
+
+/// Of every partition that will still be there.
+fn windows_volumes(target: &Disk, place: &Place) -> Volumes {
+    let mut found = Volumes { windows: vec![], unread: vec![], all_read: true };
     let all = disks::list();
     for d in all.iter().filter(|d| !(d.id == target.id && matches!(place, Place::Whole))) {
         let Ok(dev) = File::open(dev_of_disk(&d.id)) else {
-            all_read = false;
+            found.all_read = false;
             continue;
         };
         let entries = gpt::entries_to_look_at(&dev, d.size / SECTOR);
         let mut first = [0u8; 512];
         let first = dev.read_exact_at(&mut first, 0).is_ok().then_some(first);
-        all_read &= table_was_read(first.as_ref(), !entries.is_empty(), gpt::has_4k_table(&dev), !d.parts.is_empty() || d.unrecognised);
-        for e in entries.into_iter().filter(|e| e.kind != ESP_GUID && e.kind != RECOVERY) {
-            let mut s = [0u8; 512];
-            match dev.read_exact_at(&mut s, e.first * SECTOR) {
-                Ok(()) if is_windows_volume(&s) => found.push((e.unique, crate::model::drive_name(&all, d))),
-                Ok(()) => {}
-                Err(_) => all_read = false,
-            }
-        }
+        found.all_read &= table_was_read(first.as_ref(), !entries.is_empty(), gpt::has_4k_table(&dev), !d.parts.is_empty() || d.unrecognised);
+        found.add(&dev, entries, &crate::model::drive_name(&all, d));
     }
-    (found, all_read)
+    found
 }
 
 /// Whether every partition of a drive that a BCD could name is known. A drive with an old MBR table has none with such
@@ -1269,9 +1289,25 @@ fn table_was_read(first_sector: Option<&[u8; 512]>, gpt: bool, large_sectors: bo
     !large_sectors && (gpt || old_table || !something)
 }
 
-/// NTFS, or NTFS locked by BitLocker.
-fn is_windows_volume(first_sector: &[u8; 512]) -> bool {
-    matches!(&first_sector[3..11], b"NTFS    " | b"-FVE-FS-")
+/// What a partition says about a Windows whose configuration names it.
+#[derive(Debug, PartialEq)]
+enum Holds {
+    /// a file system Windows starts from, or one locked by BitLocker
+    Windows,
+    /// nothing, or a file system Windows doesn't start from: whatever Windows was there is gone
+    Other,
+    /// something not recognised: a Windows encrypted by another program, or a file system this version doesn't know
+    Unread,
+}
+
+fn holds(dev: &File, at: u64) -> std::io::Result<Holds> {
+    let mut start = [0u8; 4096];
+    dev.read_exact_at(&mut start, at)?;
+    Ok(match disks::probe(dev, at).0.as_str() {
+        "NTFS" | "BitLocker" | "ReFS" => Holds::Windows,
+        "" if start.iter().any(|b| *b != 0) => Holds::Unread,
+        _ => Holds::Other,
+    })
 }
 
 fn number_the_same_names(several: &mut [Found]) {
@@ -1289,10 +1325,7 @@ impl Found {
     }
     /// The line it is offered with.
     fn line(&self) -> String {
-        match &self.files_on {
-            Some(files) if *files != self.on => format!("{}. Its files are on the {files}.", self.name),
-            _ => self.name.clone(),
-        }
+        crate::model::system_line(&self.name, self.files_on.as_deref().filter(|files| *files != self.on), self.unread)
     }
 }
 
@@ -1541,13 +1574,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_windows_volume_is_known_by_its_first_sector() {
-        let mut sector = [0u8; 512];
-        assert!(!is_windows_volume(&sector));
-        for mark in [b"NTFS    ", b"-FVE-FS-"] {
-            sector[3..11].copy_from_slice(mark);
-            assert!(is_windows_volume(&sector));
+    fn only_a_partition_that_certainly_holds_no_windows_makes_one_gone() {
+        const DATA: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+        const RECOVERY: &str = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC";
+        let random: Vec<u8> = (0..512u32).map(|i| (i * 167 + 13) as u8).collect();
+        let at_3 = |mark: &[u8]| [&[0; 3][..], mark].concat();
+        // what is there, the kind of partition, and what a configuration that names it means
+        let parts: Vec<(&str, &str, usize, Vec<u8>, Behind)> = vec![
+            ("NTFS", DATA, 0, at_3(b"NTFS    "), Behind::There),
+            ("BitLocker", DATA, 0, at_3(b"-FVE-FS-"), Behind::There),
+            ("ReFS", DATA, 0, at_3(b"ReFS\0\0\0\0"), Behind::There),
+            ("encrypted by another program", DATA, 0, random.clone(), Behind::Unknown),
+            ("Linux", DATA, 1080, vec![0x53, 0xef], Behind::Gone),
+            ("empty", DATA, 0, vec![], Behind::Gone),
+            ("recovery", RECOVERY, 0, at_3(b"NTFS    "), Behind::Gone),
+            ("a recovery partition not recognised", RECOVERY, 0, random, Behind::Gone),
+        ];
+        const EACH: u64 = 256;
+        let path = std::env::temp_dir().join(format!("anathema-holds-{}", std::process::id()));
+        let dev = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        dev.set_len(parts.len() as u64 * EACH * SECTOR).unwrap();
+        let mut entries = vec![];
+        for (i, (_, kind, offset, bytes, _)) in parts.iter().enumerate() {
+            let first = i as u64 * EACH;
+            dev.write_all_at(bytes, first * SECTOR + *offset as u64).unwrap();
+            entries.push(gpt::Entry { number: i as u32 + 1, kind: kind.to_string(), unique: [i as u8 + 1; 16], first, last: first + EACH - 1, name: String::new() });
         }
+        let mut v = Volumes { windows: vec![], unread: vec![], all_read: true };
+        v.add(&dev, entries.clone(), "drive");
+        assert!(v.all_read);
+        let ids = |of: &[([u8; 16], String)]| of.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        for (i, (what, .., want)) in parts.iter().enumerate() {
+            assert_eq!(bcd::behind(&bcd::tests::windows_on([i as u8 + 1; 16]), &ids(&v.windows), &ids(&v.unread)), *want, "{what}");
+        }
+        // past the end of the drive: not read, so nothing is called gone
+        entries[0].first = 1 << 30;
+        v.add(&dev, entries, "drive");
+        assert!(!v.all_read);
     }
 
     #[test]

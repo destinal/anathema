@@ -37,6 +37,8 @@ pub struct Scenario {
     pub other: bool,
     /// two Windows that the boot order cannot tell apart
     pub several: bool,
+    /// one of the several is on a partition that isn't recognised
+    pub odd: bool,
     pub net: SimNet,
     pub no_disks: bool,
     /// how many times faster than real the fake core runs
@@ -85,7 +87,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { boot_entry: String::new(), other: false, several: false, net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, twins: false, rebar: false, laptop: false }
+        Scenario { boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, twins: false, rebar: false, laptop: false }
     }
 }
 
@@ -123,6 +125,7 @@ impl Scenario {
                 "leak" => sc.leak = true,
                 "bootentry" => sc.boot_entry = v.to_string(),
                 "other" => sc.other = true,
+                "oddwindows" => (sc.other, sc.several, sc.odd) = (true, true, true),
                 "twowindows" => (sc.other, sc.several) = (true, true),
                 "sidebyside" => sc.side_by_side = true,
                 "hot" => sc.hot = true,
@@ -190,7 +193,15 @@ impl Sim {
             let _ = std::fs::remove_file(&self.no_internet);
         } else {
             std::fs::write(&self.no_internet, b"").expect("the simulated PC's folder");
+            // the cut is there before the download goes on
+            let _ = std::fs::remove_file(self.dir.join("hold-download"));
         }
+    }
+
+    /// Tests that cut the connection during the download: call before it starts. The pretend download stands still after
+    /// its first progress until `set_internet(false)`, however slow or fast the machine is.
+    pub fn hold_download(&self) {
+        std::fs::write(self.dir.join("hold-download"), b"").expect("the simulated PC's folder");
     }
 
     /// Tests: the phone is plugged in, or unplugged (and the internet with it, unless there is a cable).
@@ -513,6 +524,7 @@ impl Platform for Sim {
     fn core(&self) -> CoreCmd {
         let me = std::env::current_exe().unwrap_or_default();
         let mut env = vec![("FAKE_CORE_SPEED".to_string(), self.sc.speed.to_string())];
+        env.push(("FAKE_CORE_HOLD".into(), self.dir.join("hold-download").display().to_string()));
         env.push(("FAKE_CORE_NO_INTERNET".into(), self.no_internet.display().to_string()));
         if let Some(f) = &self.sc.fail {
             env.push(("FAKE_CORE_FAIL".into(), f.clone()));
@@ -635,7 +647,7 @@ impl Platform for Sim {
     }
     fn other_system(&self, _disk: &Disk, _place: &Place) -> crate::model::OtherSystem {
         if self.sc.several && self.picked.lock().unwrap().is_none() {
-            crate::model::OtherSystem::Several(vec!["Windows on 250 GB Samsung drive".into(), "Windows on 1 TB Samsung drive".into()])
+            crate::model::OtherSystem::Several(vec!["Windows on 250 GB Samsung drive".into(), crate::model::system_line("Windows on 1 TB Samsung drive", self.sc.odd.then_some("2 TB WDC drive"), self.sc.odd)])
         } else if self.sc.other && self.sc.twins {
             let all = self.disks();
             let on = crate::model::drive_name(&all, &all[1]);

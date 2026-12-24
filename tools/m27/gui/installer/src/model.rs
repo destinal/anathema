@@ -493,6 +493,17 @@ pub fn unread_line(on: &str, old: bool) -> String {
     }
 }
 
+/// The line a system is offered with where there are several. `files_on`: the drive its files are on, if that is another
+/// one. `unread`: what is there isn't recognised, so nobody but the person knows whether this system still works.
+pub fn system_line(name: &str, files_on: Option<&str>, unread: bool) -> String {
+    match (files_on, unread) {
+        (Some(files), false) => format!("{name}. Its files are on the {files}."),
+        (Some(files), true) => format!("{name}. Its files should be on the {files}, but we can’t read them. Choose it only if you still use it."),
+        (None, true) => format!("{name}. We can’t read its files. Choose it only if you still use it."),
+        (None, false) => name.to_string(),
+    }
+}
+
 /// The Done screen, where the other system keeps starting first: said before what the first start of macOS is like.
 /// Picking “Anathema” in the boot menu opens our start menu, which goes on to the other system after ten seconds.
 /// None in every other case, where `start_text` is what is said.

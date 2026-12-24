@@ -588,6 +588,7 @@ fn a_download_outlasts_a_lost_connection_without_a_click() {
             st.app.go(Screen::Welcome);
         }
         to_disk_screen(&mut st);
+        st.sim.hold_download();
         confirm_and_fill_account(&mut st);
         st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
         st.sim.set_internet(false);
@@ -616,6 +617,7 @@ fn a_phone_that_is_plugged_in_again_is_used_again_and_the_download_goes_on() {
         let mut st = stage("net=phone,speed=100");
         st.wait("the phone's connection", |s| s.net.ready()).unwrap();
         to_disk_screen(&mut st);
+        st.sim.hold_download();
         confirm_and_fill_account(&mut st);
         st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
         st.sim.set_internet(false);
@@ -665,6 +667,7 @@ fn a_cable_takes_over_from_a_phone_that_is_gone() {
 fn a_connection_without_an_answer_is_given_up_after_a_while() {
     let mut st = stage("speed=100");
     to_disk_screen(&mut st);
+    st.sim.hold_download();
     confirm_and_fill_account(&mut st);
     st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
     st.sim.set_internet(false);
@@ -686,6 +689,7 @@ fn a_connection_without_an_answer_is_given_up_after_a_while() {
 fn an_installation_that_waits_for_the_network_can_be_stopped() {
     let mut st = stage("speed=100");
     to_disk_screen(&mut st);
+    st.sim.hold_download();
     confirm_and_fill_account(&mut st);
     st.wait("the download", |s| s.install.stages.iter().any(|x| x.id == "download" && x.done > 0)).unwrap();
     st.sim.set_internet(false);
@@ -1387,6 +1391,19 @@ fn with_two_windows_that_cannot_be_told_apart_the_person_says_which() {
     st.settle();
     assert!(st.click("Continue"));
     assert!(matches!(st.app.dialog, Dialog::Beside(..)), "{:?}", st.app.dialog);
+}
+
+#[test]
+fn a_windows_that_is_not_recognised_is_offered_and_says_so() {
+    use anathema_installer::model::OtherSystem;
+    let mut st = stage("speed=900,room,oddwindows");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    st.wait("the look for other systems", |s| matches!(s.other, OtherSystem::Several(_))).unwrap();
+    st.settle();
+    assert!(st.click("Install…"));
+    assert!(st.click("Windows on 1 TB Samsung drive. Its files should be on the 2 TB WDC drive, but we can’t read them. Choose it only if you still use it."));
+    st.wait("the chosen one", |s| matches!(s.other, OtherSystem::Named { .. })).unwrap();
 }
 
 #[test]
