@@ -512,6 +512,14 @@ def install(a, out):
         shot("drive")
         d.click("Install…")
         time.sleep(2.6)  # the answer that erases is not taken sooner than this
+        if d.state()["ui"].get("dialog") == "Which":
+            # another drive may hold a system (the bystander can't be read): macOS, so that no start waits for an answer
+            shot("which")
+            d.click("macOS")
+            time.sleep(1)
+            shot("which-macos")
+            d.click("Continue")
+            time.sleep(2.6)
         shot("erase")
         # the question on the screen must be about the target and no other drive
         asked = d.state()["ui"].get("dialog_drive") or {}
