@@ -156,6 +156,24 @@ class ReadyFiles(unittest.TestCase):
         log = "1.0 core warn TEST: uses ready files: /dev/vda with 9 programs\n2.0 core info TEST: uses ready files: 1072 programs taken from the store, 0 added to it\n"
         self.assertIn("READY FILES (1072 programs taken", e2e.seconds_line(r, log))
 
+    def test_pause_while(self):
+        """stop when the flag is there, cont only after it is gone; without the flag the socket is not touched"""
+        import json, socket, threading, time
+        with tempfile.TemporaryDirectory() as t:
+            flag, path, seen = Path(t) / "PAUSE", Path(t) / "q.sock", []
+            self.assertEqual(e2e.pause_while(flag, path), 0)
+            srv = socket.socket(socket.AF_UNIX); srv.bind(str(path)); srv.listen(1)
+
+            def serve():
+                c, _ = srv.accept(); f = c.makefile("rw"); f.write('{"QMP": {}}\n'); f.flush()
+                for line in f:
+                    seen.append((json.loads(line)["execute"], flag.exists())); f.write('{"return": {}}\n'); f.flush()
+            threading.Thread(target=serve, daemon=True).start()
+            flag.touch(); threading.Timer(0.5, flag.unlink).start()
+            self.assertGreaterEqual(e2e.pause_while(flag, path, step=0.1), 0.4)
+            srv.close()
+        self.assertEqual(seen, [("qmp_capabilities", True), ("stop", True), ("cont", False)])
+
 
 if __name__ == "__main__":
     unittest.main()

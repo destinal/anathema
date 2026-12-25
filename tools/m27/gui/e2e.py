@@ -264,6 +264,27 @@ def card_drew(trace):
     return f
 
 
+def pause_while(flag, sock, step=5):
+    """While the file `flag` is there the VM stands still and takes no processor time: another run needs the machine. Returns the seconds it stood."""
+    if not flag.exists():
+        return 0
+    q, t = Qmp(sock), time.monotonic()
+    try:
+        r = q.cmd("stop")
+        if "error" in r:
+            raise SystemExit(f"the VM did not stop: {r}")
+        print(f"PAUSED {time.strftime('%T')}", flush=True)
+        while flag.exists():
+            time.sleep(step)
+        r = q.cmd("cont")
+        if "error" in r:
+            raise SystemExit(f"the VM did not go on: {r}")
+    finally:
+        q.s.close()
+    print(f"GOES ON {time.strftime('%T')} after {time.monotonic() - t:.0f} s", flush=True)
+    return time.monotonic() - t
+
+
 def qemu(args, name, out, disk_args, visible, mem, smp, cpu, card=None):
     code, vars_ = args.ovmf_code, args.ovmf_vars
     nvram = out / f"{name}-vars.fd"
@@ -558,6 +579,7 @@ def install(a, out):
             return finish_install(a, out, result, proc, bystander, before)
         last = 0
         while True:
+            pause_while(out / "PAUSE", out / "install-qmp.sock")
             st = d.state()
             i = st["install"]
             if st["ui"]["screen"] == "Done" or i["phase"] in ("Done", "Failed", "Stopped") or i["failure"]:
