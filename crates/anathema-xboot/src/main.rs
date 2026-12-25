@@ -58,7 +58,7 @@ mod uefi_app {
     };
     use core::fmt::Write;
     use anathema_xboot::patches::{
-        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, f16c_patches, patches_out_of_place, intel_needs_cpuid_spoof, spoof_model, intel_takes_msr_patches, intel_topology, tsc_leaf15_patch, IntelCpu, IntelTopology, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
+        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, f16c_patches, patches_out_of_place, intel_needs_cpuid_spoof, spoof_model, intel_low_power, core_count_patches, LOW_POWER_PATCHES, HASWELL, WESTMERE, intel_takes_msr_patches, intel_topology, tsc_leaf15_patch, IntelCpu, IntelTopology, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
         commpage_enter_blob_fits, loadkexts_blob_fits, patch_tsc_ratio_site,
         relocate_marker_cave_in_place, relocate_placeholder, COMMPAGE_ENTER_PLACEHOLDER,
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, qtn_wait_ms, write_qtn_mailbox, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
@@ -1635,11 +1635,9 @@ mod uefi_app {
         }
     }
 
-    unsafe fn install_amd_cpuid_spoof() {
+    unsafe fn install_amd_cpuid_spoof(told: (u8, u8)) {
         let site = core::slice::from_raw_parts_mut(AMD_SITE_PA as *mut u8, 7);
         let cave = core::slice::from_raw_parts_mut(AMD_CAVE_PA as *mut u8, 26);
-        let max = core::arch::x86_64::__cpuid(0).eax;
-        let told = spoof_model(if max >= 7 { core::arch::x86_64::__cpuid_count(7, 0).ebx } else { 0 });
         if build_amd_cpuid_spoof_cave(
             site,
             cave,
@@ -1651,7 +1649,11 @@ mod uefi_app {
             CPUID_STEPPING_PA,
             told,
         ) {
-            com1(if told.0 == 0x3c { "anathema-xboot: cpuid spoofed to haswell\n" } else { "anathema-xboot: no avx2, cpuid spoofed to sandy bridge\n" });
+            com1(match told {
+                HASWELL => "anathema-xboot: cpuid spoofed to haswell\n",
+                WESTMERE => "anathema-xboot: no avx, cpuid spoofed to westmere\n",
+                _ => "anathema-xboot: no avx2, cpuid spoofed to sandy bridge\n",
+            });
         } else {
             com1("anathema-xboot: cpuid spoof site bytes differ, not patched\n");
         }
@@ -2542,6 +2544,8 @@ mod uefi_app {
         };
         // Build the vectors before ExitBootServices. The kernel patch loop
         // runs after the UEFI allocator is gone and must only borrow them.
+        // low-power intel processors have no register with the core count: it comes from cpuid
+        let low_power = !is_amd && intel_low_power(leaf1_eax);
         let mut dyn_patches = match topo.as_ref() {
             Some(t) => amd_topology_patches(t),
             None if !intel_unknown => Vec::new(),
@@ -2550,6 +2554,7 @@ mod uefi_app {
                 let t = intel_topology(&cpu);
                 println!("intel cpu: {} threads, {} on this core, hybrid={}, {:?} in the MADT: topology {:?}", cpu.threads, cpu.per_core, cpu.hybrid, cpu.listed, t);
                 match t {
+                    IntelTopology::Kernel if low_power => core_count_patches(cpu.threads / cpu.per_core.max(1), cpu.threads),
                     IntelTopology::Kernel => Vec::new(),
                     IntelTopology::Flat => amd_topology_patches(&AmdTopology::FLAT),
                 }
@@ -2562,12 +2567,21 @@ mod uefi_app {
             );
         }
         let want_intel_spoof = intel_unknown;
+        let spoof = {
+            use core::arch::x86_64::{__cpuid, __cpuid_count};
+            spoof_model(__cpuid(1).ecx, if __cpuid(0).eax >= 7 { __cpuid_count(7, 0).ebx } else { 0 })
+        };
         {
             let (family, model) = cpuid_family_model(leaf1_eax);
             println!(
                 "cpu: family {:#x} model {:#x} (leaf1 eax {:#x}), amd={}, amd patches={}{}",
                 family, model, leaf1_eax, is_amd, want_amd_patch,
-                if want_intel_spoof { ", unknown to the kernel: spoofing a known one" } else { "" }
+                match want_intel_spoof {
+                    true if spoof == WESTMERE => ", unknown to the kernel and no avx: spoofing westmere",
+                    true if spoof == HASWELL => ", unknown to the kernel: spoofing haswell",
+                    true => ", unknown to the kernel and no avx2: spoofing sandy bridge",
+                    false => "",
+                }
             );
         }
         // tsc speed in units of the 100 MHz bus, measured against the firmware timer: the kernel's tsc_init
@@ -3800,7 +3814,7 @@ mod uefi_app {
             }
             paint_band(40, 0x00ff_ff00); // yellow: kext block installed
             if (want_amd_patch && is_amd) || want_intel_spoof {
-                install_amd_cpuid_spoof();
+                install_amd_cpuid_spoof(spoof);
             }
             if tsc_ratio != 0 {
                 let site = core::slice::from_raw_parts_mut(TSC_RATIO_SITE_PA as *mut u8, 7);
@@ -3867,7 +3881,7 @@ mod uefi_app {
             // NECP_PATCHES is left out: its address is from the 27.2 kernel, and a 4-byte expect could match by
             // chance on 27.3. Re-add it with a 27.3 address once someone finds the 27.3 site.
             // the amd list stays last: the loop below finds it with lists.last()
-            let lists: [&[Patch]; 11] = [
+            let lists: [&[Patch]; 12] = [
                 EARLY_VM_PATCHES,
                 EARLY_NMI_PATCHES,
                 AMFI_STANDIN_PATCHES,
@@ -3878,6 +3892,7 @@ mod uefi_app {
                 want_f16c_patches,
                 vm_patches(hypervisor),
                 if have_kext { empty } else { NOKEXT_PATCHES },
+                if low_power { LOW_POWER_PATCHES } else { empty },
                 if want_amd_patch { AMD_PATCHES } else { empty },
             ];
             for pt in lists.iter().flat_map(|l| l.iter()) {
