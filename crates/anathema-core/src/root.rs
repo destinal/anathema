@@ -487,7 +487,7 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
     // `ready-fill`: only the translations are wanted, and its inputs hold little more than the programs
     #[cfg(all(feature = "ready-files", unix))]
     if crate::ready::FILLING.load(Ordering::Relaxed) {
-        ensure!(failed.is_empty(), "not translated: {}", failed.join(", "));
+        ensure!(failed.is_empty(), "not translated: {failed:?}");
         return Ok(());
     }
     // the x86 cache the root ships lacks some of what the builds import: weaken those (importcheck)
