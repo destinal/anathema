@@ -161,6 +161,8 @@ fn run(argv: &[String]) -> Result<i32> {
         }
         "report" => report::run(&a)?,
         "collection" => kc::try_once(&a)?,
+        #[cfg(all(feature = "ready-files", unix))]
+        "ready-fill" => ready::fill(&a)?,
         // maintainers: writes crates/anathema-mediapack/data/macos.txt
         "media-manifest" => media_manifest::run(&a)?,
         // development: the volume from the entry lists against the host tree (compare.rs)

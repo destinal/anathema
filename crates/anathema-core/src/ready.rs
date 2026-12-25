@@ -194,6 +194,31 @@ fn find() -> Option<PathBuf> {
     found
 }
 
+/// Set by `ready-fill`: root::aot() ends with the translations.
+pub static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `ready-fill --out OUT --assets ASSETS [--jobs N]`: the aot step alone, over OUT/inputs of an earlier extraction,
+/// with the arguments the graphical installer uses. Fills the store ANATHEMA_READY names without an installation.
+pub fn fill(a: &crate::Args) -> Result<()> {
+    ensure!(std::env::var_os("ANATHEMA_READY").is_some(), "ANATHEMA_READY has to name the store");
+    let out = PathBuf::from(a.need("out")?);
+    let ctx = crate::build::Ctx {
+        cache: out.join("no-cache"),
+        out: out.clone(),
+        assets: crate::build::assets_dir(a)?,
+        jobs: a.opt("jobs").map(str::parse).transpose().context("--jobs")?.unwrap_or(4),
+        store: anathema_media::m27::Store::Tree,
+        image_from_entries: true,
+        clang: None,
+        aot_backend: "cranelift".into(),
+        aot_glue: "cranelift".into(),
+        test_vm: false,
+        gpu: false,
+    };
+    FILLING.store(true, Ordering::Relaxed);
+    crate::root::aot(&ctx, "all", None, &out.join("aot"))
+}
+
 /// Everything m27aot's output depends on. `aot_key` covers m27aot's own bytes, the runtime, backend, glue and build.
 pub fn key(aot_key: &str, program: &str, src: &Path) -> Result<Sum> {
     let mut env: Vec<(String, String)> =

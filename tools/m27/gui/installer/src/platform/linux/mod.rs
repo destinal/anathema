@@ -222,6 +222,10 @@ impl Platform for Linux {
         std::mem::take(&mut *self.notes.lock().unwrap())
     }
     fn media(&self) -> Option<PathBuf> {
+        // a TEST image takes the copy from a drive of its own: in a test VM the installer's drive has none
+        if let Some(d) = disks::test_pack() {
+            return Some(d);
+        }
         // written by /etc/anathema/rc for a start from a USB drive; a netboot has no such file
         let name = std::fs::read_to_string("/run/anathema/boot-disk").ok()?;
         let drive = Path::new("/dev").join(name.trim());

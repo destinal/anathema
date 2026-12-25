@@ -382,6 +382,16 @@ def ready_drive(store, fill):
     return ["-drive", f"if=none,id=ready,format=raw,file={store},{mode}", "-device", "virtio-blk-pci,serial=ANATHEMA-TEST,drive=ready"]
 
 
+def pack_drive(pack):
+    """The copy of macOS (crates/anathema-mediapack) as a drive of its own, for a TEST image: nothing is downloaded."""
+    if pack is None:
+        return []
+    with open(pack, "rb") as f:
+        if f.read(16) != b"ANATHEMA-PACK-1\n":
+            raise SystemExit(f"{pack} is not a finished copy of macOS")
+    return ["-drive", f"if=none,id=pack,format=raw,file={pack},readonly=on", "-device", "virtio-blk-pci,serial=ANATHEMA-PACK,drive=pack"]
+
+
 # room for the programs of a few versions of m27aot; the file is sparse. Too small to be offered as an installation target
 READY_SIZE = 20 << 30
 
@@ -434,7 +444,7 @@ def install(a, out):
              # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
              "-drive", f"if=none,id=other,format=raw,file={bystander},cache=none,aio=native", "-device", "nvme,serial=BYSTANDER0001,drive=other",
              "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:7000", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
-    disks += ready_drive(a.ready, a.ready_fill)
+    disks += ready_drive(a.ready, a.ready_fill) + pack_drive(a.pack)
     shots = out / "shots"
     shots.mkdir(exist_ok=True)
     t_power = time.monotonic()
@@ -679,6 +689,7 @@ def main():
     ap.add_argument("--mem", type=int, default=8192)
     ap.add_argument("--smp", type=int, default=8)
     ap.add_argument("--ready", type=Path, metavar="STORE", help="TEST images only: a drive with ready files, used instead of translating")
+    ap.add_argument("--pack", type=Path, metavar="FILE", help="TEST images only: a drive with the copy of macOS, used instead of the download")
     ap.add_argument("--ready-fill", action="store_true", help="the run may add to STORE (made when it is not there)")
     ap.add_argument("--boot-mem", type=int, default=8192)
     ap.add_argument("--boot-smp", type=int, default=4)
