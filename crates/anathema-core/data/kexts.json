@@ -34,6 +34,7 @@
     {"kext": "AnathemaMSK", "id": "net.summyt.anathema.msk", "ship": "always", "net": true, "for": "Marvell Yukon 2 gigabit Ethernet", "tested": "model", "new": true},
     {"kext": "AnathemaVMX", "id": "net.summyt.anathema.vmx", "ship": "always", "net": true, "for": "the network card of VMware's virtual machines (vmxnet3)", "tested": "model", "new": true},
     {"kext": "AnathemaAXEN", "id": "net.summyt.anathema.axen", "ship": "no", "net": true, "for": "USB Ethernet adapters with an ASIX AX88178A or AX88179", "tested": "model", "why": "waits for the loader's reset of the USB controllers to be seen with a real keyboard: without it QEMU's controller wrote into the kernel's memory, a panic in 15 of 15 VMs with this driver (2026-12-23); simulated only"},
+    {"kext": "AnathemaRNDIS", "id": "net.summyt.anathema.rndis", "ship": "always", "net": true, "for": "internet from a phone on the USB cable, for phones that use RNDIS (Android before 14)", "tested": "model", "new": true},
     {"kext": "AnathemaHDA", "id": "net.summyt.anathema.hda", "ship": "always", "for": "sound on the mainboard (HD Audio)", "tested": "pc"},
     {"kext": "AnathemaSD", "id": "net.summyt.anathema.sd", "ship": "always", "for": "SD card readers: Realtek PCI Express readers and standard ones (SDHCI)", "tested": "model", "new": true},
     {"kext": "AnathemaFB", "id": "net.summyt.anathema.fb", "ship": "always", "for": "displays of virtual machines", "tested": "model"},
