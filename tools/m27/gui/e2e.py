@@ -264,6 +264,27 @@ def card_drew(trace):
     return f
 
 
+def pause_while(flag, sock, step=5):
+    """While the file `flag` is there the VM stands still and takes no processor time: another run needs the machine. Returns the seconds it stood."""
+    if not flag.exists():
+        return 0
+    q, t = Qmp(sock), time.monotonic()
+    try:
+        r = q.cmd("stop")
+        if "error" in r:
+            raise SystemExit(f"the VM did not stop: {r}")
+        print(f"PAUSED {time.strftime('%T')}", flush=True)
+        while flag.exists():
+            time.sleep(step)
+        r = q.cmd("cont")
+        if "error" in r:
+            raise SystemExit(f"the VM did not go on: {r}")
+    finally:
+        q.s.close()
+    print(f"GOES ON {time.strftime('%T')} after {time.monotonic() - t:.0f} s", flush=True)
+    return time.monotonic() - t
+
+
 def qemu(args, name, out, disk_args, visible, mem, smp, cpu, card=None):
     code, vars_ = args.ovmf_code, args.ovmf_vars
     nvram = out / f"{name}-vars.fd"
@@ -363,6 +384,62 @@ def without_firmware(d, shot):
     return pages
 
 
+READY_MAGIC = b"ANATHEMA-TEST ready files 1\n"  # crates/anathema-core/src/ready.rs
+
+
+def ready_drive(store, fill):
+    """The drive with ready files for a TEST image (image/ready-image.py): read-only, or writable while it is filled.
+    QEMU's own lock keeps a run that fills it apart from every other one."""
+    if store is None:
+        return []
+    if fill and not store.exists():
+        with open(store, "xb") as f:
+            f.write(READY_MAGIC.ljust(512, b"\0"))
+            f.truncate(READY_SIZE)
+    with open(store, "rb") as f:
+        if f.read(len(READY_MAGIC)) != READY_MAGIC:
+            raise SystemExit(f"{store} is not a store of ready files")
+    mode = "cache=writeback" if fill else "readonly=on"
+    return ["-drive", f"if=none,id=ready,format=raw,file={store},{mode}", "-device", "virtio-blk-pci,serial=ANATHEMA-TEST,drive=ready"]
+
+
+def pack_drive(pack):
+    """The copy of macOS (crates/anathema-mediapack) as a drive of its own, for a TEST image: nothing is downloaded."""
+    if pack is None:
+        return []
+    with open(pack, "rb") as f:
+        if f.read(16) != b"ANATHEMA-PACK-1\n":
+            raise SystemExit(f"{pack} is not a finished copy of macOS")
+    return ["-drive", f"if=none,id=pack,format=raw,file={pack},readonly=on", "-device", "virtio-blk-pci,serial=ANATHEMA-PACK,drive=pack"]
+
+
+# room for the programs of a few versions of m27aot; the file is sparse. Too small to be offered as an installation target
+READY_SIZE = 20 << 30
+
+
+def seconds_line(result, log):
+    """What an installation took, step by step, and whether it used ready files: one line for a table of runs."""
+    steps = ", ".join(f"{s['id']} {s['secs']:.0f}" for s in result.get("stages", []) if s.get("secs") is not None)
+    ready = [l.split("ready files: ", 1)[1] for l in log.splitlines() if "ready files: " in l and " taken from the store" in l]
+    how = "READY FILES (" + ready[-1].strip() + ")" if ready else "no ready files"
+    return f"SECONDS {result.get('seconds')}: {steps}; {result.get('smp')} processors, {how}"
+
+
+def patient(click, error, seconds=60):
+    """`click`, tried again while the widget is not there or not enabled yet: a busy host draws late, and answers that
+    erase something are only taken after a pause. Nothing was clicked when it raises."""
+    def press(*args, **kw):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                return click(*args, **kw)
+            except error:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.5)
+    return press
+
+
 def install(a, out):
     dbg = client()
     token = secrets.token_urlsafe(18)
@@ -388,6 +465,7 @@ def install(a, out):
              # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
              "-drive", f"if=none,id=other,format=raw,file={bystander},cache=none,aio=native", "-device", "nvme,serial=BYSTANDER0001,drive=other",
              "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:7000", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
+    disks += ready_drive(a.ready, a.ready_fill) + pack_drive(a.pack)
     shots = out / "shots"
     shots.mkdir(exist_ok=True)
     t_power = time.monotonic()
@@ -408,6 +486,7 @@ def install(a, out):
         if d is None:
             raise SystemExit("the installer's debug port did not answer within 3 minutes")
         result["seconds to the installer"] = round(time.monotonic() - t_power, 1)
+        d.click = patient(d.click, dbg.DebugError)
         n = [0]
 
         def shot(name):
@@ -439,7 +518,12 @@ def install(a, out):
         # the drives are two cards with the same name (same size, same maker): the target is found by where its
         # card is, through the serial the state gives for each drive in the order they are drawn
         order = [x["serial"] for x in st["disks"]]
-        cards = [w for w in d.widgets() if w["kind"] == "choice"]
+        for _ in range(30):
+            # the state is ahead of the picture on a busy host
+            cards = [w for w in d.widgets() if w["kind"] == "choice"]
+            if len(cards) == len(order):
+                break
+            time.sleep(1)
         if len(cards) != len(order):
             raise SystemExit(f"{len(cards)} drive cards for {len(order)} drives")
         card = cards[order.index("ANATHEMAE2E01")]
@@ -495,6 +579,7 @@ def install(a, out):
             return finish_install(a, out, result, proc, bystander, before)
         last = 0
         while True:
+            pause_while(out / "PAUSE", out / "install-qmp.sock")
             st = d.state()
             i = st["install"]
             if st["ui"]["screen"] == "Done" or i["phase"] in ("Done", "Failed", "Stopped") or i["failure"]:
@@ -514,7 +599,8 @@ def install(a, out):
         result["translator"] = st["translator"]
         result.update({"ok": i["phase"] == "Done", "phase": i["phase"], "failure": i["failure"], "seconds": round(i["elapsed"], 1), "peak_ram_mib": i["peak_ram_mib"],
                        "peak_build_area_mib": i["peak_scratch_mib"], "stages": [{k: s[k] for k in ("id", "title", "state", "secs", "done", "total", "unit")} for s in i["stages"]],
-                       "user": i["user"]})
+                       "user": i["user"], "smp": a.smp})
+        print(seconds_line(result, (out / "install.log").read_text()), flush=True)
         if result["ok"]:
             time.sleep(1.5)  # a click in the first second of the page is not taken
             try:
@@ -632,6 +718,9 @@ def main():
     ap.add_argument("--size-gib", type=int, default=200)
     ap.add_argument("--mem", type=int, default=8192)
     ap.add_argument("--smp", type=int, default=8)
+    ap.add_argument("--ready", type=Path, metavar="STORE", help="TEST images only: a drive with ready files, used instead of translating")
+    ap.add_argument("--pack", type=Path, metavar="FILE", help="TEST images only: a drive with the copy of macOS, used instead of the download")
+    ap.add_argument("--ready-fill", action="store_true", help="the run may add to STORE (made when it is not there)")
     ap.add_argument("--boot-mem", type=int, default=8192)
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900, help="how long the first start may take")

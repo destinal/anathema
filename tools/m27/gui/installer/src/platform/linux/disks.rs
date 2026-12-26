@@ -643,6 +643,30 @@ fn refuse_other_halves(drives: &mut [Disk]) {
 }
 
 /// Every drive, usable or not, each with the reason when it is not.
+/// The drive with ready files of a TEST image (crates/anathema-core/src/ready.rs). It is not one of the PC's drives:
+/// shown as one, its contents count as another system nobody could read, and the installation puts the start menu in.
+fn ready_files(marker: &Path, drive: &Path) -> bool {
+    let mut b = [0u8; 28];
+    marker.exists() && File::open(drive).and_then(|f| f.read_exact_at(&mut b, 0)).is_ok() && &b == b"ANATHEMA-TEST ready files 1\n"
+}
+
+const TEST_MARKER: &str = "/etc/anathema/ready-files";
+
+/// A drive that is nothing but a copy of macOS (crates/anathema-mediapack): the test harness attaches one.
+fn bare_pack(marker: &Path, drive: &Path) -> bool {
+    marker.exists() && anathema_mediapack::Manifest::embedded().is_some_and(|m| {
+        let mut b = vec![0u8; anathema_mediapack::HEAD];
+        File::open(drive).and_then(|f| f.read_exact_at(&mut b, 0)).is_ok() && b == m.head()
+    })
+}
+
+/// Where a TEST image finds the copy of macOS; never anything in a real image.
+pub fn test_pack() -> Option<PathBuf> {
+    let mut drives: Vec<PathBuf> = fs::read_dir("/sys/block").ok()?.flatten().map(|e| Path::new("/dev").join(e.file_name())).collect();
+    drives.sort();
+    drives.into_iter().find(|d| bare_pack(Path::new(TEST_MARKER), d))
+}
+
 pub fn list() -> Vec<Disk> {
     let boot = rd("/run/anathema/boot-disk");
     let mut names: Vec<String> = fs::read_dir("/sys/block").map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
@@ -650,6 +674,10 @@ pub fn list() -> Vec<Disk> {
     names.sort();
     let (mut out, mut halves) = (vec![], false);
     for name in names {
+        let dev = PathBuf::from(format!("/dev/{name}"));
+        if ready_files(Path::new(TEST_MARKER), &dev) || bare_pack(Path::new(TEST_MARKER), &dev) {
+            continue;
+        }
         let base = format!("/sys/block/{name}");
         let size = rd_u64(format!("{base}/size")) * 512;
         if size == 0 {
@@ -964,6 +992,22 @@ mod tests {
         let (f, p) = image(|b| b[440..444].copy_from_slice(&[1, 2, 3, 4]));
         assert_eq!((table_guid(&f, "GPT"), table_guid(&f, "MBR")), (String::new(), "mbr-04030201".into()));
         fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn the_drive_of_a_test_image_is_no_drive_of_the_pc() {
+        let dir = std::env::temp_dir().join(format!("anathema-ready-drive-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (marker, drive, other) = (dir.join("marker"), dir.join("drive"), dir.join("other"));
+        fs::write(&drive, b"ANATHEMA-TEST ready files 1\n and more").unwrap();
+        fs::write(&other, [0u8; 512]).unwrap();
+        assert!(!ready_files(&marker, &drive), "a real image shows every drive");
+        fs::write(&marker, b"").unwrap();
+        assert!(ready_files(&marker, &drive) && !ready_files(&marker, &other));
+        let pack = dir.join("pack");
+        fs::write(&pack, anathema_mediapack::Manifest::embedded().unwrap().head()).unwrap();
+        assert!(bare_pack(&marker, &pack) && !bare_pack(&marker, &drive) && !bare_pack(&dir.join("no marker"), &pack));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

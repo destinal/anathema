@@ -122,5 +122,58 @@ class CardDrew(unittest.TestCase):
             self.assertIsNone(e2e.render_node(Path(d) / "drivers"))
 
 
+class ReadyFiles(unittest.TestCase):
+    def test_a_click_waits_for_its_button(self):
+        left = [2]
+
+        def click(label):
+            left[0] -= 1
+            if left[0] >= 0:
+                raise KeyError(label)
+            return label
+        self.assertEqual(e2e.patient(click, KeyError)("Erase and install"), "Erase and install")
+        with self.assertRaises(KeyError):
+            left[0] = 100
+            e2e.patient(click, KeyError, seconds=1)("x")
+
+    def test_no_drive_unless_asked(self):
+        self.assertEqual(e2e.ready_drive(None, False), [])
+
+    def test_the_drive_is_read_only_unless_it_is_filled(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Path(d, "store")
+            with self.assertRaises(OSError):
+                e2e.ready_drive(store, False)
+            self.assertIn("cache=writeback", " ".join(e2e.ready_drive(store, True)))
+            self.assertIn("readonly=on", " ".join(e2e.ready_drive(store, False)))
+            store.write_bytes(bytes(512))
+            with self.assertRaises(SystemExit):
+                e2e.ready_drive(store, True)
+
+    def test_the_line_says_whether_ready_files_were_used(self):
+        r = {"seconds": 900.5, "smp": 14, "stages": [{"id": "download", "secs": 100.2}, {"id": "write", "secs": None}]}
+        self.assertEqual(e2e.seconds_line(r, "x\n"), "SECONDS 900.5: download 100; 14 processors, no ready files")
+        log = "1.0 core warn TEST: uses ready files: /dev/vda with 9 programs\n2.0 core info TEST: uses ready files: 1072 programs taken from the store, 0 added to it\n"
+        self.assertIn("READY FILES (1072 programs taken", e2e.seconds_line(r, log))
+
+    def test_pause_while(self):
+        """stop when the flag is there, cont only after it is gone; without the flag the socket is not touched"""
+        import json, socket, threading, time
+        with tempfile.TemporaryDirectory() as t:
+            flag, path, seen = Path(t) / "PAUSE", Path(t) / "q.sock", []
+            self.assertEqual(e2e.pause_while(flag, path), 0)
+            srv = socket.socket(socket.AF_UNIX); srv.bind(str(path)); srv.listen(1)
+
+            def serve():
+                c, _ = srv.accept(); f = c.makefile("rw"); f.write('{"QMP": {}}\n'); f.flush()
+                for line in f:
+                    seen.append((json.loads(line)["execute"], flag.exists())); f.write('{"return": {}}\n'); f.flush()
+            threading.Thread(target=serve, daemon=True).start()
+            flag.touch(); threading.Timer(0.5, flag.unlink).start()
+            self.assertGreaterEqual(e2e.pause_while(flag, path, step=0.1), 0.4)
+            srv.close()
+        self.assertEqual(seen, [("qmp_capabilities", True), ("stop", True), ("cont", False)])
+
+
 if __name__ == "__main__":
     unittest.main()
