@@ -139,6 +139,20 @@ class ReadyFiles(unittest.TestCase):
             left[0] = 100
             e2e.patient(click, KeyError, seconds=1)("x")
 
+    def test_the_region_page_is_waited_for(self):
+        """Its state comes before its controls on a busy host: those of the drive page are still there."""
+        class Screen:
+            asked, clicked = 0, []
+            def wait(self, test): assert test({"ui": {"screen": "Region"}})
+            def find(self, label):
+                self.asked += 1
+                if self.asked < 3: raise KeyError(label)
+                return {"enabled": True}
+            def click(self, label): self.clicked.append(label)
+        d = Screen()
+        e2e.region_page(d, "Berlin", KeyError)
+        self.assertEqual((d.asked, d.clicked), (3, ["Next"]))
+
     def test_no_drive_unless_asked(self):
         self.assertEqual(e2e.ready_drive(None, False), [])
 
