@@ -384,17 +384,27 @@ def digest(path):
     return h.hexdigest()
 
 
-def without_firmware(d, shot):
+def without_firmware(d, shot, owner=0):
     """The makers' firmware licences that come after Apple's when the PC has such a card. A test accepts none of them:
-    "Go on without". -> the words of each page"""
+    "Go on without". With `owner` minutes it answers nothing at all: a person sits at the window and decides, or the test ends.
+    -> the words of each page"""
     pages, end = [], time.monotonic() + 60
     while d.state()["ui"]["screen"] == "Licence" and time.monotonic() < end:
         words = [w["label"] for w in d.widgets()]
         if "Go on without" in words:
-            shot("firmware")
-            pages.append(words)
-            d.click("Go on without")
+            if owner and words in pages:
+                pass  # still the same page: the person hasn't answered yet
+            else:
+                shot("firmware")
+                pages.append(words)
+                if owner:
+                    end = time.monotonic() + owner * 60
+                    print(f"WAITING FOR A PERSON at the VM's window: the firmware licence, for {owner} min at most", flush=True)
+                else:
+                    d.click("Go on without")
         time.sleep(1.5)
+    if owner and d.state()["ui"]["screen"] == "Licence":
+        raise SystemExit("nobody answered the firmware licence: nothing was accepted, nothing was installed")
     return pages
 
 
@@ -547,7 +557,7 @@ def install(a, out):
         if st["licence"]["sha256"] != a.license_sha256.lower():
             raise SystemExit(f"the license on the screen has sha256 {st['licence']['sha256']}, not the one given: read it, and pass its digest only if you accept it")
         d.click("Agree")
-        result["firmware_pages"] = without_firmware(d, shot)
+        result["firmware_pages"] = without_firmware(d, shot, a.owner_decides)
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Disk" and len(s["disks"]) > 0)
         usable = sorted(x["serial"] for x in st["disks"] if x["refusal"] is None)
         if usable != ["ANATHEMAE2E01", "BYSTANDER0001"]:
@@ -766,6 +776,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=900, help="how long the first start may take")
     ap.add_argument("--port", type=int, help="local port forwarded to the installer's debug port (default: a free one)")
     ap.add_argument("--user", default="ada", help="the installed account's short name, for asking the started system over ssh")
+    ap.add_argument("--owner-decides", type=int, default=0, metavar="MIN", help="with --visible: a card maker's firmware licence is left to the person at the window, who has MIN minutes")
     ap.add_argument("--visible", action="store_true", help="show the guest in a window (it takes no keyboard or mouse unless clicked)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--zone", default="New York", help="city to pick when the installer has no sure time zone")

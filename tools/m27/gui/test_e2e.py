@@ -192,5 +192,50 @@ class ReadyFiles(unittest.TestCase):
         self.assertEqual(seen, [("qmp_capabilities", True), ("stop", True), ("cont", False)])
 
 
+class FirmwareLicence(unittest.TestCase):
+    """The card maker's licence page: a test declines it, or leaves it to a person and then presses nothing."""
+    class Page:
+        def __init__(self, answered_after=None):
+            self.clicks, self.looks, self.after = [], 0, answered_after
+
+        def state(self):
+            self.looks += 1
+            gone = "Go on without" in self.clicks or (self.after is not None and self.looks > self.after)
+            return {"ui": {"screen": "Drive" if gone else "Licence"}}
+
+        def widgets(self):
+            return [{"label": "Go on without"}, {"label": "Agree"}]
+
+        def click(self, label):
+            self.clicks.append(label)
+
+    def run_page(self, page, owner):
+        now, clock = [0.0], e2e.time
+        class Clock:
+            monotonic = staticmethod(lambda: now[0])
+            sleep = staticmethod(lambda s: now.__setitem__(0, now[0] + s))
+        e2e.time = Clock
+        try:
+            return e2e.without_firmware(page, lambda name: None, owner)
+        finally:
+            e2e.time = clock
+
+    def test_a_test_declines(self):
+        page = self.Page()
+        self.assertEqual(len(self.run_page(page, 0)), 1)
+        self.assertEqual(page.clicks, ["Go on without"])
+
+    def test_a_person_decides(self):
+        page = self.Page(answered_after=200)  # five minutes: longer than a test waits
+        self.assertEqual(len(self.run_page(page, 20)), 1)
+        self.assertEqual(page.clicks, [])
+
+    def test_nobody_there(self):
+        page = self.Page()
+        with self.assertRaises(SystemExit):
+            self.run_page(page, 20)
+        self.assertEqual(page.clicks, [])
+
+
 if __name__ == "__main__":
     unittest.main()
