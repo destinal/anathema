@@ -413,8 +413,6 @@ pub struct FirmwareTerms {
     pub bytes: u64,
     /// the server it comes from; empty with an older engine
     pub from: String,
-    /// text and files are on the installer's USB drive: nothing is downloaded
-    pub stick: bool,
 }
 
 /// What a card of this PC needs and the installer's USB drive doesn't have (missing, damaged, or never carried there).
@@ -1414,6 +1412,8 @@ pub struct State {
     pub versions: Versions,
     /// The installer's USB drive, when it holds a copy of macOS: nothing has to be downloaded.
     pub media: Option<std::path::PathBuf>,
+    /// The licences and notices of the Wi-Fi and Bluetooth firmware on the USB drive, when it carries it.
+    pub firmware_texts: Option<Arc<str>>,
     /// looked at once an installation is done
     pub start_drive: StartDrive,
     pub log: Log,
@@ -1424,7 +1424,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), inventory: Default::default(), report: ReportSave::Idle, licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, clock: None, clock_synced: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, start_drive: StartDrive::Unknown, log: Log::default(), events: VecDeque::new(), next_event: 0, firmware: vec![], stick_gaps: None, gaps: Gaps::default() }
+        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), inventory: Default::default(), report: ReportSave::Idle, licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, clock: None, clock_synced: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, firmware_texts: None, start_drive: StartDrive::Unknown, log: Log::default(), events: VecDeque::new(), next_event: 0, firmware: vec![], stick_gaps: None, gaps: Gaps::default() }
     }
 }
 

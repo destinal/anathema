@@ -173,6 +173,7 @@ pub struct Snap {
     pub written: Vec<DriveKey>,
     pub boot_changed: Option<bool>,
     pub media: Option<std::path::PathBuf>,
+    pub firmware_texts: Option<std::sync::Arc<str>>,
     pub start_drive: StartDrive,
 }
 
@@ -256,6 +257,8 @@ pub struct App {
     pub agreed_sha256: Option<String>,
     /// which page of the terms is shown: 0 is Apple's, then one for each maker of firmware
     pub terms_page: usize,
+    /// the licences of the firmware are open, over Apple's
+    pub texts_open: bool,
     /// the firmware licences agreed to
     pub agreed_firmware: Vec<String>,
     /// the warning on "Check this PC" was read and the person chose "Try anyway"
@@ -344,6 +347,7 @@ impl App {
             open_details: Default::default(),
             agreed_sha256: None,
             terms_page: 0,
+            texts_open: false,
             agreed_firmware: vec![],
             tried_anyway: false,
             disk_choice: None,
@@ -385,6 +389,7 @@ impl App {
         }
         self.screen = s;
         self.entered = -1.0;
+        self.texts_open = false;
         self.dialog = Dialog::None;
         match s {
             Screen::Network => {
@@ -437,6 +442,10 @@ impl App {
         let to = match self.screen {
             Screen::Network if self.net_view != NetView::Main => {
                 self.net_view = NetView::Main;
+                return;
+            }
+            Screen::Licence if self.texts_open => {
+                self.texts_open = false;
                 return;
             }
             Screen::Licence if self.terms_page > 0 => {
@@ -1718,7 +1727,7 @@ pub fn bullet(ui: &mut Ui, s: &str) {
 }
 
 pub fn snapshot(b: &Backend) -> Snap {
-    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), inventory: s.inventory.clone(), report: s.report.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone(), boot_move: s.boot_move.clone(), other: s.other.clone(), other_zone: s.other_zone.clone(), clock: s.clock, clock_synced: s.clock_synced, vendor: s.vendor.clone(), written: s.written.clone(), boot_changed: s.boot_changed, media: s.media.clone(), start_drive: s.start_drive, firmware: s.firmware.clone(), stick_gaps: s.stick_gaps, gaps: s.gaps })
+    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), inventory: s.inventory.clone(), report: s.report.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone(), boot_move: s.boot_move.clone(), other: s.other.clone(), other_zone: s.other_zone.clone(), clock: s.clock, clock_synced: s.clock_synced, vendor: s.vendor.clone(), written: s.written.clone(), boot_changed: s.boot_changed, media: s.media.clone(), firmware_texts: s.firmware_texts.clone(), start_drive: s.start_drive, firmware: s.firmware.clone(), stick_gaps: s.stick_gaps, gaps: s.gaps })
 }
 
 /// The first letter as a capital, for a phrase that starts a line.

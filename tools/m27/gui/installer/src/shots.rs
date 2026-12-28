@@ -323,7 +323,11 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.go(Screen::Network);
         st.wait("the look at the drive", |s| s.stick_gaps.is_some())
     })?;
-    shot("16d-firmware-from-the-stick", "net=none,media,firmware", &|st| stick_licence(st, 1))?;
+    shot("16d-firmware-licences-on-the-drive", "net=none,media,firmware", &|st| {
+        stick_licence(st, 0)?;
+        st.app.texts_open = true;
+        Ok(())
+    })?;
     for (name, scenario) in [("30c-done-stick-no-firmware", "net=none,media,firmware,stick=none,speed=900"), ("30d-done-stick-graphics", "net=none,media,firmware,speed=900")] {
         shot(name, scenario, &|st| {
             stick_licence(st, 0)?;
@@ -374,15 +378,13 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.go(Screen::Licence);
         Ok(())
     })?;
-    for (name, page) in [("16b-firmware-wifi", 1), ("16c-firmware-graphics", 2)] {
-        shot(name, "firmware", &|st| {
-            online(st)?;
-            st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;
-            st.app.go(Screen::Licence);
-            st.app.terms_page = page;
-            Ok(())
-        })?;
-    }
+    shot("16c-firmware-graphics", "firmware", &|st| {
+        online(st)?;
+        st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;
+        st.app.go(Screen::Licence);
+        st.app.terms_page = 1;
+        Ok(())
+    })?;
     shot("17-licence-disagree", "", &|st| {
         online(st)?;
         st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;

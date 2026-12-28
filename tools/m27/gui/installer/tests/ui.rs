@@ -39,7 +39,7 @@ fn to_disk_screen(st: &mut Stage) {
 /// A PC with a Wi-Fi and a graphics card that need firmware: one page for each maker, no is an answer, back works, and the
 /// core gets the accepted licence only.
 #[test]
-fn firmware_licences_are_asked_one_by_one_and_may_be_declined() {
+fn only_nvidias_licence_is_asked_and_may_be_declined() {
     let mut st = stage("speed=900,firmware");
     st.wait("the network", |s| s.net.ready()).unwrap();
     assert!(st.click("Begin"));
@@ -47,27 +47,24 @@ fn firmware_licences_are_asked_one_by_one_and_may_be_declined() {
     assert!(st.click("Next"));
     st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
     st.settle();
-    assert_eq!(st.app.snap.firmware.iter().map(|t| t.maker).collect::<Vec<_>>(), ["Intel", "NVIDIA"]);
+    assert_eq!(st.app.snap.firmware.iter().map(|t| t.maker).collect::<Vec<_>>(), ["NVIDIA"]);
     assert!(st.click("Agree"));
     assert_eq!((st.app.screen, st.app.terms_page), (Screen::Licence, 1));
-    assert!(st.app.agreed_firmware.is_empty(), "Apple's Agree is not Intel's");
-    assert_eq!(st.app.snap.firmware[1].from, "download.nvidia.com", "the page says where the files come from");
+    assert!(st.app.agreed_firmware.is_empty(), "Apple's Agree is not NVIDIA's");
+    assert_eq!(st.app.snap.firmware[0].from, "download.nvidia.com", "the page says where the files come from");
     assert!(st.click("Agree"));
-    assert_eq!((st.app.screen, st.app.terms_page), (Screen::Licence, 2));
-    assert!(st.click("Agree"));
-    assert_eq!(st.app.agreed_firmware.len(), 2);
+    assert_eq!(st.app.agreed_firmware.len(), 1);
     assert_eq!(st.app.screen, Screen::Disk);
     // back to NVIDIA's page, and this time no
     assert!(st.click("Back"));
-    assert_eq!((st.app.screen, st.app.terms_page), (Screen::Licence, 2));
+    assert_eq!((st.app.screen, st.app.terms_page), (Screen::Licence, 1));
     assert!(st.click("Go on without"));
-    let intel = st.app.snap.firmware[0].sha256.clone();
-    assert_eq!((st.app.screen, st.app.agreed_firmware.clone()), (Screen::Disk, vec![intel]));
+    assert_eq!((st.app.screen, st.app.agreed_firmware.len()), (Screen::Disk, 0));
     st.wait("the disks", |s| s.disks_loaded).unwrap();
     confirm_and_fill_account(&mut st);
     st.wait("the end", |s| s.install.phase == Phase::Done).unwrap();
     let log = log_text(&st);
-    assert!(log.contains("firmware: 1 accepted") && log.contains("firmware: downloaded"), "{log}");
+    assert!(log.contains("firmware: 0 accepted") && log.contains("firmware: in place"), "{log}");
 }
 
 /// "Install…" on the drive screen. Choosing a drive starts a look for other systems on it, and until that ends the
@@ -2581,20 +2578,25 @@ fn finish_offline(st: &mut Stage) {
     st.settle();
 }
 
+const FROM_DRIVE: &str = "--from /run/sim/macos.firmware";
+
 #[test]
 fn offline_the_wifi_firmware_comes_from_the_usb_drive() {
     let (mut st, network) = offline_to_licence("net=none,media,firmware,speed=900");
     assert!(!network.contains("Connect now"), "the drive has it: {network}");
+    // one quiet line, and the licences are there to read
+    assert!(flat(&st).contains("firmware is installed too"), "{}", flat(&st));
+    assert!(st.click("Their licenses"));
+    assert!(flat(&st).contains("The made-up firmware licences"), "{}", flat(&st));
+    assert!(st.click("Back"));
+    assert_eq!(st.app.screen, Screen::Licence);
     assert!(st.click("Agree"));
-    assert!(flat(&st).contains("copies it from this USB drive"), "{}", flat(&st));
-    assert!(!flat(&st).contains("downloads another"), "{}", flat(&st));
-    assert!(st.click("Agree"));
-    assert_eq!(st.app.screen, Screen::Disk, "no page for a package that can't be on a drive");
+    assert_eq!(st.app.screen, Screen::Disk, "nothing but Apple's licence is asked");
     finish_offline(&mut st);
     let calls = firmware_calls(&st);
     assert_eq!(calls.len(), 3, "the look, the licences, the installation: {calls:?}");
-    assert!(calls.iter().all(|c| c.contains("--media /dev/sim-usb")), "{calls:?}");
-    assert!(log_text(&st).contains("firmware: copied from the USB drive"));
+    assert!(calls.iter().all(|c| c.contains(FROM_DRIVE) && c.contains("--offline") && !c.contains("--accept-licence")), "{calls:?}");
+    assert!(log_text(&st).contains("firmware: in place"));
     let done = flat(&st);
     assert!(done.contains("The NVIDIA graphics card doesn’t help draw the desktop yet"), "{done}");
     assert!(!done.contains("isn’t set up in macOS"), "{done}");
@@ -2618,51 +2620,39 @@ fn offline_a_damaged_file_leaves_only_its_card_out() {
     let (mut st, network) = offline_to_licence("net=none,media,firmware,stick=damaged,speed=900");
     assert!(network.contains("Want Bluetooth in macOS? Connect now."), "{network}");
     assert!(st.click("Agree"));
-    assert!(st.click("Agree"), "Wi-Fi is still asked about");
     assert_eq!(st.app.screen, Screen::Disk);
     finish_offline(&mut st);
     let done = flat(&st);
     assert!(done.contains("Bluetooth isn’t set up in macOS."), "{done}");
     assert!(!done.contains("Wi-Fi isn’t set up"), "{done}");
-    assert!(log_text(&st).contains("firmware: copied from the USB drive"));
 }
 
+/// With a connection the core takes what the drive has and downloads the rest; only NVIDIA's licence makes a page.
 #[test]
-fn offline_a_person_who_declines_gets_no_firmware_and_is_not_warned() {
-    let (mut st, _) = offline_to_licence("net=none,media,firmware,speed=900");
-    assert!(st.click("Agree"));
-    assert!(st.click("Go on without"));
-    assert_eq!(st.app.screen, Screen::Disk);
-    finish_offline(&mut st);
-    let calls = firmware_calls(&st);
-    assert_eq!(calls.len(), 2, "the look and the licences; the installation asks for nothing: {calls:?}");
-    assert!(calls.iter().all(|c| c.contains("--media /dev/sim-usb")), "{calls:?}");
-    assert!(!flat(&st).contains("isn’t set up in macOS"), "declining is not something to be warned about");
-}
-
-/// With a connection the drive's firmware is not used: the core gets the same command line as ever.
-#[test]
-fn online_the_core_is_asked_exactly_as_before() {
-    let mut st = stage("media,firmware,speed=900");
-    st.wait("the network", |s| s.net.ready()).unwrap();
-    assert!(st.click("Begin"));
-    st.wait("the hardware check", |s| s.hw.done).unwrap();
-    assert!(st.click("Next"));
-    st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
-    st.settle();
-    assert!(st.click("Agree"));
-    assert!(flat(&st).contains("downloads another"), "{}", flat(&st));
-    assert!(st.click("Agree"));
-    assert!(st.click("Agree"));
-    finish_offline(&mut st);
-    let calls = firmware_calls(&st);
-    assert_eq!(calls.len(), 2, "no look at the drive: {calls:?}");
-    let cache = |c: &str| c.split("--cache ").nth(1).unwrap().split(' ').next().unwrap().to_string();
-    assert_eq!(calls[0], format!("firmware --cache {}", cache(&calls[0])));
-    let sha: Vec<String> = st.app.snap.firmware.iter().map(|t| t.sha256.clone()).collect();
-    assert_eq!(calls[1], format!("firmware --cache {} --accept-licence {}", cache(&calls[1]), sha.join(",")));
-    let done = flat(&st);
-    assert!(!done.contains("isn’t set up in macOS") && !done.contains("help draw the desktop yet"), "{done}");
+fn online_only_the_graphics_licence_is_asked() {
+    for (stick, from) in [("", true), (",stick=absent", false)] {
+        for agree in [true, false] {
+            let mut st = stage(&format!("media,firmware,speed=900{stick}"));
+            st.wait("the network", |s| s.net.ready()).unwrap();
+            assert!(st.click("Begin"));
+            st.wait("the hardware check", |s| s.hw.done).unwrap();
+            assert!(st.click("Next"));
+            st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
+            st.settle();
+            assert_eq!(flat(&st).contains("firmware is installed too"), from);
+            assert!(st.click("Agree"));
+            assert!(flat(&st).contains("downloads another"), "{}", flat(&st));
+            assert!(st.click(if agree { "Agree" } else { "Go on without" }));
+            assert_eq!(st.app.screen, Screen::Disk, "one page only");
+            finish_offline(&mut st);
+            let calls = firmware_calls(&st);
+            assert_eq!(calls.len(), 2, "no look at the drive: {calls:?}");
+            assert!(calls.iter().all(|c| c.contains(FROM_DRIVE) == from && !c.contains("--offline")), "{calls:?}");
+            assert_eq!(calls[1].contains("--accept-licence"), agree, "{calls:?}");
+            let done = flat(&st);
+            assert!(!done.contains("isn’t set up in macOS") && !done.contains("help draw the desktop yet"), "{done}");
+        }
+    }
 }
 
 /// The licences were read without a connection, then one came: the maker's page appears after all.
@@ -2679,5 +2669,5 @@ fn a_connection_that_comes_later_brings_the_pages() {
     st.sim.no_link.store(false, Ordering::SeqCst);
     st.app.backend.send(Cmd::NetAuto);
     st.wait("the pages", |s| !s.firmware.is_empty()).unwrap();
-    assert!(st.app.backend.state(|s| s.gaps == Gaps::default() && s.firmware.iter().all(|t| !t.stick)));
+    assert!(st.app.backend.state(|s| s.gaps == Gaps::default() && s.firmware.iter().all(|t| t.graphics)));
 }

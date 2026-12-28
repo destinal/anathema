@@ -216,25 +216,29 @@ fn main() {
             let cards = if std::env::var_os("FAKE_CORE_FIRMWARE").is_some() { &[("8086:2723", 1_368_100u64), ("10de:2484", 549_763_565)][..] } else { &[] };
             let accepted: Vec<&str> = opt(&args, "--accept-licence").map(|v| v.split(',').collect()).unwrap_or_default();
             emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("fake core: {}", args.join(" "))}).to_string());
-            // FAKE_CORE_STICK: what the USB drive holds: "full", "none" (an old drive) or "damaged" (one Bluetooth file)
-            let stick = opt(&args, "--media").map(|_| std::env::var("FAKE_CORE_STICK").unwrap_or_else(|_| "full".into()));
+            // FAKE_CORE_STICK: what the drive's firmware file holds: "full", "none" (nothing) or "damaged" (one Bluetooth file)
+            let stick = opt(&args, "--from").map(|_| std::env::var("FAKE_CORE_STICK").unwrap_or_else(|_| "full".into()));
+            let offline = args.iter().any(|a| a == "--offline");
             let mut cards = cards.to_vec();
             if stick.as_deref() == Some("damaged") && !cards.is_empty() {
                 cards.push(("8087:0029", 700_000));
             }
             let mut left = 0;
             for (card, bytes) in &cards {
-                // as the real core: a maker's package never is on a drive, and what can't be read is not asked about
+                // as the real core: a maker's package never is in the file, and only NVIDIA's licence is asked
                 let package = card.starts_with("10de");
                 let gone = match stick.as_deref() {
-                    Some(_) if package => true,
+                    _ if package => true,
                     Some("none") => true,
                     Some("damaged") => card.starts_with("8087"),
                     _ => false,
                 };
-                if gone {
+                if offline && gone {
                     let name = if card.starts_with("8087") { "LICENCE.ibt_firmware" } else { card };
                     emit(&serde_json::json!({"event": "firmware-missing", "name": name, "cards": [card], "online": package}).to_string());
+                    continue;
+                }
+                if !package {
                     continue;
                 }
                 let text = format!("The made-up firmware licence for {card}.\nIt has a second line.");
