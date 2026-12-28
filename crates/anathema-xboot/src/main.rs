@@ -2413,9 +2413,34 @@ mod uefi_app {
         if !try_note.is_empty() {
             println!("{}", try_note.trim_end());
         }
+        // after a start that hung, stayed black or panicked again and again: what this one does without (panicloop.rs)
+        let left_out = {
+            use anathema_xboot::panicloop::{check, Start};
+            let panic = prev.as_ref().map(|p| String::from_utf8_lossy(&p.panic));
+            let (mut note, mut out) = (String::new(), Default::default());
+            with_volume(|v| {
+                let start = if kc_try.is_some() || args_try.is_some() {
+                    Start::Test
+                } else if update != anathema_xboot::update::Outcome::Nothing || anathema_xboot::added::trial_waits(v) {
+                    Start::Counted
+                } else {
+                    Start::Usual
+                };
+                out = check(v, panic.as_deref(), start, &mut note);
+                true
+            });
+            print!("{}", note);
+            com1(&note);
+            try_note.push_str(&note);
+            if out.any() {
+                println!("\n{}\n", out.on_screen());
+                boot::stall(core::time::Duration::from_secs(5));
+            }
+            out
+        };
         // drivers somebody added: a collection of their own beside xkc.bin (added.rs). A test boot's file goes before them
         let mut added = None;
-        if kc_try.is_none() {
+        if kc_try.is_none() && !left_out.without_added() {
             let mut note = String::new();
             with_volume(|v| {
                 added = anathema_xboot::added::choose(v, trustlist::can_replace, &mut note);
@@ -2430,24 +2455,6 @@ mod uefi_app {
         let added_trial = added.as_ref().is_some_and(|a| a.kind == anathema_xboot::added::Kind::Trial);
         let (trial_args, trial_kc) = (args_try.is_some(), kc_try.is_some() || added_trial);
         let test_boot = trial_args || trial_kc;
-        // a driver that panics at every start is left out once (panicloop.rs)
-        let left_out = {
-            let panic = prev.as_ref().map(|p| String::from_utf8_lossy(&p.panic));
-            let usual = !test_boot && update == anathema_xboot::update::Outcome::Nothing;
-            let (mut note, mut out) = (String::new(), Default::default());
-            with_volume(|v| {
-                out = anathema_xboot::panicloop::check(v, panic.as_deref(), usual, &mut note);
-                true
-            });
-            print!("{}", note);
-            com1(&note);
-            try_note.push_str(&note);
-            if out.any() {
-                println!("\n{}\n", out.on_screen());
-                boot::stall(core::time::Duration::from_secs(5));
-            }
-            out
-        };
         checkpoint!("kernel read: {} bytes; trial args: {}; trial kexts: {}", kernel_file.len(), trial_args, trial_kc);
         let args: String = match args_try.map(Ok).unwrap_or_else(|| fs.read(cstr16!("\\anathema\\xargs.txt"))) {
             Ok(d) => String::from_utf8_lossy(&d).trim().into(),

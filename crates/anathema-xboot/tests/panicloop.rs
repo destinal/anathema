@@ -57,7 +57,7 @@ impl Pc {
     /// One start. `run` says how it ends for these boot arguments.
     fn start(&mut self, run: impl Fn(&str, u32) -> Option<String>) -> (String, String) {
         let (mut log, last) = (String::new(), self.panic.take());
-        let out = check(self, last.as_deref(), true, &mut log);
+        let out = check(self, last.as_deref(), Start::Usual, &mut log);
         let args = out.with_args(ARGS);
         assert_eq!(out.any(), args != ARGS);
         self.starts += 1;
@@ -191,13 +191,13 @@ fn the_same_panic_is_counted_once() {
     let text = panic(1, "nvclean", 1);
     let mut log = String::new();
     for _ in 0..8 {
-        assert!(!check(&mut pc, Some(&text), true, &mut log).any());
+        assert!(!check(&mut pc, Some(&text), Start::Usual, &mut log).any());
     }
     assert!(pc.record().starts_with("panics=1\n"));
     // and a start without the driver stays one
-    check(&mut pc, Some(&panic(2, "nvclean", 1)), true, &mut log);
+    check(&mut pc, Some(&panic(2, "nvclean", 1)), Start::Usual, &mut log);
     for _ in 0..3 {
-        assert!(check(&mut pc, Some(&panic(3, "nvclean", 1)), true, &mut log).any());
+        assert!(check(&mut pc, Some(&panic(3, "nvclean", 1)), Start::Usual, &mut log).any());
     }
 }
 
@@ -206,14 +206,14 @@ fn updates_and_test_collections_have_their_own_way_back() {
     let mut pc = Pc::default();
     let mut log = String::new();
     for n in 0..9 {
-        assert!(!check(&mut pc, Some(&panic(n, "nvclean", 1)), false, &mut log).any());
+        assert!(!check(&mut pc, Some(&panic(n, "nvclean", 1)), Start::Counted, &mut log).any());
     }
     assert_eq!(pc.writes, 0);
     // a count from before the update is no part of a later loop
-    check(&mut pc, Some(&panic(10, "nvclean", 1)), true, &mut log);
-    check(&mut pc, Some(&panic(11, "nvclean", 1)), true, &mut log);
-    check(&mut pc, None, false, &mut log);
-    assert!(!check(&mut pc, Some(&panic(12, "nvclean", 1)), true, &mut log).any());
+    check(&mut pc, Some(&panic(10, "nvclean", 1)), Start::Usual, &mut log);
+    check(&mut pc, Some(&panic(11, "nvclean", 1)), Start::Usual, &mut log);
+    check(&mut pc, None, Start::Counted, &mut log);
+    assert!(!check(&mut pc, Some(&panic(12, "nvclean", 1)), Start::Usual, &mut log).any());
 }
 
 #[test]
@@ -260,9 +260,9 @@ fn drivers_left_out_by_hand_stay_out() {
     let mut pc = Pc::default();
     let mut log = String::new();
     for n in 0..2 {
-        check(&mut pc, Some(&panic(n, "msk", 1)), true, &mut log);
+        check(&mut pc, Some(&panic(n, "msk", 1)), Start::Usual, &mut log);
     }
-    let out = check(&mut pc, Some(&panic(3, "msk", 1)), true, &mut log);
+    let out = check(&mut pc, Some(&panic(3, "msk", 1)), Start::Usual, &mut log);
     assert_eq!(out.with_args("-v anx_off=ix nvc=1"), "-v nvc=1 anx_off=msk,ix");
     // a command line that would be cut off says nothing right
     let long = "x".repeat(1015);
@@ -349,4 +349,237 @@ fn the_pinned_drivers_know_these_switches() {
         assert!(text.contains(&asks) || text.contains(&asks.replace("boot_arg(", "boot_argn(")), "{name}: no driver asks {asks}");
         assert!(!["amfi", "sandbox", "platform", "acpiplatform", "vmd", "pvscsi", "raid", "driveguard"].contains(&name));
     }
+}
+
+// ---- starts that hung or stayed black, with a system that closes good ones
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Good,
+    /// hung, stayed black, or the power went before anybody used it
+    Open,
+    Panic,
+}
+
+/// A PC whose running system closes starts. Each letter is one start: '-' with all drivers, 'X' without the added ones, 'p' without some.
+struct Watched(Pc);
+
+impl Watched {
+    fn new() -> Watched {
+        let mut pc = Pc::default();
+        pc.files.insert(RECORD.into(), Record::default().closed().text().into());
+        Watched(pc)
+    }
+    fn get(&self) -> Record {
+        Record::parse(&self.0.files[RECORD]).unwrap()
+    }
+    fn close(&mut self) {
+        let r = self.get().closed().text();
+        self.0.files.insert(RECORD.into(), r.into());
+    }
+    fn begin(&mut self, start: Start) -> (char, String) {
+        let (mut log, last) = (String::new(), self.0.panic.take());
+        let args = check(&mut self.0, last.as_deref(), start, &mut log).with_args(ARGS);
+        self.0.starts += 1;
+        let kind = if args == ARGS { '-' } else if args.contains("hda,re,") { 'X' } else { 'p' };
+        assert!(kind != 'X' || !["usb1", "usb2", "sd"].iter().any(|d| args.split([',', ' ', '=']).any(|a| a == *d)), "{args}");
+        (kind, args)
+    }
+    fn start(&mut self, end: impl Fn(&str) -> End) -> char {
+        let (kind, args) = self.begin(Start::Usual);
+        match end(&args) {
+            End::Good => self.close(),
+            End::Open => {}
+            End::Panic => self.0.panic = Some(panic(self.0.starts, "nvclean", 1)),
+        }
+        kind
+    }
+    fn starts(&mut self, n: usize, end: impl Fn(&str) -> End + Copy) -> String {
+        (0..n).map(|_| self.start(end)).collect()
+    }
+}
+
+fn hangs_with_hda(args: &str) -> End {
+    if args.contains("hda") { End::Good } else { End::Open }
+}
+
+#[test]
+fn a_driver_that_hangs_is_out_after_one_bad_start_and_for_good_after_two() {
+    let mut pc = Watched::new();
+    assert_eq!(pc.starts(9, hangs_with_hda), "-X-XXXXXX");
+    // somebody turns them on, and it still hangs
+    let on = pc.get().all_on().text();
+    pc.0.files.insert(RECORD.into(), on.into());
+    assert_eq!(pc.starts(5, hangs_with_hda), "-X-XX");
+    // or it was repaired
+    let on = pc.get().all_on().text();
+    pc.0.files.insert(RECORD.into(), on.into());
+    assert_eq!(pc.starts(5, |_| End::Good), "-----");
+}
+
+#[test]
+fn one_bad_start_costs_one_start_without_the_drivers() {
+    let mut pc = Watched::new();
+    assert_eq!(pc.starts(3, |_| End::Good), "---");
+    assert_eq!(pc.start(|_| End::Open), '-');
+    assert_eq!(pc.starts(6, |_| End::Good), "X-----");
+}
+
+#[test]
+fn a_hang_the_drivers_are_not_to_blame_for_ends_with_all_of_them() {
+    let mut pc = Watched::new();
+    assert_eq!(pc.starts(9, |_| End::Open), "-X-------");
+    // once it starts again, a later hang is looked at afresh
+    assert_eq!(pc.starts(2, |_| End::Good), "--");
+    assert_eq!(pc.starts(5, hangs_with_hda), "-X-XX");
+}
+
+#[test]
+fn a_panic_is_counted_as_a_panic_only() {
+    let nvidia = |a: &str| if has(a, "nvc=0") { End::Good } else { End::Panic };
+    // the rule for panics alone, with the open mark each of them leaves: the same as without the mark
+    assert_eq!((Watched::new().starts(8, nvidia), Pc::default().without(8, bad_nvidia)), ("---p-p-p".into(), "---X-X-X".into()));
+    // one panic, then good starts: nothing is ever left out
+    let mut pc = Watched::new();
+    pc.start(|_| End::Panic);
+    assert_eq!(pc.starts(4, |_| End::Good), "----");
+    // a hang, then a panic when they are tried again: that is the second bad start, and no count of panics goes on
+    let mut pc = Watched::new();
+    assert_eq!((pc.start(|_| End::Open), pc.start(|_| End::Good), pc.start(|_| End::Panic)), ('-', 'X', '-'));
+    assert_eq!(pc.starts(3, |_| End::Good), "XXX");
+    assert_eq!(pc.get().safe(), Safe::Stay);
+    assert!(String::from_utf8(pc.0.files[RECORD].clone()).unwrap().starts_with("panics=0\n"));
+}
+
+#[test]
+fn a_panic_text_still_in_memory_does_not_hide_a_hang() {
+    let mut pc = Watched::new();
+    let old = panic(1, "nvclean", 1);
+    pc.0.panic = Some(old.clone());
+    assert_eq!(pc.start(|_| End::Open), '-');
+    pc.0.panic = Some(old);
+    assert_eq!(pc.start(|_| End::Good), 'X');
+}
+
+/// Every order of ends, seven starts long: nothing alternates for ever, and nobody stays without drivers by one bad start.
+#[test]
+fn every_order_of_ends() {
+    let ends = [End::Good, End::Open, End::Panic];
+    let mut seen = 0;
+    for n in 0..3usize.pow(7) {
+        let order: Vec<End> = (0..7).map(|i| ends[n / 3usize.pow(i) % 3]).collect();
+        let mut pc = Watched::new();
+        let kinds: Vec<char> = order.iter().map(|e| pc.start(|_| *e)).collect();
+        for i in 1..7 {
+            if pc.0.files[RECORD].len() != 512 {
+                panic!("{order:?}");
+            }
+            // a start without them all has a bad one right before it, or two with them
+            if kinds[i] == 'X' && order[i - 1] == End::Good {
+                let bad = (0..i).filter(|j| kinds[*j] != 'X' && order[*j] != End::Good).count();
+                assert!(bad >= 2, "{order:?} {kinds:?}");
+            }
+            // one hang after a good start with all of them: the next one is without
+            let fresh = i == 1 || (order[i - 2] == End::Good && kinds[i - 2] == '-' && kinds[i - 1] == '-' && !order[..i - 1].contains(&End::Panic) && order[..i - 1].iter().all(|e| *e == End::Good));
+            if fresh && order[i - 1] == End::Open {
+                assert_eq!(kinds[i], 'X', "{order:?} {kinds:?}");
+            }
+        }
+        // whatever came before: good starts settle on one kind, after at most one more try
+        let after = pc.starts(5, |_| End::Good);
+        assert!(["-----", "X----", "p----", "XXXXX"].contains(&after.as_str()) , "{order:?} {kinds:?} {after}");
+        assert_eq!(after == "XXXXX", pc.get().safe() == Safe::Stay);
+        // and with a hang that has nothing to do with the drivers they settle too
+        let mut pc2 = Watched::new();
+        for e in &order {
+            pc2.start(|_| *e);
+        }
+        let after = pc2.starts(8, |_| End::Open);
+        assert!(after.ends_with("----") || after.ends_with("XXXX"), "{order:?} {after}");
+        seen += 1;
+    }
+    assert_eq!(seen, 2187);
+}
+
+#[test]
+fn an_older_system_never_closes_a_start_so_none_is_held_against_it() {
+    let mut pc = Pc::default();
+    assert_eq!(pc.without(9, |_, _| None), "---------");
+    assert_eq!(pc.writes, 0);
+    // the same record as the first version wrote it: no word about closing
+    let old = "panics=0\nout=\nworked=\nseen=\npad=";
+    let old = format!("{old}{}\nend\n", ".".repeat(507 - old.len()));
+    pc.files.insert(RECORD.into(), old.into());
+    assert_eq!(pc.without(4, |_, _| None), "----");
+}
+
+#[test]
+fn updates_trials_and_test_starts_are_never_bad_ones() {
+    for start in [Start::Counted, Start::Test] {
+        let mut pc = Watched::new();
+        for _ in 0..5 {
+            assert_eq!(pc.begin(start).0, '-');
+        }
+        assert_eq!(pc.starts(3, |_| End::Good), "---", "{start:?}");
+    }
+    // what somebody has to turn on by hand stays out through an update, and a test start is as the developer wrote it
+    let mut pc = Watched::new();
+    pc.starts(5, hangs_with_hda);
+    assert_eq!((pc.begin(Start::Counted).0, pc.begin(Start::Test).0, pc.begin(Start::Counted).0), ('X', '-', 'X'));
+    assert_eq!(pc.start(hangs_with_hda), 'X');
+}
+
+/// The write is one sector, but nobody knows every controller: a half of it is a normal start with everything.
+#[test]
+fn half_a_write_is_a_normal_start() {
+    let mut pc = Watched::new();
+    let mut texts = vec![pc.0.files[RECORD].clone()];
+    for _ in 0..5 {
+        pc.start(hangs_with_hda);
+        texts.push(pc.0.files[RECORD].clone());
+        texts.push(pc.get().closed().text().into());
+    }
+    let mut torn = 0;
+    for (old, new) in texts.iter().flat_map(|a| texts.iter().map(move |b| (a, b))) {
+        for cut in 0..512 {
+            let mixed: Vec<u8> = [&new[..cut], &old[cut..]].concat();
+            // whole up to its sum: only the filling is mixed
+            if mixed == *old || Record::parse(&mixed) == Record::parse(new) {
+                continue;
+            }
+            // at most the start of one, which says nothing about closing
+            assert!(Record::parse(&mixed).is_none_or(|r| r.safe() == Safe::No && r.is_open()), "{}", String::from_utf8_lossy(&mixed));
+            let mut pc = Watched::new();
+            pc.0.files.insert(RECORD.into(), mixed);
+            assert_eq!(pc.begin(Start::Usual).0, '-');
+            assert_eq!(pc.begin(Start::Usual).0, '-');
+            torn += 1;
+        }
+    }
+    assert!(torn > 1000, "{torn}");
+}
+
+#[test]
+fn a_partition_that_takes_no_writes() {
+    let mut pc = Watched::new();
+    pc.0.read_only = true;
+    assert_eq!(pc.starts(5, |_| End::Open), "-----");
+    // turned off for good is not a count: it needs no write
+    let mut pc = Watched::new();
+    pc.starts(5, hangs_with_hda);
+    pc.0.read_only = true;
+    assert_eq!(pc.starts(3, |_| End::Open), "XXX");
+}
+
+#[test]
+fn the_words_on_the_screen() {
+    let mut pc = Watched::new();
+    pc.start(hangs_with_hda);
+    let mut say = || check(&mut pc.0, None, Start::Usual, &mut String::new()).on_screen();
+    let once = say();
+    assert!(once.contains("sound") && once.contains("Wi-Fi") && once.contains("The next restart uses them again"), "{once}");
+    let mut pc = Watched::new();
+    pc.starts(3, hangs_with_hda);
+    let stay = check(&mut pc.0, None, Start::Usual, &mut String::new()).on_screen();
+    assert!(stay.contains("anathema-driver use-all") && !stay.contains("http"), "{stay}");
 }
