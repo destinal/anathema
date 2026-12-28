@@ -95,6 +95,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: tools/m27/gui
+      # tests of the drive list make boot partitions as image files; the runner has no mtools
+      - name: Tools for the boot partition tests
+        run: |
+          if ! command -v mkfs.fat || ! command -v mcopy; then
+            sudo apt-get update && sudo apt-get install -y dosfstools mtools
+          fi
       - run: cargo test --locked --manifest-path tools/m27/gui/Cargo.toml
       - name: Scripts parse
         run: python3 tools/m27/gui/test_e2e.py && python3 tools/m27/gui/image/test_mkimage.py && python3 tools/m27/gui/image/test_build.py && python3 tools/m27/gui/image/test_mkefi.py && python3 -m py_compile tools/m27/gui/e2e.py tools/m27/gui/image/mkefi.py tools/m27/gui/image/mkimage.py tools/m27/gui/image/board/firmware.py && python3 -c "import ast,sys; ast.parse(open('tools/m27/gui/anathema-installer-debug').read())"
