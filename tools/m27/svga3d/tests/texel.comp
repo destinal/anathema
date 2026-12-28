@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 24) in;
+layout(set = 0, binding = 0) uniform textureBuffer src;
+layout(set = 0, binding = 1) writeonly uniform imageBuffer dst;
+layout(set = 0, binding = 2) buffer Out { vec4 v[24]; int sizes[2]; } o;
+void main()
+{
+   int i = int(gl_GlobalInvocationID.x);
+   o.v[i] = texelFetch(src, i);
+   imageStore(dst, i, o.v[i]);
+   if (i == 0) { o.sizes[0] = textureSize(src); o.sizes[1] = imageSize(dst); }
+}

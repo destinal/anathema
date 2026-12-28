@@ -10,6 +10,8 @@ Mesa's Vulkan front (lavapipe's) on Mesa's svga driver. Base: Mesa main 31ffcd5 
   needs, so that it runs without the Vulkan loader (`ANASVGA_DRIVER=libvulkan_lvp.dylib`). `ANASVGA_SYNC=1` waits after every submission, to tell ordering faults from others.
   12-28, macOS 27.3 headless in QEMU on the model of the card, as root: vkcomp, vkquad, vktri, vkcase (tri/g1, stagein) and vkmix pass 10 of 10 each, without a wrong pixel. Not run: real VMware.
 - `tests/vkafter.c` (draws read what the pass before stored), `tests/vktargets.c` (stores beside one and two colour targets), `tests/vkself.c` (draws read the target they draw into, as a texture and as an input attachment).
+- `tests/vktexel.c`: texel buffers of ten formats, read, stored and measured, 4 elements past the end included (12-28, Linux: all right; before 0030 they read zero).
 - `MESA=folder tests/words.py FILE`: every command with its words, out of a recording or out of a stream macOS wrote (`ANASVGA_TRACE=file`).
-  12-28, Metal in macOS 27.3, same setup, with patches 0017 to 0029: r2test 114 results right, 4 wrong (tex-buffer, argument-arrays-textures, msaa-shader, msaa-kernel); surfperf, texperf, uniform-promise, perf, msaa-shader-resolve
-  and compressed have no result with these patches (the model of the card ended during them); rttest 43 of 46; vkrun 34 of 39. Before 0017 to 0029 the same 112 of those results were 74 right and 38 wrong.
+  12-28, Metal in macOS 27.3, same setup, patches 0017 to 0032: vkrun 39 of 39 (34 before 0031); r2test 140 results right, 1 wrong (argument-arrays-textures: needs descriptor indexing); surfperf and perf ran to their end (they only
+  measure); rttest 44 of 46 (38: listener 44 ms early, 42: no 64 MiB buffer). No result: msaa-shader-resolve (the model of the card aborts in it) and cbleak (over 100 s). compressed (21 of the 140) ran with 0032, most others with 0031,
+  tex and texperf with both. Before 0017 to 0032, 112 of those results were 74 right and 38 wrong.
