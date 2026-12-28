@@ -17,7 +17,7 @@ DIR gets parts.json (the signed list), recipe-part.json (how each file is made; 
 own.txt (those), boot/ (the boot files; the collection still has the installation's own list of programs),
 trustcache.bin (that list and the programs that are replaced, which have to run until the restart and again after an
 undo) and started.json, which system-update.sh --started holds the finished release against."""
-import argparse, hashlib, json, os, plistlib, re, struct, subprocess, sys
+import argparse, hashlib, json, os, plistlib, re, struct, subprocess, sys, tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
@@ -52,6 +52,7 @@ NAMING = ("usr/libexec/init_featureflags", "Library/LaunchDaemons/com.anathema.b
           "System/Library/LaunchDaemons/com.anathema.btstub.plist", "System/Library/LaunchDaemons/com.anathema.sustub.plist")
 OLD_NAME, NEW_NAME = b"/usr/local/sbin/anathema-", b"/Library/Anathema/anathema-"
 PARTS = ("/Library/Anathema/Drivers/parts/parts.tgz", RECORD)
+WIFI = "AnxWiFi80211.kext"  # IO80211_DRIVER in crates/anathema-core/src/kc.rs
 # macOS's shared cache and the one of its drivers outside the kernel: our changes in both are a few instructions
 CACHES = ("/System/Library/dyld/dyld_shared_cache_x86_64", "/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64")
 STRINGS = "/System/Library/ExtensionKit/Extensions/SoftwareUpdateSettingsExtension.appex/Contents/Resources/Localizable.loctable"
@@ -198,10 +199,13 @@ def layer_wrong(started, files):
     return [f"{q} of the Metal layer is not the installation's" for q in sorted(set(have) | set(want)) if have.get(q) != want.get(q)]
 
 
-def parts_wrong(record, bare):
-    """What is wrong with the record beside the installation's parts: each updated Mac has to come out with the same one."""
+def parts_wrong(record, bare, kexts):
+    """What is wrong with the installation's parts: each updated Mac has to come out with the same ones. KEXTS: the paths in
+    the archive. An update has one collection for all PCs, so with the Wi-Fi driver, which an installation leaves out on a
+    PC that has no card for it."""
     if record.get("collection") != bare: return "belongs to another kernel collection, or half of the parts is missing"
     if record.get("without_new"): return "knows a second collection: make the installation on a PC without a card for a new driver"
+    if not any(f"/{WIFI}/" in k for k in kexts): return f"is of a collection without {WIFI}, an updated PC with a Wi-Fi card would lose its Wi-Fi: make the installation on a PC with a card for it"
 
 
 def settings(old, new, tmp, also=()):
@@ -303,7 +307,8 @@ def main():
     known = set(programs)
     if any(q in new.files for q in PARTS):
         rec = json.load(open(new.get(RECORD, os.path.join(a.out, "new.tmp")), "rb")) if all(q in new.files for q in PARTS) else {}
-        if why := parts_wrong(rec, bare): no(f"{RECORD} of {a.new[0]} {why}")
+        kexts = tarfile.open(new.get(PARTS[0], os.path.join(a.out, "new.tmp"))).getnames() if rec else []
+        if why := parts_wrong(rec, bare, kexts): no(f"{RECORD} of {a.new[0]} {why}")
     elif any(q in d.files for d in before_all for q in PARTS): no(f"{a.new[0]} has no {RECORD}, the version before has")
     ours = {}
     for l in open(os.path.join(HERE, "kit-files.txt"), encoding="utf-8"):
