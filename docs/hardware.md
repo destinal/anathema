@@ -4,7 +4,7 @@
 
 For the installer of 0.2.0. Problems and what to try are in [troubleshooting](troubleshooting.md).
 
-- **Processor:** Intel from the 4th to the 10th generation works best. AMD Ryzen is experimental. 11th to 14th generation Intel chips have new start code in 0.1.3, tried only with simulated processors in virtual machines, not on a real PC. Low-power Pentium, Celeron and Atom chips most likely stop while macOS starts.
+- **Processor:** Intel from the 4th to the 10th generation works best. AMD Ryzen is experimental. 11th to 14th generation Intel chips have new start code in 0.1.3, tried only with simulated processors in virtual machines, not on a real PC. Low-power Pentium, Celeron and Atom chips have new start code in 0.2.0, also tried only in virtual machines; before that macOS stopped while starting.
 - **BIOS:** if Windows on the PC uses BitLocker, save its recovery key first (Windows can ask for it afterwards). Then: UEFI, Secure Boot off, Resize BAR off.
 - **Graphics:** not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a new driver (NVClean), and so does the built-in Radeon of AMD's Ryzen 5000 laptop processors (AnathemaRadeon). NVIDIA's firmware comes with the installer.
 - **Network:** a cable is the safe choice. Realtek 2.5 and 5 Gbit ports (RTL8125, RTL8126) have a driver now, and five more kinds of wired cards. Built-in Wi-Fi is new, slow and for [some cards](#wi-fi) only; earlier builds of the drivers have joined networks on real PCs, this one has not run on one.

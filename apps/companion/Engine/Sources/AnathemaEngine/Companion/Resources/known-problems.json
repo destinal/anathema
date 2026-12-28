@@ -31,7 +31,7 @@
       "The first start can sit still for about 2 minutes after a line with \"kdp_core\". That is normal. Don't turn the PC off.",
       "Still on a line with \"PCI configuration\" or \"kdp_core\" after 3 minutes? Turn Resize BAR off in the BIOS. It is also called Re-Size BAR or Smart Access Memory. If that isn't enough, turn off Above 4G Decoding too.",
       "If the PC restarts while macOS starts, unplug all screens except one. Then try once more. We have seen one crash on a real PC where the next start was fine.",
-      "PCs with 12th to 14th generation Intel processors, or with low-power Pentium, Celeron and Atom ones, most likely stop while macOS starts.",
+      "PCs with 12th to 14th generation Intel processors most likely stop while macOS starts. Low-power Pentium, Celeron and Atom ones have new start code in 0.2.0 that nobody has tried on a real PC yet.",
       "Still stuck? Send us a photo of the screen with the names of your board and graphics card. A phone video helps if the text goes by fast."
     ]
   },
@@ -128,13 +128,6 @@
       "label": "Open Accessibility settings",
       "target": "x-apple.systempreferences:com.apple.Accessibility-Settings.extension"
     }
-  },
-  {
-    "id": "controlcenter",
-    "title": "Control Center does nothing",
-    "text": [
-      "On one PC with a Ryzen 5 5600G, clicking Control Center did nothing. That isn't fixed in 0.1.2. Use System Settings instead, for example for sound and network."
-    ]
   },
   {
     "id": "apps",
