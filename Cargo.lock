@@ -117,7 +117,7 @@ dependencies = [
  "anathema-xboot",
  "anyhow",
  "base64 0.23.1",
- "core-foundation",
+ "core-foundation 0.10.1",
  "fatfs",
  "libc",
  "serde",
