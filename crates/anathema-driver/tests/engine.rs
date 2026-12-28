@@ -1247,8 +1247,10 @@ fn what_was_left_out_is_said_before_the_long_look() {
         while !s.e.world.asking.load(SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let (st, window) = (s.state(), s.e.world.window.load(SeqCst));
+        // the file, as the companion app reads it: the engine itself would ask which drivers run and get no answer either
+        let (st, window) = (fs::read(s.d.join("Drivers/state.json")), s.e.world.window.load(SeqCst));
         s.e.world.stuck.store(false, SeqCst);
+        let st: Value = serde_json::from_slice(&st.unwrap()).unwrap();
         assert!(!going.join().unwrap().is_empty());
         assert!(st["left_out"]["why"] == "once" && st["left_out"]["added"] == json!(["My Driver"]) && window, "{st}");
         assert_eq!((&st["session"], &st["ready"]), (&s.state()["session"], &ready));
