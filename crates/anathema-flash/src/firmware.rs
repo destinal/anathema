@@ -20,20 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 
 const LIST: &str = include_str!("../../anathema-core/data/firmware.json");
-/// The list gives the texts no size. None comes near this, and nothing longer is read.
-const TEXT_ROOM: u64 = 64 << 10;
 const CONNECTIONS: usize = 4;
 
 struct Item {
     path: String,
     sha256: [u8; 32],
-    size: Option<u64>,
-}
-
-impl Item {
-    fn room(&self) -> u64 {
-        self.size.unwrap_or(TEXT_ROOM)
-    }
+    /// exact: nothing longer is read, and what is shown before the download adds these up
+    size: u64,
 }
 
 pub struct List {
@@ -73,15 +66,16 @@ impl List {
             let sha256 = r["sha256"].as_str().and_then(unhex).ok_or_else(|| format!("no hash: {path}"))?;
             // found by hash on the drive: the same bytes under two names are there once
             if seen.insert(sha256) {
-                items.push(Item { path, sha256, size: r["size"].as_u64() });
+                let size = r["size"].as_u64().ok_or_else(|| format!("no size: {path}"))?;
+                items.push(Item { path, sha256, size });
             }
         }
         Ok(List { sources: strings(&v["sources"]), items })
     }
 
-    /// Bytes on the drive, and to download, at most: the texts are counted with more than they have.
+    /// Bytes on the drive, and near enough what is downloaded.
     pub fn len(&self) -> u64 {
-        len(self.items.iter().map(Item::room))
+        len(self.items.iter().map(|i| i.size))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -123,13 +117,13 @@ fn gather(list: &List, path: &Path, out: &mut dyn Sink) -> Result<(), String> {
     if missing.is_empty() {
         return Ok(());
     }
-    let total: u64 = list.items.iter().map(Item::room).sum();
-    let mut done = total - missing.iter().map(|i| list.items[*i].room()).sum::<u64>();
+    let total: u64 = list.items.iter().map(|i| i.size).sum();
+    let mut done = total - missing.iter().map(|i| list.items[*i].size).sum::<u64>();
     out.emit(Event::Step { id: "firmware", title: "Downloading Wi-Fi files from linux-firmware".into() });
     out.emit(Event::Progress { done, total, unit: "bytes" });
     let result = download(list, &missing, |i, data| {
         files[i] = Some(data);
-        done += list.items[i].room();
+        done += list.items[i].size;
         out.emit(Event::Progress { done, total, unit: "bytes" });
     });
     // what did arrive is kept for the next try; the writer takes the file only when every one is in it
@@ -197,7 +191,7 @@ fn one(c: &reqwest::blocking::Client, list: &List, item: &Item, dead: &[AtomicBo
                 }
             };
             let mut data = Vec::new();
-            match r.take(item.room() + 1).read_to_end(&mut data) {
+            match r.take(item.size + 1).read_to_end(&mut data) {
                 Err(e) => why.push(format!("{url}: {e}")),
                 Ok(_) if Sha256::digest(&data)[..] == item.sha256 => return Ok(data),
                 Ok(_) => why.push(format!("{url}: what arrived is not the file this version was made with")),
@@ -240,7 +234,7 @@ mod tests {
         let l = List::parse(
             &serde_json::json!({
                 "sources": ["https://x/%s"], "whence": {"path": "WHENCE", "sha256": sha('0'), "size": 10},
-                "licences": [{"name": "L", "path": "L", "sha256": sha('1')}],
+                "licences": [{"name": "L", "path": "L", "sha256": sha('1'), "size": 200}],
                 "files": [file("a", 'a'), file("again", 'a'), file("off", 'b'), file("nobody's", 'c')],
                 "cards": [{"files": ["a", "again"]}, {"files": ["off"], "on": false}],
             })
@@ -248,7 +242,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["WHENCE", "L", "a"]);
-        // the index, WHENCE, room for the text, two units
-        assert_eq!(l.len(), (64 << 10) + 4096 + (64 << 10) + 8192);
+        // the index, WHENCE, the text, two units
+        assert_eq!(l.len(), (64 << 10) + 4096 + 4096 + 8192);
     }
 }

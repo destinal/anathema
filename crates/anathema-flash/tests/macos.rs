@@ -212,7 +212,7 @@ fn firmware_with(first_source: Option<&str>, last: usize) -> Firmware {
     let files: Vec<Vec<u8>> = [900, 1200, 300, 9000, last, 700, 800].iter().enumerate().map(|(i, n)| noise(50 + i as u64, *n)).collect();
     let server = Server::start(files.clone());
     let row = |i: usize| serde_json::json!({"file": format!("file{i}"), "path": format!("f{i}"), "size": files[i].len(), "sha256": hex(&Sha256::digest(&files[i])), "licence": "L"});
-    let text = |i: usize| serde_json::json!({"name": "L", "path": format!("f{i}"), "sha256": hex(&Sha256::digest(&files[i]))});
+    let text = |i: usize| serde_json::json!({"name": "L", "path": format!("f{i}"), "size": files[i].len(), "sha256": hex(&Sha256::digest(&files[i]))});
     let (mut licence, mut package) = (text(1), row(6));
     licence["notices"] = vec![text(2)].into();
     package["package"] = "maker.run".into();
@@ -1214,7 +1214,7 @@ fn a_drive_too_small_for_the_firmware_is_refused_untouched() {
     // what is said before anything is downloaded counts them too
     let Event::Macos { download, drive, .. } = macos::info(Some(&r.f.manifest), Some(&r.w.list)) else { panic!() };
     assert_eq!(download, r.f.manifest.download_len() + r.w.list.len());
-    assert!(r.w.list.len() >= fs::metadata(firmware::beside(&r.pack)).unwrap().len() && drive >= 2_000_000_000);
+    assert!(r.w.list.len() == fs::metadata(firmware::beside(&r.pack)).unwrap().len() && drive >= 2_000_000_000);
     let mut big = r.f.manifest.clone();
     big.pack_len = 10_000_000_512;
     let bigger = macos::smallest_drive(&big, Some(&r.w.list)) - macos::smallest_drive(&big, None);
