@@ -1,0 +1,349 @@
+From 6ab4d5416e49c9008807a37096bc9eb551581396 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:03:07 -0700
+Subject: [PATCH] lavapipe: announce only what the svga3d card and the shader
+ rewriting can do
+
+---
+ src/gallium/frontends/lavapipe/lvp_device.c | 116 ++++++++++----------
+ 1 file changed, 58 insertions(+), 58 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 70a2a8a..859085b 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -133,12 +133,12 @@ static const struct vk_instance_extension_table lvp_instance_extensions_supporte
+ static const struct vk_device_extension_table lvp_device_extensions_supported = {
+    .KHR_8bit_storage                      = true,
+    .KHR_16bit_storage                     = true,
+-   .KHR_acceleration_structure            = true,
++   .KHR_acceleration_structure            = false,
+    .KHR_bind_memory2                      = true,
+    .KHR_buffer_device_address             = true,
+    .KHR_create_renderpass2                = true,
+    .KHR_compute_shader_derivatives        = true,
+-   .KHR_cooperative_matrix                = true,
++   .KHR_cooperative_matrix                = false,
+    .KHR_copy_commands2                    = true,
+    .KHR_copy_memory_indirect              = true,
+    .KHR_dedicated_allocation              = true,
+@@ -150,7 +150,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .KHR_draw_indirect_count               = true,
+    .KHR_driver_properties                 = true,
+    .KHR_dynamic_rendering                 = true,
+-   .KHR_dynamic_rendering_local_read      = true,
++   .KHR_dynamic_rendering_local_read      = false,
+    .KHR_format_feature_flags2             = true,
+    .KHR_external_fence                    = true,
+ #ifdef HAVE_LIBDRM
+@@ -158,7 +158,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+ #endif
+    .KHR_external_memory                   = true,
+ #ifdef PIPE_MEMORY_FD
+-   .KHR_external_memory_fd                = true,
++   .KHR_external_memory_fd                = false,
+ #endif
+    .KHR_external_semaphore                = true,
+ #ifdef HAVE_LIBDRM
+@@ -191,16 +191,16 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .KHR_multiview                         = true,
+    .KHR_push_descriptor                   = true,
+    .KHR_pipeline_library                  = true,
+-   .KHR_ray_query                         = true,
++   .KHR_ray_query                         = false,
+    .KHR_ray_tracing_maintenance1          = true,
+-   .KHR_ray_tracing_pipeline              = true,
++   .KHR_ray_tracing_pipeline              = false,
+    .KHR_ray_tracing_position_fetch        = true,
+    .KHR_relaxed_block_layout              = true,
+    .KHR_robustness2                       = true,
+    .KHR_sampler_mirror_clamp_to_edge      = true,
+    .KHR_sampler_ycbcr_conversion          = true,
+    .KHR_separate_depth_stencil_layouts    = true,
+-   .KHR_shader_atomic_int64               = true,
++   .KHR_shader_atomic_int64               = false,
+    .KHR_shader_clock                      = true,
+    .KHR_shader_draw_parameters            = true,
+    .KHR_shader_expect_assume              = true,
+@@ -232,13 +232,13 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .KHR_zero_initialize_workgroup_memory  = true,
+    .ARM_rasterization_order_attachment_access = true,
+    .EXT_4444_formats                      = true,
+-   .EXT_attachment_feedback_loop_layout   = true,
+-   .EXT_attachment_feedback_loop_dynamic_state = true,
++   .EXT_attachment_feedback_loop_layout   = false,
++   .EXT_attachment_feedback_loop_dynamic_state = false,
+    .EXT_blend_operation_advanced          = true,
+    .EXT_border_color_swizzle              = true,
+    .EXT_calibrated_timestamps             = true,
+    .EXT_color_write_enable                = true,
+-   .EXT_conditional_rendering             = true,
++   .EXT_conditional_rendering             = false,
+    .EXT_cooperative_matrix_maintenance1   = true,
+    .EXT_debug_marker                      = true,
+    .EXT_depth_bias_control                = true,
+@@ -246,14 +246,14 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .EXT_depth_clip_control                = true,
+    .EXT_depth_range_unrestricted          = true,
+    .EXT_dynamic_rendering_unused_attachments = true,
+-   .EXT_descriptor_buffer                 = true,
+-   .EXT_descriptor_heap                   = true,
+-   .EXT_descriptor_indexing               = true,
+-   .EXT_device_generated_commands         = true,
++   .EXT_descriptor_buffer                 = false,
++   .EXT_descriptor_heap                   = false,
++   .EXT_descriptor_indexing               = false,
++   .EXT_device_generated_commands         = false,
+    .EXT_extended_dynamic_state            = true,
+    .EXT_extended_dynamic_state2           = true,
+    .EXT_extended_dynamic_state3           = true,
+-   .EXT_external_memory_host              = true,
++   .EXT_external_memory_host              = false,
+    .EXT_fragment_shader_interlock         = true,
+    .EXT_graphics_pipeline_library         = true,
+    .EXT_hdr_metadata = true,
+@@ -271,7 +271,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+ #if DETECT_OS_LINUX
+    .EXT_memory_priority                   = true,
+ #endif
+-   .EXT_mesh_shader                       = true,
++   .EXT_mesh_shader                       = false,
+    .EXT_multisampled_render_to_single_sampled = true,
+ #ifdef LVP_USE_WSI_PLATFORM
+    .EXT_multisampled_render_to_swapchain  = true,
+@@ -297,7 +297,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .EXT_queue_family_foreign              = true,
+    .EXT_global_priority                   = true,
+    .EXT_global_priority_query             = true,
+-   .EXT_sample_locations                  = true,
++   .EXT_sample_locations                  = false,
+    .EXT_sampler_filter_minmax             = true,
+    .EXT_scalar_block_layout               = true,
+    .EXT_separate_stencil_usage            = true,
+@@ -307,7 +307,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .EXT_shader_image_atomic_int64         = true,
+    .EXT_shader_object                     = true,
+    .EXT_shader_replicated_composites      = true,
+-   .EXT_shader_stencil_export             = true,
++   .EXT_shader_stencil_export             = false,
+    .EXT_shader_subgroup_ballot            = true,
+    .EXT_shader_subgroup_vote              = true,
+    .EXT_shader_viewport_index_layer       = true,
+@@ -317,7 +317,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+ #endif
+    .EXT_texel_buffer_alignment            = true,
+    .EXT_tooling_info                      = true,
+-   .EXT_transform_feedback                = true,
++   .EXT_transform_feedback                = false,
+    .EXT_vertex_attribute_divisor          = true,
+    .EXT_vertex_input_dynamic_state        = true,
+    .EXT_ycbcr_image_arrays                = true,
+@@ -328,7 +328,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .EXT_robustness2                       = true,
+    .EXT_zero_initialize_device_memory     = true,
+ #ifdef VK_ENABLE_BETA_EXTENSIONS
+-   .AMDX_shader_enqueue                   = true,
++   .AMDX_shader_enqueue                   = false,
+ #endif
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+    .ANDROID_native_buffer                 = true,
+@@ -461,7 +461,7 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .multiViewport                            = true,
+       .samplerAnisotropy                        = true,
+       .textureCompressionETC2                   = true,
+-      .textureCompressionASTC_LDR               = true,
++      .textureCompressionASTC_LDR               = false,
+       .textureCompressionBC                     = true,
+       .occlusionQueryPrecise                    = true,
+       .pipelineStatisticsQuery                  = true,
+@@ -479,17 +479,17 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .shaderStorageImageWriteWithoutFormat     = true,
+       .shaderClipDistance                       = true,
+       .shaderCullDistance                       = (pdevice->pscreen->caps.cull_distance == 1),
+-      .shaderFloat64                            = (pdevice->pscreen->caps.doubles == 1),
+-      .shaderInt64                              = (pdevice->pscreen->caps.int64 == 1),
+-      .shaderInt16                              = AND_SHADER_CAP(pdevice->pscreen, int16),
++      .shaderFloat64                            = false,
++      .shaderInt64                              = true /* asv_lower turns them into 32 bits */,
++      .shaderInt16                              = true /* asv_lower turns them into 32 bits */,
+       .variableMultisampleRate                  = true,
+       .inheritedQueries                         = false,
+       .shaderResourceMinLod                     = true,
+-      .sparseBinding                            = DETECT_OS_LINUX,
+-      .sparseResidencyBuffer                    = DETECT_OS_LINUX,
+-      .sparseResidencyImage2D                   = DETECT_OS_LINUX,
+-      .sparseResidencyImage3D                   = DETECT_OS_LINUX,
+-      .sparseResidencyAliased                   = DETECT_OS_LINUX,
++      .sparseBinding                            = false,
++      .sparseResidencyBuffer                    = false,
++      .sparseResidencyImage2D                   = false,
++      .sparseResidencyImage3D                   = false,
++      .sparseResidencyAliased                   = false,
+       .shaderResourceResidency                  = DETECT_OS_LINUX,
+ 
+       /* Vulkan 1.1 */
+@@ -512,12 +512,12 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .storageBuffer8BitAccess = true,
+       .uniformAndStorageBuffer8BitAccess = true,
+       .storagePushConstant8 = true,
+-      .shaderBufferInt64Atomics = true,
+-      .shaderSharedInt64Atomics = true,
+-      .shaderFloat16 = pdevice->pscreen->shader_caps[MESA_SHADER_FRAGMENT].fp16,
++      .shaderBufferInt64Atomics = false,
++      .shaderSharedInt64Atomics = false,
++      .shaderFloat16 = true /* asv_lower turns them into 32 bits */,
+       .shaderInt8 = true,
+ 
+-      .descriptorIndexing = true,
++      .descriptorIndexing = false,
+       .shaderInputAttachmentArrayDynamicIndexing = true,
+       .shaderUniformTexelBufferArrayDynamicIndexing = true,
+       .shaderStorageTexelBufferArrayDynamicIndexing = true,
+@@ -528,16 +528,16 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .shaderInputAttachmentArrayNonUniformIndexing = true,
+       .shaderUniformTexelBufferArrayNonUniformIndexing = true,
+       .shaderStorageTexelBufferArrayNonUniformIndexing = true,
+-      .descriptorBindingUniformBufferUpdateAfterBind = true,
+-      .descriptorBindingSampledImageUpdateAfterBind = true,
+-      .descriptorBindingStorageImageUpdateAfterBind = true,
+-      .descriptorBindingStorageBufferUpdateAfterBind = true,
+-      .descriptorBindingUniformTexelBufferUpdateAfterBind = true,
+-      .descriptorBindingStorageTexelBufferUpdateAfterBind = true,
++      .descriptorBindingUniformBufferUpdateAfterBind = false,
++      .descriptorBindingSampledImageUpdateAfterBind = false,
++      .descriptorBindingStorageImageUpdateAfterBind = false,
++      .descriptorBindingStorageBufferUpdateAfterBind = false,
++      .descriptorBindingUniformTexelBufferUpdateAfterBind = false,
++      .descriptorBindingStorageTexelBufferUpdateAfterBind = false,
+       .descriptorBindingUpdateUnusedWhilePending = true,
+       .descriptorBindingPartiallyBound = true,
+-      .descriptorBindingVariableDescriptorCount = true,
+-      .runtimeDescriptorArray = true,
++      .descriptorBindingVariableDescriptorCount = false,
++      .runtimeDescriptorArray = false,
+ 
+       .samplerFilterMinmax = true,
+       .scalarBlockLayout = true,
+@@ -589,7 +589,7 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .vertexAttributeInstanceRateDivisor = instance_divisor,
+       .vertexAttributeInstanceRateZeroDivisor = instance_divisor,
+       .indexTypeUint8 = true,
+-      .dynamicRenderingLocalRead = true,
++      .dynamicRenderingLocalRead = false,
+       .maintenance5 = true,
+       .maintenance6 = true,
+       .pipelineRobustness = true,
+@@ -604,7 +604,7 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .descriptorBindingAccelerationStructureUpdateAfterBind = true,
+ 
+       /* VK_EXT_descriptor_buffer */
+-      .descriptorBuffer = true,
++      .descriptorBuffer = false,
+       .descriptorBufferCaptureReplay = false,
+       .descriptorBufferPushDescriptors = true,
+       .descriptorBufferImageLayoutIgnored = true,
+@@ -622,7 +622,7 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .nonSeamlessCubeMap = true,
+ 
+       /* VK_EXT_attachment_feedback_loop_layout */
+-      .attachmentFeedbackLoopLayout = true,
++      .attachmentFeedbackLoopLayout = false,
+ 
+       /* VK_EXT_pipeline_protected_access */
+       .pipelineProtectedAccess = true,
+@@ -662,13 +662,13 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .depthClipControl = true,
+ 
+       /* VK_EXT_attachment_feedback_loop_layout_dynamic_state */
+-      .attachmentFeedbackLoopDynamicState = true,
++      .attachmentFeedbackLoopDynamicState = false,
+ 
+       /* VK_EXT_blend_operation_advanced */
+       .advancedBlendCoherentOperations = true,
+ 
+       /* VK_KHR_ray_query */
+-      .rayQuery = true,
++      .rayQuery = false,
+ 
+       /* VK_KHR_ray_tracing_maintenance1 */
+       .rayTracingMaintenance1 = true,
+@@ -701,18 +701,18 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .texelBufferAlignment = true,
+ 
+       /* VK_EXT_transform_feedback */
+-      .transformFeedback = true,
++      .transformFeedback = false,
+       .geometryStreams = true,
+ 
+       /* VK_EXT_conditional_rendering */
+-      .conditionalRendering = true,
++      .conditionalRendering = false,
+       .inheritedConditionalRendering = false,
+ 
+       /* VK_EXT_extended_dynamic_state */
+       .extendedDynamicState = true,
+ 
+       /* VK_EXT_descriptor_heap */
+-      .descriptorHeap = true,
++      .descriptorHeap = false,
+       .descriptorHeapCaptureReplay = false,
+ 
+       /* VK_EXT_4444_formats */
+@@ -793,7 +793,7 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .nullDescriptor = true,
+ 
+       /* VK_EXT_device_generated_commands */
+-      .deviceGeneratedCommands = true,
++      .deviceGeneratedCommands = false,
+       .dynamicGeneratedPipelineLayout = true,
+ 
+       /* VK_EXT_primitive_topology_list_restart */
+@@ -804,8 +804,8 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .graphicsPipelineLibrary = true,
+ 
+       /* VK_EXT_shader_atomic_float */
+-      .shaderBufferFloat32Atomics =    true,
+-      .shaderBufferFloat32AtomicAdd =  true,
++      .shaderBufferFloat32Atomics =    false,
++      .shaderBufferFloat32AtomicAdd =  false,
+       .shaderBufferFloat64Atomics =    false,
+       .shaderBufferFloat64AtomicAdd =  false,
+       .shaderSharedFloat32Atomics =    true,
+@@ -821,7 +821,7 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .shaderBufferFloat16Atomics      = false,
+       .shaderBufferFloat16AtomicAdd    = false,
+       .shaderBufferFloat16AtomicMinMax = false,
+-      .shaderBufferFloat32AtomicMinMax = LLVM_VERSION_MAJOR >= 15,
++      .shaderBufferFloat32AtomicMinMax = false,
+       .shaderBufferFloat64AtomicMinMax = false,
+       .shaderSharedFloat16Atomics      = false,
+       .shaderSharedFloat16AtomicAdd    = false,
+@@ -854,8 +854,8 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .nestedCommandBufferSimultaneousUse = true,
+ 
+       /* VK_EXT_mesh_shader */
+-      .taskShader = true,
+-      .meshShader = true,
++      .taskShader = false,
++      .meshShader = false,
+       .multiviewMeshShader = false,
+       .primitiveFragmentShadingRateMeshShader = false,
+       .meshShaderQueries = true,
+@@ -1000,11 +1000,11 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .bufferImageGranularity                   = 64, /* A cache line */
+       .sparseAddressSpaceSize                   = 2UL*1024*1024*1024,
+       .maxBoundDescriptorSets                   = MAX_SETS,
+-      .maxPerStageDescriptorSamplers            = MAX_DESCRIPTORS,
++      .maxPerStageDescriptorSamplers            = 16,
+       .maxPerStageDescriptorUniformBuffers      = MAX_DESCRIPTORS,
+       .maxPerStageDescriptorStorageBuffers      = MAX_DESCRIPTORS,
+-      .maxPerStageDescriptorSampledImages       = MAX_DESCRIPTORS,
+-      .maxPerStageDescriptorStorageImages       = MAX_DESCRIPTORS,
++      .maxPerStageDescriptorSampledImages       = 32,
++      .maxPerStageDescriptorStorageImages       = 7 /* the heap takes one of the 8 */,
+       .maxPerStageDescriptorInputAttachments    = MAX_DESCRIPTORS,
+       .maxPerStageResources                     = MAX_DESCRIPTORS,
+       .maxDescriptorSetSamplers                 = MAX_DESCRIPTORS,
+-- 
+2.98.0
+
