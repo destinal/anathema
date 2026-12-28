@@ -1,0 +1,1858 @@
+From 4d884525041e2f57ad4e243cae6b1cf31634a419 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:20:56 -0700
+Subject: [PATCH] lavapipe, svga: bind descriptors, constants and the heap;
+ compute and textures work
+
+---
+ src/gallium/drivers/svga/svga_pipe_cs.c       |  26 +-
+ src/gallium/drivers/svga/svga_state_cs.c      |   6 +-
+ src/gallium/frontends/lavapipe/asv_bind.c     | 138 +++
+ src/gallium/frontends/lavapipe/asv_bind.h     |  27 +
+ src/gallium/frontends/lavapipe/asv_nir.c      | 928 ++++++++++++++++++
+ src/gallium/frontends/lavapipe/asv_nir.h      |  57 ++
+ src/gallium/frontends/lavapipe/lvp_execute.c  | 301 +++---
+ src/gallium/frontends/lavapipe/lvp_pipeline.c |  26 +-
+ src/gallium/frontends/lavapipe/lvp_private.h  |   2 +
+ src/gallium/frontends/lavapipe/meson.build    |   2 +
+ 10 files changed, 1348 insertions(+), 165 deletions(-)
+ create mode 100644 src/gallium/frontends/lavapipe/asv_bind.c
+ create mode 100644 src/gallium/frontends/lavapipe/asv_bind.h
+ create mode 100644 src/gallium/frontends/lavapipe/asv_nir.c
+ create mode 100644 src/gallium/frontends/lavapipe/asv_nir.h
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_cs.c b/src/gallium/drivers/svga/svga_pipe_cs.c
+index f605442..5751dff 100644
+--- a/src/gallium/drivers/svga/svga_pipe_cs.c
++++ b/src/gallium/drivers/svga/svga_pipe_cs.c
+@@ -187,6 +187,15 @@ svga_launch_grid(struct pipe_context *pipe,
+       svga->curr.grid_info.indirect= info->indirect;
+    }
+ 
++   else {
++      /* the size is compiled into the shader, so it has to be known before the shader is chosen */
++      svga->curr.grid_info.indirect = NULL;
++      if (memcmp(svga->curr.grid_info.size, info->grid, sizeof(info->grid))) {
++         memcpy(svga->curr.grid_info.size, info->grid, sizeof(info->grid));
++         svga->dirty |= SVGA_NEW_CS;
++      }
++   }
++
+    svga_update_compute_state(svga);
+ 
+    /* validate compute resources */
+@@ -200,13 +209,22 @@ svga_launch_grid(struct pipe_context *pipe,
+                                                    info->indirect_offset));
+    }
+    else {
+-      svga->curr.grid_info.size[0] = info->grid[0];
+-      svga->curr.grid_info.size[1] = info->grid[1];
+-      svga->curr.grid_info.size[2] = info->grid[2];
+-
+       SVGA_RETRY(svga, SVGA3D_sm5_Dispatch(swc, info->grid));
+    }
+ 
++   /* What stays bound for writing cannot be read by a later draw or dispatch, so the places are given back at once. */
++   if (svga->state.hw_draw.num_cs_uavs) {
++      SVGA3dUAViewId ids[SVGA_MAX_UAVIEWS];
++      struct svga_winsys_surface *surfs[SVGA_MAX_UAVIEWS] = { NULL };
++      for (unsigned i = 0; i < SVGA_MAX_UAVIEWS; i++)
++         ids[i] = SVGA3D_INVALID_ID;
++      SVGA_RETRY(svga, SVGA3D_sm5_SetCSUAViews(swc, SVGA_MAX_UAVIEWS, ids, surfs));
++      svga->state.hw_draw.num_cs_uavs = 0;
++      memcpy(svga->state.hw_draw.csUAViewIds, ids, sizeof(ids));
++      memset(svga->state.hw_draw.csUAViews, 0, sizeof(svga->state.hw_draw.csUAViews));
++      svga->dirty |= SVGA_NEW_SHADER_BUFFER | SVGA_NEW_IMAGE_VIEW;
++   }
++
+    SVGA_STATS_TIME_POP(svga_sws(svga));
+    return;
+ }
+diff --git a/src/gallium/drivers/svga/svga_state_cs.c b/src/gallium/drivers/svga/svga_state_cs.c
+index 7427210..7286c7c 100644
+--- a/src/gallium/drivers/svga/svga_state_cs.c
++++ b/src/gallium/drivers/svga/svga_state_cs.c
+@@ -29,9 +29,9 @@ make_cs_key(struct svga_context *svga,
+ 
+    svga_init_shader_key_common(svga, MESA_SHADER_COMPUTE, &cs->base, key);
+ 
+-   key->cs.grid_size[0] = svga->curr.grid_info.size[0];
+-   key->cs.grid_size[1] = svga->curr.grid_info.size[1];
+-   key->cs.grid_size[2] = svga->curr.grid_info.size[2];
++   /* only where the shader reads it: otherwise every size would get its own copy of the shader */
++   if (cs->base.info.uses_grid_size)
++      memcpy(key->cs.grid_size, svga->curr.grid_info.size, sizeof(key->cs.grid_size));
+    key->cs.mem_size = cs->shared_mem_size;
+ 
+    if (svga->curr.grid_info.indirect && cs->base.info.uses_grid_size) {
+diff --git a/src/gallium/frontends/lavapipe/asv_bind.c b/src/gallium/frontends/lavapipe/asv_bind.c
+new file mode 100644
+index 0000000..ff8626c
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_bind.c
+@@ -0,0 +1,138 @@
++/* SPDX-License-Identifier: MIT */
++#include "asv_bind.h"
++#include "cso_cache/cso_context.h"
++#include "util/u_inlines.h"
++#include "util/u_sampler.h"
++#include "util/u_upload_mgr.h"
++
++struct asv_view { struct pipe_sampler_view key, *view; };
++
++void asv_bind_init(struct asv_binder *b, struct pipe_context *p, struct cso_context *cso, struct asv_heap *heap, struct u_upload_mgr *up)
++{
++   *b = (struct asv_binder){ .p = p, .cso = cso, .heap = heap, .up = up };
++   b->views = UTIL_DYNARRAY_INIT;
++}
++
++void asv_bind_fini(struct asv_binder *b)
++{
++   for (unsigned s = 0; s <= MESA_SHADER_COMPUTE; s++) asv_unbind(b, s);
++   util_dynarray_foreach(&b->views, struct asv_view, v) pipe_sampler_view_reference(&v->view, NULL);
++   util_dynarray_fini(&b->views);
++}
++
++void asv_unbind(struct asv_binder *b, mesa_shader_stage stage)
++{
++   if (!(b->bound & BITFIELD_BIT(stage))) return;
++   b->p->set_shader_buffers(b->p, stage, 0, 1, NULL, 0);
++   b->p->set_shader_images(b->p, stage, 0, 0, ASV_MAX_IMAGES, NULL);
++   b->p->set_sampler_views(b->p, stage, 0, 0, ASV_MAX_TEXTURES, NULL);
++   b->bound &= ~BITFIELD_BIT(stage);
++}
++
++/* NULL: the program bound nothing there */
++static const uint8_t *find(struct lvp_descriptor_set **sets, const struct asv_binding *at, uint32_t extra, const struct lvp_descriptor_set_binding_layout **layout)
++{
++   if (at->set >= MAX_SETS || !sets[at->set]) return NULL;
++   const struct lvp_descriptor_set *s = sets[at->set];
++   if (at->binding >= s->layout->binding_count) return NULL;
++   *layout = &s->layout->binding[at->binding];
++   if (!(*layout)->valid || at->index + extra >= (*layout)->array_size) return NULL;
++   return (const uint8_t *)s->map + (*layout)->offset + (at->index + extra) * (*layout)->stride;
++}
++
++void asv_bind_constants(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets,
++                        const void *push, const uint32_t sys[4])
++{
++   struct pipe_constant_buffer cb = { .buffer_size = align(u->cb_bytes, 16) };
++   struct pipe_resource *release = NULL;
++   uint8_t *m = NULL;
++   if (!u->cb_bytes) return;
++   u_upload_alloc(b->up, 0, cb.buffer_size, 256, &cb.buffer_offset, &cb.buffer, &release, (void **)&m);
++   if (m) {
++      memset(m, 0, cb.buffer_size);
++      memcpy(m, push, u->sys_offset);
++      memcpy(m + u->sys_offset, sys, 16);
++      uint32_t *table = (uint32_t *)(m + u->buf_offset);
++      for (unsigned i = 0; i < u->num_buffers; i++)
++         for (unsigned k = 0; k < u->buffer[i].count; k++) {
++            const struct lvp_descriptor_set_binding_layout *l;
++            const struct lp_buffer_descriptor *d = (const void *)find(sets, &(struct asv_binding){ u->buffer[i].view.set, u->buffer[i].view.binding, 0 }, k, &l);
++            if (!d) continue;
++            if (l->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
++               static bool said;
++               if (!said) { said = true; fprintf(stderr, "anathema svga: an inline uniform block is missing\n"); }
++               continue;
++            }
++            if (d->jit.address < ASV_VA_BASE || d->jit.address - ASV_VA_BASE >= b->heap->size) continue;
++            uint32_t place = d->jit.address - ASV_VA_BASE;
++            table[2 * (u->buffer[i].first + k)] = place;
++            table[2 * (u->buffer[i].first + k) + 1] = MIN2(d->jit.size, b->heap->size - place);
++         }
++      b->p->set_constant_buffer(b->p, stage, 0, &cb);
++   }
++   pipe_resource_reference(&release, NULL);
++}
++
++static struct pipe_sampler_view *view_of(struct asv_binder *b, const struct pipe_sampler_view *t)
++{
++   util_dynarray_foreach(&b->views, struct asv_view, v)
++      if (!memcmp(&v->key, t, sizeof(*t))) return v->view;
++   struct asv_view v = { .key = *t };
++   v.view = b->p->create_sampler_view(b->p, t->texture, t);
++   if (v.view) util_dynarray_append(&b->views, v);
++   return v.view;
++}
++
++void asv_bind_places(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets)
++{
++   const struct lvp_descriptor_set_binding_layout *l;
++   bool heap = u->heap_read || u->heap_written;
++   if (!heap && !u->num_tex && !u->num_images) {
++      asv_unbind(b, stage);
++      return;
++   }
++   b->bound |= BITFIELD_BIT(stage);
++   struct pipe_shader_buffer whole = { .buffer = b->heap->res, .buffer_size = b->heap->size };
++   b->p->set_shader_buffers(b->p, stage, 0, 1, heap ? &whole : NULL, u->heap_written);
++
++   struct pipe_sampler_view *views[ASV_MAX_TEXTURES] = { 0 };
++   const struct pipe_sampler_state *samplers[ASV_MAX_TEXTURES] = { 0 };
++   static const struct pipe_sampler_state plain = { .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE };
++   for (unsigned i = 0; i < u->num_tex; i++) {
++      const struct asv_tex *t = &u->tex[i];
++      const struct lp_image_descriptor *d = (const void *)find(sets, &t->view, 0, &l);
++      struct pipe_sampler_view v;
++      memset(&v, 0, sizeof(v));
++      if (d && d->functions == asv_is_texture.functions && d->texture.texture) {
++         memcpy(&v, &d->texture, sizeof(v));
++         if (t->dim == GLSL_SAMPLER_DIM_2D && t->array && v.target == PIPE_TEXTURE_2D) v.target = PIPE_TEXTURE_2D_ARRAY;
++      } else if (d && d->functions == asv_is_image.functions && d->image.resource) {
++         struct pipe_sampler_view tmp;
++         u_sampler_view_default_template(&tmp, d->image.resource, d->image.format);
++         v = tmp;
++         v.target = t->array ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
++         v.u.tex.first_level = v.u.tex.last_level = d->image.u.tex.level;
++         v.u.tex.first_layer = d->image.u.tex.first_layer;
++         v.u.tex.last_layer = t->array ? d->image.u.tex.last_layer : d->image.u.tex.first_layer;
++      }
++      if (v.texture) views[i] = view_of(b, &v);
++      samplers[i] = &plain;
++      if (t->has_sampler) {
++         const uint8_t *s = find(sets, &t->sampler, 0, &l);
++         if (s) samplers[i] = &((const struct lp_sampler_descriptor *)(s + lvp_get_sampler_descriptor_offset(l->type)))->jit;
++      }
++   }
++   b->p->set_sampler_views(b->p, stage, 0, u->num_tex, ASV_MAX_TEXTURES - u->num_tex, views);
++   if (u->num_tex) cso_set_samplers(b->cso, stage, u->num_tex, samplers);
++
++   struct pipe_image_view images[ASV_MAX_IMAGES];
++   memset(images, 0, sizeof(images));
++   for (unsigned i = 0; i < u->num_images; i++) {
++      const struct lp_image_descriptor *d = (const void *)find(sets, &u->image[i].view, 0, &l);
++      if (d && d->functions == asv_is_image.functions && d->image.resource) {
++         images[i] = d->image;
++         images[i].access = images[i].shader_access = (u->image[i].read ? PIPE_IMAGE_ACCESS_READ : 0) | (u->image[i].written ? PIPE_IMAGE_ACCESS_WRITE : 0);
++      }
++   }
++   b->p->set_shader_images(b->p, stage, 0, u->num_images, ASV_MAX_IMAGES - u->num_images, images);
++}
+diff --git a/src/gallium/frontends/lavapipe/asv_bind.h b/src/gallium/frontends/lavapipe/asv_bind.h
+new file mode 100644
+index 0000000..a3e1139
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_bind.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: MIT
++ * Before a draw or dispatch: puts what a shader uses (list from asv_lower) into the card's fixed places. */
++#ifndef ASV_BIND_H
++#define ASV_BIND_H
++#include "lvp_private.h"
++struct cso_context;
++struct asv_binder {
++   struct pipe_context *p;
++   struct cso_context *cso;
++   struct asv_heap *heap;
++   struct u_upload_mgr *up;
++   struct util_dynarray views;        /* struct asv_view: views made since asv_bind_init; each keeps its picture alive */
++   uint16_t bound;                    /* stages that have the heap, pictures or samplers in place */
++};
++void asv_bind_init(struct asv_binder *b, struct pipe_context *p, struct cso_context *cso, struct asv_heap *heap, struct u_upload_mgr *up);
++void asv_bind_fini(struct asv_binder *b);
++/* sys: first vertex, first instance, draw number, view number */
++void asv_bind_constants(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets,
++                        const void *push, const uint32_t sys[4]);
++void asv_bind_places(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets);
++void asv_unbind(struct asv_binder *b, mesa_shader_stage stage);
++static inline bool asv_stores(const struct asv_used *u)
++{
++   for (unsigned i = 0; i < u->num_images; i++) if (u->image[i].written) return true;
++   return u->heap_written;
++}
++#endif
+diff --git a/src/gallium/frontends/lavapipe/asv_nir.c b/src/gallium/frontends/lavapipe/asv_nir.c
+new file mode 100644
+index 0000000..4c912bb
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_nir.c
+@@ -0,0 +1,928 @@
++/* SPDX-License-Identifier: MIT
++ * From Vulkan NIR to what svga_nir_to_dxbc() takes. See asv_nir.h for what the front has to bind.
++ *
++ * All buffers live in one surface (the heap), so the card's own range check only knows the end of the heap:
++ *  - an access through a descriptor is checked here against the size of that descriptor, in every shader;
++ *  - an access by address is checked to be inside the heap, all 64 bits of it; as in Vulkan nothing says which buffer was meant.
++ * What fails the check goes to ASV_NOWHERE: reads give 0 and writes are dropped by the card. */
++#include <math.h>
++#include <stdio.h>
++#include "asv_nir.h"
++#include "nir.h"
++#include "nir_builder.h"
++#include "nir_deref.h"
++#include "pipe/p_state.h"
++#include "util/u_math.h"
++
++#define ASV_NOWHERE 0x80000000u    /* 1 GiB behind the largest heap and 2 GiB before the wrap: small steps from here stay outside */
++#define ASV_STEP    (1 << 30)
++
++struct state {
++   const struct asv_layout *l;
++   struct asv_used *u;
++   uint64_t view_hash[ASV_MAX_TEXTURES], sampler_hash[ASV_MAX_TEXTURES], image_hash[ASV_MAX_IMAGES];
++   uint32_t buffers;
++};
++
++static void
++refuse(struct state *s, const char *what, const char *which)
++{
++   if (!s->u->why[0])
++      snprintf(s->u->why, sizeof(s->u->why), "%s%s%s", what, which ? ": " : "", which ? which : "");
++}
++
++/* ---- which descriptor: a constant, or something only the draw decides ---- */
++struct index { uint64_t hash; bool fixed; const char *why; };
++
++static struct index
++look(nir_def *d, int depth)
++{
++   struct index r = { 0xcbf29ce484222325ull ^ d->bit_size, true, "" };
++#define MIX(v) (r.hash = (r.hash ^ (uint64_t)(v)) * 0x100000001b3ull, r.hash ^= r.hash >> 29)
++#define MIX_SRC(src) do { \
++      struct index i_ = look(src, depth + 1); \
++      MIX(i_.hash); \
++      if (!i_.fixed) { r.fixed = false; r.why = i_.why; } \
++   } while (0)
++   nir_instr *in = nir_def_instr(d);
++   if (depth > 60)
++      return (struct index){ 0, false, "long calculation" };
++   switch (in->type) {
++   case nir_instr_type_load_const:
++      for (unsigned i = 0; i < d->num_components; i++)
++         MIX(nir_const_value_as_uint(nir_instr_as_load_const(in)->value[i], d->bit_size));
++      return r;
++   case nir_instr_type_undef:          /* any value will do; the front takes 0 */
++      return r;
++   case nir_instr_type_alu: {
++      nir_alu_instr *a = nir_instr_as_alu(in);
++      MIX(a->op);
++      for (unsigned i = 0; i < nir_op_infos[a->op].num_inputs; i++) {
++         MIX_SRC(a->src[i].src.ssa);
++         for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(a, i); c++)
++            MIX(a->src[i].swizzle[c]);
++      }
++      return r;
++   }
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *n = nir_instr_as_intrinsic(in);
++      MIX(0x1000 + n->intrinsic);
++      switch (n->intrinsic) {
++      case nir_intrinsic_load_push_constant:
++         MIX(nir_intrinsic_base(n));
++         FALLTHROUGH;
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_constant:
++         MIX_SRC(n->src[0].ssa);
++         return r;
++      default:
++         return (struct index){ d->index, false, nir_intrinsic_infos[n->intrinsic].name };
++      }
++   }
++   default:
++      return (struct index){ d->index, false, in->type == nir_instr_type_phi ? "branch or loop" : "other" };
++   }
++}
++
++static bool
++descriptor(struct state *s, nir_def *deref, struct asv_binding *at, uint64_t *hash, bool *from_draw, nir_variable **var)
++{
++   nir_deref_instr *d = nir_def_as_deref(deref);
++   uint32_t element = 1;
++   *at = (struct asv_binding){ 0 };
++   *hash = 0;
++   *from_draw = false;
++   for (; d->deref_type == nir_deref_type_array; d = nir_deref_instr_parent(d)) {
++      if (nir_src_is_const(d->arr.index)) {
++         uint64_t i = nir_src_as_uint(d->arr.index);
++         unsigned n = glsl_get_length(nir_deref_instr_parent(d)->type);
++         if (n && i >= n) {
++            refuse(s, "descriptor index behind the end of its array", NULL);
++            return false;
++         }
++         at->index += i * element;
++      } else {
++         struct index i = look(d->arr.index.ssa, 0);
++         if (!i.fixed || !s->l->index_from_draw) {
++            refuse(s, "descriptor chosen by the shader", i.fixed ? "push constant or memory" : i.why);
++            return false;
++         }
++         *from_draw = true;
++         *hash = (*hash ^ i.hash) * 0x100000001b3ull + element;
++      }
++      element *= MAX2(glsl_get_length(nir_deref_instr_parent(d)->type), 1);
++   }
++   if (d->deref_type != nir_deref_type_var) {
++      refuse(s, "descriptor not from a variable", NULL);
++      return false;
++   }
++   *var = d->var;
++   at->set = d->var->data.descriptor_set;
++   at->binding = d->var->data.binding;
++   return true;
++}
++
++static bool
++same(const struct asv_binding *a, const struct asv_binding *b)
++{
++   return a->set == b->set && a->binding == b->binding && a->index == b->index;
++}
++
++static int
++texture_place(struct state *s, nir_builder *b, nir_def *view, nir_def *sampler, enum glsl_sampler_dim dim, bool array, bool shadow, bool attachment)
++{
++   struct asv_tex t = { .dim = dim, .array = array, .shadow = shadow, .attachment = attachment };
++   uint64_t vh, sh = 0;
++   bool sd = false;
++   nir_variable *var, *svar;
++   if (!descriptor(s, view, &t.view, &vh, &t.from_draw, &var))
++      return -1;
++   if (sampler) {
++      if (!descriptor(s, sampler, &t.sampler, &sh, &sd, &svar))
++         return -1;
++      t.has_sampler = true;
++      t.from_draw |= sd;
++   }
++   t.kind = glsl_get_sampler_result_type(glsl_without_array(var->type));
++
++   unsigned u;
++   for (u = 0; u < s->u->num_tex; u++) {
++      struct asv_tex *o = &s->u->tex[u];
++      if (same(&o->view, &t.view) && s->view_hash[u] == vh && o->attachment == attachment && o->kind == t.kind && o->dim == dim &&
++          (!sampler || !o->has_sampler || (same(&o->sampler, &t.sampler) && s->sampler_hash[u] == sh && o->shadow == shadow)))
++         break;
++   }
++   if (u == ASV_MAX_TEXTURES) {
++      refuse(s, "more than 32 pairs of texture and sampler", NULL);
++      return -1;
++   }
++   struct asv_tex *o = &s->u->tex[u];
++   if (u == s->u->num_tex) {
++      s->u->num_tex++;
++      *o = t;
++      s->view_hash[u] = vh;
++      s->sampler_hash[u] = sh;
++   } else if (sampler && !o->has_sampler) {
++      o->has_sampler = true;
++      o->shadow = shadow;
++      o->sampler = t.sampler;
++      o->from_draw |= t.from_draw;
++      s->sampler_hash[u] = sh;
++   }
++   return u;
++}
++
++static bool
++texture_pass(nir_builder *b, nir_instr *in, void *data)
++{
++   struct state *s = data;
++   if (in->type == nir_instr_type_tex) {
++      nir_tex_instr *t = nir_instr_as_tex(in);
++      int v = nir_tex_instr_src_index(t, nir_tex_src_texture_deref), m = nir_tex_instr_src_index(t, nir_tex_src_sampler_deref);
++      if (v < 0 || nir_tex_instr_src_index(t, nir_tex_src_plane) >= 0) {
++         refuse(s, "texture instruction without a variable, or of several planes", NULL);
++         return false;
++      }
++      if (!nir_tex_instr_need_sampler(t) && m >= 0) {
++         nir_tex_instr_remove_src(t, m);
++         m = -1;
++         v = nir_tex_instr_src_index(t, nir_tex_src_texture_deref);
++      }
++      int u = texture_place(s, b, t->src[v].src.ssa, m >= 0 ? t->src[m].src.ssa : NULL, t->sampler_dim, t->is_array, t->is_shadow, false);
++      if (u < 0)
++         return false;
++      nir_steal_tex_src(t, nir_tex_src_texture_deref);
++      if (m >= 0)
++         nir_steal_tex_src(t, nir_tex_src_sampler_deref);
++      t->texture_index = t->sampler_index = u;
++      return true;
++   }
++   if (in->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *n = nir_instr_as_intrinsic(in);
++   bool reads = true, writes = true;
++   b->cursor = nir_before_instr(in);
++   switch (n->intrinsic) {
++   case nir_intrinsic_image_deref_input_attachment_load: {
++      /* the target's own pixel: a texel fetch from a copy or a view of it */
++      nir_deref_instr *d = nir_src_as_deref(n->src[0]);
++      bool ms = glsl_get_sampler_dim(glsl_without_array(d->type)) == GLSL_SAMPLER_DIM_SUBPASS_MS;
++      int u = texture_place(s, b, n->src[0].ssa, NULL, ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, false, false, true);
++      if (u < 0)
++         return false;
++      nir_variable *pos = nir_get_variable_with_location(b->shader, nir_var_shader_in, VARYING_SLOT_POS, glsl_vec4_type());
++      nir_def *xy = nir_iadd(b, nir_f2i32(b, nir_trim_vector(b, nir_load_var(b, pos), 2)), nir_trim_vector(b, n->src[1].ssa, 2));
++      nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
++      t->op = ms ? nir_texop_txf_ms : nir_texop_txf;
++      t->sampler_dim = ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
++      t->coord_components = 2;
++      t->dest_type = nir_intrinsic_dest_type(n);
++      t->texture_index = t->sampler_index = u;
++      t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, xy);
++      t->src[1] = ms ? nir_tex_src_for_ssa(nir_tex_src_ms_index, n->src[2].ssa) : nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
++      nir_def_init(&t->instr, &t->def, 4, 32);
++      nir_builder_instr_insert(b, &t->instr);
++      nir_def_replace(&n->def, nir_trim_vector(b, &t->def, n->def.num_components));
++      return true;
++   }
++   case nir_intrinsic_image_deref_size:
++   case nir_intrinsic_image_deref_samples:
++      reads = writes = false;
++      break;
++   case nir_intrinsic_image_deref_load:
++      writes = false;
++      break;
++   case nir_intrinsic_image_deref_store:
++      reads = false;
++      break;
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++      break;
++   default:
++      return false;
++   }
++
++   struct asv_image i = { .dim = nir_intrinsic_image_dim(n), .array = nir_intrinsic_image_array(n) };
++   nir_variable *var;
++   uint64_t h;
++   if (!descriptor(s, n->src[0].ssa, &i.view, &h, &i.from_draw, &var))
++      return false;
++   i.kind = glsl_get_sampler_result_type(glsl_without_array(var->type));
++   unsigned u;
++   for (u = 0; u < s->u->num_images; u++)
++      if (same(&s->u->image[u].view, &i.view) && s->image_hash[u] == h && s->u->image[u].kind == i.kind)
++         break;
++   if (u == ASV_MAX_IMAGES) {
++      refuse(s, "more than 8 storage images", NULL);
++      return false;
++   }
++   if (u == s->u->num_images) {
++      s->u->num_images++;
++      s->u->image[u] = i;
++      s->image_hash[u] = h;
++      nir_variable *v = nir_variable_create(b->shader, nir_var_image, glsl_without_array(var->type), "asv_image");
++      v->data.binding = v->data.driver_location = u;
++      v->data.explicit_binding = true;
++      v->data.access = var->data.access;
++      v->data.image.format = var->data.image.format;
++   }
++   s->u->image[u].read |= reads;
++   s->u->image[u].written |= writes;
++   nir_rewrite_image_intrinsic(n, nir_imm_int(b, 0), nir_image_intrinsic_type_default);
++   nir_intrinsic_set_range_base(n, u);
++   return true;
++}
++
++/* ---- memory ---- */
++static nir_def *
++constant(nir_builder *b, unsigned comps, unsigned bits, nir_def *offset)
++{
++   bool c = nir_src_is_const(nir_src_for_ssa(offset));
++   return nir_load_ubo(b, comps, bits, nir_imm_int(b, 0), offset, .align_mul = c ? 16 : MIN2(bits / 8, 4),
++                       .align_offset = c ? nir_src_as_uint(nir_src_for_ssa(offset)) % 16 : 0, .range_base = 0, .range = ~0);
++}
++
++/* Buffer descriptors are { slot in the table, last slot of the binding, offset }. */
++static bool
++descriptor_pass(nir_builder *b, nir_intrinsic_instr *n, void *data)
++{
++   struct state *s = data;
++   b->cursor = nir_before_instr(&n->instr);
++   switch (n->intrinsic) {
++   case nir_intrinsic_vulkan_resource_index: {
++      unsigned set = nir_intrinsic_desc_set(n), binding = nir_intrinsic_binding(n), k;
++      for (k = 0; k < s->u->num_buffers; k++)
++         if (s->u->buffer[k].view.set == set && s->u->buffer[k].view.binding == binding)
++            break;
++      if (k == s->u->num_buffers) {
++         unsigned count = 0;
++         nir_foreach_variable_with_modes(v, b->shader, nir_var_mem_ubo | nir_var_mem_ssbo)
++            if (v->data.descriptor_set == set && v->data.binding == binding)
++               count = MAX2(count, glsl_type_is_array(v->type) ? glsl_get_aoa_size(v->type) : 1);
++         if (!count || s->buffers + count > ASV_MAX_BUFFERS || k == ASV_MAX_BINDINGS) {
++            refuse(s, count ? "too many buffer descriptors" : "buffer array without a size", NULL);
++            return false;
++         }
++         s->u->buffer[k] = (struct asv_buffer){ .view = { set, binding, 0 }, .first = s->buffers, .count = count };
++         s->u->num_buffers++;
++         s->buffers += count;
++      }
++      nir_def *last = nir_imm_int(b, s->u->buffer[k].count - 1);
++      nir_def *i = nir_iadd_imm(b, nir_umin(b, nir_u2u32(b, n->src[0].ssa), last), s->u->buffer[k].first);
++      nir_def_replace(&n->def, nir_vec3(b, i, nir_iadd_imm(b, last, s->u->buffer[k].first), nir_imm_int(b, 0)));
++      return true;
++   }
++   case nir_intrinsic_vulkan_resource_reindex: {
++      nir_def *i = nir_channel(b, n->src[0].ssa, 0), *last = nir_channel(b, n->src[0].ssa, 1);
++      i = nir_iadd(b, i, nir_umin(b, nir_u2u32(b, n->src[1].ssa), nir_isub(b, last, i)));
++      nir_def_replace(&n->def, nir_vec3(b, i, last, nir_channel(b, n->src[0].ssa, 2)));
++      return true;
++   }
++   case nir_intrinsic_load_vulkan_descriptor:
++      nir_def_replace(&n->def, n->src[0].ssa);
++      return true;
++   default:
++      return false;
++   }
++}
++
++static nir_def *
++at_heap_end(nir_builder *b, struct state *s, nir_def *place, unsigned bytes)
++{
++   if (!s->l->check_end)
++      return place;
++   return nir_bcsel(b, nir_ule_imm(b, place, s->l->heap_bytes - bytes), place, nir_imm_int(b, ASV_NOWHERE));
++}
++
++static nir_def *
++place_of_address(nir_builder *b, struct state *s, nir_def *a, unsigned bytes)
++{
++   /* constant steps are added behind the check, so that accesses to one structure share it */
++   int64_t step = 0;
++   nir_scalar base = nir_get_scalar(a, 0);
++   while (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_iadd) {
++      nir_scalar x = nir_scalar_chase_alu_src(base, 0), c = nir_scalar_chase_alu_src(base, 1);
++      if (nir_scalar_is_const(x))
++         SWAP(x, c);
++      if (!nir_scalar_is_const(c))
++         break;
++      int64_t next = nir_scalar_as_int(c);
++      if (next <= -ASV_STEP || next >= ASV_STEP || step + next <= -ASV_STEP || step + next >= ASV_STEP)
++         break;
++      step += next;
++      base = x;
++   }
++   nir_def *d = nir_mov_scalar(b, base);
++   nir_def *lo = nir_unpack_64_2x32_split_x(b, d), *hi = nir_unpack_64_2x32_split_y(b, d);
++   /* address - va_base as a signed number fits in 32 bits? Then the step cannot carry a wrong address into the heap. */
++   nir_def *ok = nir_ieq(b, nir_ishr_imm(b, lo, 31), nir_iadd_imm(b, hi, -(int64_t)(s->l->va_base >> 32)));
++   return at_heap_end(b, s, nir_iadd_imm(b, nir_bcsel(b, ok, lo, nir_imm_int(b, ASV_NOWHERE)), step), bytes);
++}
++
++static nir_def *
++table(nir_builder *b, struct state *s, nir_def *index, unsigned word)
++{
++   nir_def *slot = index->num_components > 1 ? nir_channel(b, index, 0) : index;
++   return constant(b, 1, 32, nir_iadd_imm(b, nir_ishl_imm(b, slot, 3), s->u->buf_offset + 4 * word));
++}
++
++static nir_def *
++place_in_buffer(nir_builder *b, struct state *s, nir_def *index, nir_def *offset, unsigned bytes)
++{
++   nir_def *size = table(b, s, index, 1);
++   nir_def *ok = nir_iand(b, nir_uge_imm(b, size, bytes), nir_uge(b, nir_iadd_imm(b, size, -(int64_t)bytes), offset));
++   return at_heap_end(b, s, nir_bcsel(b, ok, nir_iadd(b, table(b, s, index, 0), offset), nir_imm_int(b, ASV_NOWHERE)), bytes);
++}
++
++static bool
++memory_pass(nir_builder *b, nir_intrinsic_instr *n, void *data)
++{
++   struct state *s = data;
++   nir_def *r = NULL, *zero;
++   unsigned bytes = nir_intrinsic_infos[n->intrinsic].has_dest ? n->def.num_components * n->def.bit_size / 8 : 0;
++   b->cursor = nir_before_instr(&n->instr);
++   switch (n->intrinsic) {
++   case nir_intrinsic_load_push_constant:
++      /* behind the push constants are places of buffers, which are none of the shader's business */
++      if (bytes > s->l->push_bytes || (nir_src_is_const(n->src[0]) && nir_src_as_uint(n->src[0]) + nir_intrinsic_base(n) + bytes > s->l->push_bytes))
++         r = nir_imm_zero(b, n->def.num_components, n->def.bit_size);
++      else if (nir_src_is_const(n->src[0]))
++         r = constant(b, n->def.num_components, n->def.bit_size, nir_imm_int(b, nir_src_as_uint(n->src[0]) + nir_intrinsic_base(n)));
++      else
++         r = constant(b, n->def.num_components, n->def.bit_size,
++                      nir_umin_imm(b, nir_iadd_imm(b, n->src[0].ssa, nir_intrinsic_base(n)), s->l->push_bytes - bytes));
++      break;
++   case nir_intrinsic_load_first_vertex:
++   case nir_intrinsic_load_base_vertex:
++      r = constant(b, 1, 32, nir_imm_int(b, s->u->sys_offset));
++      break;
++   case nir_intrinsic_load_base_instance:
++      r = constant(b, 1, 32, nir_imm_int(b, s->u->sys_offset + 4));
++      break;
++   case nir_intrinsic_load_draw_id:
++      r = constant(b, 1, 32, nir_imm_int(b, s->u->sys_offset + 8));
++      break;
++   case nir_intrinsic_load_view_index:
++      r = constant(b, 1, 32, nir_imm_int(b, s->u->sys_offset + 12));
++      break;
++   case nir_intrinsic_get_ssbo_size:
++      r = table(b, s, n->src[0].ssa, 1);
++      break;
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_load_ubo:
++   case nir_intrinsic_load_ssbo: {
++      if (n->intrinsic == nir_intrinsic_load_ubo && n->src[0].ssa->num_components == 1)
++         return false;            /* constant buffer 0, made above */
++      bool global = n->intrinsic == nir_intrinsic_load_global || n->intrinsic == nir_intrinsic_load_global_constant;
++      nir_def *place = global ? place_of_address(b, s, n->src[0].ssa, bytes) : place_in_buffer(b, s, n->src[0].ssa, n->src[1].ssa, bytes);
++      r = nir_load_ssbo(b, n->def.num_components, n->def.bit_size, nir_imm_int(b, 0), place, .access = nir_intrinsic_access(n),
++                        .align_mul = nir_intrinsic_align_mul(n), .align_offset = nir_intrinsic_align_offset(n));
++      s->u->heap_read = true;
++      break;
++   }
++   case nir_intrinsic_store_global:
++   case nir_intrinsic_store_ssbo: {
++      nir_def *v = n->src[0].ssa, *place;
++      bytes = util_last_bit(nir_intrinsic_write_mask(n)) * v->bit_size / 8;
++      place = n->intrinsic == nir_intrinsic_store_global ? place_of_address(b, s, n->src[1].ssa, bytes) : place_in_buffer(b, s, n->src[1].ssa, n->src[2].ssa, bytes);
++      nir_store_ssbo(b, v, nir_imm_int(b, 0), place, .write_mask = nir_intrinsic_write_mask(n), .access = nir_intrinsic_access(n),
++                     .align_mul = nir_intrinsic_align_mul(n), .align_offset = nir_intrinsic_align_offset(n));
++      nir_instr_remove(&n->instr);
++      s->u->heap_written = true;
++      return true;
++   }
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++   case nir_intrinsic_ssbo_atomic:
++   case nir_intrinsic_ssbo_atomic_swap: {
++      bool global = n->intrinsic == nir_intrinsic_global_atomic || n->intrinsic == nir_intrinsic_global_atomic_swap;
++      bool swap = n->intrinsic == nir_intrinsic_global_atomic_swap || n->intrinsic == nir_intrinsic_ssbo_atomic_swap;
++      nir_atomic_op op = nir_intrinsic_atomic_op(n);
++      if (n->def.bit_size != 32 || (nir_atomic_op_type(op) == nir_type_float)) {
++         refuse(s, "atomic operation on floats or not on 32 bits", NULL);
++         return false;
++      }
++      nir_def *place = global ? place_of_address(b, s, n->src[0].ssa, 4) : place_in_buffer(b, s, n->src[0].ssa, n->src[1].ssa, 4);
++      nir_def *v = n->src[global ? 1 : 2].ssa;
++      zero = nir_imm_int(b, 0);
++      if (swap)
++         r = nir_ssbo_atomic_swap(b, 32, zero, place, v, n->src[global ? 2 : 3].ssa, .atomic_op = op, .access = nir_intrinsic_access(n));
++      else
++         r = nir_ssbo_atomic(b, 32, zero, place, v, .atomic_op = op, .access = nir_intrinsic_access(n));
++      s->u->heap_read = s->u->heap_written = true;
++      break;
++   }
++   default:
++      return false;
++   }
++   nir_def_replace(&n->def, r);
++   return true;
++}
++
++static nir_mem_access_size_align
++words(nir_intrinsic_op op, uint8_t bytes, uint8_t bits, uint32_t mul, uint32_t off, bool c, enum gl_access_qualifier a, const void *d)
++{
++   bool store = !nir_intrinsic_infos[op].has_dest;
++   unsigned n = !store ? DIV_ROUND_UP(bytes, 4) : nir_combined_align(mul, off) < 4 ? 1 : bytes / 4;
++   return (nir_mem_access_size_align){ .num_components = CLAMP(n, 1, 4), .bit_size = 32, .align = 4,
++                                       .shift = nir_mem_access_shift_method_scalar };
++}
++
++/* ---- 8 and 16 bit: calculated in 32 bits; between the operations a value is its bit pattern in the low end of a 32-bit register ---- */
++static bool
++is_conversion(const nir_alu_instr *a)
++{
++   return nir_op_infos[a->op].num_inputs == 1 && nir_op_infos[a->op].is_conversion;
++}
++
++static bool
++moves_bits(const nir_alu_instr *a)
++{
++   return nir_op_is_vec_or_mov(a->op) || a->op == nir_op_bcsel;
++}
++
++static unsigned
++wanted_size(const nir_instr *in, void *d)
++{
++   if (in->type != nir_instr_type_alu)
++      return 0;
++   nir_alu_instr *a = nir_instr_as_alu((nir_instr *)in);
++   if (is_conversion(a) || moves_bits(a))
++      return 0;
++   unsigned size = a->def.bit_size;
++   for (unsigned i = 0; i < nir_op_infos[a->op].num_inputs; i++)
++      if (nir_alu_type_get_type_size(nir_op_infos[a->op].input_types[i]) == 0)
++         size = MIN2(size == 1 ? 64 : size, nir_src_bit_size(a->src[i].src));
++   return size == 8 || size == 16 ? 32 : 0;
++}
++
++/* No 32-bit denormal on the way: the card takes them for 0. */
++static nir_def *
++half_to_float(nir_builder *b, nir_def *h)
++{
++   nir_def *m = nir_iand_imm(b, h, 0x7fff), *sign = nir_ishl_imm(b, nir_iand_imm(b, h, 0x8000), 16);
++   nir_def *f = nir_iadd_imm(b, nir_ishl_imm(b, m, 13), 112 << 23);
++   f = nir_bcsel(b, nir_uge_imm(b, m, 0x7c00), nir_iadd_imm(b, f, 112 << 23), f);
++   f = nir_bcsel(b, nir_ult_imm(b, m, 0x0400), nir_fmul_imm(b, nir_u2f32(b, m), 0x1p-24), f);
++   return nir_ior(b, f, sign);
++}
++
++static nir_def *
++float_to_half(nir_builder *b, nir_def *f, bool to_zero)
++{
++   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 16), 0x8000), *a = nir_iand_imm(b, f, 0x7fffffff);
++   nir_def *n = nir_iadd_imm(b, a, -(112 << 23)), *small = nir_fmul_imm(b, a, 0x1p24), *limit;
++   if (to_zero) {
++      n = nir_ushr_imm(b, n, 13);
++      small = nir_ftrunc(b, small);
++      limit = nir_bcsel(b, nir_ieq_imm(b, a, 0x7f800000), nir_imm_int(b, 0x7c00), nir_imm_int(b, 0x7bff));
++   } else {
++      n = nir_ushr_imm(b, nir_iadd(b, nir_iadd_imm(b, n, 0xfff), nir_iand_imm(b, nir_ushr_imm(b, a, 13), 1)), 13);
++      small = nir_fround_even(b, small);
++      limit = nir_imm_int(b, 0x7c00);
++   }
++   nir_def *r = nir_bcsel(b, nir_ult_imm(b, a, 0x38800000), nir_f2u32(b, small), nir_umin(b, n, limit));
++   return nir_ior(b, sign, nir_bcsel(b, nir_ugt_imm(b, a, 0x7f800000), nir_imm_int(b, 0x7e00), r));
++}
++
++static bool
++half_pass(nir_builder *b, nir_instr *in, void *data)
++{
++   b->cursor = nir_before_instr(in);
++   if (in->type == nir_instr_type_intrinsic) {      /* derivatives of halves */
++      nir_intrinsic_instr *n = nir_instr_as_intrinsic(in);
++      switch (n->intrinsic) {
++      case nir_intrinsic_ddx: case nir_intrinsic_ddx_coarse: case nir_intrinsic_ddx_fine:
++      case nir_intrinsic_ddy: case nir_intrinsic_ddy_coarse: case nir_intrinsic_ddy_fine:
++         break;
++      default:
++         return false;
++      }
++      if (n->def.bit_size != 16)
++         return false;
++      nir_src_rewrite(&n->src[0], nir_f2f32(b, n->src[0].ssa));
++      n->def.bit_size = 32;
++      b->cursor = nir_after_instr(in);
++      nir_def *r = nir_f2f16(b, &n->def);
++      nir_def_rewrite_uses_after(&n->def, r);
++      return true;
++   }
++   if (in->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *a = nir_instr_as_alu(in);
++   nir_def *x = nir_ssa_for_alu_src(b, a, 0), *r;
++#define HALF(v) float_to_half(b, v, false)
++   switch (a->op) {
++   case nir_op_pack_half_2x16:
++      r = nir_ior(b, HALF(nir_channel(b, x, 0)), nir_ishl_imm(b, HALF(nir_channel(b, x, 1)), 16));
++      break;
++   case nir_op_pack_half_2x16_split:
++      r = nir_ior(b, HALF(x), nir_ishl_imm(b, HALF(nir_ssa_for_alu_src(b, a, 1)), 16));
++      break;
++   case nir_op_unpack_half_2x16:
++      r = nir_vec2(b, half_to_float(b, x), half_to_float(b, nir_ushr_imm(b, x, 16)));
++      break;
++   default:
++      return false;
++   }
++   nir_def_replace(&a->def, r);
++   return true;
++}
++
++/* f2f32(f2f16(x)) = x: more precision than asked for inside a calculation (Direct3D's rule for min16float). */
++static bool
++relax_pass(nir_builder *b, nir_alu_instr *a, void *data)
++{
++   if (a->op != nir_op_f2f32 || nir_src_bit_size(a->src[0].src) != 16)
++      return false;
++   nir_alu_instr *p = nir_src_as_alu(a->src[0].src);
++   if (!p || (p->op != nir_op_f2f16 && p->op != nir_op_f2fmp) || nir_src_bit_size(p->src[0].src) != 32)
++      return false;
++   b->cursor = nir_before_instr(&a->instr);
++   unsigned swizzle[NIR_MAX_VEC_COMPONENTS] = { 0 };
++   for (unsigned i = 0; i < a->def.num_components; i++)
++      swizzle[i] = a->src[0].swizzle[i];
++   nir_def_replace(&a->def, nir_swizzle(b, nir_ssa_for_alu_src(b, p, 0), swizzle, a->def.num_components));
++   return true;
++}
++
++static const struct glsl_type *
++wide_type(const struct glsl_type *t)
++{
++   if (glsl_type_is_array(t)) {
++      const struct glsl_type *e = glsl_get_array_element(t), *w = wide_type(e);
++      return w == e ? t : glsl_array_type(w, glsl_get_length(t), 0);
++   }
++   if (!glsl_type_is_vector_or_scalar(t) || glsl_type_is_boolean(t) || glsl_get_bit_size(t) >= 32)
++      return t;
++   return glsl_vector_type(GLSL_TYPE_UINT, glsl_get_vector_elements(t));
++}
++
++struct narrow { nir_alu_instr *a; uint8_t from, to; };
++
++static void
++widen(nir_shader *nir, struct state *s)
++{
++   bool types = false;
++   nir_foreach_function_impl(impl, nir) nir_foreach_function_temp_variable(v, impl) {
++      const struct glsl_type *w = wide_type(v->type);
++      types |= w != v->type;
++      v->type = w;
++   }
++   if (types)
++      nir_fixup_deref_types(nir);
++
++   nir_foreach_function_impl(impl, nir) {
++      struct util_dynarray list = UTIL_DYNARRAY_INIT;
++      /* first look at the sizes, then change them */
++      nir_foreach_block(block, impl) nir_foreach_instr(in, block) {
++         if (in->type != nir_instr_type_alu || !is_conversion(nir_instr_as_alu(in)))
++            continue;
++         nir_alu_instr *a = nir_instr_as_alu(in);
++         unsigned from = nir_src_bit_size(a->src[0].src), to = a->def.bit_size;
++         if (from == 8 || from == 16 || to == 8 || to == 16)
++            util_dynarray_append(&list, ((struct narrow){ a, from, to }));
++      }
++      nir_foreach_block(block, impl) nir_foreach_instr(in, block) {
++         nir_def *d = nir_instr_def(in);
++         if (!d || (d->bit_size != 8 && d->bit_size != 16))
++            continue;
++         if (in->type == nir_instr_type_load_const) {
++            nir_const_value *c = nir_instr_as_load_const(in)->value;
++            for (unsigned i = 0; i < d->num_components; i++)
++               c[i] = nir_const_value_for_uint(nir_const_value_as_uint(c[i], d->bit_size), 32);
++         } else if (in->type == nir_instr_type_alu) {
++            nir_alu_instr *a = nir_instr_as_alu(in);
++            if (!is_conversion(a) && !moves_bits(a))
++               refuse(s, "8/16-bit operation", nir_op_infos[a->op].name);
++         } else if (in->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *n = nir_instr_as_intrinsic(in);
++            if (n->intrinsic != nir_intrinsic_load_deref || !nir_deref_mode_is(nir_src_as_deref(n->src[0]), nir_var_function_temp))
++               refuse(s, "8/16-bit value", nir_intrinsic_infos[n->intrinsic].name);
++         } else if (in->type != nir_instr_type_phi && in->type != nir_instr_type_undef) {
++            refuse(s, "8/16-bit value from a texture", NULL);
++         }
++         d->bit_size = 32;
++      }
++
++      nir_builder bb = nir_builder_create(impl), *b = &bb;
++      util_dynarray_foreach(&list, struct narrow, e) {
++         nir_alu_instr *a = e->a;
++         nir_alu_type in = nir_alu_type_get_base_type(nir_op_infos[a->op].input_types[0]), out = nir_alu_type_get_base_type(nir_op_infos[a->op].output_type);
++         unsigned from = e->from, wide = e->to == 64 ? 64 : e->to == 1 ? 1 : 32;
++         b->cursor = nir_before_instr(&a->instr);
++         nir_def *x = nir_ssa_for_alu_src(b, a, 0);
++         if (from == 8 || from == 16) {
++            if (in == nir_type_float)
++               x = half_to_float(b, x);
++            else if (in == nir_type_int)
++               x = nir_ishr_imm(b, nir_ishl_imm(b, x, 32 - from), 32 - from);
++            from = 32;
++         }
++         if (from == 64 && wide == 32 && in != nir_type_float && out != nir_type_float)
++            x = nir_u2u32(b, x);
++         else if (in != out || from != wide)
++            x = nir_type_convert(b, x, in | from, out | wide, nir_rounding_mode_undef);
++         if (e->to == 16 && out == nir_type_float)
++            x = float_to_half(b, x, a->op == nir_op_f2f16_rtz);
++         else if (e->to == 8 || e->to == 16)
++            x = nir_iand_imm(b, x, BITFIELD_MASK(e->to));
++         nir_def_replace(&a->def, x);
++      }
++      util_dynarray_fini(&list);
++      nir_progress(true, impl, nir_metadata_none);
++   }
++}
++
++/* ---- the rest ---- */
++static void
++optimize(nir_shader *nir)
++{
++   const nir_opt_peephole_select_options select = { .limit = 8, .indirect_load_ok = true, .expensive_alu_ok = true };
++   bool progress;
++   int rounds = 0;
++   do {
++      progress = false;
++      NIR_PASS(progress, nir, nir_lower_flrp, 16 | 32 | 64, true);
++      NIR_PASS(progress, nir, nir_split_array_vars, nir_var_function_temp);
++      NIR_PASS(progress, nir, nir_opt_deref);
++      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
++      NIR_PASS(progress, nir, nir_opt_copy_prop);
++      NIR_PASS(progress, nir, nir_opt_dce);
++      NIR_PASS(progress, nir, nir_opt_peephole_select, &select);
++      NIR_PASS(progress, nir, nir_opt_algebraic);
++      NIR_PASS(progress, nir, nir_opt_constant_folding);
++      NIR_PASS(progress, nir, nir_opt_remove_phis);
++      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      NIR_PASS(progress, nir, nir_opt_dead_cf);
++      NIR_PASS(progress, nir, nir_opt_cse);
++      NIR_PASS(progress, nir, nir_opt_loop_unroll);
++   } while (progress && ++rounds < 60);
++}
++
++static void
++shared_info(const struct glsl_type *t, unsigned *size, unsigned *align)
++{
++   unsigned c = glsl_type_is_boolean(t) ? 4 : glsl_get_bit_size(t) / 8, n = glsl_get_vector_elements(t);
++   *size = c * n;
++   *align = c * (n == 3 ? 4 : n);
++}
++
++/* Everything left must be something svga_nir_to_dxbc() has: it asserts or gives a wrong shader otherwise. */
++static void
++check_rest(nir_shader *nir, struct state *s)
++{
++   nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) nir_foreach_instr(in, block) {
++      nir_def *d = nir_instr_def(in);
++      if (d && (d->bit_size == 8 || d->bit_size == 16))
++         refuse(s, "8/16-bit value left", NULL);
++      if (in->type == nir_instr_type_alu) {
++         nir_alu_instr *a = nir_instr_as_alu(in);
++         if (moves_bits(a) || a->op == nir_op_pack_64_2x32_split || a->op == nir_op_unpack_64_2x32_split_x || a->op == nir_op_unpack_64_2x32_split_y)
++            continue;
++         const nir_op_info *i = &nir_op_infos[a->op];
++         if (d->bit_size == 64 && nir_alu_type_get_base_type(i->output_type) != nir_type_float)
++            refuse(s, "64-bit operation", i->name);
++         for (unsigned k = 0; k < i->num_inputs; k++)
++            if (nir_src_bit_size(a->src[k].src) == 64 && nir_alu_type_get_base_type(i->input_types[k]) != nir_type_float)
++               refuse(s, "64-bit operation", i->name);
++         continue;
++      }
++      if (in->type != nir_instr_type_intrinsic)
++         continue;
++      nir_intrinsic_instr *n = nir_instr_as_intrinsic(in);
++      switch (n->intrinsic) {
++      case nir_intrinsic_load_deref: case nir_intrinsic_store_deref:
++         if (!nir_deref_mode_is_in_set(nir_src_as_deref(n->src[0]), nir_var_shader_in | nir_var_shader_out | nir_var_function_temp))
++            refuse(s, "variable of a kind that should be gone", NULL);
++         break;
++      case nir_intrinsic_barrier:
++      case nir_intrinsic_ddx: case nir_intrinsic_ddx_coarse: case nir_intrinsic_ddx_fine:
++      case nir_intrinsic_ddy: case nir_intrinsic_ddy_coarse: case nir_intrinsic_ddy_fine:
++      case nir_intrinsic_demote: case nir_intrinsic_demote_if: case nir_intrinsic_terminate: case nir_intrinsic_terminate_if:
++      case nir_intrinsic_interp_deref_at_centroid: case nir_intrinsic_interp_deref_at_sample: case nir_intrinsic_interp_deref_at_offset:
++      case nir_intrinsic_image_load: case nir_intrinsic_image_store: case nir_intrinsic_image_size:
++      case nir_intrinsic_image_atomic: case nir_intrinsic_image_atomic_swap:
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_ssbo: case nir_intrinsic_store_ssbo: case nir_intrinsic_ssbo_atomic: case nir_intrinsic_ssbo_atomic_swap:
++      case nir_intrinsic_load_shared: case nir_intrinsic_store_shared: case nir_intrinsic_shared_atomic: case nir_intrinsic_shared_atomic_swap:
++      case nir_intrinsic_load_instance_id: case nir_intrinsic_load_vertex_id: case nir_intrinsic_load_vertex_id_zero_base:
++      case nir_intrinsic_load_invocation_id: case nir_intrinsic_load_primitive_id:
++      case nir_intrinsic_load_sample_id: case nir_intrinsic_load_sample_mask_in: case nir_intrinsic_load_sample_pos:
++      case nir_intrinsic_load_local_invocation_id: case nir_intrinsic_load_local_invocation_index:
++      case nir_intrinsic_load_workgroup_id: case nir_intrinsic_load_workgroup_size: case nir_intrinsic_load_num_workgroups:
++      case nir_intrinsic_emit_vertex: case nir_intrinsic_end_primitive:
++         break;
++      default:
++         refuse(s, "instruction", nir_intrinsic_infos[n->intrinsic].name);
++      }
++   }
++   nir_foreach_variable_with_modes(v, nir, nir_var_shader_in | nir_var_shader_out) {
++      const struct glsl_type *t = glsl_without_array(v->type);
++      if (glsl_type_is_vector_or_scalar(t) && !glsl_type_is_boolean(t) && glsl_get_bit_size(t) < 32)
++         refuse(s, "8/16-bit input or output", v->name);
++   }
++}
++
++static void
++count_samplers(struct state *s)
++{
++   struct asv_used *u = s->u;
++   for (unsigned i = 0, k; i < u->num_tex; i++) {
++      if (!u->tex[i].has_sampler)
++         continue;
++      for (k = 0; k < i; k++)
++         if (u->tex[k].has_sampler && same(&u->tex[k].sampler, &u->tex[i].sampler) && s->sampler_hash[k] == s->sampler_hash[i])
++            break;
++      u->num_samplers += k == i;
++   }
++   if (u->num_samplers > ASV_MAX_SAMPLERS)
++      refuse(s, "more than 16 samplers", NULL);
++}
++
++static void
++lower(nir_shader *nir, struct state *s)
++{
++   struct asv_used *u = s->u;
++   mesa_shader_stage stage = nir->info.stage;
++
++   /* values that come in as something else */
++   const struct nir_lower_sysvals_to_varyings_options varyings = {
++      .frag_coord = true, .point_coord = true, .front_face = true, .layer_id = true, .primitive_id = stage == MESA_SHADER_FRAGMENT };
++   NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &varyings);
++   NIR_PASS(_, nir, nir_lower_system_values);
++   const struct nir_lower_compute_system_values_options compute = { 0 };
++   NIR_PASS(_, nir, nir_lower_compute_system_values, &compute);
++   optimize(nir);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++
++   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out | nir_var_shader_in);
++   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++   NIR_PASS(_, nir, nir_lower_var_copies);
++   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
++   NIR_PASS(_, nir, nir_lower_memcpy);
++
++   /* pointers */
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_vec2_index_32bit_offset);
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global | nir_var_mem_constant, nir_address_format_64bit_global);
++   if (stage == MESA_SHADER_COMPUTE) {
++      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_info);
++      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
++   }
++   optimize(nir);
++
++   /* textures and images */
++   nir_foreach_function_impl(impl, nir)
++      nir_index_ssa_defs(impl);
++   nir_shader_instructions_pass(nir, texture_pass, nir_metadata_none, s);
++   count_samplers(s);
++   if (u->why[0])
++      return;
++   const nir_lower_tex_options tex = { .lower_tg4_offsets = true };
++   NIR_PASS(_, nir, nir_lower_tex, &tex);
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_opt_deref);
++   nir_remove_dead_derefs(nir);
++   nir_foreach_variable_with_modes_safe(v, nir, nir_var_uniform | nir_var_image)
++      if (v->data.mode == nir_var_uniform || !v->name || strcmp(v->name, "asv_image"))
++         exec_node_remove(&v->node);
++   for (unsigned i = 0; i < u->num_tex; i++) {
++      nir_variable *v = nir_variable_create(nir, nir_var_uniform, glsl_sampler_type(u->tex[i].dim, u->tex[i].shadow, u->tex[i].array, u->tex[i].kind), "asv_tex");
++      v->data.binding = i;
++      v->data.explicit_binding = true;
++   }
++
++   /* memory */
++   nir_shader_intrinsics_pass(nir, descriptor_pass, nir_metadata_control_flow, s);
++   if (u->why[0])
++      return;
++   nir_shader_intrinsics_pass(nir, memory_pass, nir_metadata_control_flow, s);
++   u->cb_bytes = align(u->buf_offset + 8 * s->buffers, 16);
++   const nir_lower_mem_access_bit_sizes_options sizes = {
++      .callback = words, .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_shared, .may_lower_unaligned_stores_to_atomics = true };
++   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &sizes);
++   NIR_PASS(_, nir, nir_lower_pack);
++   optimize(nir);
++
++   /* small and large numbers */
++   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
++   for (int i = 0; i < 3; i++) {
++      nir_shader_instructions_pass(nir, half_pass, nir_metadata_control_flow, NULL);
++      NIR_PASS(_, nir, nir_lower_bit_size, wanted_size, NULL);
++      if (!s->l->exact_half)
++         nir_shader_alu_pass(nir, relax_pass, nir_metadata_control_flow, NULL);
++      if (i < 2)          /* these make new small operations, so not after the last round */
++         optimize(nir);
++   }
++   NIR_PASS(_, nir, nir_opt_dce);
++   widen(nir, s);
++   nir_validate_shader(nir, "after asv widen");
++   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
++   NIR_PASS(_, nir, nir_lower_64bit_phis);
++   NIR_PASS(_, nir, nir_lower_int64);
++   optimize(nir);
++   NIR_PASS(_, nir, nir_lower_int64);
++
++   /* what the driver reads off the shader */
++   nir_foreach_variable_with_modes_safe(v, nir, nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_push_const)
++      exec_node_remove(&v->node);
++   unsigned rows = u->cb_bytes / 16;
++   struct glsl_struct_field field = { .type = glsl_array_type(glsl_vec4_type(), rows, 16), .name = "c", .location = -1, .offset = 0 };
++   nir_variable *cb = nir_variable_create(nir, nir_var_mem_ubo, field.type, "asv_constants");
++   cb->interface_type = glsl_interface_type(&field, 1, GLSL_INTERFACE_PACKING_STD140, false, "asv_constants");
++   nir->num_uniforms = rows;
++   nir->info.num_ubos = 1;
++   nir->info.num_ssbos = 0;
++   if (u->heap_read || u->heap_written) {
++      struct glsl_struct_field word = { .type = glsl_array_type(glsl_uint_type(), 0, 4), .name = "m", .location = -1, .offset = 0 };
++      nir_variable *heap = nir_variable_create(nir, nir_var_mem_ssbo, word.type, "asv_heap");
++      heap->interface_type = glsl_interface_type(&word, 1, GLSL_INTERFACE_PACKING_STD430, false, "asv_heap");
++      nir->info.num_ssbos = 1;
++   }
++   nir->info.num_textures = u->num_tex;
++   nir->info.num_images = u->num_images;
++   if (u->heap_written && u->num_images == ASV_MAX_IMAGES)
++      refuse(s, "8 storage images and stores to buffers", NULL);
++
++   if (stage == MESA_SHADER_VERTEX) {
++      nir_foreach_shader_in_variable(v, nir)
++         v->data.driver_location = v->data.location - VERT_ATTRIB_GENERIC0;
++   } else {
++      nir_assign_io_var_locations(nir, nir_var_shader_in);
++   }
++   nir_assign_io_var_locations(nir, nir_var_shader_out);
++   NIR_PASS(_, nir, nir_opt_undef);
++   NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++   if (stage == MESA_SHADER_VERTEX)
++      nir->num_inputs = util_last_bit64(nir->info.inputs_read >> VERT_ATTRIB_GENERIC0);
++   check_rest(nir, s);
++}
++
++bool
++asv_lower(nir_shader *nir, const struct asv_layout *layout, struct asv_used *used)
++{
++   struct state s = { .l = layout, .u = used };
++   *used = (struct asv_used){ .sys_offset = align(layout->push_bytes, 16) };
++   used->buf_offset = used->sys_offset + 16;
++   used->cb_bytes = used->buf_offset;
++   if ((uint32_t)layout->va_base || layout->heap_bytes > ASV_HEAP_LIMIT || layout->heap_bytes < 64) {
++      refuse(&s, "heap too large or at an uneven address", NULL);
++      return false;
++   }
++
++   /* the driver's options leave 64-bit integers and packed halves to passes that run too late for us */
++   const nir_shader_compiler_options *before = nir->options;
++   nir_shader_compiler_options o = *before;
++   o.lower_int64_options = ~0u;
++   o.lower_pack_split = o.lower_pack_32_2x16_split = o.lower_unpack_32_2x16_split = true;
++   o.lower_pack_64_4x16 = true;
++   nir->options = &o;
++   lower(nir, &s);
++   nir->options = before;
++   return !used->why[0];
++}
+diff --git a/src/gallium/frontends/lavapipe/asv_nir.h b/src/gallium/frontends/lavapipe/asv_nir.h
+new file mode 100644
+index 0000000..bcb9d1d
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_nir.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: MIT
++ * Vulkan shaders for the SVGA3D card: no descriptors in memory and no 64-bit addresses there, only fixed places. */
++#ifndef ASV_NIR_H
++#define ASV_NIR_H
++#include <stdbool.h>
++#include <stdint.h>
++
++struct nir_shader;
++
++#define ASV_HEAP_LIMIT   (1u << 30)  /* the largest heap the address check below is right for */
++#define ASV_MAX_TEXTURES 32          /* PIPE_MAX_SAMPLERS; the card samples with at most 16 different samplers */
++#define ASV_MAX_SAMPLERS 16
++#define ASV_MAX_IMAGES   8           /* places for writing (Direct3D 11.0); the heap takes one of them when the shader stores */
++#define ASV_MAX_BINDINGS 32
++#define ASV_MAX_BUFFERS  1024        /* array elements of all buffer bindings together */
++
++struct asv_layout {
++   uint64_t va_base;       /* address of the heap's first byte; a multiple of 4 GiB */
++   uint32_t heap_bytes;    /* size of the heap's surface, at most ASV_HEAP_LIMIT */
++   uint32_t push_bytes;    /* push constants of the pipeline layout */
++   bool check_end;         /* compare every address with heap_bytes too, instead of leaving the heap's end to the card */
++   bool exact_half;        /* round after every 16-bit float operation; else only where a value is stored or its bits are looked at */
++   bool index_from_draw;   /* take a texture index computed from push constants and memory only: the front has to find it out at the draw */
++};
++
++/* Constant buffer 0, which the front fills before every draw:
++ *   0           push constants
++ *   sys_offset  4 words: first vertex (indexed draw: vertex offset), first instance, draw number, view number
++ *   buf_offset  per buffer descriptor 2 words: place in the heap (dynamic offset added), size in bytes (0 = no buffer)
++ *   cb_bytes    end; the driver puts constants of its own behind it */
++struct asv_binding { uint32_t set, binding, index; };
++
++struct asv_used {
++   struct asv_tex {                  /* place = index in this list: view AND sampler state go there */
++      struct asv_binding view, sampler;
++      bool has_sampler, shadow, array, attachment, from_draw; /* attachment: read at the pixel's own place, a view of ONE layer */
++      uint8_t dim;                   /* enum glsl_sampler_dim */
++      uint8_t kind;                  /* enum glsl_base_type of what it gives */
++   } tex[ASV_MAX_TEXTURES];
++   struct asv_image {
++      struct asv_binding view;
++      bool read, written, array, from_draw;
++      uint8_t dim, kind;
++   } image[ASV_MAX_IMAGES];
++   struct asv_buffer {               /* `count` descriptors from array element 0 on, the first at buf_offset + 8 * first */
++      struct asv_binding view;
++      uint32_t first, count;
++   } buffer[ASV_MAX_BINDINGS];
++   uint32_t num_tex, num_samplers, num_images, num_buffers;
++   uint32_t sys_offset, buf_offset, cb_bytes;
++   bool heap_read, heap_written;     /* shader buffer 0 = the whole heap */
++   char why[96];                     /* after `false`: what is not supported */
++};
++
++/* `nir` as vk_pipeline_shader_stage_to_nir() returns it. false: not supported, `why` says what; the shader is then unusable. */
++bool asv_lower(struct nir_shader *nir, const struct asv_layout *layout, struct asv_used *used);
++#endif
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index 61d290d..e4667ed 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -24,6 +24,7 @@
+ /* use a gallium context to execute a command buffer */
+ 
+ #include "lvp_private.h"
++#include "asv_bind.h"
+ #include "lvp_acceleration_structure.h"
+ 
+ #include "pipe/p_context.h"
+@@ -99,6 +100,10 @@ struct rendering_state {
+ 
+    uint16_t constbuf_dirty;
+    uint16_t pcbuf_dirty;
++   uint16_t asv_dirty;                             /* stages whose descriptors or constants changed */
++   struct lvp_shader *asv_shader[LVP_SHADER_STAGES]; /* the shader last put in place */
++   uint32_t asv_sys[LVP_SHADER_STAGES][4];
++   struct asv_binder binder;
+    uint16_t has_pcbuf;
+    bool blend_dirty:1;
+    bool rs_dirty:1;
+@@ -359,30 +364,116 @@ static void finish_fence(struct rendering_state *state)
+                                         &handle, NULL);
+ }
+ 
++/* Puts constants, the heap, pictures and samplers of one stage in place; sys as in asv_bind.h. */
+ static void
+-update_pcbuf(struct rendering_state *state, mesa_shader_stage pstage,
+-             mesa_shader_stage api_stage)
+-{
+-   enum lvp_pipeline_type type =
+-      ffs(lvp_pipeline_types_from_shader_stages(mesa_to_vk_shader_stage(api_stage))) - 1;
+-   unsigned size = (state->has_pcbuf & BITFIELD_BIT(api_stage)) ? state->push_size[type] : 0;
+-
+-   if (size) {
+-      uint8_t *mem;
+-      struct pipe_constant_buffer cbuf;
+-      cbuf.buffer_size = size;
+-      cbuf.buffer = NULL;
+-      cbuf.user_buffer = NULL;
+-      struct pipe_resource *releasebuf = NULL;
+-      u_upload_alloc(state->uploader, 0, size, 64, &cbuf.buffer_offset, &cbuf.buffer, &releasebuf, (void**)&mem);
+-      if (releasebuf) {
+-         util_dynarray_append(&state->releasebufs, releasebuf);
++asv_stage(struct rendering_state *state, mesa_shader_stage stage, const uint32_t sys[4])
++{
++   struct lvp_shader *shader = state->shaders[stage];
++   if (state->asv_shader[stage] != shader) {
++      state->asv_shader[stage] = shader;
++      state->asv_dirty |= BITFIELD_BIT(stage);
++   }
++   bool dirty = state->asv_dirty & BITFIELD_BIT(stage);
++   if (!shader) {
++      if (dirty) asv_unbind(&state->binder, stage);
++   } else {
++      struct lvp_descriptor_set **sets = state->desc_sets[stage == MESA_SHADER_COMPUTE ? LVP_PIPELINE_COMPUTE : LVP_PIPELINE_GRAPHICS];
++      if (dirty)
++         asv_bind_places(&state->binder, stage, &shader->used, sets);
++      if (dirty || memcmp(state->asv_sys[stage], sys, 16))
++         asv_bind_constants(&state->binder, stage, &shader->used, sets, state->push_constants, sys);
++      memcpy(state->asv_sys[stage], sys, 16);
++   }
++   state->asv_dirty &= ~BITFIELD_BIT(stage);
++}
++
++static void
++asv_draw(struct rendering_state *state, const struct pipe_draw_start_count_bias *draws, unsigned n)
++{
++   if (state->framebuffer.viewmask) asv_todo("drawing several views at once");
++   for (unsigned i = 0; i < n; i++) {
++      struct pipe_draw_start_count_bias d = draws[i];
++      if (state->info.index_size && !state->info.index_bias_varies) d.index_bias = draws[0].index_bias;
++      const uint32_t sys[4] = { state->info.index_size ? (uint32_t)d.index_bias : d.start, state->info.start_instance, i, 0 };
++      bool stores = false;
++      if (!d.count || !state->info.instance_count) continue;
++      lvp_forall_gfx_stage(sh) {
++         asv_stage(state, sh, sys);
++         if (state->shaders[sh]) stores |= state->shaders[sh]->used.heap_written;
++      }
++      state->pctx->draw_vbo(state->pctx, &state->info, i, NULL, &d, 1);
++      if (stores) asv_heap_wrote_all(state->heap);
++   }
++}
++
++/* The arguments of an indirect draw are read here, after everything before it is done: the shader needs the first vertex and
++ * instance in its constants, and the heap may not be the arguments' buffer while the same draw reads or stores through it. */
++static void
++asv_draw_indirect(struct rendering_state *state, bool indexed, uint32_t place, uint32_t stride, uint32_t n, uint32_t count_place)
++{
++   const unsigned size = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
++   if (count_place) {
++      uint32_t count;
++      memcpy(&count, asv_heap_cpu_begin(state->heap, state->pctx, count_place, 4, false), 4);
++      n = MIN2(n, count);
++   }
++   if (!n) return;
++   if (n == 1) stride = size;
++   uint64_t bytes = (uint64_t)stride * (n - 1) + size;
++   if (place + bytes > state->heap->size) return;
++   uint8_t *args = malloc(bytes);
++   if (!args) return;
++   memcpy(args, asv_heap_cpu_begin(state->heap, state->pctx, place, bytes, false), bytes);
++   state->info.index_size = indexed ? state->index_size : 0;
++   state->info.index.resource = indexed ? state->index_buffer : NULL;
++   state->info.index_bounds_valid = false;
++   state->info.min_index = 0;
++   state->info.max_index = ~0U;
++   state->info.index_bias_varies = true;
++   for (unsigned i = 0; i < n; i++) {
++      struct pipe_draw_start_count_bias d = { 0 };
++      if (indexed) {
++         VkDrawIndexedIndirectCommand c;
++         memcpy(&c, args + (size_t)stride * i, sizeof(c));
++         d.start = util_clamped_uadd(state->index_offset / state->index_size, c.firstIndex);
++         d.count = MIN2(c.indexCount, state->index_buffer_size / state->index_size);
++         d.index_bias = c.vertexOffset;
++         state->info.start_instance = c.firstInstance;
++         state->info.instance_count = c.instanceCount;
++      } else {
++         VkDrawIndirectCommand c;
++         memcpy(&c, args + (size_t)stride * i, sizeof(c));
++         d.start = c.firstVertex;
++         d.count = c.vertexCount;
++         state->info.start_instance = c.firstInstance;
++         state->info.instance_count = c.instanceCount;
+       }
+-      memcpy(mem, state->push_constants, size);
+-      state->pctx->set_constant_buffer(state->pctx, pstage, 0, &cbuf);
++      if (i) asv_todo("the draw number of a later indirect draw");
++      asv_draw(state, &d, 1);
+    }
+-   state->pcbuf_dirty &= ~BITFIELD_BIT(api_stage);
+-   state->emitted_push_size[type] = size;
++   free(args);
++}
++
++static void
++asv_dispatch(struct rendering_state *state)
++{
++   static const uint32_t none[4];
++   struct pipe_grid_info *g = &state->dispatch_info;
++   struct lvp_shader *shader = state->shaders[MESA_SHADER_COMPUTE];
++   if (!shader || !g->grid[0] || !g->grid[1] || !g->grid[2]) return;
++   if (g->grid_base[0] || g->grid_base[1] || g->grid_base[2]) asv_todo("a dispatch that starts at another group");
++   asv_stage(state, MESA_SHADER_COMPUTE, none);
++   state->pctx->launch_grid(state->pctx, g);
++   if (shader->used.heap_written) asv_heap_wrote_all(state->heap);
++}
++
++static void
++asv_dispatch_indirect(struct rendering_state *state, uint32_t place)
++{
++   memcpy(state->dispatch_info.grid, asv_heap_cpu_begin(state->heap, state->pctx, place, 12, false), 12);
++   memset(state->dispatch_info.grid_base, 0, sizeof(state->dispatch_info.grid_base));
++   state->dispatch_info.indirect = NULL;
++   asv_dispatch(state);
+ }
+ 
+ static void emit_compute_state(struct rendering_state *state)
+@@ -394,13 +485,6 @@ static void emit_compute_state(struct rendering_state *state)
+    if (!shader)
+       return;
+ 
+-   if (shader->push_constant_size > 0)
+-      state->has_pcbuf |= BITFIELD_BIT(MESA_SHADER_COMPUTE);
+-   else
+-      state->has_pcbuf &= ~BITFIELD_BIT(MESA_SHADER_COMPUTE);
+-   if ((state->pcbuf_dirty & state->has_pcbuf) & BITFIELD_BIT(MESA_SHADER_COMPUTE))
+-      update_pcbuf(state, MESA_SHADER_COMPUTE, MESA_SHADER_COMPUTE);
+-
+    if (state->constbuf_dirty & BITFIELD_BIT(MESA_SHADER_COMPUTE)) {
+       for (unsigned i = 0; i < state->num_const_bufs[MESA_SHADER_COMPUTE]; i++)
+          state->pctx->set_constant_buffer(state->pctx, MESA_SHADER_COMPUTE,
+@@ -686,11 +770,6 @@ static void emit_state(struct rendering_state *state)
+       state->constbuf_dirty &= ~BITFIELD_BIT(sh);
+    }
+ 
+-   lvp_forall_gfx_stage(sh) {
+-      if (state->pcbuf_dirty & BITFIELD_BIT(sh))
+-         update_pcbuf(state, sh, sh);
+-   }
+-
+    if (state->vp_dirty) {
+       state->pctx->set_viewport_states(state->pctx, 0, state->num_viewports, state->viewports);
+       state->vp_dirty = false;
+@@ -1351,6 +1430,7 @@ static void handle_set_stage(struct rendering_state *state,
+                              uint32_t index)
+ {
+    state->desc_sets[pipeline_type][index] = set;
++   state->asv_dirty = ~0;
+ }
+ 
+ static void
+@@ -2160,7 +2240,7 @@ static void handle_draw(struct vk_cmd_queue_entry *cmd,
+    draw.count = cmd->u.draw.vertex_count;
+    draw.index_bias = 0;
+ 
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, NULL, &draw, 1);
++   asv_draw(state, &draw, 1);
+ }
+ 
+ static void handle_draw_multi(struct vk_cmd_queue_entry *cmd,
+@@ -2183,7 +2263,7 @@ static void handle_draw_multi(struct vk_cmd_queue_entry *cmd,
+    }
+ 
+    if (cmd->u.draw_multi_indexed_ext.draw_count)
+-      state->pctx->draw_vbo(state->pctx, &state->info, 0, NULL, draws, cmd->u.draw_multi_ext.draw_count);
++      asv_draw(state, draws, cmd->u.draw_multi_ext.draw_count);
+ 
+    free(draws);
+ }
+@@ -3092,7 +3172,7 @@ static void handle_draw_indexed(struct vk_cmd_queue_entry *cmd,
+                                   cmd->u.draw_indexed.first_index);
+ 
+    state->info.index_bias_varies = !cmd->u.draw_indexed.vertex_offset;
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, NULL, &draw, 1);
++   asv_draw(state, &draw, 1);
+ }
+ 
+ static void handle_draw_multi_indexed(struct vk_cmd_queue_entry *cmd,
+@@ -3131,7 +3211,7 @@ static void handle_draw_multi_indexed(struct vk_cmd_queue_entry *cmd,
+    state->info.index_bias_varies = !cmd->u.draw_multi_indexed_ext.vertex_offset;
+ 
+    if (cmd->u.draw_multi_indexed_ext.draw_count)
+-      state->pctx->draw_vbo(state->pctx, &state->info, 0, NULL, draws, cmd->u.draw_multi_indexed_ext.draw_count);
++      asv_draw(state, draws, cmd->u.draw_multi_indexed_ext.draw_count);
+ 
+    free(draws);
+ }
+@@ -3139,62 +3219,15 @@ static void handle_draw_multi_indexed(struct vk_cmd_queue_entry *cmd,
+ static void handle_draw_indirect(struct vk_cmd_queue_entry *cmd,
+                                  struct rendering_state *state, bool indexed)
+ {
+-   struct pipe_draw_start_count_bias draw = {0};
+-   struct pipe_resource *index = NULL;
+-   if (indexed) {
+-      asv_todo("an indexed indirect draw");
+-      return;
+-      state->info.index_bounds_valid = false;
+-      state->info.index_size = state->index_size;
+-      state->info.index.resource = state->index_buffer;
+-      state->info.max_index = ~0U;
+-      if (state->index_offset || state->index_buffer_size != UINT32_MAX) {
+-         struct pipe_transfer *xfer;
+-         uint8_t *mem = pipe_buffer_map(state->pctx, state->index_buffer, 0, &xfer);
+-         state->pctx->buffer_unmap(state->pctx, xfer);
+-         index = get_buffer_resource(state->pctx, mem + state->index_offset);
+-         index->width0 = MIN2(state->index_buffer->width0 - state->index_offset, state->index_buffer_size);
+-         state->info.index.resource = index;
+-      }
+-   } else
+-      state->info.index_size = 0;
+-   state->indirect_info.offset = asv_place(cmd->u.draw_indirect.buffer, cmd->u.draw_indirect.offset);
+-   state->indirect_info.stride = cmd->u.draw_indirect.stride;
+-   state->indirect_info.draw_count = cmd->u.draw_indirect.draw_count;
+-   state->indirect_info.buffer = lvp_buffer_from_handle(cmd->u.draw_indirect.buffer)->bo;
+-
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, &state->indirect_info, &draw, 1);
+-   pipe_resource_reference(&index, NULL);
++   struct vk_cmd_draw_indirect *d = &cmd->u.draw_indirect;
++   asv_draw_indirect(state, indexed, asv_place(d->buffer, d->offset), d->stride, d->draw_count, 0);
+ }
+ 
+ static void handle_draw_indirect2(struct vk_cmd_queue_entry *cmd,
+                                   struct rendering_state *state, bool indexed)
+ {
+-   struct pipe_draw_start_count_bias draw = {0};
+-   struct pipe_resource *index = NULL;
+-   if (indexed) {
+-      asv_todo("an indexed indirect draw");
+-      return;
+-      state->info.index_bounds_valid = false;
+-      state->info.index_size = state->index_size;
+-      state->info.index.resource = state->index_buffer;
+-      state->info.max_index = ~0U;
+-      if (state->index_offset || state->index_buffer_size != UINT32_MAX) {
+-         struct pipe_transfer *xfer;
+-         uint8_t *mem = pipe_buffer_map(state->pctx, state->index_buffer, 0, &xfer);
+-         state->pctx->buffer_unmap(state->pctx, xfer);
+-         index = get_buffer_resource(state->pctx, mem + state->index_offset);
+-         index->width0 = MIN2(state->index_buffer->width0 - state->index_offset, state->index_buffer_size);
+-         state->info.index.resource = index;
+-      }
+-   } else
+-      state->info.index_size = 0;
+-   state->indirect_info.stride = cmd->u.draw_indirect2_khr.info->addressRange.stride;
+-   state->indirect_info.draw_count = cmd->u.draw_indirect2_khr.info->drawCount;
+-   state->indirect_info.buffer = get_bda_internal_resource(state, cmd->u.draw_indirect2_khr.info->addressRange.address, &state->indirect_info.offset);
+-
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, &state->indirect_info, &draw, 1);
+-   pipe_resource_reference(&index, NULL);
++   const VkDrawIndirect2InfoKHR *d = cmd->u.draw_indirect2_khr.info;
++   asv_draw_indirect(state, indexed, d->addressRange.address - ASV_VA_BASE, d->addressRange.stride, d->drawCount, 0);
+ }
+ 
+ static void handle_index_buffer(struct vk_cmd_queue_entry *cmd,
+@@ -3267,7 +3300,7 @@ static void handle_dispatch(struct vk_cmd_queue_entry *cmd,
+    state->dispatch_info.grid_base[1] = 0;
+    state->dispatch_info.grid_base[2] = 0;
+    state->dispatch_info.indirect = NULL;
+-   state->pctx->launch_grid(state->pctx, &state->dispatch_info);
++   asv_dispatch(state);
+ }
+ 
+ static void handle_dispatch_base(struct vk_cmd_queue_entry *cmd,
+@@ -3280,22 +3313,19 @@ static void handle_dispatch_base(struct vk_cmd_queue_entry *cmd,
+    state->dispatch_info.grid_base[1] = cmd->u.dispatch_base.base_group_y;
+    state->dispatch_info.grid_base[2] = cmd->u.dispatch_base.base_group_z;
+    state->dispatch_info.indirect = NULL;
+-   state->pctx->launch_grid(state->pctx, &state->dispatch_info);
++   asv_dispatch(state);
+ }
+ 
+ static void handle_dispatch_indirect(struct vk_cmd_queue_entry *cmd,
+                                      struct rendering_state *state)
+ {
+-   state->dispatch_info.indirect = lvp_buffer_from_handle(cmd->u.dispatch_indirect.buffer)->bo;
+-   state->dispatch_info.indirect_offset = asv_place(cmd->u.dispatch_indirect.buffer, cmd->u.dispatch_indirect.offset);
+-   state->pctx->launch_grid(state->pctx, &state->dispatch_info);
++   asv_dispatch_indirect(state, asv_place(cmd->u.dispatch_indirect.buffer, cmd->u.dispatch_indirect.offset));
+ }
+ 
+ static void handle_dispatch_indirect2(struct vk_cmd_queue_entry *cmd,
+                                       struct rendering_state *state)
+ {
+-   state->dispatch_info.indirect = get_bda_internal_resource(state, cmd->u.dispatch_indirect2_khr.info->addressRange.address, &state->dispatch_info.indirect_offset);
+-   state->pctx->launch_grid(state->pctx, &state->dispatch_info);
++   asv_dispatch_indirect(state, cmd->u.dispatch_indirect2_khr.info->addressRange.address - ASV_VA_BASE);
+ }
+ 
+ static void handle_push_constants(struct vk_cmd_queue_entry *cmd,
+@@ -3303,6 +3333,7 @@ static void handle_push_constants(struct vk_cmd_queue_entry *cmd,
+ {
+    VkPushConstantsInfoKHR *pci = cmd->u.push_constants2.push_constants_info;
+    memcpy(state->push_constants + pci->offset, pci->pValues, pci->size);
++   state->asv_dirty = ~0;
+ 
+    VkShaderStageFlags stage_flags = pci->stageFlags;
+    if (stage_flags & VK_SHADER_STAGE_VERTEX_BIT)
+@@ -3865,65 +3896,17 @@ static void handle_resolve_image(struct vk_cmd_queue_entry *cmd,
+ static void handle_draw_indirect_count(struct vk_cmd_queue_entry *cmd,
+                                        struct rendering_state *state, bool indexed)
+ {
+-   struct pipe_draw_start_count_bias draw = {0};
+-   struct pipe_resource *index = NULL;
+-   if (indexed) {
+-      asv_todo("an indexed indirect draw");
+-      return;
+-      state->info.index_bounds_valid = false;
+-      state->info.index_size = state->index_size;
+-      state->info.index.resource = state->index_buffer;
+-      state->info.max_index = ~0U;
+-      if (state->index_offset || state->index_buffer_size != UINT32_MAX) {
+-         struct pipe_transfer *xfer;
+-         uint8_t *mem = pipe_buffer_map(state->pctx, state->index_buffer, 0, &xfer);
+-         state->pctx->buffer_unmap(state->pctx, xfer);
+-         index = get_buffer_resource(state->pctx, mem + state->index_offset);
+-         index->width0 = MIN2(state->index_buffer->width0 - state->index_offset, state->index_buffer_size);
+-         state->info.index.resource = index;
+-      }
+-   } else
+-      state->info.index_size = 0;
+-   state->indirect_info.offset = asv_place(cmd->u.draw_indirect_count.buffer, cmd->u.draw_indirect_count.offset);
+-   state->indirect_info.stride = cmd->u.draw_indirect_count.stride;
+-   state->indirect_info.draw_count = cmd->u.draw_indirect_count.max_draw_count;
+-   state->indirect_info.buffer = lvp_buffer_from_handle(cmd->u.draw_indirect_count.buffer)->bo;
+-   state->indirect_info.indirect_draw_count_offset = cmd->u.draw_indirect_count.count_buffer_offset;
+-   state->indirect_info.indirect_draw_count = lvp_buffer_from_handle(cmd->u.draw_indirect_count.count_buffer)->bo;
+-
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, &state->indirect_info, &draw, 1);
+-   pipe_resource_reference(&index, NULL);
++   struct vk_cmd_draw_indirect_count *d = &cmd->u.draw_indirect_count;
++   asv_draw_indirect(state, indexed, asv_place(d->buffer, d->offset), d->stride, d->max_draw_count,
++                     asv_place(d->count_buffer, d->count_buffer_offset));
+ }
+ 
+ static void handle_draw_indirect_count2(struct vk_cmd_queue_entry *cmd,
+                                        struct rendering_state *state, bool indexed)
+ {
+-   struct pipe_draw_start_count_bias draw = {0};
+-   struct pipe_resource *index = NULL;
+-   if (indexed) {
+-      asv_todo("an indexed indirect draw");
+-      return;
+-      state->info.index_bounds_valid = false;
+-      state->info.index_size = state->index_size;
+-      state->info.index.resource = state->index_buffer;
+-      state->info.max_index = ~0U;
+-      if (state->index_offset || state->index_buffer_size != UINT32_MAX) {
+-         struct pipe_transfer *xfer;
+-         uint8_t *mem = pipe_buffer_map(state->pctx, state->index_buffer, 0, &xfer);
+-         state->pctx->buffer_unmap(state->pctx, xfer);
+-         index = get_buffer_resource(state->pctx, mem + state->index_offset);
+-         index->width0 = MIN2(state->index_buffer->width0 - state->index_offset, state->index_buffer_size);
+-         state->info.index.resource = index;
+-      }
+-   } else
+-      state->info.index_size = 0;
+-   state->indirect_info.draw_count = cmd->u.draw_indirect_count2_khr.info->maxDrawCount;
+-   state->indirect_info.stride = cmd->u.draw_indirect_count2_khr.info->addressRange.stride;
+-   state->indirect_info.buffer = get_bda_internal_resource(state, cmd->u.draw_indirect_count2_khr.info->addressRange.address, &state->indirect_info.offset);
+-   state->indirect_info.indirect_draw_count = get_bda_internal_resource(state, cmd->u.draw_indirect_count2_khr.info->countAddressRange.address, &state->indirect_info.indirect_draw_count_offset);
+-
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, &state->indirect_info, &draw, 1);
+-   pipe_resource_reference(&index, NULL);
++   const VkDrawIndirectCount2InfoKHR *d = cmd->u.draw_indirect_count2_khr.info;
++   asv_draw_indirect(state, indexed, d->addressRange.address - ASV_VA_BASE, d->addressRange.stride, d->maxDrawCount,
++                     d->countAddressRange.address - ASV_VA_BASE);
+ }
+ 
+ static void handle_push_descriptor_set(struct vk_cmd_queue_entry *cmd,
+@@ -4148,7 +4131,7 @@ static void handle_draw_indirect_byte_count(struct vk_cmd_queue_entry *cmd,
+    state->info.index_size = 0;
+ 
+    draw.count /= cmd->u.draw_indirect_byte_count_ext.vertex_stride;
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, NULL, &draw, 1);
++   asv_draw(state, &draw, 1);
+ }
+ 
+ static void handle_draw_indirect_byte_count2(struct vk_cmd_queue_entry *cmd,
+@@ -4169,7 +4152,7 @@ static void handle_draw_indirect_byte_count2(struct vk_cmd_queue_entry *cmd,
+    state->info.index_size = 0;
+  
+    draw.count /= cmd->u.draw_indirect_byte_count2_ext.vertex_stride;
+-   state->pctx->draw_vbo(state->pctx, &state->info, 0, NULL, &draw, 1);
++   asv_draw(state, &draw, 1);
+ }
+ 
+ static void
+@@ -5052,6 +5035,7 @@ bind_db_samplers(struct rendering_state *state, enum lvp_pipeline_type pipeline_
+    if (!state->desc_buffer_addrs[buffer_index]) {
+       if (set_layout->immutable_set) {
+          state->desc_sets[pipeline_type][set] = set_layout->immutable_set;
++         state->asv_dirty = ~0;
+          if (pipeline_type == LVP_PIPELINE_RAY_TRACING) {
+             handle_set_stage_buffer(state, set_layout->immutable_set->bo, 0, MESA_SHADER_RAYGEN, set);
+          } else {
+@@ -5229,7 +5213,7 @@ dispatch_graph(struct rendering_state *state, const VkDispatchGraphInfoAMDX *inf
+                internal_data->payload_in = (void *)payload;
+                internal_data->payloads = (void *)scratch;
+ 
+-               state->pctx->launch_grid(state->pctx, &state->dispatch_info);
++               asv_dispatch(state);
+ 
+                /* Amazing performance. */
+                finish_fence(state);
+@@ -5373,8 +5357,8 @@ static void
+ lvp_trace_rays(struct rendering_state *state, VkTraceRaysIndirectCommand2KHR *command)
+ {
+    /* Emit ray tracing state. */
+-   if (state->pcbuf_dirty & BITFIELD_BIT(MESA_SHADER_RAYGEN))
+-      update_pcbuf(state, MESA_SHADER_COMPUTE, MESA_SHADER_RAYGEN);
++   asv_todo("ray tracing");
++   return;
+ 
+    if (state->constbuf_dirty & BITFIELD_BIT(MESA_SHADER_RAYGEN)) {
+       for (unsigned i = 0; i < state->num_const_bufs[MESA_SHADER_RAYGEN]; i++)
+@@ -5513,13 +5497,14 @@ handle_dispatch_unaligned(struct vk_cmd_queue_entry *cmd, struct rendering_state
+    state->dispatch_info.grid[0] = cmd->u.dispatch.group_count_x / last_block_size;
+    state->dispatch_info.grid[1] = 1;
+    state->dispatch_info.grid[2] = 1;
+-   state->pctx->launch_grid(state->pctx, &state->dispatch_info);
++   asv_dispatch(state);
+ 
+    if (cmd->u.dispatch.group_count_x % last_block_size) {
++      asv_todo("a dispatch of part of a group");
+       state->dispatch_info.block[0] = cmd->u.dispatch.group_count_x % last_block_size;
+       state->dispatch_info.grid[0] = 1;
+       state->dispatch_info.grid_base[0] = cmd->u.dispatch.group_count_x / last_block_size;
+-      state->pctx->launch_grid(state->pctx, &state->dispatch_info);
++      asv_dispatch(state);
+       state->dispatch_info.block[0] = last_block_size;
+    }
+ }
+@@ -5566,6 +5551,7 @@ handle_restore_state(struct vk_cmd_queue_entry *cmd, struct rendering_state *sta
+       handle_compute_shader(state, state->saved.compute_shader);
+ 
+    memcpy(state->push_constants, state->saved.push_constants, sizeof(state->push_constants));
++   state->asv_dirty = ~0;
+    state->pcbuf_dirty |= BITFIELD_BIT(MESA_SHADER_COMPUTE);
+    lvp_resume_cond_render(state);
+ }
+@@ -6321,7 +6307,10 @@ VkResult lvp_execute_cmds(struct lvp_device *device,
+    state->index_buffer = state->device->zero_buffer;
+ 
+    /* create a gallium context */
++   asv_bind_init(&state->binder, state->pctx, state->cso, state->heap, state->uploader);
++   state->asv_dirty = ~0;
+    lvp_execute_cmd_buffer(&cmd_buffer->vk.cmd_queue.cmds, state, device->print_cmds);
++   asv_bind_fini(&state->binder);
+ 
+    state->start_vb = -1;
+    state->num_vb = 0;
+diff --git a/src/gallium/frontends/lavapipe/lvp_pipeline.c b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+index 2e771ad..9a05365 100644
+--- a/src/gallium/frontends/lavapipe/lvp_pipeline.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+@@ -664,6 +664,21 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader
+       NIR_PASS(_, nir, lvp_nir_opt_robustness, pdevice, robustness);
+ }
+ 
++/* false: the shader needs something the card cannot do; said by name, and the pipeline is refused */
++static bool
++asv_shader_lower(struct lvp_device *device, nir_shader *nir, struct lvp_shader *shader)
++{
++   const struct asv_layout layout = {
++      .va_base = ASV_VA_BASE,
++      .heap_bytes = (uint32_t)device->heap.size,
++      .push_bytes = shader->push_constant_size,
++   };
++   if (asv_lower(nir, &layout, &shader->used))
++      return true;
++   fprintf(stderr, "anathema svga: a %s shader is refused: %s\n", _mesa_shader_stage_to_string(nir->info.stage), shader->used.why);
++   return false;
++}
++
+ VkResult
+ lvp_spirv_to_nir(struct lvp_pipeline *pipeline, const void *pipeline_pNext,
+                  const VkPipelineShaderStageCreateInfo *sinfo, nir_shader **out_nir)
+@@ -686,7 +701,11 @@ lvp_spirv_to_nir(struct lvp_pipeline *pipeline, const void *pipeline_pNext,
+       const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping =
+          vk_find_struct_const(sinfo, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+ 
+-      lvp_shader_lower(device, *out_nir, shader, &robustness, mapping);
++      if (mapping || !asv_shader_lower(device, *out_nir, shader)) {
++         ralloc_free(*out_nir);
++         *out_nir = NULL;
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
+    }
+ 
+    return result;
+@@ -1391,6 +1410,7 @@ create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCr
+          goto fail;
+ 
+       shader->push_constant_size = blob_read_uint32(&blob);
++      blob_copy_bytes(&blob, &shader->used, sizeof(shader->used));
+ 
+       uint32_t embedded_samplers_size = blob_read_uint32(&blob);
+       if (embedded_samplers_size) {
+@@ -1408,7 +1428,8 @@ create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCr
+    if (pCreateInfo->codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT) {
+       const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping =
+          vk_find_struct_const(pCreateInfo, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+-      lvp_shader_lower(device, nir, shader, NULL, mapping);
++      if (mapping || !asv_shader_lower(device, nir, shader))
++         goto fail;
+    }
+ 
+    lvp_shader_init(shader, nir);
+@@ -1421,6 +1442,7 @@ create_shader_object(struct lvp_device *device, const VkShaderCreateInfoEXT *pCr
+    nir_serialize(&shader->blob, nir, true);
+ 
+    blob_write_uint32(&shader->blob, shader->push_constant_size);
++   blob_write_bytes(&shader->blob, &shader->used, sizeof(shader->used));
+ 
+    uint32_t embedded_samplers_size = shader->embedded_samplers ? shader->embedded_samplers->width0 : 0;
+    blob_write_uint32(&shader->blob, embedded_samplers_size);
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+index e038cbe..de84524 100644
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -93,6 +93,7 @@ typedef uint32_t xcb_window_t;
+ #include "vk_ycbcr_conversion.h"
+ #include "vk_meta.h"
+ #include "asv_desc.h"
++#include "asv_nir.h"
+ 
+ #include "wsi_common.h"
+ 
+@@ -507,6 +508,7 @@ struct lvp_shader {
+    struct blob blob; //preserved for GetShaderBinaryDataEXT
+    uint32_t push_constant_size;
+    bool heaps;
++   struct asv_used used; /* what has to be bound before a draw or dispatch */
+ };
+ 
+ enum lvp_pipeline_type {
+diff --git a/src/gallium/frontends/lavapipe/meson.build b/src/gallium/frontends/lavapipe/meson.build
+index 55735c8..cfcee8e 100644
+--- a/src/gallium/frontends/lavapipe/meson.build
++++ b/src/gallium/frontends/lavapipe/meson.build
+@@ -35,7 +35,9 @@ liblvp_files = files(
+     'nir/lvp_nir_lower_sparse_residency.c',
+     'nir/lvp_nir_opt_robustness.c',
+     'nir/lvp_nir_ray_tracing.c',
++    'asv_bind.c',
+     'asv_heap.c',
++    'asv_nir.c',
+     'asv_screen.c',
+     'lvp_acceleration_structure.c',
+     'lvp_device.c',
+-- 
+2.98.0
+
