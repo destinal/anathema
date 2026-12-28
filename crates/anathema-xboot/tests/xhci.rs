@@ -1,4 +1,4 @@
-use anathema_xboot::xhci::{cfg_addr, intx_wanted, mcfg_segment0, msi_vectors, stop_and_reset, Stopped};
+use anathema_xboot::xhci::{cfg_addr, intx_wanted, mcfg_segment0, msi_vectors, reset_wanted, stop_and_reset, Stopped};
 use std::cell::RefCell;
 
 fn cfg(caps: &[(usize, u8, u16)]) -> Vec<u8> {
@@ -139,4 +139,12 @@ fn a_controller_that_does_not_answer_holds_nothing_up() {
     assert_eq!(r, Stopped::ResetPending);
     assert!(ms <= 1100);
     assert_eq!(stop_and_reset(&|_| u32::MAX, &|_, _| panic!("written to"), &|_| ()), Stopped::Gone);
+}
+
+#[test]
+fn the_reset_after_boot_services_is_only_done_when_asked_for() {
+    assert!(reset_wanted("-v anxusbreset=1 keepsyms=1"));
+    for args in ["", "-v keepsyms=1", "anxusbreset=0", "anxusbreset", "anxusbreset=10", "xanxusbreset=1"] {
+        assert!(!reset_wanted(args), "{args}");
+    }
 }

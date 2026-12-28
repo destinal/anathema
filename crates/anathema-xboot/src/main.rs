@@ -3569,8 +3569,10 @@ mod uefi_app {
                 hw.push('\n');
             };
             xhcis = unsafe { xhci::usb_handoff(ecam, first, last, &|us| boot::stall(core::time::Duration::from_micros(us as u64)), &mut note) };
-            if args.split_whitespace().any(|a| a == "anxusbreset=0") {
-                note("reset after boot services: off (anxusbreset=0)");
+            if xhci::reset_wanted(&args) {
+                note("reset after boot services: on (anxusbreset=1)");
+            } else {
+                note("reset after boot services: off");
                 xhcis = xhci::Xhcis::default();
             }
             let t1 = unsafe { core::arch::x86_64::_rdtsc() };

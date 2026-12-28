@@ -179,6 +179,12 @@ impl Xhcis {
     }
 }
 
+/// Whether the boot arguments ask for `stop_and_reset`. Off without `anxusbreset=1`: no real PC has started with it yet.
+/// Without it a QEMU guest with USB devices and little memory (2 GB) can panic, see `stop_and_reset`.
+pub fn reset_wanted(args: &str) -> bool {
+    args.split_whitespace().any(|a| a == "anxusbreset=1")
+}
+
 /// How `stop_and_reset` left a controller
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stopped {
