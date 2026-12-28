@@ -13,6 +13,8 @@ pub mod engine;
 pub mod files;
 #[cfg(unix)]
 pub mod firmware;
+#[cfg(unix)]
+pub mod later;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(unix)]

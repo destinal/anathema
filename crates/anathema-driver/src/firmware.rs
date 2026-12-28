@@ -66,6 +66,11 @@ impl List {
         }
         List(all)
     }
+
+    /// What a person calls the card this file is for.
+    pub fn part(&self, sha256: &str) -> Option<&'static str> {
+        self.0.get(sha256)?.part
+    }
 }
 
 /// Opens `name` in the folder `at`, never through a link.
