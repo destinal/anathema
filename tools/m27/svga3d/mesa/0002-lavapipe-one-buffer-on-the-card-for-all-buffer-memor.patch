@@ -1,3 +1,16 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Sun, 27 Dec 2026 23:34:43 -0700
+Subject: [PATCH 2/5] lavapipe: one buffer on the card for all buffer memory
+ (not used yet)
+
+---
+ src/gallium/frontends/lavapipe/asv_heap.c | 194 ++++++++++++++++++++++
+ src/gallium/frontends/lavapipe/asv_heap.h |  38 +++++
+ 2 files changed, 232 insertions(+)
+ create mode 100644 src/gallium/frontends/lavapipe/asv_heap.c
+ create mode 100644 src/gallium/frontends/lavapipe/asv_heap.h
+
 diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
 new file mode 100644
 index 0000000..a2fcc7d
