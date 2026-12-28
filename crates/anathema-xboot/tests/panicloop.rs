@@ -120,6 +120,23 @@ fn late_panics_are_no_failed_starts() {
     assert_eq!(pc.without(4, |_, n| Some(panic(n, "nvclean", 598))), "---X");
 }
 
+/// The text can be cut off before the uptime: a panic that early in the text is still one.
+#[test]
+fn a_panic_text_that_was_cut_off_counts() {
+    let mut pc = Pc::default();
+    let cut = |n: u32| panic(n, "nvclean", 1).split("System uptime").next().unwrap().to_string();
+    assert_eq!(pc.without(4, |_, n| Some(cut(n))), "---X");
+}
+
+/// What the kernel leaves in the same place without a panic, such as a stackshot, is no failed start.
+#[test]
+fn a_text_without_a_panic_does_not_count() {
+    let mut pc = Pc::default();
+    let other = |n: u32| panic(n, "nvclean", 1).replace("panic(cpu", "stackshot(cpu");
+    assert_eq!(pc.without(12, |_, n| Some(other(n))), "-".repeat(12));
+    assert_eq!(pc.writes, 0);
+}
+
 #[test]
 fn a_repaired_driver_comes_back_for_good() {
     let mut pc = Pc::default();
