@@ -98,6 +98,12 @@ fn user() -> String {
     }
 }
 
+/// Of the entries one name fits, the one the service takes: a driver can be in the list as kept and once more as a trial that failed.
+fn meant<'a>(what: &str, hits: Vec<&'a Value>) -> Option<&'a Value> {
+    let first: &[&str] = if what == "keep" { &["on-trial", "set-aside"] } else { &["on-trial", "kept"] };
+    first.iter().find_map(|s| hits.iter().find(|d| d["state"] == *s)).or(hits.first()).copied()
+}
+
 /// Whether it is worth asking for a password: the service decides for itself.
 fn administrator() -> bool {
     let mut groups = [0; 256];
@@ -278,12 +284,20 @@ pub fn run(args: Vec<String>) -> i32 {
                 let hits: Vec<&Value> = st["state"]["drivers"].as_array().into_iter().flatten().filter(hit).collect();
                 // two drivers of one name: the service is asked with the name and says which ids there are
                 let two = *what == "remove" && !hits.iter().any(|d| d["id"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(n))) && hits.windows(2).any(|w| w[0]["id"] != w[1]["id"]);
-                let d = hits.into_iter().max_by_key(|d| d["state"] == "on-trial").filter(|_| !two).cloned();
+                let d = meant(what, hits).filter(|_| !two).cloned();
                 let head = json!({"v": 1, "do": what, "id": d.as_ref().map(|d| d["id"].clone()).unwrap_or((*n).into())});
                 let state = d.as_ref().and_then(|d| d["state"].as_str()).unwrap_or("");
                 // nothing to ask a password for: the service refuses it, or it only clears a line of the list
                 let free = if *what == "keep" { !["on-trial", "set-aside"].contains(&state) } else { !["on-trial", "kept"].contains(&state) };
-                let v = if free { end(talk(socket, &head, None, !as_json))? } else { locked(head)? };
+                let v = if free {
+                    match talk(socket, &head, None, !as_json) {
+                        // the service wants one after all (its list changed since, or it means another entry): ask
+                        Ok(v) if v["code"] == "password" => locked(head)?,
+                        r => end(r)?,
+                    }
+                } else {
+                    locked(head)?
+                };
                 if as_json {
                     println!("{v}");
                 } else if *what == "keep" && state == "set-aside" {
@@ -343,4 +357,22 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     })();
     done.unwrap_or_else(|c| c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kept driver, then a newer build of it whose trial failed: "remove" said the password was wrong without asking for one.
+    #[test]
+    fn the_entry_that_needs_a_password_is_found_behind_an_old_trial() {
+        let (kept, failed, trial) = (json!({"state": "kept"}), json!({"state": "trial-failed"}), json!({"state": "on-trial"}));
+        for hits in [vec![&kept, &failed], vec![&failed, &kept]] {
+            assert_eq!(meant("remove", hits).unwrap()["state"], "kept");
+        }
+        assert_eq!(meant("remove", vec![&kept, &trial]).unwrap()["state"], "on-trial");
+        assert_eq!(meant("keep", vec![&trial, &failed]).unwrap()["state"], "on-trial");
+        assert_eq!(meant("remove", vec![&failed]).unwrap()["state"], "trial-failed");
+        assert!(meant("remove", vec![]).is_none());
+    }
 }
