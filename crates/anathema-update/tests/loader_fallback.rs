@@ -210,6 +210,8 @@ fn a_graphics_driver_left_out_after_one_bad_start_comes_back_by_itself() {
     assert!(snapshot(&mem).contains_key("anathema/update-pending"));
     assert_eq!(start(&mut esp), Loader::Counted(3));
     assert_eq!(helper(&env, &op, "with again", Trial::Passed), (vec![Outcome::Done], 0));
+    // no note any more that the driver is left out
+    assert_eq!(env.status()["state"], "confirmed");
     assert_eq!(start(&mut esp), Loader::Nothing);
     let files = snapshot(&mem);
     assert_eq!((&files["anathema/xkc.bin"], files[SPARE].as_slice()), (&all, WITHOUT));

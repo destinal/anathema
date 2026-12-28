@@ -1109,6 +1109,10 @@ impl<'a> Updater<'a> {
             Ok(Some((v, false, ..))) if new_drivers.get() => {
                 // nothing was updated, so there is nothing to tell the user
                 self.log(&format!("{v} started with its new drivers"));
+                // but for the note that they were left out, which the companion shows until something newer is there
+                if names.borrow().ends_with(SECOND_TRY) {
+                    self.set("confirmed", "confirm", &v, "check", 1.0, "This PC started with its new drivers.");
+                }
                 Outcome::Done
             }
             Ok(Some((v, false, ..))) => {
