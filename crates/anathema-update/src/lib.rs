@@ -56,6 +56,8 @@ pub mod wallpaper;
 pub mod whole;
 #[cfg(unix)]
 pub mod wifi_return;
+#[cfg(unix)]
+pub mod brightness;
 
 /// The project's Ed25519 release key (raw 32 bytes, base64). The helper binary only ever uses this.
 pub const PUBLIC_KEY_B64: &str = "bo++Osqea+ROdaIokT0764V8K63te7v+SF35kVCUTZw=";

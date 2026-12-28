@@ -150,6 +150,9 @@ say "== Wi-Fi joins again when a card comes back"
 # airportd keeps its dead connection to an interface that is gone; ../../wifireturn starts it anew when ours returns
 inst $W/anathema-wifi-return $MP/Library/Anathema/anathema-wifi-return 755 0:0
 inst $W/net.summyt.anathema.wifi-return.plist $LD/net.summyt.anathema.wifi-return.plist 644 0:0
+say "== a laptop keeps its brightness over a restart"
+inst $W/anathema-brightness $MP/Library/Anathema/anathema-brightness 755 0:0
+inst $W/net.summyt.anathema.brightness.plist $LD/net.summyt.anathema.brightness.plist 644 0:0
 say "== a quiet login window: audiomxd spins while nobody is logged in"
 inst $W/anathema-login-audio.pl $MP/Library/Anathema/anathema-login-audio 755 0:0
 inst $W/net.summyt.anathema.login-audio.plist $LD/net.summyt.anathema.login-audio.plist 644 0:0

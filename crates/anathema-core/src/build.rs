@@ -523,8 +523,9 @@ pub fn run(a: &Args) -> Result<()> {
     // the JPEG; 22: airportd starts anew when a Wi-Fi card comes back, Installer Progress stays as a service and the start script ends a transfer;
     // 23: Sleep greyed out where the display cannot come back from it, audiomxd held back at an empty login window;
     // 24: without Metal, windows are minimised with the Scale effect into the application's icon;
-    // 25: WebKit draws into bitmaps also where only the processor's Metal layer for programs is there
-    const ROOT_REV: u32 = 25;
+    // 25: WebKit draws into bitmaps also where only the processor's Metal layer for programs is there;
+    // 26: a laptop's brightness is kept over a restart
+    const ROOT_REV: u32 = 26;
     let installer_stamp = if installed {
         "installed".to_string()
     } else {
