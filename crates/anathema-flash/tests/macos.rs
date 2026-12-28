@@ -47,6 +47,8 @@ enum Serve {
     Wrong,
     /// only the next answer has one byte changed
     WrongOnce,
+    /// too many requests: this many times more, each with the seconds to wait
+    Busy(usize, u32),
     /// every answer with this file has one byte changed
     WrongFile(usize),
     /// after this many body bytes in all, every connection is closed
@@ -126,11 +128,17 @@ fn answer(mut s: TcpStream, web: Arc<Mutex<Web>>, epoch: u32) {
         w.asked.push((file, from, to));
         let body = w.files[file][from..=to].to_vec();
         let mode = w.mode;
-        if mode == Serve::WrongOnce {
-            w.mode = Serve::Right;
+        match mode {
+            Serve::WrongOnce | Serve::Busy(0, _) => w.mode = Serve::Right,
+            Serve::Busy(n, wait) => w.mode = Serve::Busy(n - 1, wait),
+            _ => {}
         }
         (body, total, from, to, mode)
     };
+    if let Serve::Busy(1.., wait) = mode {
+        let _ = s.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: {wait}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+        return;
+    }
     if matches!(mode, Serve::Wrong | Serve::WrongOnce) || mode == Serve::WrongFile(file) {
         let at = body.len() / 2;
         body[at] ^= 1;
@@ -1112,6 +1120,28 @@ fn a_server_that_is_away_or_wrong_leaves_the_copy_without_firmware() {
     wrong.server.mode(Serve::Wrong);
     assert!(fetch_firmware(&f, &made_up_firmware(Some(&wrong.server.base)), tempfile::tempdir().unwrap().path()).0);
     assert!(!wrong.server.asked().is_empty());
+}
+
+/// As gitlab.com and git.kernel.org do when many files are asked for.
+#[test]
+fn a_busy_server_is_waited_for_and_left_alone_when_it_asks_for_long() {
+    let (f, w, dir) = (fixture(), made_up_firmware(None), tempfile::tempdir().unwrap());
+    macos::fetch(&f.manifest, dir.path(), &mut Collect::default()).unwrap();
+    w.server.mode(Serve::Busy(3, 1));
+    let start = std::time::Instant::now();
+    let (there, ev) = fetch_firmware(&f, &w, dir.path());
+    assert!(there && warnings(&ev).is_empty(), "{ev:?}");
+    assert!(start.elapsed().as_secs() >= 1 && w.server.asked().len() == WANTED + 3, "{:?}", w.server.asked());
+
+    // an hour: the other source has them, and this one is asked no more than once by each connection
+    let busy = made_up_firmware(None);
+    busy.server.mode(Serve::Busy(1000, 3600));
+    let w = made_up_firmware(Some(&busy.server.base));
+    assert!(fetch_firmware(&f, &w, tempfile::tempdir().unwrap().path()).0);
+    assert!((1..=2).contains(&busy.server.asked().len()), "{:?}", busy.server.asked());
+    // and nobody else has them
+    let (there, ev) = fetch_firmware(&f, &busy, tempfile::tempdir().unwrap().path());
+    assert_eq!((there, warnings(&ev)), (false, vec![NOT_FETCHED]));
 }
 
 #[test]

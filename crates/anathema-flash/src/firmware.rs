@@ -18,9 +18,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
+use std::time::Duration;
 
 const LIST: &str = include_str!("../../anathema-core/data/firmware.json");
-const CONNECTIONS: usize = 4;
+/// Few: these are many small files, and both servers turn away who asks too fast.
+const CONNECTIONS: usize = 2;
+/// A server that is busy is asked again after the time it names, or after these. One that wants more than the last is
+/// left alone.
+const WAITS: [u64; 4] = [5, 10, 20, 40];
 
 struct Item {
     path: String,
@@ -170,18 +175,31 @@ fn download(list: &List, missing: &[usize], mut arrived: impl FnMut(usize, Vec<u
     })
 }
 
-/// One file from the first source that has it as the list wants it, each asked twice. A server that can't be reached is
-/// left alone from then on: every try would wait for it again.
+/// One file from the first source that has it as the list wants it, each asked twice. A server that can't be reached, or
+/// that wants to be left alone, is not asked again: every try would wait for it.
 fn one(c: &reqwest::blocking::Client, list: &List, item: &Item, dead: &[AtomicBool]) -> Result<Vec<u8>, String> {
     let mut why = Vec::new();
     for (source, dead) in list.sources.iter().zip(dead) {
         let url = source.replace("%s", &item.path);
-        for _ in 0..2 {
+        let (mut tries, mut waits) = (0..2, WAITS.iter());
+        while tries.next().is_some() {
             if dead.load(Ordering::Relaxed) {
-                why.push(format!("{url}: the server can't be reached"));
+                why.push(format!("{url}: not asked, the server gave no answer or wants no more requests now"));
                 break;
             }
-            let r = c.get(&url).send().and_then(|r| r.error_for_status());
+            let r = c.get(&url).send();
+            if let Some(r) = r.as_ref().ok().filter(|r| matches!(r.status().as_u16(), 429 | 503)) {
+                let asked = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+                match waits.next().map(|w| asked.unwrap_or(*w)).filter(|w| *w <= WAITS[WAITS.len() - 1]) {
+                    Some(w) => {
+                        std::thread::sleep(Duration::from_secs(w));
+                        tries = 0..2;
+                        continue;
+                    }
+                    None => dead.store(true, Ordering::Relaxed),
+                }
+            }
+            let r = r.and_then(|r| r.error_for_status());
             let r = match r {
                 Ok(r) => r,
                 Err(e) => {
