@@ -1,0 +1,20 @@
+# The files in which released installations differ from one another or from PC to PC, per version and variant.
+# check-released.py stops a kit that would refuse one of them. After a release: add its rows (all variants).
+# Variants: wifi = installed on a PC with a supported Wi-Fi card, no-wifi = without one (firmware.rs wifi_driver).
+# version	variant	path	sha256
+0.1.3	wifi	/Library/Anathema/Drivers/parts/parts.json	cd0f7f60d541dbb38f0c3309020a5e6e6fdce5c3bf981bf2520916b80b0f65c5
+0.1.3	wifi	/Library/Anathema/Drivers/parts/parts.tgz	e0c373fbebe16a35fd9c0ffdc795a5d67baf232f44262303c6efc612415216f7
+0.1.3	wifi	/System/Library/dyld/dyld_shared_cache_x86_64	6c4faf91740e01b9a05ede747778f3ad3f889a587c1cac82d74ab84ed91778c7
+0.1.3	wifi	/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64	a97a852daf1a745dfada46f71157d5b4a8a5ba945c8d4327f8fb3a1c94dcdbd7
+0.1.3	no-wifi	/Library/Anathema/Drivers/parts/parts.json	84428cd41b5dfae76e003f8b3c74b5da33f9c2b6f498e53ae8e5cdfdd748c45c
+0.1.3	no-wifi	/Library/Anathema/Drivers/parts/parts.tgz	709dc600761c68ed8652a5ef5251c1656015cd294ac94d4ed6dabe650512e2d5
+0.1.3	no-wifi	/System/Library/dyld/dyld_shared_cache_x86_64	6c4faf91740e01b9a05ede747778f3ad3f889a587c1cac82d74ab84ed91778c7
+0.1.3	no-wifi	/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64	a97a852daf1a745dfada46f71157d5b4a8a5ba945c8d4327f8fb3a1c94dcdbd7
+0.1.4	wifi	/Library/Anathema/Drivers/parts/parts.json	986862bc7b691ef0ea178393811e3ab446c7824ed459fd6a08a099bdec3bf154
+0.1.4	wifi	/Library/Anathema/Drivers/parts/parts.tgz	b9c0410be48282e244464b4668056b7afba9d896ea21a6e954e2045dfce37112
+0.1.4	wifi	/System/Library/dyld/dyld_shared_cache_x86_64	74ff4d764f945717cf99ed5cae6f05f83657dd1e8bd66b33c99bfd29b811b87e
+0.1.4	wifi	/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64	a97a852daf1a745dfada46f71157d5b4a8a5ba945c8d4327f8fb3a1c94dcdbd7
+0.1.4	no-wifi	/Library/Anathema/Drivers/parts/parts.json	84428cd41b5dfae76e003f8b3c74b5da33f9c2b6f498e53ae8e5cdfdd748c45c
+0.1.4	no-wifi	/Library/Anathema/Drivers/parts/parts.tgz	709dc600761c68ed8652a5ef5251c1656015cd294ac94d4ed6dabe650512e2d5
+0.1.4	no-wifi	/System/Library/dyld/dyld_shared_cache_x86_64	74ff4d764f945717cf99ed5cae6f05f83657dd1e8bd66b33c99bfd29b811b87e
+0.1.4	no-wifi	/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64	a97a852daf1a745dfada46f71157d5b4a8a5ba945c8d4327f8fb3a1c94dcdbd7
