@@ -12,7 +12,7 @@ suggested English is only what the Terminal tool prints.
 | socket | `/var/run/net.summyt.anathema.driver.sock` | everybody may connect; the service looks who it is |
 | state, for reading | `/Library/Anathema/Drivers/state.json` | written by root, readable by all accounts |
 
-The app starts no program: it talks to the socket and reads state.json. NOT the update queue (`Updates/requests`): it takes requests without a password.
+The app talks to the socket and reads state.json. The one program it starts is `anathema-driver firmware`, as the person who uses it (see `firmware`). NOT the update queue (`Updates/requests`): it takes requests without a password.
 
 ## 2. The socket
 One connection = one request. The client sends ONE line of JSON ending in `\n`, then (only for `check`) the bytes of the files, then waits.
@@ -84,6 +84,12 @@ Password only for `kept` and `on-trial`. For `trial-over`, `trial-failed`, `off-
 `{"v":1,"do":"firmware","auth":"...","files":[{"path":"any name","size":1234}, ...]}` + the bytes of all files, like `check`. Puts a card's firmware, its licence and notices onto the system. The names sent mean nothing:
 the service knows each file by its SHA-256 in the list built into it (`crates/anathema-core/data/firmware.json`), and takes name and folder from there. Files are root's and nobody else can change them.
 Answer `{"ok":true,"files":3}`; the driver reads them at the next start. `not-firmware` (+ `detail`): a file that isn't in the list, no firmware, or firmware without its licence; nothing is written then, and no password is asked for.
+
+Before that, the files are found and downloaded by `anathema-driver firmware [--needed] --pci V:D,... --usb V:D[:bt],... [--accept-licence SHA256,...]`, which has no rights and refuses to run as root. One JSON object a line:
+- `firmware-needed` with `makers` (`licence`: SHA-256 of its text, `parts`, `bytes`): what is missing or damaged on this system for these cards. Empty: nothing, and the download folder is deleted. With `--needed` it ends here, without the network.
+- `firmware-licence` (`sha256`, `text`, `from`) for each maker whose licence is not accepted yet; exit code 3 when nothing was accepted.
+- `progress` (`done`, `total`, `unit`), then `firmware-ready` with `files` (`path`, `size`): what to send with `firmware`.
+- `error` with `code`: `offline`, `wrong-file`, `disk-full` (`needed_mb`, `free_mb`).
 Otherwise the codes below. A service from before 0.2.0 answers `bad-request`.
 
 ### Error codes of the actions
@@ -200,3 +206,4 @@ While something is on trial, or a notice is from this start, the service keeps `
      say so: the added driver is loaded, but it didn't take its device, so nothing was tried.
   3. A driver that hangs: one press of the power button (hold it until the PC is off). The PC doesn't restart by itself then, as it does after a panic.
 - 12-27, 10 (addition): `firmware`.
+- 12-27, 11 (addition): the command `anathema-driver firmware`.

@@ -3,7 +3,7 @@
 //! after the password, by its own list. The companion app starts this and reads the events, one JSON object a line.
 
 use crate::firmware::List;
-use anathema_core::firmware::Installed;
+use anathema_core::firmware::{Installed, Lack};
 use anathema_media::http;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -71,8 +71,9 @@ fn free(at: &Path) -> Option<u64> {
 /// One run: says what is missing, then asks about or downloads it. `room`: how much is free.
 pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64>, say: &mut dyn FnMut(Value)) -> i32 {
     let lacks = on.lacks();
-    let parts: BTreeSet<&str> = lacks.iter().flat_map(|l| &l.files).filter_map(|f| list.part(f)).collect();
-    say(json!({"event": "firmware-needed", "parts": parts, "bytes": lacks.iter().map(|l| l.bytes).sum::<u64>()}));
+    let parts = |l: &Lack| l.files.iter().filter_map(|f| list.part(f)).collect::<BTreeSet<&str>>();
+    let makers: Vec<Value> = lacks.iter().map(|l| json!({"licence": l.licence, "parts": parts(l), "bytes": l.bytes})).collect();
+    say(json!({"event": "firmware-needed", "makers": makers}));
     if lacks.is_empty() {
         // what was downloaded has been added
         let _ = std::fs::remove_dir_all(anathema_core::firmware::dir(cache));

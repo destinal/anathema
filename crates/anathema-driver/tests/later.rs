@@ -161,16 +161,18 @@ fn says_what_is_missing_without_a_network() {
     let p = Pc::new("needed", &n.at);
     let needed = |usb: &str, kexts: &[&str]| p.run(&["--needed", "--pci", "8086:0001,10de:2484,8086:9999", "--usb", usb], kexts, ROOM);
     let (r, said) = needed("0bda:b85b:bt", &ALL);
-    let all = 13 * 3 + package().len();
-    assert_eq!((r, &said[..]), (0, &[json!({"event": "firmware-needed", "parts": ["Bluetooth adapter", "Wi-Fi card", "graphics card"], "bytes": all})][..]));
-    assert_eq!(needed("0bda:0129", &ALL).1[0]["parts"], json!(["Wi-Fi card", "graphics card"]), "a card reader");
-    assert_eq!(needed("", &["AnathemaWiFi"]).1[0]["parts"], json!(["Wi-Fi card"]));
+    let maker = |l: usize, part: &str, bytes: usize| json!({"licence": p.accept(l), "parts": [part], "bytes": bytes});
+    let mut makers = said[0]["makers"].as_array().unwrap().clone();
+    makers.sort_by_key(|m| m["bytes"].as_u64());
+    assert_eq!((r, said.len(), makers), (0, 1, vec![maker(1, "Bluetooth adapter", 13), maker(0, "Wi-Fi card", 26), maker(2, "graphics card", package().len())]));
+    assert_eq!(needed("0bda:0129", &ALL).1[0]["makers"].as_array().unwrap().len(), 2, "a card reader");
+    assert_eq!(needed("", &["AnathemaWiFi"]).1[0]["makers"], json!([maker(0, "Wi-Fi card", 26)]));
     p.has("fw", "one.bin", b"bytes of d/one.bin");
     p.has("fw", "two.bin", b"half of it");
-    assert_eq!(needed("", &["AnathemaWiFi"]).1[0], json!({"event": "firmware-needed", "parts": ["Wi-Fi card"], "bytes": 13}), "a changed file counts as missing");
+    assert_eq!(needed("", &["AnathemaWiFi"]).1[0], json!({"event": "firmware-needed", "makers": [maker(0, "Wi-Fi card", 13)]}), "a changed file counts as missing");
     p.has("fw", "two.bin", b"bytes of d/two.bin");
     fs::create_dir_all(p.d.join("cache/firmware")).unwrap();
-    assert_eq!(needed("", &["AnathemaWiFi"]), (0, vec![json!({"event": "firmware-needed", "parts": [], "bytes": 0})]));
+    assert_eq!(needed("", &["AnathemaWiFi"]), (0, vec![json!({"event": "firmware-needed", "makers": []})]));
     assert!(!p.d.join("cache/firmware").exists(), "what was downloaded for it is gone");
     assert_eq!(n.asked.lock().unwrap().len(), 0);
 }
