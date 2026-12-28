@@ -87,6 +87,12 @@ class Layer(unittest.TestCase):
         self.assertGreaterEqual(len(drivers), 4)
         self.assertEqual([d for d in drivers if f"/lib/libvulkan_{d}.dylib\t" not in kit], [])
 
+    def test_a_kit_may_hold_the_whole_runtime_of_translated_programs(self):
+        with open(os.path.join(s.REPO, "tools/release/kit-files.txt"), encoding="utf-8") as f: kit = f.read()
+        parts = [n for n in os.listdir(os.path.join(s.REPO, "tools/m27/aot/rt")) if n.endswith((".c", ".cpp", ".s"))]
+        self.assertGreaterEqual(len(parts), 9)
+        self.assertEqual(sorted(n for n in parts if f"\nrt/{n}.o\t" not in kit), [])
+
 
 class Moved(unittest.TestCase):
     """0.2.0 has our jobs in another folder than 0.1.3."""
