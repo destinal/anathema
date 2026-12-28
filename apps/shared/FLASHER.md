@@ -38,7 +38,7 @@ home. `--version X.Y.Z`, `--base URL-OR-FOLDER` exist for tests; do not offer th
 
 | event | fields | meaning |
 |---|---|---|
-| `step` | `id` (`sums` `download` `verify-image` `disks` `unmount` `write` `readback`, and with macOS `macos` `firmware` `write-macos` `readback-macos` `table`), `title` | a new stage; `progress` belongs to the latest one |
+| `step` | `id` (`sums` `download` `verify-image` `disks` `unmount` `write` `readback`, and with macOS `macos` `write-macos` `readback-macos` `table`), `title` | a new stage; `progress` belongs to the latest one |
 | `progress` | `done`, `total`, `unit` (`bytes`) | `total` can be 0 while unknown |
 | `log`, `warn` | `text` | extra information, shown small |
 | `disk` | `id`, `model`, `size`, `bus`, `removable`, `system`, `ok`, `why`, `reason`, `volumes`, `partitions`, `serial`, `identity`, `confirm` | one drive. **Offer only `ok: true`**, and show those with `reason` `not-alone` with their `why`, a sentence in plain words. `identity` says which drive it is: hand it back unread. `confirm` is what the person types |
@@ -92,15 +92,10 @@ table that names it.
   drives are sold in that holds `drive` (16 GB up to about 15.5). Not shown when `available` is false or `macos-info`
   fails (an older helper). Unticked, every command is as without this feature.
 - Ticked, a drive smaller than `drive` is listed as unavailable with the reason.
-- Choosing a drive with the box ticked runs `fetch --macos` in place of the drive list (steps `macos` and `firmware`), with Cancel and
+- Choosing a drive with the box ticked runs `fetch --macos` in place of the drive list (step `macos`), with Cancel and
   Try again, then goes on to Confirm. The helper carries on a partial download by itself.
 - `write` adds the steps `write-macos`, `readback-macos`, `table`. Titles: "Downloading macOS", "Copying macOS to the
   drive", "Checking the copy", "Finishing the drive".
-- With the copy come linux-firmware's Wi-Fi and Bluetooth files, their licence texts, notices and WHENCE, for a PC with
-  no other connection. `fetch --macos` downloads them from linux-firmware (step `firmware`, only when some are missing)
-  into the file beside the copy that ends in `.firmware`; `write --macos` finds it there and checks every file.
-  `download` and `drive` count them. They are never the reason for an error: `macos-fetched` comes all the same, after
-  a `warn`, and `write` then makes the drive without them, says so in a `warn` and as one more of the `next` steps.
 - Error codes of the copy, on top of those above:
 
 | `code` | when | the drive |

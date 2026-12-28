@@ -7,7 +7,7 @@ use anathema_flash::elevate::failed;
 use anathema_flash::event::{Event, Failure, Sink};
 use anathema_flash::flow::{self, Env};
 use anathema_flash::safety::Policy;
-use anathema_flash::{firmware, macos, platform, MIN_DRIVE_BYTES};
+use anathema_flash::{macos, platform, MIN_DRIVE_BYTES};
 use crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -103,7 +103,6 @@ struct App {
     image: Option<(PathBuf, String)>,
     /// the copy of macOS this build knows, loaded once
     manifest: Option<anathema_mediapack::Manifest>,
-    firmware: Option<firmware::List>,
     /// the copy of macOS to add, when the person said yes
     pack: Option<PathBuf>,
     next: Vec<String>,
@@ -175,7 +174,6 @@ pub fn run(version: Option<String>, base: Option<String>, cache: Option<PathBuf>
         typed: String::new(),
         image: None,
         manifest: macos::manifest(),
-        firmware: firmware::list(),
         pack: None,
         next: Vec::new(),
         version,
@@ -378,7 +376,7 @@ fn key(app: &mut App, code: KeyCode) -> Option<i32> {
                 app.step = "Getting macOS".into();
                 let (tx, cache) = (app.tx.clone(), app.cache.clone());
                 std::thread::spawn(move || {
-                    let r = macos::fetch_all(&m, firmware::list().as_ref(), &cache, &mut Forward(tx.clone()));
+                    let r = macos::fetch(&m, &cache, &mut Forward(tx.clone()));
                     let _ = tx.send(Msg::MacosFetched(r));
                 });
             }
@@ -404,7 +402,7 @@ fn key(app: &mut App, code: KeyCode) -> Option<i32> {
 /// The copy of macOS, when this build has one and the drive picked is large enough for it.
 fn offered(app: &App) -> Option<&anathema_mediapack::Manifest> {
     let r = app.picked.as_ref()?;
-    app.manifest.as_ref().filter(|m| r.size >= macos::smallest_drive(m, app.firmware.as_ref()))
+    app.manifest.as_ref().filter(|m| r.size >= macos::smallest_drive(m))
 }
 
 fn chosen(app: &App) -> Option<&Row> {
@@ -485,7 +483,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         ]),
         Screen::Fetch | Screen::FetchMacos | Screen::Write => progress(f, body, app),
         Screen::Macos => {
-            let size = offered(app).map(|m| (m.download_len() + app.firmware.as_ref().map_or(0, |l| l.len())) as f64 / 1e9).unwrap_or(0.0);
+            let size = offered(app).map(|m| m.download_len() as f64 / 1e9).unwrap_or(0.0);
             para(f, body, vec![
                 Line::styled(format!("Also put a copy of macOS on the drive? ({size:.1} GB to download)  [y/N]"), Style::new().add_modifier(Modifier::BOLD)),
                 "".into(),
