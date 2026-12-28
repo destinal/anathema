@@ -313,16 +313,18 @@ fn applies_like_apply_sh() {
     for j in ["LaunchDaemons/com.apple.mediaremoted", "LaunchAgents/com.apple.mediaremoteagent"] {
         assert!(tree.join(format!("System/Library/{j}.plist")).exists(), "{j} is off");
     }
-    // the stub holds bluetoothd's name: an x86_64 program, the name launchd gives it is the one it listens on, not root
+    // Bluetooth's job: our x86_64 program, which becomes Apple's bluetoothd when an adapter is there and holds its names otherwise
     let stub = fs::read(tree.join("Library/Anathema/anathema-btstub")).unwrap();
     assert_eq!(stub[..8], [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
     let job = Value::from_file(tree.join(format!("{ld}/com.anathema.btstub.plist"))).unwrap();
     let job = job.as_dictionary().unwrap();
     assert_eq!(job["ProgramArguments"].as_array().unwrap()[0].as_string(), Some("/Library/Anathema/anathema-btstub"));
-    assert_eq!(job["UserName"].as_string(), Some("nobody"));
-    // the two CoreBluetooth names too: IOBluetooth waits for the first state message for ever
+    // bluetoothd runs as root; the program gives root up by itself when it stays. It has to come back after bluetoothd
+    assert!(!job.contains_key("UserName") && !job.contains_key("GroupName"));
+    assert_eq!((job["RunAtLoad"].as_boolean(), job["KeepAlive"].as_boolean()), (Some(true), Some(true)));
+    // every name in the job is one the program answers at: a client of any other would wait for ever
     let services: Vec<&String> = job["MachServices"].as_dictionary().unwrap().keys().collect();
-    assert_eq!(services, ["general", "le.att", "classic"].map(|n| format!("com.apple.server.bluetooth.{n}.xpc")).iter().collect::<Vec<_>>());
+    assert_eq!(services.len(), 15);
     for n in services {
         let c = [n.as_bytes(), b"\0"].concat();
         assert!(stub.windows(c.len()).any(|w| w == c), "{n}");

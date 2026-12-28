@@ -1,5 +1,12 @@
-// Holds bluetoothd's service names while bluetoothd is switched off, and answers as it does on a Mac without a Bluetooth
-// controller.
+// Bluetooth's job. With an adapter in the PC it becomes Apple's own bluetoothd, unchanged; without one it holds bluetoothd's
+// service names and answers as bluetoothd does on a Mac without a Bluetooth controller.
+//
+// Why not bluetoothd alone: without an adapter it ends itself every 15 to 20 s for good. Why one job for both: a name belongs
+// to one job, and launchd's jobs can't be switched while macOS runs (SIP). So launchd starts this program, which looks before
+// it touches a name: an adapter bluetoothd can use, and it executes bluetoothd in its own place (same process, same job).
+// Otherwise it gives up root, answers, and ends when an adapter comes; launchd starts it again. When bluetoothd ends because
+// its adapter is gone, the next start finds none and answers again. btpick.h says which adapters count, and when a bluetoothd
+// that keeps ending is left alone.
 //
 // general.xpc: with nobody behind it, ContextStoreAgent and sharingd look the name up again without a pause, thousands of
 // times a second, and keep launchd and logd busy with it (about 3 cores). Given a connection, they ask once and stop.
@@ -13,7 +20,8 @@
 // so there is nothing for a program without the user's Bluetooth permission to learn here.
 //
 // Nothing from the messages is stored or logged. No SDK needed: the few declarations are written out here, and
-// libSystem.tbd lists the symbols (build.sh).
+// the .tbd files list the symbols (build.sh).
+#include "btpick.h"
 typedef void *xpc_object_t;
 struct _xpc_type_s;
 extern const struct _xpc_type_s _xpc_type_connection, _xpc_type_dictionary;
@@ -76,9 +84,116 @@ static void serve(const char *name, _Bool core_bluetooth) {
 	xpc_connection_resume(l);
 }
 
+// the rest of the names in the job: programs that ask there get an empty answer, as at general.xpc
+static const char *const others[] = {
+	"com.apple.BTAudioHALPlugin.xpc", "com.apple.ExposureNotification", "com.apple.ULLAConcierge.xpc.diagnostics",
+	"com.apple.bluetooth.BTPacketLogger", "com.apple.bluetooth.BTPacketLogger.ios", "com.apple.bluetooth.cloudkit.xpc",
+	"com.apple.bluetooth.xpc", "com.apple.server.bluetooth", "com.apple.server.bluetooth.bbprovider.xpc",
+	"com.apple.server.bluetooth.le.pipe.xpc", "com.apple.wirelessproxd",
+	"com.apple.usernotifications.delegate.com.apple.ExposureNotification.UserNotification",
+};
+
+typedef unsigned int io_object_t; // a mach port name
+typedef const void *CFTypeRef;
+extern const CFTypeRef kCFAllocatorDefault;
+CFTypeRef CFStringCreateWithCString(CFTypeRef, const char *, unsigned);
+unsigned long CFGetTypeID(CFTypeRef), CFNumberGetTypeID(void);
+unsigned char CFNumberGetValue(CFTypeRef, long, void *);
+void CFRelease(CFTypeRef);
+void *IOServiceMatching(const char *);
+void *IONotificationPortCreate(unsigned);
+void IONotificationPortSetDispatchQueue(void *, struct dispatch_queue_s *);
+int IOServiceAddMatchingNotification(void *, const char *, void *, void (*)(void *, io_object_t), void *, io_object_t *);
+int IOServiceGetMatchingServices(unsigned, void *, io_object_t *);
+io_object_t IOIteratorNext(io_object_t);
+int IOObjectRelease(io_object_t), IOObjectConformsTo(io_object_t, const char *);
+int IORegistryEntryGetRegistryEntryID(io_object_t, uint64_t *), IORegistryEntryGetChildIterator(io_object_t, const char *, io_object_t *);
+CFTypeRef IORegistryEntryCreateCFProperty(io_object_t, CFTypeRef, CFTypeRef, unsigned);
+enum { UTF8 = 0x08000100, SINT64 = 4 }; // kCFStringEncodingUTF8, kCFNumberSInt64Type
+
+static uint32_t number(io_object_t o, const char *name) {
+	CFTypeRef k = CFStringCreateWithCString(kCFAllocatorDefault, name, UTF8), v = k ? IORegistryEntryCreateCFProperty(o, k, kCFAllocatorDefault, 0) : 0;
+	long long n = -1;
+	if (v && (CFGetTypeID(v) != CFNumberGetTypeID() || !CFNumberGetValue(v, SINT64, &n))) n = -1;
+	if (v) CFRelease(v);
+	if (k) CFRelease(k);
+	return n < 0 || n > 0xffffffffll ? 0xffffffffu : (uint32_t)n;
+}
+
+static _Bool class_of(io_object_t o, const char *c, const char *s, const char *p) { return btpick_class(number(o, c), number(o, s), number(o, p)); }
+
+// ready for bluetoothd: a number it takes, Bluetooth by class, and AnathemaBTFirmware done with it (it stays attached while an
+// adapter waits for its firmware, and for good when there is none)
+static _Bool ready(io_object_t dev) {
+	if (!btpick_listed(number(dev, "idVendor"), number(dev, "idProduct"))) return 0;
+	_Bool bt = class_of(dev, "bDeviceClass", "bDeviceSubClass", "bDeviceProtocol"), busy = 0;
+	io_object_t it, c;
+	if (IORegistryEntryGetChildIterator(dev, "IOService", &it)) return bt;
+	while ((c = IOIteratorNext(it))) {
+		busy |= IOObjectConformsTo(c, "AnathemaBTFirmware");
+		bt |= class_of(c, "bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol");
+		IOObjectRelease(c);
+	}
+	IOObjectRelease(it);
+	return bt && !busy;
+}
+
+static uint64_t adapters(void) {
+	io_object_t it, d;
+	uint64_t sum = 0, id;
+	if (IOServiceGetMatchingServices(0, IOServiceMatching("IOUSBHostDevice"), &it)) return 0;
+	while ((d = IOIteratorNext(it))) {
+		if (ready(d) && !IORegistryEntryGetRegistryEntryID(d, &id)) sum += id;
+		IOObjectRelease(d);
+	}
+	IOObjectRelease(it);
+	return sum;
+}
+
+int open(const char *, int, ...), close(int);
+long read(int, void *, unsigned long), pwrite(int, const void *, unsigned long, long long);
+int execv(const char *, char *const *), setuid(unsigned), setgid(unsigned), setgroups(int, const unsigned *);
+void exit(int) __attribute__((noreturn));
+uint64_t clock_gettime_nsec_np(int);
+enum { RDWR_CREAT_NOFOLLOW_CLOEXEC = 0x2 | 0x200 | 0x100 | 0x1000000, MONOTONIC_RAW = 4, NOBODY = -2 };
+
+static uint64_t given_up_with; // the adapters bluetoothd could do nothing with
+
+static void came(void *ctx, io_object_t it) {
+	(void)ctx;
+	for (io_object_t o; (o = IOIteratorNext(it));) IOObjectRelease(o);
+	uint64_t a = adapters();
+	if (a && a != given_up_with) exit(0); // launchd starts us again, as root
+}
+
 int main(void) {
+	struct btpick was = { 0 };
+	uint64_t a = adapters();
+	int f = open("/private/var/run/anathema-bluetooth", RDWR_CREAT_NOFOLLOW_CLOEXEC, 0600); // empty after each start of macOS
+	if (f >= 0 && read(f, &was, sizeof was) != sizeof was) was = (struct btpick){ 0 };
+	_Bool go = btpick_start(&was, a, clock_gettime_nsec_np(MONOTONIC_RAW) / 1000000000);
+	// without a place to count, a bluetoothd that keeps ending would do so for good
+	if (f < 0 || pwrite(f, &was, sizeof was, 0) != sizeof was) go = 0;
+	if (go) {
+		char *const v[] = { "/usr/sbin/bluetoothd", 0 };
+		execv(v[0], v);
+	}
+	if (f >= 0) close(f);
+	given_up_with = a;
+	if (setgroups(0, 0) || setgid(NOBODY) || setuid(NOBODY)) return 1;
+
 	serve("com.apple.server.bluetooth.general.xpc", 0);
 	serve("com.apple.server.bluetooth.le.att.xpc", 1);
 	serve("com.apple.server.bluetooth.classic.xpc", 1);
+	for (unsigned i = 0; i < sizeof others / sizeof *others; i++) serve(others[i], 0);
+
+	// the interfaces too: those of a composite adapter come after it, and tell its class
+	static const char *const what[] = { "IOUSBHostDevice", "IOUSBHostInterface" };
+	void *port = IONotificationPortCreate(0);
+	if (port) IONotificationPortSetDispatchQueue(port, &_dispatch_main_q);
+	for (int i = 0; port && i < 2; i++) {
+		io_object_t it;
+		if (!IOServiceAddMatchingNotification(port, "IOServiceMatched", IOServiceMatching(what[i]), came, 0, &it)) came(0, it);
+	}
 	dispatch_main();
 }
