@@ -593,6 +593,42 @@ mod tests {
         }
     }
 
+    /// The chips NVClean takes only with nvc_untested=1. The ids: supported-GPU list of NVIDIA's open-gpu-kernel-modules
+    /// 620.70.06 (README.md, src/nvidia/generated/g_nv_name_released.h).
+    #[test]
+    fn untried_nvidia_cards_have_rows_that_are_off() {
+        let untried = [
+            ("RTX 30 (GA102", vec![0x2203, 0x2204, 0x2206, 0x2238, 0x2414, 0x2460, 0x2503, 0x2504, 0x2560, 0x2571]),
+            ("RTX 40", vec![0x2684, 0x26ba, 0x2704, 0x2770, 0x2782, 0x27fb, 0x2803, 0x2860, 0x2882, 0x28f8]),
+        ];
+        // the sound function of an RTX 40, a data centre card of each neighbouring generation, a GA100
+        let never = [0x22bb, 0x2330, 0x2348, 0x20b0, 0x2901, 0x2941];
+        let of = |l: &List, id| names(&wanted(l, Some(&pci(&[(0x10de, id)])), &|_| true));
+        let ours = List::ours();
+        for id in untried.iter().flat_map(|(_, ids)| ids).chain(&never) {
+            assert!(of(&ours, *id).is_empty(), "{id:04x} as shipped");
+        }
+        for (row, ids) in &untried {
+            let mut l = List::ours();
+            let rows = l.0["cards"].as_array_mut().unwrap();
+            rows.retain(|c| c["cards"].as_str().is_some_and(|n| n.starts_with(row)));
+            assert_eq!((rows.len(), &rows[0]["on"]), (1, &json!(false)), "{row}");
+            rows[0]["on"] = json!(true);
+            for id in ids {
+                assert_eq!(of(&l, *id), ["gsp_ga10x.bin", "ucodes_ga10x.bin"], "{id:04x}");
+            }
+            // not the chips that have run either: their row is another one, and it is on
+            for id in never.iter().chain(&[0x2484, 0x24ff, 0x2582, 0x25a0, 0x2c02, 0x2d04]) {
+                assert!(of(&l, *id).is_empty(), "{id:04x} with {row}");
+            }
+        }
+        // no id has two rows
+        let ranges: Vec<(u16, u16)> = ours.rows("cards").flat_map(|c| rules(c, "pci")).filter_map(|r| r.strip_prefix("10de:")).map(|r| r.split_once('-').unwrap_or((r, r))).map(|(a, b)| (u16::from_str_radix(a, 16).unwrap(), u16::from_str_radix(b, 16).unwrap())).collect();
+        for (i, a) in ranges.iter().enumerate() {
+            assert!(ranges[i + 1..].iter().all(|b| a.1 < b.0 || b.1 < a.0), "{:04x}-{:04x} overlaps", a.0, a.1);
+        }
+    }
+
     /// Nothing gets onto the volume without the accepted licence, and nothing with a wrong byte.
     #[test]
     fn only_accepted_and_whole_files_reach_the_volume() {
