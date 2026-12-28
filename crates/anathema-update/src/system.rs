@@ -69,6 +69,9 @@ pub struct Parts {
     /// single keys in preference files (`settings`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    /// sha256 of every file of [`LAUNCHER`], by its place in it, when the version before has it in [`LAUNCHER_OFF`]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launcher: BTreeMap<String, String>,
 }
 
 /// What a start stands on beside the kext collection, which every update of the whole system brings. One of another
@@ -99,6 +102,14 @@ pub const OUR_JOBS: [&str; 12] = [
     "net.summyt.anathema.updater",
     "net.summyt.anathema.wifi-return",
 ];
+
+/// macOS's own plugin that brings the Setup Assistant to a new account. Our installer up to 0.1.3 put it aside, because logins
+/// waited for it for ever; 0.2.0 leaves it where macOS has it. So it comes back with the new files and goes aside again with
+/// them, never earlier: the old system must not find it. This one folder and no other, and only when it holds exactly
+/// the files the signed list names; any other stays where it is ([`System::launcher_aside`]).
+pub const LAUNCHER_OFF: &str = "/System/Library/CoreServices/UAUPlugins.off/MiniLauncherPlugin.bundle";
+pub const LAUNCHER: &str = "/System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle";
+const LAUNCHER_FILES: usize = 16;
 
 /// The label, when this is the file of one of our jobs in `folder`. APFS ignores case.
 fn our_job(p: &str, folder: &str) -> Option<&'static str> {
@@ -229,6 +240,9 @@ struct Journal {
     /// the persons whose LaunchServices knows the programs that came with the update, see [`System::meet_apps`]
     #[serde(default)]
     met: Vec<u32>,
+    /// the inode number of the folder that comes from [`LAUNCHER_OFF`]; 0: none does
+    #[serde(default)]
+    launcher: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +365,13 @@ impl Parts {
         if p.boot.iter().any(|(f, h)| !BOOT_FILES.contains(&f.as_str()) || !hash(h)) {
             return Err("the list of boot files: bad entry".into());
         }
+        let inside = |f: &String| path_ok(&format!("/usr/{f}"));
+        if p.launcher.len() > LAUNCHER_FILES || p.launcher.iter().any(|(f, h)| !inside(f) || !hash(h)) {
+            return Err(format!("{LAUNCHER}: bad entry"));
+        }
+        if !p.launcher.is_empty() && p.files.iter().any(|f| [LAUNCHER, LAUNCHER_OFF].iter().any(|d| f.path.to_lowercase().starts_with(&d.to_lowercase()))) {
+            return Err(format!("{LAUNCHER}: there twice"));
+        }
         let mut seen = std::collections::BTreeSet::new();
         for s in &p.settings {
             s.check()?;
@@ -394,6 +415,39 @@ fn plain(p: &Path) -> Result<Option<fs::Metadata>, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", p.display())),
     }
+}
+
+/// The inode number of a folder; 0: there is none, or something else.
+fn folder_ino(p: &Path) -> u64 {
+    fs::symlink_metadata(p).map_or(0, |m| if m.is_dir() { m.ino() } else { 0 })
+}
+
+/// Whether `dir` holds exactly `files` and nothing else, all of `uid` and written by nobody but them.
+fn holds_exactly(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result<(), String> {
+    let (mut left, mut found) = (vec![dir.to_path_buf()], 0);
+    while let Some(at) = left.pop() {
+        let m = fs::symlink_metadata(&at).map_err(fe)?;
+        let name = at.strip_prefix(dir).ok().and_then(Path::to_str).ok_or("a name nobody can read")?;
+        if m.uid() != uid || m.mode() & 0o022 != 0 {
+            return Err(format!("{name:?} can be written by others"));
+        }
+        if m.is_dir() {
+            // every folder leads to a file of the list, so there can't be many
+            if !files.keys().any(|f| name.is_empty() || f.strip_prefix(name).is_some_and(|r| r.starts_with('/'))) {
+                return Err(format!("{name:?} is not known"));
+            }
+            for e in fs::read_dir(&at).map_err(fe)? {
+                left.push(e.map_err(fe)?.path());
+            }
+            continue;
+        }
+        let want = files.get(name).ok_or_else(|| format!("{name:?} is not known"))?;
+        if !m.is_file() || m.nlink() != 1 || sha256(File::open(&at).map_err(fe)?).map_err(fe)? != *want {
+            return Err(format!("{name:?} is another one"));
+        }
+        found += 1;
+    }
+    if found == files.len() { Ok(()) } else { Err("files are missing".into()) }
 }
 
 fn ino(p: &Path) -> Result<u64, String> {
@@ -610,7 +664,11 @@ impl System<'_> {
             files.push(Entry { path: p.path.clone(), was, old: old.map_or(0, |m| m.ino()), new: laid.map_or(0, |m| m.ino()) });
         }
         let settings = settings::plan(&parts.settings, &|p| self.paths.system(p), &|w| self.note(&parts.version, &w));
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new() })
+        let launcher = self.launcher_aside(parts, &root).unwrap_or_else(|e| {
+            self.note(&parts.version, &format!("MiniLauncherPlugin.bundle stays as it is, new accounts may not get the Setup Assistant: {e}"));
+            0
+        });
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new(), launcher })
     }
 
     /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
@@ -650,6 +708,8 @@ impl System<'_> {
             return Err(e);
         }
         self.already_asked();
+        // after .skipbuddy, or who has an account would be asked like a new one
+        self.turn_launcher(&j, true);
         j.stage = Stage::New;
         j.moved_in = self.session.clone();
         self.save(&j)
@@ -848,6 +908,7 @@ impl System<'_> {
             j.boxes = Boxes::Same;
         }
         self.save(j)?;
+        self.turn_launcher(j, false);
         self.move_all(j, false)?;
         if j.files.iter().any(|f| f.old == 0 && f.path.starts_with(DRIVER_FOLDERS[1])) {
             // one with something of the person's in it stays
@@ -869,6 +930,47 @@ impl System<'_> {
         }
         j.stage = Stage::Old;
         self.save(j)
+    }
+
+    /// The inode number of the folder that will come from [`LAUNCHER_OFF`], 0 when there is nothing to do.
+    fn launcher_aside(&self, parts: &Parts, root: &Path) -> Result<u64, String> {
+        if parts.launcher.is_empty() {
+            return Ok(0);
+        }
+        let (off, on) = (self.paths.system(LAUNCHER_OFF), self.paths.system(LAUNCHER));
+        if fs::symlink_metadata(&on).is_ok() {
+            // the person or an update before has brought it back; what is beside it is nobody's business
+            return Ok(0);
+        }
+        for (at, place) in [(&off, LAUNCHER_OFF), (&on, LAUNCHER)] {
+            // a link on the way would lead somewhere else
+            if fs::canonicalize(at.parent().unwrap()).ok() != Some(root.join(place[1..].rsplit_once('/').unwrap().0)) {
+                return Err(format!("{place}: its folder is not where it should be"));
+            }
+        }
+        let uid = fs::metadata(on.parent().unwrap()).map_err(fe)?.uid();
+        match folder_ino(&off) {
+            0 => Err("it is in neither place".into()),
+            n => holds_exactly(&off, &parts.launcher, uid).map(|()| n),
+        }
+    }
+
+    /// One rename, so a power cut leaves it in one of the two places, and the next start does it again or not. No reason
+    /// to stop an update or the way back: without it only a new account's Setup Assistant is missing.
+    fn turn_launcher(&self, j: &Journal, forward: bool) {
+        let (off, on) = (self.paths.system(LAUNCHER_OFF), self.paths.system(LAUNCHER));
+        let (from, to) = if forward { (off, on) } else { (on, off) };
+        if j.launcher == 0 || folder_ino(&from) != j.launcher {
+            return;
+        }
+        if fs::symlink_metadata(&to).is_ok() {
+            return self.note(&j.version, "MiniLauncherPlugin.bundle is in both places and stays as it is");
+        }
+        (self.before_write)();
+        let moved = fs::rename(&from, &to).map_err(fe).and_then(|()| sync_dir(to.parent().unwrap())).and_then(|()| sync_dir(from.parent().unwrap()));
+        if let Err(e) = moved {
+            self.note(&j.version, &format!("MiniLauncherPlugin.bundle: {e}"));
+        }
     }
 
     fn note(&self, version: &str, what: &str) {

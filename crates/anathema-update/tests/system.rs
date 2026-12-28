@@ -6,7 +6,7 @@ use anathema_rootapply::progress;
 use anathema_update::settings::Setting;
 use anathema_update::state::Paths;
 use serde_json::json;
-use anathema_update::system::{AppSide, BootFiles, Part, Parts, Settled, Stage, System, NO_BOXES};
+use anathema_update::system::{AppSide, BootFiles, LAUNCHER, LAUNCHER_OFF, Part, Parts, Settled, Stage, System, NO_BOXES};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::fs;
@@ -47,6 +47,8 @@ struct Mac {
     parts: Parts,
     /// the update leaves Installer Progress alone here
     no_progress: bool,
+    /// this test puts the plugin for new accounts where it wants
+    no_plugin: bool,
 }
 
 fn settings() -> Vec<Setting> {
@@ -63,6 +65,23 @@ fn settings() -> Vec<Setting> {
 fn before_prefs() -> plist::Value {
     let list = plist::Value::Array(vec![1.into(), "a".into()]);
     plist::Value::Dictionary([("check", true.into()), ("gone", list), ("mine", plist::Date::from(std::time::SystemTime::UNIX_EPOCH).into())].into_iter().map(|(k, v): (_, plist::Value)| (k.to_string(), v)).collect())
+}
+
+/// The files of macOS's plugin for new accounts, which 0.1.3 has put aside.
+const PLUGIN: [(&str, &str); 3] = [("Contents/Info.plist", "info"), ("Contents/MacOS/MiniLauncherPlugin", "program"), ("Contents/_CodeSignature/CodeResources", "seal")];
+fn launcher_list() -> std::collections::BTreeMap<String, String> {
+    PLUGIN.iter().map(|(p, t)| (p.to_string(), sha(t.as_bytes()))).collect()
+}
+fn plugin_at(root: &Path, place: &str) {
+    for (p, t) in PLUGIN {
+        let at = root.join(&place[1..]).join(p);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(&at, t).unwrap();
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for d in ["", "Contents", "Contents/MacOS", "Contents/_CodeSignature"] {
+        fs::set_permissions(root.join(&place[1..]).join(d), fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 impl Mac {
@@ -114,10 +133,12 @@ impl Mac {
         fs::create_dir_all(r.join("usr/local/sbin")).unwrap();
         files.push(Part { was: None, path: "/usr/local/sbin/anathema-bootfix".into(), old: vec![sha(b"script")], new: None, mode: 0, own: false });
         fs::write(r.join(THEIRS), "theirs").unwrap();
+        fs::create_dir_all(r.join(&LAUNCHER[1..]).parent().unwrap()).unwrap();
+        plugin_at(&r, LAUNCHER_OFF);
         fs::write(r.join(KC), "kc old").unwrap();
         before_prefs().to_file_xml(r.join(PREFS[0])).unwrap();
         fs::set_permissions(r.join(PREFS[0]), fs::Permissions::from_mode(0o640)).unwrap();
-        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings() }, no_progress: false }
+        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: launcher_list() }, no_progress: false, no_plugin: false }
     }
     fn pref(&self, i: usize) -> Option<plist::Dictionary> {
         fs::read(self.root().join(PREFS[i])).ok().map(|b| plist::from_bytes(&b).unwrap())
@@ -184,6 +205,10 @@ impl Mac {
     fn stage(&self) -> Stage {
         self.run("x", None, |s| s.stage()).0.unwrap().unwrap().unwrap().1
     }
+    /// is macOS's plugin for new accounts aside, is it in its own place
+    fn plugin(&self) -> [bool; 2] {
+        [LAUNCHER_OFF, LAUNCHER].map(|d| self.root().join(&d[1..]).join(PLUGIN[1].0).exists())
+    }
     /// "old" or "new"; a mix fails
     fn version(&self, at: &str) -> &'static str {
         let mut all: Vec<bool> = (0..N).map(|i| fs::read_to_string(self.root().join(format!("usr/bin/p{i}"))).unwrap().starts_with("new")).collect();
@@ -207,6 +232,11 @@ impl Mac {
         all.push(p != first);
         for i in [1, 2] {
             all.push(self.pref(i).is_some());
+        }
+        if !self.no_plugin {
+            let [off, on] = self.plugin();
+            assert!(off != on, "{at}: the plugin aside {off}, in place {on}");
+            all.push(on);
         }
         assert!(all.iter().all(|x| *x == all[0]), "{at}: mixed {all:?}");
         if all[0] { "new" } else { "old" }
@@ -484,7 +514,7 @@ fn a_wrong_file_stops_it_before_anything_changes() {
 #[test]
 fn the_list_only_names_system_files() {
     let parse = |path: &str, version: &str| {
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: path.into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: vec![] };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: path.into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: vec![], launcher: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), version)
     };
     parse("/usr/bin/a", "0.1.3").unwrap();
@@ -494,7 +524,7 @@ fn the_list_only_names_system_files() {
     // our jobs move out of /Library/LaunchDaemons and nothing of ours comes there; nobody else's file moves
     let moved = |was: &str, path: &str| {
         let f = Part { was: Some(was.into()), path: path.into(), old: vec![sha(b"a")], new: Some(sha(b"b")), mode: 0, own: false };
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![f], layer: None, boot: Default::default(), settings: vec![] };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![f], layer: None, boot: Default::default(), settings: vec![], launcher: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), "0.1.3")
     };
     let (old, new) = (format!("/{}", job(OLD_DIR, JOBS[0])), format!("/{}", job(NEW_DIR, JOBS[0])));
@@ -733,7 +763,7 @@ fn a_setting_written_over_before_the_restart_is_made_again() {
 fn the_list_only_names_settings_in_preference_files() {
     let good = settings()[1].clone();
     let parse = |s: Vec<Setting>| {
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: "/usr/bin/a".into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: s };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: "/usr/bin/a".into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: s, launcher: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), "0.1.3")
     };
     parse(settings()).unwrap();
@@ -786,4 +816,61 @@ fn the_persons_notes_come_along_both_ways() {
         assert_eq!((read(m, out).as_str(), read(m, inside).as_str()), ("mine and more", ""), "{at}");
         assert_eq!(read(m, "Users/ada/Library/Anathema/Kept/0.1.3/Library/Stickies/note"), "mine", "{at}");
     });
+}
+
+/// Aside, in place, both, neither: in both only what the update moved itself goes back.
+#[test]
+fn the_plugin_for_new_accounts_comes_back_only_as_we_know_it() {
+    let off = |m: &Mac| m.root().join(&LAUNCHER_OFF[1..]);
+    let cases: [(&str, &dyn Fn(&mut Mac), [bool; 2]); 9] = [
+        ("moved already", &|m| fs::rename(off(m), m.root().join(&LAUNCHER[1..])).unwrap(), [false, true]),
+        ("both", &|m| plugin_at(&m.root(), LAUNCHER), [true, true]),
+        ("neither", &|m| fs::remove_dir_all(off(m)).unwrap(), [false, false]),
+        ("another program", &|m| fs::write(off(m).join(PLUGIN[1].0), "bad").unwrap(), [true, false]),
+        ("one more file", &|m| fs::write(off(m).join("Contents/MacOS/more"), "x").unwrap(), [true, false]),
+        ("one more folder", &|m| fs::create_dir(off(m).join("Contents/PlugIns")).unwrap(), [true, false]),
+        ("a file missing", &|m| fs::remove_file(off(m).join(PLUGIN[0].0)).unwrap(), [true, false]),
+        ("anybody can write", &|m| fs::set_permissions(off(m).join(PLUGIN[1].0), fs::Permissions::from_mode(0o777)).unwrap(), [true, false]),
+        ("a list without it", &|m| m.parts.launcher.clear(), [true, false]),
+    ];
+    for (what, change, stays) in cases {
+        let mut m = Mac::new();
+        m.no_plugin = true;
+        change(&mut m);
+        m.ready();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!((m.version(what), m.plugin()), ("new", stays), "{what}");
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert_eq!((m.version(what), m.plugin()), ("old", stays), "{what}");
+    }
+    // a link where the folder should be
+    let mut m = Mac::new();
+    m.no_plugin = true;
+    fs::rename(off(&m), m.root().join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(m.root().join("elsewhere"), off(&m)).unwrap();
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    assert_eq!(m.plugin(), [true, false]);
+}
+
+/// The old system waits for the plugin for ever: before the exchange it must not be there, whatever starts in between.
+#[test]
+fn the_old_system_never_finds_the_plugin() {
+    let m = Mac::new();
+    m.ready();
+    assert_eq!(m.plugin(), [true, false]);
+    m.run("a", None, |s| s.begin(true)).0.unwrap().unwrap();
+    assert_eq!(m.plugin(), [true, false]);
+}
+
+#[test]
+fn the_list_of_the_plugin_stays_inside_it() {
+    let parse = |file: &str, hash: &str, path: &str| Parts::parse(format!(r#"{{"format":1,"version":"0.1.3","files":[{{"path":"{path}","old":["{h}"]}}],"launcher":{{"{file}":"{hash}"}}}}"#, h = sha(b"a")).as_bytes(), "0.1.3").is_ok();
+    let a = sha(b"a");
+    assert!(parse("Contents/Info.plist", &a, "/usr/bin/a"));
+    for f in ["", "/etc/x", "../x", "Contents/../../x", "Contents//x", "./x"] {
+        assert!(!parse(f, &a, "/usr/bin/a"), "{f}");
+    }
+    assert!(!parse("Contents/Info.plist", "abc", "/usr/bin/a"));
+    assert!(!parse("Contents/Info.plist", &a, &format!("{LAUNCHER}/Contents/Info.plist")));
 }

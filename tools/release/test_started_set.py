@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """python3 tools/release/test_started_set.py: which settings of two installations an update brings, and which stop the kit."""
-import hashlib, importlib.util, io, json, os, plistlib, re, subprocess, sys, tarfile, tempfile, unittest
+import hashlib, importlib.util, io, json, os, plistlib, re, subprocess, sys, tarfile, tempfile, types, unittest
 
 spec = importlib.util.spec_from_file_location("started_set", os.path.join(os.path.dirname(os.path.abspath(__file__)), "started-set.py"))
 s = importlib.util.module_from_spec(spec)
@@ -109,6 +109,37 @@ class Moved(unittest.TestCase):
         self.assertEqual(re.findall(r'"([^"]+)"', re.search(r"OUR_JOBS: \[&str; \d+\] = \[(.*?)\];", rust, re.S)[1]), list(s.OUR_JOBS))
 
 
+class Plugin(unittest.TestCase):
+    """macOS's plugin for new accounts: aside in 0.1.3, in its place since."""
+    FILES = {"Contents/Info.plist": ("f", 0o644, 5, "a"), "Contents/MacOS/MiniLauncherPlugin": ("f", 0o755, 9, "b")}
+
+    def disk(self, *places, **change):
+        d = types.SimpleNamespace(files={"/usr/bin/x": ("f", 0o755, 1, "x")})
+        for p in places: d.files.update({f"{p}/{r}": change.get("files", self.FILES)[r] for r in change.get("files", self.FILES)})
+        return d
+
+    def test_it_comes_back_and_is_no_file_of_the_list(self):
+        old, older, new = self.disk(s.LAUNCHER_OFF), self.disk(s.LAUNCHER_OFF), self.disk(s.LAUNCHER)
+        self.assertEqual(s.launcher([old, older], new), {"Contents/Info.plist": "a", "Contents/MacOS/MiniLauncherPlugin": "b"})
+        for d in (old, older, new): self.assertEqual(list(d.files), ["/usr/bin/x"])
+
+    def test_all_else_stays_and_is_refused(self):
+        other = {**self.FILES, "Contents/Info.plist": ("f", 0o644, 5, "c")}; mode = {**self.FILES, "Contents/Info.plist": ("f", 0o600, 5, "a")}
+        more = {**self.FILES, "Contents/x": ("f", 0o644, 1, "d")}; link = {**self.FILES, "Contents/Info.plist": ("l", 0o644, 0, "a")}
+        off, on = s.LAUNCHER_OFF, s.LAUNCHER
+        for old, new in ((self.disk(on), self.disk(on)), (self.disk(off), self.disk()), (self.disk(), self.disk(on)), (self.disk(off, on), self.disk(on)),
+                         (self.disk(off), self.disk(off, on)), (self.disk(on), self.disk(off)), (self.disk(off), self.disk(off)),
+                         *((self.disk(off, files=x), self.disk(on)) for x in (other, mode, more)), (self.disk(off, files=link), self.disk(on, files=link))):
+            was = dict(old.files), dict(new.files)
+            self.assertEqual(s.launcher([old], new), {})
+            self.assertEqual((old.files, new.files), was)
+        self.assertEqual(s.launcher([self.disk(off), self.disk(on)], self.disk(on)), {})
+
+    def test_the_updater_moves_the_same_one(self):
+        rust = open(os.path.join(s.REPO, "crates/anathema-update/src/system.rs"), encoding="utf-8").read()
+        for name in ("LAUNCHER_OFF", "LAUNCHER"): self.assertEqual(re.search(rf'pub const {name}: &str = "([^"]+)"', rust)[1], getattr(s, name))
+
+
 class Helper(unittest.TestCase):
     """Before the first update of the system our helper has put new paths into five files of 0.1.x."""
     def test_the_same_files_and_names(self):
@@ -162,6 +193,16 @@ class Started(unittest.TestCase):
         for d in ((fresh, started), (started, fresh), (started, started, fresh)): self.assertIn("never been started", s.never_started(d))
 
 
+class Caches(unittest.TestCase):
+    """0.2.0 changes eight numbers in the cache of the drivers outside the kernel too: "no way to make" stopped the kit from 0.1.3."""
+    def test_every_cache_the_installer_changes_is_brought_as_bytes(self):
+        text = open(os.path.join(s.HERE, "../../crates/anathema-core/src/payload.rs"), encoding="utf-8").read()
+        for rel in re.findall(r'"(System/[^"]*/dyld_shared_cache_x86_64)"', text): self.assertTrue(("/" + rel).startswith(s.CACHES), rel)
+
+    def test_nothing_else_is(self):
+        for q in ("/System/Library/dyld/aot_shared_cache", "/System/DriverKit/System/Library/Frameworks/x", "/usr/lib/dyld"): self.assertFalse(q.startswith(s.CACHES), q)
+
+
 class Loader(unittest.TestCase):
     """An installation beside another system has the start menu at EFI/BOOT and the loader at EFI/Anathema."""
     OURS, MENU = b"MZ anathema-xboot: " + "\\anathema\\xkernel".encode("utf-16-le"), b"MZ anathema-start-menu 1"
@@ -206,6 +247,12 @@ class Settings(unittest.TestCase):
         self.assertEqual(self.of(lambda v: v[JOBS].pop("com.apple.modelmanagerd")), want)
         # the last one: the file itself is gone in the new installation
         self.assertEqual({e["key"] for e in self.of(lambda v: v.pop(JOBS))}, set(s.RULES[JOBS]))
+
+    def test_accounts_added_later_get_the_setup_assistant_on_an_updated_mac_too(self):
+        """0.1.3 kept it from everybody with this key, 0.2.0 takes the key away."""
+        f = "/Library/Preferences/com.apple.loginwindow.plist"
+        self.assertEqual(self.of(lambda v: v[f].pop("MiniBuddyLaunch"), lambda v: v[f].update(MiniBuddyLaunch=False)),
+                         [{"file": f, "key": "MiniBuddyLaunch", "old": [False], "new": None, "mode": 0o644}])
 
     def test_every_job_in_launchds_list_is_brought(self):
         self.assertEqual(set(s.RULES[JOBS].values()), {"bring"})
