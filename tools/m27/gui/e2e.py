@@ -405,9 +405,10 @@ def identity_tick(d, shot):
     labels = lambda: [w["label"] for w in d.widgets()]
     d.click(tick); time.sleep(1)
     shot("identity-warning")
-    words = " ".join(labels())
-    if confirm not in words or "lock the account" not in words or "break Apple" not in words or "real Mac" not in words:
-        raise SystemExit(f"the identity warning is not as expected: {words[:400]}")
+    # the debug port names the window and its buttons, not its paragraphs: those are for the picture
+    window = d.state()["ui"]["dialog"]
+    if window != "Identity" or confirm not in labels():
+        raise SystemExit(f"the identity warning is not open: window {window}, {' '.join(labels())[:400]}")
     d.click("Cancel", kind="button"); time.sleep(1)
     if confirm in labels():
         raise SystemExit("Cancel did not close the identity warning")

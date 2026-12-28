@@ -125,5 +125,65 @@ class CardDrew(unittest.TestCase):
             self.assertIsNone(e2e.render_node(Path(d) / "drivers"))
 
 
+class RegionPage(unittest.TestCase):
+    def test_the_region_page_is_waited_for(self):
+        """Its state comes before its controls on a busy host: those of the drive page are still there."""
+        class Screen:
+            def __init__(self, shown): self.shown, self.asked, self.did = shown, 0, []
+            def wait(self, test): assert test({"ui": {"screen": "Region", "dialog": "Pick"}})
+            def find(self, label):
+                self.asked += 1
+                if label == "Next" or (self.asked > 4 and label == self.shown): return {"enabled": True}
+                raise KeyError(label)
+            def click(self, label): self.did.append(label)
+            type = key = click
+        chosen, open_ = Screen("Change the time zone"), Screen("Choose the time zone")
+        e2e.region_page(chosen, "Berlin", KeyError)
+        self.assertEqual(chosen.did, ["Next"])
+        e2e.region_page(open_, "Berlin", KeyError)
+        self.assertEqual(open_.did, ["Choose the time zone", "Berlin", "Enter", "Next"])
+        self.assertTrue(min(chosen.asked, open_.asked) > 4)
+
+
+class IdentityTick(unittest.TestCase):
+    """The warning of the generated serial number, seen as the debug port shows it: the window's name and its buttons."""
+    TICK, CONFIRM = "Give this Mac a generated serial number", "I understand, turn it on"
+
+    class Page:
+        def __init__(self, warns=True):
+            self.dialog, self.on, self.clicks, self.warns = "None", False, [], warns
+
+        def state(self):
+            return {"ui": {"dialog": self.dialog}}
+
+        def widgets(self):
+            more = [{"label": "Cancel", "enabled": True}, {"label": IdentityTick.CONFIRM, "enabled": True}]
+            return [{"label": IdentityTick.TICK, "enabled": True}] + (more if self.dialog == "Identity" else [])
+
+        def click(self, label, kind=None):
+            self.clicks.append(label)
+            if label == IdentityTick.TICK and self.warns:
+                self.dialog = "Identity"
+            else:
+                self.on, self.dialog = label != "Cancel", "None"
+
+    def run_tick(self, page):
+        clock, e2e.time = e2e.time, type("Clock", (), {"sleep": staticmethod(lambda s: None)})
+        try:
+            e2e.identity_tick(page, lambda name: None)
+        finally:
+            e2e.time = clock
+
+    def test_cancelled_then_confirmed(self):
+        page = self.Page()
+        self.run_tick(page)
+        self.assertEqual(page.clicks, [self.TICK, "Cancel", self.TICK, self.CONFIRM])
+        self.assertTrue(page.on)
+
+    def test_no_warning_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            self.run_tick(self.Page(warns=False))
+
+
 if __name__ == "__main__":
     unittest.main()
