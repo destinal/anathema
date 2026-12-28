@@ -160,9 +160,9 @@ these cards is GPL only) was used or read.
 **Firmware**: `iwlwifi-105-6.ucode`, `iwlwifi-2030-6.ucode` and `iwlwifi-6000g2b-6.ucode` from linux-firmware (tag 20261124, folder `intel/iwlwifi`), Copyright (c) 2006-2021
 Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged. They aren't in this repository.
 
-**Firmware of the 7000 family** (Wireless-AC 7260, 3160, 7265): `iwlwifi-7260-17.ucode`, `iwlwifi-3160-17.ucode` and `iwlwifi-7265-17.ucode` from linux-firmware
+**Firmware of the 7000 family** (Wireless-AC 7260, 3160, 7265, 7265D): `iwlwifi-7260-17.ucode`, `iwlwifi-3160-17.ucode`, `iwlwifi-7265-17.ucode` and `iwlwifi-7265D-29.ucode` from linux-firmware
 (tag 20261124, folder `intel/iwlwifi`), Copyright (c) 2006-2021 Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged. They aren't in this
-repository. The driver takes these cards with the boot argument `anxwifi_7000=1` only; the 7265D is not supported.
+repository. The driver takes these cards with the boot argument `anxwifi_7000=1` only.
 
 **Firmware of the 8000 family** (Wireless-AC 8260, 8265) **and of Wi-Fi 7** (BE200, BE201): `iwlwifi-8265-36.ucode`, `iwlwifi-8000C-36.ucode`,
 `iwlwifi-gl-c0-fm-c0-92.ucode`, `iwlwifi-bz-b0-fm-c0-93.ucode` and the PNVM files `iwlwifi-{gl-c0,bz-b0}-fm-c0.pnvm` from linux-firmware (tag 20261124, folder

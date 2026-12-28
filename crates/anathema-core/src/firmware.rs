@@ -589,9 +589,14 @@ mod tests {
     #[test]
     fn the_7000_family_gets_its_files() {
         let l = List::ours();
-        for (id, file) in [(0x08b1, "7260"), (0x08b2, "7260"), (0x08b3, "3160"), (0x08b4, "3160"), (0x095a, "7265"), (0x095b, "7265")] {
+        for (id, file) in [(0x08b1, "7260"), (0x08b2, "7260"), (0x08b3, "3160"), (0x08b4, "3160")] {
             let w = wanted(&l, Some(&pci(&[(0x8086, id)])), &|_| true);
             assert_eq!(names(&w), [format!("iwlwifi-{file}-17.ucode")], "8086:{id:04x}");
+        }
+        // the 7265D has the 7265's ids and only the driver can tell them apart: both files, on every way they get to a PC
+        for id in [0x095a, 0x095b] {
+            let w = wanted(&l, Some(&pci(&[(0x8086, id)])), &|_| true);
+            assert_eq!(names(&w), ["iwlwifi-7265-17.ucode", "iwlwifi-7265D-29.ucode"], "8086:{id:04x}");
         }
     }
 
