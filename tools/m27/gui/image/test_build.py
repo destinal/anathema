@@ -40,6 +40,22 @@ class FreshFolder(unittest.TestCase):
         self.assertIn("usr/share/anathema/start-menu.efi", names)
 
 
+class CxxRuntime(unittest.TestCase):
+    """an image without aot_cxx.cpp.o only fails on the user's PC, after the drive was erased"""
+
+    def test_a_missing_cxx_object_stops_the_build(self):
+        text = (HERE / "build.sh").read_text()
+        part = text[text.index("export M27AOT_LIBCXX_INC="):text.index('if [ -f "$assets/rt/rt.manifest" ]')]
+        with tempfile.TemporaryDirectory() as d:
+            tool = Path(d, "target-aot/release/m27aot")
+            tool.parent.mkdir(parents=True)
+            for builds, rc in (("", 1), ('echo o > "$2/aot_cxx.cpp.o"', 0)):
+                tool.write_text(f'#!/bin/sh\nrm -rf "$2"; mkdir -p "$2"\n{builds}\n')
+                tool.chmod(0o755)
+                r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + part], env={**os.environ, "work": d, "assets": d, "libcxx": d}, capture_output=True, text=True)
+                self.assertEqual(r.returncode, rc, r.stderr)
+
+
 class DriveGuard(unittest.TestCase):
     """a release without the guard would let macOS change the drives of a firmware RAID"""
 
@@ -103,6 +119,29 @@ class CompanionApp(unittest.TestCase):
                 r = self.check({**good, name: head})
                 self.assertEqual((r.returncode, r.stdout), (1, ""), (name, head))
                 self.assertIn(f"{name} in the bundle's Anathema.app is not a thin arm64 program", r.stderr)
+
+
+class MissingPrograms(unittest.TestCase):
+    def run_with(self, without):
+        """build.sh up to the first download, in a PATH that has every program but one"""
+        text = (HERE / "build.sh").read_text()
+        check = text[text.index("missing=\n"):text.index("BR_VERSION=")]
+        words = check[check.index("for t in ") + 9:check.index("; do")].replace("\\\n", " ").split()
+        self.assertIn(without, words)
+        with tempfile.TemporaryDirectory() as d:
+            for name in words:
+                if name != without:
+                    (Path(d) / name).write_text("#!/bin/sh\necho x86_64-unknown-uefi\n")
+                    (Path(d) / name).chmod(0o755)
+            os.symlink("/bin/grep", Path(d) / "grep")
+            return subprocess.run(["/bin/sh", "-euc", check + "echo went on"], env={"PATH": d, "repo": "/"}, capture_output=True, text=True)
+
+    def test_all_missing_programs_are_named_before_the_first_download(self):
+        r = self.run_with("bc")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(r.stderr, "build.sh: missing: bc rust-target:x86_64-unknown-linux-musl\n")
+        for name in ("which", "wget"):  # Buildroot's own check wants them, and small installations don't have them
+            self.assertIn(f" {name} ", self.run_with(name).stderr)
 
 
 if __name__ == "__main__":

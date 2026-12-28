@@ -10,6 +10,7 @@ Anathema targets macOS 27.3 on x86_64 PCs. Join the [Discord](https://discord.gg
 
 ## Working on the code
 - `crates/anathema-xboot` is the UEFI loader that starts the kernel. `tools/` has the scripts that build the kext collection, the root image and the test disks (see [tools/README.md](tools/README.md)).
+- Graphics (kernel drivers, Vulkan, Metal): start with [docs/gpu-development.md](docs/gpu-development.md).
 - Test in QEMU before requesting a hardware test. `tools/qemu/xrun_esp.sh` exercises the loader. A desktop test needs a root disk too. The shared Debian host has one QEMU slot. Check for an existing VM first and leave other contributors' runs alone.
 - Record the commit, build inputs, CPU count, boot arguments, last visible milestone and what you actually tested in [PROGRESS.md](PROGRESS.md). Label results from other branches. Include a regression test or a log line with a fix.
 - Use only macOS 27 inputs for new builds. See the [pipeline limitations](docs/install.md#building-the-stick) before reusing older scripts. Disclose changes to signature, entitlement, sandbox or quarantine checks in the commit and progress log.

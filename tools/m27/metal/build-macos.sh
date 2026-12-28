@@ -4,7 +4,7 @@
 #   and the passes it uses, statically, + the Vulkan runtime; Vulkan itself is loaded at run time),
 #   out/mtltest (the test runner), out/mtlref (compared with a Mac by tests/refdiff.py), out/airgen (fixture generator), out/vkrun (the native Vulkan baseline)
 # Inputs (environment):
-#   SDK            macOS SDK (default ~/m27/sdk/MacOSX.sdk, the full one: tools/m27 fetches it)
+#   SDK            macOS SDK (default ${WORK:-~/m27}/sdk/MacOSX.sdk, the full one: tools/m27/kext/fetch_kernel_headers.py --full)
 #   LLVM_MACOS     static LLVM 23 for x86_64-apple-macos: the llvm/ folder tools/m27/virtio3d/build-vulkan.sh makes
 #                  (it has the components below)
 #   SPIRV_HEADERS  SPIRV-Headers include dir (default: SPIRV-Headers vulkan-sdk-1.4.335.0, fetched into $OUT/dl and checked
@@ -15,7 +15,8 @@
 #   OUT            output folder (default ./out-macos); ONLY=compile stops after compiling (no LLVM needed)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-SDK=${SDK:-$HOME/m27/sdk/MacOSX.sdk}
+SDK=${SDK:-${WORK:-$HOME/m27}/sdk/MacOSX.sdk}
+[ -f "$SDK/usr/lib/libSystem.tbd" ] && [ -f "$SDK/usr/include/stdio.h" ] || { echo "build-macos.sh: $SDK is not a whole macOS SDK (tools/m27/kext/fetch_kernel_headers.py --full)" >&2; exit 1; }
 OUT=${OUT:-$here/out-macos}
 : "${VULKAN_HEADERS:?}"
 if [ -z "${SPIRV_HEADERS:-}" ]; then

@@ -105,7 +105,8 @@ cross-builds with LLVM (clang, ld64.lld) against the SDK (`SDK=`, default `${WOR
     /usr/local/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json (lists a GPU before the CPU),
     /usr/local/lib/libvulkan{,.1}.dylib (links)
 
-The package is not in any system disk yet: unpack it at `/` as root (`tar -xpf ... -C /`). lavapipe (`docs/gpu-acceleration.md`, stage 3c) needs no virtio-gpu 3D; its JIT maps code
+The installer puts the drivers into the Metal layer's bundle (`tools/m27/metal/README.md`). For the test programs and the loader, unpack the
+package at `/` as root (`tar -xpf ... -C /`). lavapipe needs no virtio-gpu 3D; its JIT maps code
 writable then executable (no `MAP_JIT`): a hardened-runtime app needs `allow-unsigned-executable-memory` on a system
 that enforces it.
 
@@ -121,7 +122,7 @@ buffer, copied once by the CPU into one of the swapchain's IOSurfaces and set as
 WindowServer composites. FIFO is paced by a CVDisplayLink, one present per refresh. Formats: BGRA8 (UNORM, SRGB).
 Venus presents synchronously on macOS (no async present thread). `MESA_WSI_METAL_IOSURFACE_STATS=1` prints the
 time each present spends copying, waiting and committing; `MESA_WSI_METAL_IOSURFACE=0` tries the drawable path instead.
-Measured, `docs/gpu-acceleration.md` stage 3b: 72 fps FIFO on a 75 Hz display, 875 fps IMMEDIATE at 640×480, 285 at
+Measured: 72 fps FIFO on a 75 Hz display, 875 fps IMMEDIATE at 640×480, 285 at
 1920×927.
 
 Not offered yet: external memory and semaphores (dma-buf, sync files), HDR and 10-bit swapchain formats.

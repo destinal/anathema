@@ -28,6 +28,7 @@ one AnathemaFB busymarks_test.cpp
 one AnathemaFB guest_account_test.cpp
 one AnathemaAccel test.cpp '-DANA_METAL_MARK="0123456789abcdef"'
 bash "$K/../metal/tests/mark.sh"
+bash "$K/../metal/tests/sdk_default.sh"
 "${CC:-cc}" -I"$K/../metal/runtime" -o "$T/t" "$K/../metal/tests/filmpolicy.c" && "$T/t"
 one AnathemaAMDGPIO test.cpp
 one AnathemaCPPC test.cpp

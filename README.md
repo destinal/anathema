@@ -86,6 +86,7 @@ The build produces `target/x86_64-unknown-uefi/release/anathema-xboot.efi`. Thes
 ## Try it / help
 
 * 🔌 Test on real hardware: get the installer from the [releases](https://github.com/summythq/anathema/releases) and see the [hardware list](docs/hardware.md). Developer builds are covered by the [install guide](docs/install.md). Ask for help in the Discord `#hardware-support` channel and file structured reports in `#hardware-reports`.
+* 🖥️ Work on the graphics drivers: [docs/gpu-development.md](docs/gpu-development.md)
 * 🛠️ Pick a task from [PROGRESS.md](PROGRESS.md) and say so in `dev-talk`.
 * 📦 Keep Apple software out of the repository. Build inputs depend on the pipeline you use.
 

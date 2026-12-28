@@ -2,23 +2,26 @@
 # Builds the installer's boot image: one EFI program for PXE and USB, the firmware pack, and a USB stick image.
 #
 #   build.sh WORK --bundle anathema-beta1-linux-x86_64.tar.gz [--libcxx DIR] [--cmdline "..."] [--dev-rt]
-#            [--metal DIR | --no-metal]
+#            [--metal DIR | --no-metal] [--parts DIR]
 #
 # WORK is a scratch folder (about 15 GB; not /tmp). Everything fetched is pinned by hash: Buildroot by this
 # script, every package by Buildroot. The bundle is the Linux core bundle of a release: the loader, the kexts and
 # the companion app are taken from it; the core, the translator and its runtime are built from this checkout,
 # so they match each other. Needs: a Linux host with gcc, make, rustup (target x86_64-unknown-linux-musl and
 # x86_64-unknown-uefi), clang (only to build the translator's runtime objects, never shipped), python3, cpio,
-# zstd, squashfs-tools, mtools, binutils. Nothing here needs root.
+# zstd, squashfs-tools, mtools, binutils, bc, rsync, unzip (it looks for all of them first). Nothing here needs root.
 # The Metal layer (AnathemaMetal.bundle and anathema-vulkan-macos-x86_64.tar.gz, about 35 MB) comes from the
 # bundle's assets, or from --metal DIR (tools/m27/metal/assets.sh DIR builds both on Linux); the core puts it into
 # every system it installs. --no-metal makes an image whose systems get no Metal.
+# --parts DIR is the folder tools/release/parts.sh made: the kexts, the Metal layer and the graphics drivers come from there
+# and the loader from this checkout, so that only Anathema.app is still the bundle's. Without a bundle of your own, take one
+# out of a published image: tools/release/bundle-from-image.py.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
 work=$(realpath "${1:?usage: build.sh WORK --bundle BUNDLE.tar.gz}")
 shift
-bundle= libcxx= cmdline= devrt= metal= nometal=
+bundle= libcxx= cmdline= devrt= metal= nometal= parts=
 while [ $# -gt 0 ]; do
 	case $1 in
 	--bundle) bundle=$(realpath "$2"); shift 2 ;;
@@ -27,11 +30,27 @@ while [ $# -gt 0 ]; do
 	--dev-rt) devrt=1; shift ;;
 	--metal) metal=$(realpath "$2"); shift 2 ;;
 	--no-metal) nometal=1; shift ;;
+	--parts) parts=$(realpath "$2"); shift 2 ;;
 	*) echo "build.sh: unknown option $1" >&2; exit 2 ;;
 	esac
 done
 [ -f "$bundle" ] || { echo "build.sh: --bundle names the Linux core bundle of a release" >&2; exit 2; }
+[ -z "$parts" ] || [ -f "$parts/commit" ] || { echo "build.sh: --parts names a folder made by tools/release/parts.sh" >&2; exit 2; }
+[ -z "$parts" ] || [ -n "$metal" ] || metal=$parts/assets
 jobs=${JOBS:-8}
+# all at once and before the first download: Buildroot names one missing program per run, and mksquashfs is only called after an hour
+missing=
+for t in gcc g++ make ld readelf patch perl tar gzip bzip2 xz cpio unzip rsync file bc diff cmp find xargs awk which wget sha256sum curl git \
+	python3 clang zstd mksquashfs mcopy mformat cargo rustup; do
+	command -v $t >/dev/null 2>&1 || missing="$missing $t"
+done
+if command -v rustup >/dev/null 2>&1; then
+	have=$(cd "$repo" && rustup target list --installed)
+	for t in x86_64-unknown-linux-musl x86_64-unknown-uefi; do
+		printf '%s\n' "$have" | grep -qx $t || missing="$missing rust-target:$t"
+	done
+fi
+[ -z "$missing" ] || { echo "build.sh: missing:$missing" >&2; exit 1; }
 BR_VERSION=2026.11
 BR_SHA256=55ca95e9c864403ebd87e346110a68d8c079644e9922cd886872674e4797d616
 br=$work/buildroot-$BR_VERSION
@@ -39,6 +58,19 @@ out=$work/br-out
 stage=$work/stage
 dist=$work/dist
 say() { printf '\n== %s\n' "$*"; }
+
+# aot_cxx.cpp needs LLVM's libc++ headers. Without them m27aot only warns, and an installation from the image stops
+# when it starts translating.
+libcxx=${libcxx:-${M27AOT_LIBCXX_INC:-}}
+if [ -z "$libcxx" ]; then
+	libcxx=$work/dl/libcxx/v1
+	if [ ! -f "$libcxx/__config_site" ]; then
+		say "libc++ headers (LLVM's) for the runtime objects"
+		rm -rf "${work:?}/dl/libcxx"
+		"$repo/tools/m27/aot/rt/sdkfree/fetch-libcxx.sh" "$work/dl/libcxx"
+	fi
+fi
+[ -f "$libcxx/__config_site" ] || { echo "build.sh: no libc++ headers in $libcxx (tools/m27/aot/rt/sdkfree/fetch-libcxx.sh DIR makes DIR/v1)" >&2; exit 1; }
 
 say "Buildroot $BR_VERSION"
 mkdir -p "$work/dl"
@@ -83,7 +115,13 @@ tar -xzf "$bundle" -C "$stage/bundle" --strip-components=1
 assets=$stage/ours/opt/anathema/assets
 mkdir -p "$assets"
 for f in BOOTX64.EFI Anathema.app; do cp -a "$stage/bundle/assets/$f" "$assets/"; done
-cp -a "$stage/bundle"/assets/*.kext "$assets/"
+if [ -n "$parts" ]; then
+	CARGO_TARGET_DIR=$work/target-loader "$repo/tools/build-loader.sh" -j"$jobs" --locked
+	cp "$work/target-loader/x86_64-unknown-uefi/release/anathema-xboot.efi" "$assets/BOOTX64.EFI"
+	cp -a "$parts"/assets/*.kext "$assets/"
+else
+	cp -a "$stage/bundle"/assets/*.kext "$assets/"
+fi
 # the Vulkan drivers of NVClean, AnathemaHSW and AnathemaRadeon (payload.rs GPU_NVK, GPU_HASVK, GPU_RADV), checked with the kexts below
 for f in anathema-nvk-macos-x86_64.tar.gz anathema-hasvk-macos-x86_64.tar.gz anathema-radv-macos-x86_64.tar.gz; do
 	for d in "$metal" "$stage/bundle/assets"; do
@@ -112,8 +150,9 @@ install -D -m 644 "$repo/THIRD_PARTY_CRATES.txt" "$stage/ours/opt/anathema/LICEN
 # the licences of the fonts built into the installer travel with it (SIL OFL 1.1 asks for that)
 for f in "$repo"/installers/linux/fonts/OFL-*.txt "$here"/licenses/*.txt; do install -m 644 "$f" "$stage/ours/opt/anathema/LICENSES/${f##*/}"; done
 install -m 755 "$work/target-aot/$t/release/m27aot" "$assets/m27aot"
-if [ -n "$libcxx" ]; then export M27AOT_LIBCXX_INC=$libcxx; fi
+export M27AOT_LIBCXX_INC=$libcxx
 "$work/target-aot/release/m27aot" --build-rt "$assets/rt" --sdkfree
+[ -s "$assets/rt/aot_cxx.cpp.o" ] || { echo "build.sh: aot_cxx.cpp.o was not built; no installation would get through with this image" >&2; exit 1; }
 if [ -f "$assets/rt/rt.manifest" ]; then
 	echo "runtime objects: with a manifest"
 elif [ -n "$devrt" ]; then
