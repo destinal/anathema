@@ -76,7 +76,7 @@ struct NoticeText: Equatable {
 
     init(cards: [String]) {
         title = "Finish setting up your \(CardSetup.names(cards))"
-        line = "Files from the maker are missing. You can add them now."
+        line = "Files from the maker still have to be added. You can do that now."
         button = "Open Anathema"
     }
 }
