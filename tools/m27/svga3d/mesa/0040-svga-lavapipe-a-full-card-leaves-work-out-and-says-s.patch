@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 05:49:53 -0700
+Subject: [PATCH] svga, lavapipe: a full card leaves work out and says so,
+ large buffers go back to the card at once
+
+---
+ src/gallium/drivers/svga/svga_context.c       | 15 +++++++--
+ src/gallium/drivers/svga/svga_image_view.c    |  2 ++
+ src/gallium/drivers/svga/svga_pipe_blit.c     |  4 +++
+ .../svga/svga_resource_buffer_upload.c        |  4 ++-
+ src/gallium/drivers/svga/svga_screen_cache.c  |  2 +-
+ src/gallium/drivers/svga/svga_shader_buffer.c |  3 +-
+ src/gallium/frontends/lavapipe/asv_heap.c     | 32 +++++++++++++++----
+ src/gallium/frontends/lavapipe/lvp_device.c   |  3 +-
+ src/gallium/winsys/svga/drm/anasvga_iokit.c   | 19 ++++++++++-
+ 9 files changed, 69 insertions(+), 15 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_context.c b/src/gallium/drivers/svga/svga_context.c
+index f5f4afe..d86e371 100644
+--- a/src/gallium/drivers/svga/svga_context.c
++++ b/src/gallium/drivers/svga/svga_context.c
+@@ -523,12 +523,21 @@ svga_hwtnl_flush_retry(struct svga_context *svga)
+ }
+ 
+ 
++static uint32_t dropped;
++
++/* How many commands were left out so far: the Metal layer looks here after each command buffer and gives it an error.
++ * Vulkan has no result for "this submit lacks something" but a lost device, which would end healthy programs. */
++PUBLIC uint32_t vk_icdAnathemaDropped(void);
++uint32_t
++vk_icdAnathemaDropped(void)
++{
++   return p_atomic_read(&dropped);
++}
++
+ void
+ svga_command_dropped(const char *where, enum pipe_error ret)
+ {
+-   static unsigned said;
+-
+-   if (p_atomic_inc_return(&said) <= 8)
++   if (p_atomic_inc_return(&dropped) <= 8)
+       fprintf(stderr, "anathema svga: %s left out, the card has no room (%d)\n",
+               where, ret);
+ }
+diff --git a/src/gallium/drivers/svga/svga_image_view.c b/src/gallium/drivers/svga/svga_image_view.c
+index 7b90f39..4eba409 100644
+--- a/src/gallium/drivers/svga/svga_image_view.c
++++ b/src/gallium/drivers/svga/svga_image_view.c
+@@ -250,6 +250,8 @@ svga_validate_image_view_resources(struct svga_context *svga,
+             struct svga_buffer *sbuf = svga_buffer(res);
+ 
+             surf = svga_buffer_handle(svga, res, PIPE_BIND_SHADER_IMAGE);
++            if (!surf)
++               return PIPE_ERROR_OUT_OF_MEMORY;
+             /* Mark buffer surface as RENDERED */
+             svga_set_buffer_rendered_to(sbuf->bufsurf);
+          } else {
+diff --git a/src/gallium/drivers/svga/svga_pipe_blit.c b/src/gallium/drivers/svga/svga_pipe_blit.c
+index 8857b9f..f4ed4fb 100644
+--- a/src/gallium/drivers/svga/svga_pipe_blit.c
++++ b/src/gallium/drivers/svga/svga_pipe_blit.c
+@@ -911,6 +911,10 @@ svga_resource_copy_region(struct pipe_context *pipe,
+ 
+          src_surf = svga_buffer_handle(svga, src_tex, sbuffer->bind_flags);
+          dst_surf = svga_buffer_handle(svga, dst_tex, dbuffer->bind_flags);
++         if (!src_surf || !dst_surf) {
++            svga_command_dropped("a copy between buffers", PIPE_ERROR_OUT_OF_MEMORY);
++            goto done;
++         }
+ 
+          SVGA_RETRY(svga, SVGA3D_vgpu10_BufferCopy(svga->swc, src_surf,
+                                                    dst_surf, src_box->x, dstx,
+diff --git a/src/gallium/drivers/svga/svga_resource_buffer_upload.c b/src/gallium/drivers/svga/svga_resource_buffer_upload.c
+index 9aba76e..4080f70 100644
+--- a/src/gallium/drivers/svga/svga_resource_buffer_upload.c
++++ b/src/gallium/drivers/svga/svga_resource_buffer_upload.c
+@@ -212,7 +212,9 @@ svga_buffer_create_host_surface(struct svga_screen *ss,
+ 
+       sbuf->key.numFaces = 1;
+       sbuf->key.numMipLevels = 1;
+-      sbuf->key.cachable = 1;
++      /* The cache rounds up to a power of two and never lets go of a buffer: right for the many small ones,
++       * tens of MB nobody can use for a large one. */
++      sbuf->key.cachable = sbuf->b.width0 < 2u << 20;
+       sbuf->key.arraySize = 1;
+       sbuf->key.sampleCount = 0;
+ 
+diff --git a/src/gallium/drivers/svga/svga_screen_cache.c b/src/gallium/drivers/svga/svga_screen_cache.c
+index ff0545d..bbe344e 100644
+--- a/src/gallium/drivers/svga/svga_screen_cache.c
++++ b/src/gallium/drivers/svga/svga_screen_cache.c
+@@ -557,7 +557,7 @@ svga_screen_surface_create(struct svga_screen *svgascreen,
+       /* mark the surface as shareable if the surface is not
+        * cachable or the RENDER_TARGET bind flag is set.
+        */
+-      if (!key->cachable ||
++      if ((!key->cachable && key->format != SVGA3D_BUFFER) ||
+           ((bind_flags & PIPE_BIND_RENDER_TARGET) != 0))
+          usage |= SVGA_SURFACE_USAGE_SHARED;
+       if (key->scanout)
+diff --git a/src/gallium/drivers/svga/svga_shader_buffer.c b/src/gallium/drivers/svga/svga_shader_buffer.c
+index a0e8e8b..15dc25f 100644
+--- a/src/gallium/drivers/svga/svga_shader_buffer.c
++++ b/src/gallium/drivers/svga/svga_shader_buffer.c
+@@ -310,7 +310,8 @@ svga_validate_shader_buffer_resources(struct svga_context *svga,
+          struct svga_buffer *sbuf = svga_buffer(bufs[i].resource);
+          surf = svga_buffer_handle(svga, bufs[i].desc.buffer,
+                                    PIPE_BIND_SHADER_BUFFER);
+-         assert(surf);
++         if (!surf)
++            return PIPE_ERROR_OUT_OF_MEMORY;
+          if (rebind) {
+             ret = svga->swc->resource_rebind(svga->swc, surf, NULL,
+                                              SVGA_RELOC_READ|SVGA_RELOC_WRITE);
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index b795610..7dcc029 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -10,6 +10,10 @@
+ #include "util/u_math.h"
+ #include "util/u_upload_mgr.h"
+ 
++/* drivers/svga/svga_context.c: what the full card left out */
++void svga_command_dropped(const char *where, enum pipe_error ret);
++uint32_t vk_icdAnathemaDropped(void);
++
+ #ifndef MAP_NORESERVE
+ #define MAP_NORESERVE 0
+ #endif
+@@ -93,12 +97,21 @@ void asv_heap_fini(struct asv_heap *h)
+ static bool hold(struct asv_heap *h, uint64_t end)
+ {
+    if (end <= h->held) return true;
+-   uint64_t want = h->held;
+-   while (want < end) want *= 2;
+-   want = MIN2(want, h->size);
+-   struct pipe_resource *n = card_buffer(h->screen, want);
+-   if (!n) return false;
++   /* nobody has used it yet, and its room may be what the larger one needs */
++   const bool waiting = h->next;
+    pipe_resource_reference(&h->next, NULL);
++   /* steps, not twice as much: twice 32 MB would hold back 30 that others could use */
++   uint64_t want = MIN2(align64(end, h->held < 16u << 20 ? 4u << 20 : 16u << 20), h->size);
++   struct pipe_resource *n = card_buffer(h->screen, want);
++   if (!n) {
++      want = align64(end, 1u << 20);
++      n = card_buffer(h->screen, want);
++   }
++   if (!n) {
++      /* what was promised before still has to come true; if even that is gone by now, what lies above is left out */
++      if (waiting) h->next = card_buffer(h->screen, h->held);
++      return false;
++   }
+    h->next = n;
+    h->held = want;
+    return true;
+@@ -161,10 +174,13 @@ static void send(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr
+       /* the program may write on while we copy: the card gets what the shadow got */
+       memcpy(h->shadow + off, h->map + off, n);
+       u_upload_data_ref(up, 0, n, 16, h->shadow + off, &at, &src);
+-      if (!src) return;
++      if (!src) { svga_command_dropped("what the program wrote", PIPE_ERROR_OUT_OF_MEMORY); return; }
+       u_upload_unmap(up);     /* svga sends to the card what was written when the mapping ends */
+       struct pipe_box b = { .x = at, .width = n, .height = 1, .depth = 1 };
++      const uint32_t dropped = vk_icdAnathemaDropped();
+       p->resource_copy_region(p, h->res, 0, off, 0, 0, src, 0, &b);
++      /* the card was full: the next submit tries again */
++      if (vk_icdAnathemaDropped() != dropped) memset(h->unknown + off / ASV_BLOCK, 1, DIV_ROUND_UP(n, ASV_BLOCK));
+       pipe_resource_reference(&src, NULL);
+       h->up_bytes += n;
+       off += n; size -= n;
+@@ -228,9 +244,11 @@ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+          struct pipe_resource *st = pipe_buffer_create(p->screen, 0, PIPE_USAGE_STAGING, n);
+          if (!st) return;
+          struct pipe_box b = { .x = off, .width = n, .height = 1, .depth = 1 };
++         const uint32_t dropped = vk_icdAnathemaDropped();
+          p->resource_copy_region(p, st, 0, 0, 0, 0, h->res, 0, &b);
+          struct pipe_transfer *x = NULL;
+-         const uint8_t *m = pipe_buffer_map(p, st, PIPE_MAP_READ, &x);
++         /* nothing came if the card was full: keep what the program has */
++         const uint8_t *m = vk_icdAnathemaDropped() == dropped ? pipe_buffer_map(p, st, PIPE_MAP_READ, &x) : NULL;
+          if (m) {
+             uint8_t *map = h->map + off, *sh = h->shadow + off;
+             for (uint32_t i = 0; i < n;) {
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 3895a52..3a7b4ca 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -2036,8 +2036,9 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDevice(
+       result = lvp_queue_init(device, &device->queue[0], &dummy_create_info, 0);
+    }
+ 
++   /* on the device: this error is looked up there, a physical device has none and that is an abort */
+    if (result == VK_SUCCESS && !asv_heap_init(&device->heap, device->pscreen))
+-      result = vk_error(physical_device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    if (result != VK_SUCCESS)
+       goto fail_queue;
+ 
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+index f095ee6..ffafbf7 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_iokit.c
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -110,6 +110,19 @@ refused(void)
+    return i >= from && (i - from) % every == 0;
+ }
+ 
++/* ANASVGA_MEM=1: what this program holds on the card, a line for every change of 1 MB and more */
++static void
++held(int64_t by, const char *what)
++{
++   static int on = -1;
++   static uint64_t all;
++   if (on < 0)
++      on = getenv("ANASVGA_MEM") != NULL;
++   const uint64_t now = p_atomic_add_return(&all, by);
++   if (on && (by >= 1 << 20 || -by >= 1 << 20))
++      fprintf(stderr, "anasvga held %.1f MB (%+.1f %s)\n", now / 1048576., by / 1048576., what);
++}
++
+ static IOReturn
+ make_surface(const struct ansvga_surface_create *q, struct ansvga_surface_created *made)
+ {
+@@ -157,6 +170,7 @@ new_mob(uint64_t size, uint32_t *id)
+       return error(r);
+    *id = out[0];
+    mobs[*id] = (struct mob){ .size = out[1], .refs = 1 };
++   held(out[1], "memory");
+    return 0;
+ }
+ 
+@@ -179,6 +193,7 @@ unref_mob(uint32_t id)
+       call(ANSVGA_BO_UNMAP, &in, 1, NULL, 0);
+    mobs[id].map = NULL, mobs[id].own = false;
+    call(ANSVGA_BO_DESTROY, &in, 1, NULL, 0);
++   held(-(int64_t)mobs[id].size, "given back");
+ }
+ 
+ static bool
+@@ -265,8 +280,10 @@ new_surface(const struct drm_vmw_gb_surface_create_ext_req *q, struct drm_vmw_gb
+    }
+    if (mobs[made.bo].own && given == SVGA3D_INVALID_ID)
+       ;
+-   else if (given == SVGA3D_INVALID_ID)
++   else if (given == SVGA3D_INVALID_ID) {
+       mobs[made.bo] = (struct mob){ .size = align64(made.bytes, 4096), .refs = 1 };
++      held(mobs[made.bo].size, "surface");
++   }
+    else
+       mobs[made.bo].refs++;
+    surfs[made.sid] = (struct surf){ .mob = made.bo, .refs = 1 };

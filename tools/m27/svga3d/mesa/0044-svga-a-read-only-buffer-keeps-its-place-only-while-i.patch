@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 07:08:26 -0700
+Subject: [PATCH] svga: a read-only buffer keeps its place only while it is
+ bound, and is held while it does
+
+---
+ src/gallium/drivers/svga/svga_context.c         |  3 +++
+ src/gallium/drivers/svga/svga_state_constants.c | 16 +++++++++++++++-
+ src/gallium/drivers/svga/svga_state_uav.c       | 13 +++++++++++++
+ 3 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/svga/svga_context.c b/src/gallium/drivers/svga/svga_context.c
+index d86e371..cad81d3 100644
+--- a/src/gallium/drivers/svga/svga_context.c
++++ b/src/gallium/drivers/svga/svga_context.c
+@@ -53,6 +53,9 @@ svga_destroy(struct pipe_context *pipe)
+       for (i = 0; i < ARRAY_SIZE(svga->state.hw_draw.constbuf[0]); i++) {
+          pipe_resource_reference(&svga->state.hw_draw.constbuf[shader][i], NULL);
+       }
++      for (i = 0; i < ARRAY_SIZE(svga->state.hw_draw.rawbufs[0]); i++) {
++         pipe_resource_reference(&svga->state.hw_draw.rawbufs[shader][i].buffer, NULL);
++      }
+    }
+ 
+    pipe->delete_blend_state(pipe, svga->noop_blend);
+diff --git a/src/gallium/drivers/svga/svga_state_constants.c b/src/gallium/drivers/svga/svga_state_constants.c
+index 9d8032b..f9936c2 100644
+--- a/src/gallium/drivers/svga/svga_state_constants.c
++++ b/src/gallium/drivers/svga/svga_state_constants.c
+@@ -782,8 +782,10 @@ svga_emit_rawbuf(struct svga_context *svga,
+ 
+          /* Save the current raw buffer attributes in the slot */
+          rawbuf->srvid = srvid;
++         rawbuf->buffer_offset = buffer_offset;
+          rawbuf->buffer_size = buffer_size;
+-         rawbuf->buffer = buffer;
++         /* looked at again before every draw while the slot is enabled */
++         pipe_resource_reference(&rawbuf->buffer, buffer);
+          rawbuf->handle = buf_handle;
+ 
+          SVGA_STATS_COUNT_INC(svga_sws(svga), SVGA_STATS_COUNT_RAWBUFFERSRVIEW);
+@@ -809,6 +811,18 @@ svga_emit_rawbuf(struct svga_context *svga,
+    /* Save the enabled rawbuf state */
+    svga->state.hw_draw.enabled_rawbufs[shader] = enabled_rawbufs;
+ 
++   /* An empty slot must not keep a buffer, and what comes to lie at the same
++    * address later is another one: no view to use again.
++    */
++   if (buffer == NULL) {
++      if (rawbuf->srvid != SVGA3D_INVALID_ID) {
++         util_bitmask_set(svga->sampler_view_to_free_id_bm, rawbuf->srvid);
++         rawbuf->srvid = SVGA3D_INVALID_ID;
++      }
++      rawbuf->handle = NULL;
++      pipe_resource_reference(&rawbuf->buffer, NULL);
++   }
++
+ done:
+    SVGA_STATS_TIME_POP(svga_sws(svga));
+    return ret;
+diff --git a/src/gallium/drivers/svga/svga_state_uav.c b/src/gallium/drivers/svga/svga_state_uav.c
+index 522ef22..cc8e610 100644
+--- a/src/gallium/drivers/svga/svga_state_uav.c
++++ b/src/gallium/drivers/svga/svga_state_uav.c
+@@ -495,6 +495,19 @@ svga_create_uav_list(struct svga_context *svga,
+             }
+          }
+       }
++
++      /* Places above the count are looked at by nobody else: a read-only
++       * buffer left in one stays enabled, and is validated at every draw,
++       * after its owner has destroyed it.
++       */
++      u_foreach_bit64(i, svga->state.hw_draw.enabled_raw_shaderbufs[shader]) {
++         if (i < svga->curr.num_shader_buffers[shader])
++            continue;
++         enum pipe_error ret =
++            svga_shader_buffer_unbind_srv(svga, shader, i, NULL);
++         if (ret != PIPE_OK)
++            return ret;
++      }
+    }
+ 
+    /* Since atomic buffers are not specific to a particular shader type,

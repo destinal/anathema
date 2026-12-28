@@ -13,6 +13,8 @@ Mesa's Vulkan front (lavapipe's) on Mesa's svga driver. Base: Mesa main 31ffcd5 
 - `tests/vktexel.c`: texel buffers of ten formats, read, stored and measured, 4 elements past the end included (12-28, Linux: all right; before 0030 they read zero).
 - `MESA=folder tests/words.py FILE`: every command with its words, out of a recording or out of a stream macOS wrote (`ANASVGA_TRACE=file`).
   12-28, Metal in macOS 27.3, same setup, patches 0017 to 0033, one driver for all: vkrun 39 of 39; r2test 140 results right, 1 wrong (argument-arrays-textures: needs descriptor indexing); rttest 46 of 46 (38 and 41 got
+  12-28, real VMware Workstation 26.0.1, patches up to 0051 (a build needs all of them: 0034 on hold what real VMware asked for): desktop, vkrun 36 of 39 (rounding), r2test 140 of 141, rttest 44 of 44.
+  Occlusion queries (`tools/m27/metal/harness/vkquery.c`): real VMware 0 wrong of 88,000. The simulated card answers 1 to 2 of 100 with "finished, 0" although the span was drawn, so r2test's visibility case fails there now and then.
   too little work until the harness took off the 40 to 90 ms an empty command buffer needs here; 42 needed 0033). surfperf and perf ran to their end with 0031 (they only measure). No result: msaa-shader-resolve (the model of the
   card aborts in it) and cbleak (over 100 s). Before 0017, 112 of the r2test results were 74 right and 38 wrong.
 - `tests/beside.sh` (in macOS): programs that lose their device (ANASVGA_SPOIL=N refuses their Nth stream) beside three that work. 12-28: 16 of 16 positions end by themselves with status "device lost", 12 of 12 runs beside
