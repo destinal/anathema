@@ -7,6 +7,7 @@ about the system is read from that installation; every program, every other file
 way a Mac makes them and have to be the installation's, or there is no release. A run that is stopped goes on where it was.
 
   --new      its disk after one start, a login and a shutdown: raw or qcow2 (with the files it stands on). Only read
+             The PC or VM it is installed on needs a Wi-Fi card our driver takes and none of a driver on trial
   --old      the disk of a fresh installation of the version before
   --also     a fresh installation of a version before that, which the same update has to fit
   --version  what the new one calls itself (install.json): another number stops the run

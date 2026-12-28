@@ -226,8 +226,13 @@ class Parts(unittest.TestCase):
             f.flush(); self.assertEqual(sorted(s.Disk("", "disk", f.name).files), sorted(s.PARTS))
 
     def test_the_record_has_to_be_the_one_every_mac_makes(self):
-        self.assertIsNone(s.parts_wrong({"collection": "aa"}, "aa"))
-        for r in ({}, {"collection": "bb"}, {"collection": "aa", "without_new": {"collection": "cc", "drivers": ["x"]}}): self.assertTrue(s.parts_wrong(r, "aa"))
+        wifi = ["kernel", "ext0/AnxWiFi80211.kext/Contents/Info.plist"]
+        self.assertIsNone(s.parts_wrong({"collection": "aa"}, "aa", wifi))
+        for r in ({}, {"collection": "bb"}, {"collection": "aa", "without_new": {"collection": "cc", "drivers": ["x"]}}): self.assertTrue(s.parts_wrong(r, "aa", wifi))
+
+    def test_an_installation_without_the_wifi_driver_makes_no_update(self):
+        self.assertIn("lose its Wi-Fi", s.parts_wrong({"collection": "aa"}, "aa", ["kernel", "ext0/AnathemaRE.kext/Contents/Info.plist"]))
+        self.assertIn(f'const IO80211_DRIVER: &str = "{s.WIFI.removesuffix(".kext")}"', open(os.path.join(s.REPO, "crates/anathema-core/src/kc.rs"), encoding="utf-8").read())
 
 
 class Settings(unittest.TestCase):
