@@ -193,7 +193,7 @@ pub enum Stopped {
     Running,
     /// halted, but the reset did not finish in time
     ResetPending,
-    /// its registers read as all ones
+    /// its registers read as all ones or its operational register offset is invalid
     Gone,
 }
 
@@ -208,31 +208,43 @@ const USBSTS_CNR: u32 = 1 << 11;
 /// adapter's link report): that overwrote the kernel's list of free pages at every start.
 /// `rd` and `wr` take offsets from BAR0.
 pub fn stop_and_reset(rd: &dyn Fn(u32) -> u32, wr: &dyn Fn(u32, u32), wait_us: &dyn Fn(u32)) -> Stopped {
+    // SPDX-License-Identifier: MIT
     let caps = rd(0);
-    if caps == u32::MAX {
+    let cmd = caps & 0xff;
+    if cmd < 0x20 || cmd & 3 != 0 {
         return Stopped::Gone;
     }
-    let (cmd, sts) = (caps & 0xff, (caps & 0xff) + 4);
-    let until = |ms: u32, done: &dyn Fn() -> bool| {
+    let sts = cmd + 4;
+    // An inaccessible controller can disappear between any two reads.
+    // All ones must never count as halted or feed a read-modify-write.
+    let read = |offset| {
+        let value = rd(offset);
+        (value != u32::MAX).then_some(value)
+    };
+    let until = |ms: u32, done: &dyn Fn() -> Option<bool>| {
         for _ in 0..ms {
-            if done() {
-                return true;
+            if done()? {
+                return Some(true);
             }
             wait_us(1000);
         }
         done()
     };
-    wr(cmd, rd(cmd) & !USBCMD_RS);
-    if !until(32, &|| rd(sts) & USBSTS_HCH != 0) {
-        return Stopped::Running;
+    let Some(command) = read(cmd) else { return Stopped::Gone };
+    wr(cmd, command & !USBCMD_RS);
+    match until(32, &|| Some(read(sts)? & USBSTS_HCH != 0)) {
+        None => return Stopped::Gone,
+        Some(false) => return Stopped::Running,
+        Some(true) => {}
     }
-    wr(cmd, rd(cmd) | USBCMD_HCRST);
+    let Some(command) = read(cmd) else { return Stopped::Gone };
+    wr(cmd, command | USBCMD_HCRST);
     // Intel's hang the machine when their registers are read in the first millisecond of a reset
     wait_us(1000);
-    if until(1000, &|| rd(cmd) & USBCMD_HCRST == 0 && rd(sts) & USBSTS_CNR == 0) {
-        Stopped::Reset
-    } else {
-        Stopped::ResetPending
+    match until(1000, &|| Some(read(cmd)? & USBCMD_HCRST == 0 && read(sts)? & USBSTS_CNR == 0)) {
+        Some(true) => Stopped::Reset,
+        Some(false) => Stopped::ResetPending,
+        None => Stopped::Gone,
     }
 }
 

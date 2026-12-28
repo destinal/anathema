@@ -148,3 +148,33 @@ fn the_reset_after_boot_services_is_only_done_when_asked_for() {
         assert!(!reset_wanted(args), "{args}");
     }
 }
+
+// SPDX-License-Identifier: MIT
+#[test]
+fn unreadable_handoff_never_becomes_a_reset_command() {
+    use std::cell::Cell;
+    // Normal sequence: caps, command, halted status, command, reset, ready.
+    for lost in 0..6 {
+        let count = Cell::new(0);
+        let writes = RefCell::new(Vec::new());
+        let r = stop_and_reset(
+            &|o| {
+                let i = count.get();
+                count.set(i + 1);
+                if i >= lost { return u32::MAX; }
+                assert_eq!(o, [0, 64, 68, 64, 64, 68][i]);
+                [0x0100_0040, 5, 1, 4, 4, 1][i]
+            },
+            &|o, v| writes.borrow_mut().push((o, v)),
+            &|_| (),
+        );
+        assert_eq!(r, Stopped::Gone, "read {lost}");
+        assert_eq!(count.get(), lost + 1);
+        let n = if lost < 2 { 0 } else if lost < 4 { 1 } else { 2 };
+        assert_eq!(writes.borrow().as_slice(), &[(64, 4), (64, 6)][..n]);
+    }
+    for caps in [0, 0x0100_0010, 0x0100_0021, 0x0100_00ff] {
+        assert_eq!(stop_and_reset(&|offset| { assert_eq!(offset, 0); caps },
+            &|_, _| panic!("invalid capability length"), &|_| ()), Stopped::Gone);
+    }
+}

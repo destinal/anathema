@@ -870,6 +870,12 @@ pub const VM_MACAUDIO: &str = "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver
 /// window keep Apple's behaviour. The crash reporter jobs are simply no longer turned off. No login keychain is
 /// shipped: loginwindow makes one with the account's password at the first login.
 pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
+    // SPDX-License-Identifier: MIT
+    // A private staging directory can be 0700. The APFS writer otherwise
+    // inherits that mode for /, blocking service accounts from traversing it.
+    if t.meta.get("").and_then(|root| root.get("mode")).is_none() {
+        t.set("", None, None, Some(0o755));
+    }
     if t.exists(VM_MACAUDIO) {
         t.say("== MacAudio.driver aside (coreaudiod dies with it)");
         t.rename(VM_MACAUDIO, &format!("{VM_MACAUDIO}.disabled-by-anathema"))?;
@@ -1973,6 +1979,27 @@ mod tests {
             assert_eq!(t.mode_of("Library/Anathema/anathema-sustub").unwrap(), 0o755);
             assert_eq!(t.mode_of(&format!("{LD}/com.anathema.sustub.plist")).unwrap(), 0o644);
         }
+    }
+
+    // SPDX-License-Identifier: MIT
+    #[cfg(unix)]
+    #[test]
+    fn private_staging_directory_keeps_its_mode_while_guest_root_is_traversable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Tmp::new("guest-root");
+        let root = tmp.0.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut t = Tree::new(&root);
+        system_fixes(&mut t, false).unwrap();
+        let mut image = Tree::new(&root);
+        image.load_meta(&t.meta_json()).unwrap();
+        assert_eq!(image.mode_of("").unwrap(), 0o755);
+        assert_eq!(host_mode(&root).unwrap() & 0o777, 0o700);
+
+        image.set("", None, None, Some(0o711));
+        system_fixes(&mut image, false).unwrap();
+        assert_eq!(image.mode_of("").unwrap(), 0o711);
     }
 
     #[test]

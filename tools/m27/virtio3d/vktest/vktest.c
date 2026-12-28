@@ -172,6 +172,7 @@ static int cmd_compute(void) {
 			.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader(codes[i], sizes[i]), .pName = "main" },
 			.layout = pl };
 		CK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cc, NULL, &pipes[i]));
+		vkDestroyShaderModule(dev, cc.stage.module, NULL);
 	}
 	VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
 	VkDescriptorPoolCreateInfo dpc = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
@@ -205,7 +206,7 @@ static int cmd_compute(void) {
 	}
 	printf("saxpy: n=%u %s (%u wrong), %.2f ms incl. submit\n", n, bad ? "FAIL" : "PASS", bad, (t1 - t0) * 1e3);
 
-	// FMA throughput. Warm up once, then time several dispatches in one submit.
+	// FMA throughput. Warm up once, then time repeated submits of the same command buffer.
 	// CPU devices (lavapipe) get fewer dispatches so a run stays under a minute.
 	const uint32_t fn = 1u << 20, iters = 4096, reps = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 2 : 64;
 	pc.n = fn; pc.iters = iters;
@@ -218,17 +219,14 @@ static int cmd_compute(void) {
 	vkCmdDispatch(cb, fn / 256, 1, 1);
 	CK(vkEndCommandBuffer(cb));
 	submitwait(cb);
-	vkResetCommandBuffer(cb, 0);
-	CK(vkBeginCommandBuffer(cb, &bb));
-	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[1]);
-	vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
-	vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
-	for (uint32_t r = 0; r < reps; r++) vkCmdDispatch(cb, fn / 256, 1, 1);
-	CK(vkEndCommandBuffer(cb));
+	// One submit of 64 dispatches took over two seconds on an integrated Radeon
+	// through Venus and triggered host graphics ring resets even with correct
+	// readback. Fence each dispatch before reusing its output and command buffer.
 	t0 = now();
-	submitwait(cb);
+	for (uint32_t r = 0; r < reps; r++) submitwait(cb);
 	t1 = now();
 	// Check against the same recurrence on the CPU (tolerance: the GPU may or may not fuse identically).
+	const int saxpy_ok = bad == 0;
 	bad = 0;
 	for (uint32_t i = 0; i < fn; i += 4099) {
 		float v[8], s = 0;
@@ -236,14 +234,18 @@ static int cmd_compute(void) {
 		for (int k = 1; k < 8; k++) v[k] = v[0] + 0.1f * k;
 		for (uint32_t k = 0; k < iters; k++) for (int j = 0; j < 8; j++) v[j] = fmaf(v[j], 0.999f, 0.0001f);
 		for (int j = 0; j < 8; j++) s += v[j];
-		if (fabsf(ys[i] - s) > 1e-3f * fabsf(s) + 1e-5f) { if (bad < 5) fprintf(stderr, "fma mismatch at %u: %f != %f\n", i, ys[i], s); bad++; }
+		if (!isfinite(ys[i]) || fabsf(ys[i] - s) > 1e-3f * fabsf(s) + 1e-5f) { if (bad < 5) fprintf(stderr, "fma mismatch at %u: %f != %f\n", i, ys[i], s); bad++; }
 	}
 	double flop = (double)fn * iters * 8 * 2 * reps;
-	printf("fma: %s (%u wrong of %u checked), %.1f GFLOPS (%.2f ms for %u dispatches)\n", bad ? "FAIL" : "PASS", bad, (fn + 4098) / 4099,
+	printf("fma: %s (%u wrong of %u checked), %.1f GFLOPS (%.2f ms for %u dispatches incl. submits)\n", bad ? "FAIL" : "PASS", bad, (fn + 4098) / 4099,
 	       flop / (t1 - t0) / 1e9, (t1 - t0) * 1e3, reps);
+	for (int i = 0; i < 2; i++) vkDestroyPipeline(dev, pipes[i], NULL);
+	vkDestroyDescriptorPool(dev, dp, NULL);
+	vkDestroyPipelineLayout(dev, pl, NULL);
+	vkDestroyDescriptorSetLayout(dev, dsl, NULL);
 	freebuf(&x);
 	freebuf(&y);
-	return 0;
+	return saxpy_ok && !bad ? 0 : 1;
 }
 
 static int cmd_render(const char *out) {
@@ -300,6 +302,7 @@ static int cmd_render(const char *out) {
 		.pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cbs, .layout = pl, .renderPass = rp };
 	VkPipeline gp;
 	CK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gc, NULL, &gp));
+	for (int i = 0; i < 2; i++) vkDestroyShaderModule(dev, st[i].module, NULL);
 	Buf rb = mkbuf(W * H * 4ull, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 
 	// Frame 1: background and the fixed RGB triangle only, for exact spot checks. Frame 2: plus 64 random triangles,
@@ -418,6 +421,13 @@ static int cmd_render(const char *out) {
 	}
 	printf("latency: empty submit + fence wait: %.3f ms\n", (now() - t0) * 10);
 	vkDestroyFence(dev, f, NULL);
+	vkDestroyPipeline(dev, gp, NULL);
+	vkDestroyPipelineLayout(dev, pl, NULL);
+	vkDestroyFramebuffer(dev, fb, NULL);
+	vkDestroyRenderPass(dev, rp, NULL);
+	vkDestroyImageView(dev, iv, NULL);
+	vkDestroyImage(dev, img, NULL);
+	vkFreeMemory(dev, im, NULL);
 	freebuf(&rb);
 	return ok ? 0 : 1;
 }

@@ -132,6 +132,16 @@ static void encodeBusy(id<MTLCommandBuffer> cb, id<MTLBuffer> out, uint32_t iter
 	[e endEncoding];
 }
 
+static double timeBusy(id<MTLBuffer> out, uint32_t iters)
+{
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	encodeBusy(cb, out, iters);
+	CFTimeInterval start = CACurrentMediaTime();
+	[cb commit];
+	[cb waitUntilCompleted];
+	return CACurrentMediaTime() - start;
+}
+
 static void calibrate(void)
 {
 	id<MTLBuffer> o = buf(64);
@@ -140,12 +150,8 @@ static void calibrate(void)
 	for (;;) {
 		double t = 1e9;
 		for (int k = 0; k < 3; k++) { // the shortest: lavapipe compiles in the first run, and a busy machine makes one long (cases 38 and 41 then got far too little work)
-			id<MTLCommandBuffer> cb = [queue commandBuffer];
-			encodeBusy(cb, o, it);
-			CFTimeInterval t0 = CACurrentMediaTime();
-			[cb commit];
-			[cb waitUntilCompleted];
-			t = MIN(t, CACurrentMediaTime() - t0);
+			double elapsed = timeBusy(o, it);
+			t = MIN(t, elapsed);
 		}
 		if (t > 0.02 || it >= (1u << 30)) { // times 4 once more is 0: without an end on a card that does nothing
 			busyIters = (uint32_t)(it * (0.05 / t));
@@ -983,6 +989,15 @@ int main(int argc, char **argv)
 			result(37, startAt >= setAt && ev.signaledValue == 3, @"work scheduled %.1f ms after the CPU set the value", (startAt - setAt) * 1e3);
 		}
 		if (want(only, 38)) {
+			// Case 37 just left the GPU idle. Time the actual tail workload here:
+			// clocks can more than double between the initial calibration and this event.
+			uint32_t tail = (uint32_t)MIN((uint64_t)busyIters * 4, (uint64_t)UINT32_MAX);
+			id<MTLBuffer> scratch = buf(64);
+			double first = timeBusy(scratch, tail);
+			double second = timeBusy(scratch, tail);
+			double elapsed = MIN(first, second);
+			if (elapsed > 0 && elapsed < 0.2)
+				tail = (uint32_t)MIN(tail * (0.2 / elapsed), (double)UINT32_MAX);
 			id<MTLSharedEvent> ev = [dev newSharedEvent];
 			MTLSharedEventListener *l = [[MTLSharedEventListener alloc] init];
 			__block CFTimeInterval fired = 0, done = 0;
@@ -990,12 +1005,12 @@ int main(int argc, char **argv)
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
 			encodeBusy(cb, buf(64), 1000);
 			[cb encodeSignalEvent:ev value:1];
-			encodeBusy(cb, buf(64), busyIters * 4);
+			encodeBusy(cb, buf(64), tail);
 			[cb encodeSignalEvent:ev value:2];
 			[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { done = CACurrentMediaTime(); }];
 			[cb commit];
 			[cb waitUntilCompleted];
-			result(38, fired > 0 && fired < done - 0.1, @"listener fired %.0f ms before completion", (done - fired) * 1e3);
+			result(38, fired > 0 && fired < done - 0.1, @"listener fired %.0f ms before completion (tail %u iterations, trials %.0f and %.0f ms)", (done - fired) * 1e3, tail, first * 1e3, second * 1e3);
 		}
 		if (want(only, 39)) {
 			id<MTLSharedEvent> ev = [dev newSharedEvent];
