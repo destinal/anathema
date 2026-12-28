@@ -418,7 +418,7 @@ mod tests {
     fn what_this_version_ships() {
         let of = |s: Ship| all().iter().filter(|k| k.ship == s).map(|k| k.name.trim_start_matches("Anathema")).collect::<Vec<_>>();
         assert_eq!(of(Ship::Required), ["AMFI", "Sandbox", "ACPIPlatform", "Accel"]);
-        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "Platform"]);
+        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "Platform", "PVSCSI"]);
         assert_eq!(of(Ship::Carried), ["GbE", "WiFi", "BTFirmware"]);
     }
 

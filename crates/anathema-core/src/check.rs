@@ -124,6 +124,7 @@ fn judged<'a>(rules: &Value, pci: &'a [Pci], laptop: bool) -> Vec<(&'static str,
         .filter_map(|p| {
             let kind = match p.class >> 8 {
                 0x0101 | 0x0104 | 0x0106 | 0x0107 | 0x0108 => "storage",
+                0x0100 if p.vendor == 0x15ad && p.device == 0x07c0 => "storage", // PVSCSI is a SAS card in VMware, a plain SCSI one in QEMU
                 0x0200 | 0x0280 => "network",
                 0x0300 | 0x0302 | 0x0380 => "gpu",
                 0x0401 | 0x0403 => "audio",
@@ -412,6 +413,8 @@ mod tests {
             (0x010400, 0x1022, 0x7917, None),
             (0x010185, 0x8086, 0x1c00, None),
             (0x010700, 0x1000, 0x0072, None),
+            (0x010700, 0x15ad, 0x07c0, Some("AnathemaPVSCSI")),
+            (0x010000, 0x15ad, 0x07c0, Some("AnathemaPVSCSI")),
             (0x0c0330, 0x8086, 0xa36d, Some("Apple")),
             (0x0c0320, 0x8086, 0x1c26, Some("AnathemaUSB2")),
             (0x0c0310, 0x1002, 0x4397, Some("AnathemaUSB1")),
