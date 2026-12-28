@@ -85,12 +85,13 @@ const MORE_PLACES: [&str; 3] = ["/Library/LaunchDaemons/", "/Library/LaunchAgent
 /// back moves them back. Everything else in that folder is somebody else's.
 const OLD_JOBS: &str = "/Library/LaunchDaemons/";
 const JOBS: &str = "/System/Library/LaunchDaemons/";
-pub const OUR_JOBS: [&str; 11] = [
+pub const OUR_JOBS: [&str; 12] = [
     "com.anathema.bootfix",
     "com.anathema.bootlog",
     "com.anathema.necp",
     "com.anathema.netdetect",
     "net.summyt.anathema.battery-empty",
+    "net.summyt.anathema.brightness",
     "net.summyt.anathema.driver",
     "net.summyt.anathema.login-audio",
     "net.summyt.anathema.metalshaders",

@@ -541,7 +541,9 @@ fn applies_like_apply_sh() {
     assert!(!tree.join("usr/local/sbin/anathema-battery-empty").exists());
     assert_eq!(m["/System/Library/LaunchDaemons/net.summyt.anathema.battery-empty.plist"], (0, 0, 0o644));
     assert_eq!(m["/Library/Anathema/anathema-wifi-return"], (0, 0, 0o755));
+    assert_eq!(m["/Library/Anathema/anathema-brightness"], (0, 0, 0o755));
     assert_eq!(m["/System/Library/LaunchDaemons/net.summyt.anathema.wifi-return.plist"], (0, 0, 0o644));
+    assert_eq!(m["/System/Library/LaunchDaemons/net.summyt.anathema.brightness.plist"], (0, 0, 0o644));
     assert_eq!(m["/Library/Anathema/anathema-login-audio"], (0, 0, 0o755));
     assert_eq!(m["/System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist"], (0, 0, 0o644));
     assert_eq!(m["/private/etc/kcpassword"], (0, 0, 0o600));
