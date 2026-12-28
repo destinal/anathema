@@ -309,8 +309,14 @@ def qemu(args, name, out, disk_args, visible, mem, smp, cpu, card=None):
 def region_page(d, city, error):
     """The region page: the time zone is filled in only when the PC gave a sure one; else choose it by a city."""
     d.wait(test=lambda s: s["ui"]["screen"] == "Region")
-    # on a busy host the state says "Region" before the page is drawn: until then the controls are the last page's
-    if not patient(d.find, error)("Next")["enabled"]:
+    # on a busy host the state says "Region" before the page is drawn: until then the controls, "Next" too, are the last
+    # page's. The time zone's own button tells that this page is there, and by its name whether a zone is chosen
+    def zone_button():
+        try:
+            return d.find("Choose the time zone") and "Choose"
+        except error:
+            return d.find("Change the time zone") and "Change"
+    if patient(zone_button, error)() == "Choose":
         d.click("Choose the time zone"); d.wait(test=lambda s: s["ui"].get("dialog") != "None")
         d.type(city); d.key("Enter")
     d.click("Next")
