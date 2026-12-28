@@ -616,15 +616,23 @@ impl<'a> Updater<'a> {
             return Err("There is not enough free space on the boot partition for this update.".into());
         }
 
-        if let Some(p) = &plan {
-            self.begin(p)?;
-        }
-        if let Some(p) = &parts {
+        // in this view of the partition: another one would not know of what this one still has to write
+        let first = self.macos_first(&fs).map_err(|e| {
+            self.log(&format!("start menu: {e}"));
+            "The boot partition could not be written. Nothing was changed.".to_string()
+        });
+        let begun = first.and_then(|_| plan.as_ref().map_or(Ok(()), |p| self.begin(p))).and_then(|_| match &parts {
             // from here on a cut anywhere is brought to an end by the next start: all new if the boot files are, else all old
-            self.system_begins(p, earlier.is_none()).map_err(|e| {
+            Some(p) => self.system_begins(p, earlier.is_none()).map_err(|e| {
                 self.log(&format!("system update: {e}"));
                 format!("This update does not fit this Mac's system ({e}). Nothing was changed.")
-            })?;
+            }),
+            None => Ok(()),
+        });
+        if let Err(e) = begun {
+            drop(fs);
+            self.menu_as_before(true);
+            return Err(e);
         }
         let old_applied = fs::read(self.paths.applied()).ok();
         let mut record = install_after_apply(install, &m.version, &m.files.iter().map(|f| (f.component.clone(), m.version.clone())).collect::<Vec<_>>());
@@ -659,6 +667,7 @@ impl<'a> Updater<'a> {
             self.log(&format!("apply error: {e}"));
             let restored = if swap_started { self.restore(&m.version, &targets, &mut || ()) } else { self.drop_new(&targets) };
             if restored.is_ok() {
+                self.menu_as_before(true);
                 // nothing is pending any more, so this drops the plan
                 if let Err(e) = self.settle_programs() {
                     self.log(&format!("programs: {e}"));
@@ -943,6 +952,7 @@ impl<'a> Updater<'a> {
         write_atomic(&self.paths.applied(), &serde_json::to_vec_pretty(&applied).map_err(fe)?, 0o644).map_err(fe)?;
         drop(root);
         fs.unmount().map_err(fe)?;
+        self.macos_goes_first();
         // the programs first: the collection in use and the earlier one both list the old and the new ones
         self.system_undone(applied["version"].as_str().unwrap_or(""))?;
         self.programs_undone(applied["version"].as_str().unwrap_or(""))?;
@@ -1365,6 +1375,9 @@ impl<'a> Updater<'a> {
                 self.apply_was_cut();
                 if let Err(e) = self.tidy_layers() {
                     self.log(&format!("Metal layer: {e}"));
+                }
+                if at_rest {
+                    self.menu_as_before(false);
                 }
             }
             out.push(o);

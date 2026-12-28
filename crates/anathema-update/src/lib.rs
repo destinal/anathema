@@ -31,6 +31,7 @@ pub mod login_audio;
 pub mod mac;
 pub mod macho;
 pub mod manifest;
+mod menu;
 pub mod oldlog;
 #[cfg(unix)]
 pub mod prepare;
