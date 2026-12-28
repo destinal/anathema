@@ -2,7 +2,7 @@
 //! desk above one window, the window's footer holding links and buttons. Everything that decides something lives in
 //! controller.rs; this file draws `Flow` and passes the clicks on.
 
-use crate::controller::{self, round_size, size_text, sold_size, Activity, Disk, Fail, Flow, Run, Stage, SEP};
+use crate::controller::{self, round_size, size_text, sold_size, Activity, Disk, Fail, Flow, Run, Stage, Typed, SEP};
 use crate::widgets::*;
 use gtk::glib;
 use gtk::prelude::*;
@@ -114,6 +114,8 @@ pub struct Ui {
     back: gtk::Button,
     next: gtk::Button,
     typed: gtk::Entry,
+    /// the line under the field, kept so that typing does not redraw the page
+    typed_problem: gtk::Label,
     fetch_view: ActView,
     write_view: ActView,
     copy_view: ActView,
@@ -249,6 +251,7 @@ pub fn build(app: &gtk::Application) {
         back: btn("Back", Kind::Plain),
         next: btn("Next", Kind::Primary),
         typed: gtk::Entry::new(),
+        typed_problem: text(" ", Face::Sys, SYS_LABEL, false, RED),
         fetch_view: ActView::new("Download progress"),
         write_view: ActView::new("Write progress"),
         copy_view: ActView::new("macOS download progress"),
@@ -409,6 +412,7 @@ impl Ui {
         }
         self.typed.set_placeholder_text(Some("Name and end of serial number"));
         self.typed.add_css_class("pfield");
+        self.typed.add_css_class("pfield-mono");
         {
             let u = self.clone();
             self.typed.connect_changed(move |_| u.refresh_nav());
@@ -865,12 +869,15 @@ impl Ui {
             clamped(&voice2(&format!("On it now: {on_it}{stop}"), V_SMALL)).upcast(),
             hairline().upcast(),
         ];
-        let prompt = format!("Type {} to confirm you want to erase this {} drive.", d.confirm, size_text(d.size));
+        let prompt = format!("Type the line below to confirm you want to erase this {} drive.", size_text(d.size));
         rows.push(clamped(&voice2(&prompt, V_BODY)).upcast());
+        // on its own line in the machine face, where 0 O, 1 I l, 5 S and 8 B differ
+        rows.push(clamped(&text(&d.confirm, Face::Mono, MONO_CONFIRM, false, INK)).upcast());
         self.typed.unparent();
-        name_it(&self.typed, &prompt);
+        name_it(&self.typed, &format!("{prompt} {}", d.confirm));
         rows.push(self.typed.clone().upcast());
-        rows.push(clamped(&voice_muted("Type it exactly, including capitals and spaces.", V_SMALL)).upcast());
+        self.typed_problem.unparent();
+        rows.push(self.typed_problem.clone().upcast());
         rows.push(clamped(&voice_muted("Your system will ask you to approve this. You can\u{2019}t cancel once writing starts.", V_SMALL)).upcast());
         let (gap, pad) = if short { (8, 10) } else { (12, 20) };
         self.page_with(rows, gap, pad)
@@ -1008,16 +1015,24 @@ impl Ui {
     }
 
     fn refresh_nav(self: &Rc<Self>) {
-        let (stage, fetch, picked, confirming, found, copy) = {
+        let (stage, fetch, picked, found, copy) = {
             let f = self.flow.borrow();
-            (f.stage, f.fetch_run.clone(), f.picked_disk().is_some(), f.confirming.clone(), f.helper_found(), f.copy_run.clone())
+            (f.stage, f.fetch_run.clone(), f.picked_disk().is_some(), f.helper_found(), f.copy_run.clone())
         };
         let copying = stage == Stage::Choosing && copy != Run::Idle;
+        let typed = self.flow.borrow().typed_result(&self.typed.text());
+        let problem = match typed {
+            Typed::Wrong => "That doesn\u{2019}t match. Compare it with the line above, one character at a time.",
+            Typed::Alike => "Another drive looks almost the same. Type it exactly as shown, capitals included.",
+            // a space keeps the line's height, so nothing jumps
+            Typed::Accepted | Typed::Incomplete => " ",
+        };
+        set_text(&self.typed_problem, problem, Face::Sys, SYS_LABEL, false, RED);
         let (label, kind, can) = match stage {
             Stage::Welcome => ("Begin", Kind::Primary, found),
             Stage::Fetching => ("Choose a USB drive", Kind::Primary, fetch == Run::Finished),
             Stage::Choosing => ("Next", Kind::Primary, picked),
-            Stage::Confirming => ("Erase and write", Kind::Danger, confirming.as_ref().is_some_and(|d| controller::name_matches(&self.typed.text(), d))),
+            Stage::Confirming => ("Erase and write", Kind::Danger, typed == Typed::Accepted),
             Stage::Writing => ("Next", Kind::Primary, false),
             Stage::Done => ("Finish", Kind::Primary, true),
         };

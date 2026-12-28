@@ -4,6 +4,7 @@
 //!
 //! Nothing here downloads, hashes, checks a signature, lists a disk or writes a byte. The helper does all of that.
 
+use gtk::glib;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -95,9 +96,77 @@ impl Disk {
     }
 }
 
-/// "Erase and write" needs the text the helper asks for typed exactly (spaces around it do not count).
-pub fn name_matches(typed: &str, disk: &Disk) -> bool {
-    !typed.trim().is_empty() && typed.trim() == disk.confirm.trim()
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Typed {
+    Accepted,
+    Incomplete,
+    Wrong,
+    Alike,
+}
+
+/// What was typed against the text the helper asks for. Capitals, spaces at the ends and characters that look alike
+/// (0 O, 1 I l, 2 Z, 5 S, 8 B) are forgiven while only the picked drive can be meant; the helper is still given its
+/// own text. `attached` is every drive that is listed, those that cannot be picked for looking alike too; the picked
+/// one may be among them. The same rule as Safety.swift and NameMatch.cs, with the cases of
+/// apps/shared/confirm-cases.json.
+pub fn check_typed<'a>(typed: &str, disk: &Disk, attached: impl IntoIterator<Item = &'a Disk>) -> Typed {
+    let asked = tidy(&disk.confirm);
+    let entry = tidy(typed);
+    if asked.is_empty() {
+        return Typed::Incomplete;
+    }
+    if entry == asked {
+        return Typed::Accepted;
+    }
+    let loose = fold(&entry);
+    if loose == fold(&asked) {
+        return if attached.into_iter().any(|d| d.id != disk.id && could_mean(&loose, d)) { Typed::Alike } else { Typed::Accepted };
+    }
+    if entry.chars().count() < asked.chars().count() {
+        Typed::Incomplete
+    } else {
+        Typed::Wrong
+    }
+}
+
+/// Trimmed, and composed (NFC): an accent typed as two characters is the same letter.
+fn tidy(s: &str) -> String {
+    let s = s.trim();
+    // GLib stops at a NUL, which would cut the text short
+    if s.contains('\0') {
+        return s.to_string();
+    }
+    glib::normalize(s, glib::NormalizeMode::DefaultCompose).to_string()
+}
+
+fn fold(s: &str) -> String {
+    tidy(s)
+        .chars()
+        .map(|c| {
+            let mut lower = c.to_lowercase();
+            match match (lower.next(), lower.next()) {
+                (Some(l), None) => l,
+                _ => c,
+            } {
+                '0' => 'o',
+                '1' | 'i' => 'l',
+                '2' => 'z',
+                '5' => 's',
+                '8' => 'b',
+                other => other,
+            }
+        })
+        .collect()
+}
+
+/// Whether the folded entry also reads as `d`: its text, or its name and any end of its serial number.
+fn could_mean(loose: &str, d: &Disk) -> bool {
+    if loose == fold(&d.confirm) {
+        return true;
+    }
+    let Some(rest) = loose.strip_prefix(&(fold(&d.name()) + " ")) else { return false };
+    let serial: String = d.serial.chars().filter(char::is_ascii_alphanumeric).collect();
+    !rest.is_empty() && fold(&serial).ends_with(rest)
 }
 
 /// Decimal sizes with one decimal at most: `31.9 GB`.
@@ -759,6 +828,11 @@ impl Flow {
         }
     }
 
+    /// How what was typed stands against the drive on Confirm, with every drive of the last listing attached.
+    pub fn typed_result(&self, typed: &str) -> Typed {
+        self.confirming.as_ref().map_or(Typed::Incomplete, |d| check_typed(typed, d, self.drives.iter().chain(&self.alike)))
+    }
+
     pub fn go_confirm(&mut self) {
         if let Some(d) = self.picked_disk().cloned() {
             if self.too_small(&d) {
@@ -788,8 +862,8 @@ impl Flow {
     /// "Erase and write". The drive is listed once more first: if it is gone or changed, nothing is started and the
     /// person is sent back to pick again (`write` checks it all again itself; this is for the message).
     pub fn confirm_write(&mut self, typed: &str) -> Result<(), &'static str> {
-        let d = self.confirming.clone().ok_or("No USB drive is chosen.")?;
-        if !name_matches(typed, &d) {
+        self.confirming.as_ref().ok_or("No USB drive is chosen.")?;
+        if self.typed_result(typed) != Typed::Accepted {
             return Err("What was typed does not match the drive.");
         }
         if self.fetched.is_none() {
@@ -947,8 +1021,15 @@ impl Flow {
 
     fn recheck_done(&mut self) {
         let Some(seen) = self.confirming.clone() else { return };
+        let typed = self.last_typed.clone();
         match self.drives.iter().find(|d| d.id == seen.id).filter(|now| seen.same_as(now)).cloned() {
             Some(now) => {
+                // a drive plugged in meanwhile may look like what was typed: ask again with this list
+                if check_typed(&typed, &now, self.drives.iter().chain(&self.alike)) != Typed::Accepted {
+                    self.write_run = Run::Idle;
+                    self.stage = Stage::Confirming;
+                    return;
+                }
                 let Some(f) = self.fetched.clone() else { return };
                 let mut args = write_args(&Fetched { path: f.0, sha256: f.1 }, &now);
                 if let Some(pack) = self.macos_path.clone().filter(|_| self.wants_macos) {
@@ -1120,21 +1201,64 @@ mod tests {
         assert!(!Disk::from_value(&v).unwrap().ok);
     }
 
+    fn word(t: Typed) -> &'static str {
+        match t {
+            Typed::Accepted => "accepted",
+            Typed::Incomplete => "incomplete",
+            Typed::Wrong => "wrong",
+            Typed::Alike => "alike",
+        }
+    }
+
+    /// Every case of the list the Mac and Windows apps run too.
     #[test]
-    fn names_match_exactly_but_spaces_around_do_not_count() {
-        let d = disk("sdb", "SanDisk Ultra", 1, true);
-        assert!(name_matches("SanDisk Ultra 0C41", &d));
-        assert!(name_matches("  SanDisk Ultra 0C41 ", &d));
-        assert!(!name_matches("sandisk ultra 0c41", &d));
-        assert!(!name_matches("SanDisk Ultra", &d), "the name alone");
-        assert!(!name_matches("0C41", &d));
-        assert!(!name_matches("", &d));
-        // no model: the id is the name
-        let d = disk("sdc", "  ", 1, true);
-        assert_eq!(d.name(), "sdc");
-        // a helper that does not say what to type: nothing confirms
-        let d = Disk { confirm: String::new(), ..d };
-        assert!(!name_matches("", &d) && !name_matches("sdc", &d));
+    fn typed_text_follows_the_shared_cases() {
+        let v: Value = serde_json::from_str(include_str!("../../../apps/shared/confirm-cases.json")).unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 30);
+        let mut bad = Vec::new();
+        for c in cases {
+            let drives: Vec<Disk> = c["drives"].as_array().unwrap().iter().map(|d| Disk::from_value(d).unwrap()).collect();
+            let picked = &drives[c["selected"].as_u64().unwrap() as usize];
+            let got = word(check_typed(c["typed"].as_str().unwrap(), picked, &drives));
+            if got != c["result"].as_str().unwrap() {
+                bad.push(format!("{}: {got}", c["name"]));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A drive that is attached but cannot be picked counts, and so does one plugged in just before the write: nothing
+    /// is written, and the helper is otherwise given its own text.
+    #[test]
+    fn a_look_alike_attached_but_not_listed_stops_a_loose_entry() {
+        let dir = scratch("alike");
+        let line = |id: &str, serial: &str, ok: bool| json!({"event":"disk","id":id,"model":"Stick","size":16_000_000_000u64,"system":false,"ok":ok,"reason":if ok {""} else {"not-alone"},"serial":serial,"identity":"aa","confirm":format!("Stick {}", &serial[serial.len() - 4..])}).to_string();
+        let helper = fake_helper(&dir);
+        let one = line("sdb", "AA11M5WQ", true) + "\n";
+        let two = one.clone() + &line("sdc", "BB22MSWQ", false) + "\n";
+        std::fs::write(dir.join("disks.out"), &one).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let mut f = Flow::new(Some(helper), dir.join("cache"), tx);
+        f.fetched = Some(("/img".into(), "ab".into()));
+        f.stage = Stage::Choosing;
+        f.start_disks();
+        pump(&mut f, &rx, |f| f.drives_loaded);
+        f.pick("sdb");
+        f.go_confirm();
+        assert_eq!(f.typed_result("stick mswq"), Typed::Accepted);
+        // the second one appears between typing and writing
+        std::fs::write(dir.join("disks.out"), &two).unwrap();
+        f.confirm_write("stick mswq").unwrap();
+        pump(&mut f, &rx, |f| !f.disks_running());
+        assert_eq!((f.stage, &f.write_run), (Stage::Confirming, &Run::Idle));
+        assert!(f.write.is_none());
+        assert_eq!(f.typed_result("stick mswq"), Typed::Alike);
+        assert!(f.confirm_write("stick mswq").is_err());
+        // its exact text still does
+        f.confirm_write("Stick M5WQ").unwrap();
+        pump(&mut f, &rx, |f| f.stage == Stage::Writing && f.write.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

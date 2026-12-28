@@ -609,9 +609,9 @@ Body:
    **That doesn’t match. Compare it with the line above, one character at a time.** or, when the entry could also mean
    another attached drive, **Another drive looks almost the same. Type it exactly as shown, capitals included.**
 
-   What counts (macOS and Windows): the text itself; or one that differs only by capitals, spaces at the ends or the
+   What counts: the text itself; or one that differs only by capitals, spaces at the ends or the
    look-alikes above, while no other attached drive could be meant by it. The helper is always given its own text and
-   compares exactly. The cases are in `apps/shared/confirm-cases.json`, run by both apps' tests.
+   compares exactly. The cases are in `apps/shared/confirm-cases.json`, run by all three apps' tests.
 8. `voice-small` `muted`: `{ADMIN_PROMPT}` **You can’t cancel once writing starts.**
 
 `{ADMIN_PROMPT}`:
@@ -622,8 +622,7 @@ Body:
 | macOS | macOS will ask for your password. |
 | Linux | Your system will ask you to approve this. |
 
-Footer: Back, danger **Erase and write** (disabled until the tick is on and what was typed counts, see 7; the Linux app
-still wants the exact text, spaces around it ignored). No Return key
+Footer: Back, danger **Erase and write** (disabled until the tick is on and what was typed counts, see 7). No Return key
 default. Before writing starts, the drive list is read again. If the drive is gone or changed, stop with the
 `drive-gone` error (7.1).
 
