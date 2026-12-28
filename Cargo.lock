@@ -111,6 +111,7 @@ dependencies = [
  "anathema-fat",
  "anathema-kc",
  "anathema-media",
+ "anathema-mediapack",
  "anathema-migrate",
  "anathema-update",
  "anathema-xboot",

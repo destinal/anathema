@@ -17,7 +17,7 @@ DIR gets parts.json (the signed list), recipe-part.json (how each file is made; 
 own.txt (those), boot/ (the boot files; the collection still has the installation's own list of programs),
 trustcache.bin (that list and the programs that are replaced, which have to run until the restart and again after an
 undo) and started.json, which system-update.sh --started holds the finished release against."""
-import argparse, hashlib, json, os, plistlib, re, struct, subprocess, sys, tarfile
+import argparse, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
@@ -51,6 +51,8 @@ PROGRESS, START = "/System/Library/LaunchDaemons/com.apple.InstallerProgress.pli
 NAMING = ("usr/libexec/init_featureflags", "Library/LaunchDaemons/com.anathema.bootfix.plist", "System/Library/LaunchDaemons/com.anathema.bootfix.plist",
           "System/Library/LaunchDaemons/com.anathema.btstub.plist", "System/Library/LaunchDaemons/com.anathema.sustub.plist")
 OLD_NAME, NEW_NAME = b"/usr/local/sbin/anathema-", b"/Library/Anathema/anathema-"
+# the cards' firmware and its licences: the update makes this folder too, and the files travel packed (make-kit.py)
+FIRMWARE = ("/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt")
 PARTS = ("/Library/Anathema/Drivers/parts/parts.tgz", RECORD)
 WIFI = "AnxWiFi80211.kext"  # IO80211_DRIVER in crates/anathema-core/src/kc.rs
 # macOS's shared cache and the one of its drivers outside the kernel: our changes in both are a few instructions
@@ -150,7 +152,7 @@ class Disk:
             if LAYER.match(f[0]):
                 if f[1] != "d": self.layer[f[0]] = f[4]
                 continue
-            if f[0] in PARTS or f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
+            if f[0] in PARTS + FIRMWARE or f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
 
     def get(self, path, tmp):
         subprocess.run([self.media, "apfs-edit", self.disk + "@p2", "--volume", "M27", "get", path, "--out", tmp], check=True, stdout=subprocess.DEVNULL)
@@ -321,7 +323,7 @@ def main():
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
     unlike = [q for d in before_all for q in d.files if q in new.files and another_kind(d.files[q], new.files[q])]
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
-    homeless = [q for d in before_all for q in new.files if q not in d.files and q not in PARTS and os.path.dirname(q) not in d.folders]  # the update makes the parts' folders
+    homeless = [q for d in before_all for q in new.files if q not in d.files and q not in PARTS + FIRMWARE and os.path.dirname(q) not in d.folders]  # the update makes these folders
     if homeless: no("the version before has no folder for " + ", ".join(homeless[:20]))
     files, translate, patch, insert, copy, strings, link, own, unknown, replaced = [], {}, {}, {}, {}, [], [], [], [], set()
     tmp = [os.path.join(a.out, n) for n in ("old.tmp", "new.tmp")]
@@ -347,6 +349,9 @@ def main():
         if not o: e["mode"] = n[1] & 0o755
         if q == LAYER_JOB: continue
         if q in PARTS: link.append(q); continue
+        if q in FIRMWARE:
+            to = os.path.join(a.out, "firmware", os.path.basename(q)); os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copy(new.get(q, tmp[1]), to); continue
         if q == PROGRESS:
             # each Mac makes it from the one that was switched off, which goes (progress.rs in crates/anathema-rootapply)
             if o or not all(PROGRESS + ".off" in d.files for d in before_all) or PROGRESS + ".off" in new.files or START not in new.files: unknown.append(q)

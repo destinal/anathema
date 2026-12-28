@@ -6,7 +6,7 @@ For the installer of 0.2.0. Problems and what to try are in [troubleshooting](tr
 
 - **Processor:** Intel from the 4th to the 10th generation works best. AMD Ryzen is experimental. 11th to 14th generation Intel chips have new start code in 0.1.3, tried only with simulated processors in virtual machines, not on a real PC. Low-power Pentium, Celeron and Atom chips most likely stop while macOS starts.
 - **BIOS:** if Windows on the PC uses BitLocker, save its recovery key first (Windows can ask for it afterwards). Then: UEFI, Secure Boot off, Resize BAR off.
-- **Graphics:** not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a new driver (NVClean). It needs NVIDIA's firmware: say yes when the installer offers to download it. A macOS that is already installed can't fetch it later.
+- **Graphics:** not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a new driver (NVClean). The firmware they need comes with the installer.
 - **Network:** a cable is the safe choice. Realtek 2.5 and 5 Gbit ports (RTL8125, RTL8126) have a driver now, and five more kinds of wired cards. Built-in Wi-Fi is new, slow and for [some cards](#wi-fi) only; earlier builds of the drivers have joined networks on real PCs, this one has not run on one.
 - **Laptops:** built-in keyboards and touchpads have drivers now. Keep a USB keyboard and mouse at hand.
 - **Drivers marked "New"** in the installer have not run on a real PC yet. If three starts in a row fail, the PC starts without them and says so.
@@ -42,7 +42,7 @@ This list is checked by a test against `crates/anathema-core/data/kexts.json`, t
 
 ### Wi-Fi
 
-Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware is not in the installer: it shows the maker's licence and downloads the files on your PC after a yes. After a no, macOS works and Wi-Fi stays off. A hidden network does not come back by itself after its access point was away for about a minute; opening the Wi-Fi settings brings it back.
+Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware these cards need comes with the installer, so Wi-Fi needs no other connection first. A hidden network does not come back by itself after its access point was away for about a minute; opening the Wi-Fi settings brings it back.
 
 | Cards | Driver | State | What we know |
 | --- | --- | --- | --- |
@@ -86,7 +86,7 @@ Keep a USB keyboard and mouse at hand. There are no gestures; two-finger scrolli
 | Screen of VMware's virtual machines (SVGA II) | AnathemaFB | Tried on a model only | But in VMware Workstation 26 version 1.1.3 drew the desktop, also after a restart, and took 6 sizes asked for from inside, up to 3840x2160 (22 are offered). macOS refuses to sleep in VMware, only the screen goes dark. Following the size of VMware's window was only seen on QEMU's copy of this card. The processor draws, there's no 3D. The desktop is meant to take the size of VMware's window; while it does, System Settings lists only that size. The boot argument `anvmtools=0` turns this off, `anfb=0` the driver. |
 | Network card of VMware's virtual machines (vmxnet3) | AnathemaVMX | Tried on a model only | Marked "New". In VMware Workstation 26 it got its address by itself, also after a restart, and moved 600 MB each way without a wrong byte. It was not faster than the e1000e card there. |
 | Disk controller of VMware's virtual machines (PVSCSI) | AnathemaPVSCSI | Tried on a model only | But in VMware Workstation 26 a second disk on it kept 600 MB without a wrong byte. Starting macOS from such a disk was only seen on QEMU's copy of this controller. `anx_off=pvscsi` turns the driver off: not on a Mac that starts from this disk. |
-| NVIDIA graphics cards: RTX 30 (GA104, GA107) and RTX 50 | NVClean | Tried on a real card in a virtual machine | It needs NVIDIA's firmware, which the installer offers to download. Without it, or if the card doesn't start, the processor draws the desktop. |
+| NVIDIA graphics cards: RTX 30 (GA104, GA107) and RTX 50 | NVClean | Tried on a real card in a virtual machine | The firmware comes with the installer. If the card doesn't start, the processor draws the desktop. |
 | Graphics and own screen of laptops with AMD's Ryzen 5000 processors (Cezanne, 1002:1638) | AnathemaRadeon | Tried on a real card in a virtual machine | Marked "New". One laptop's chip drew the desktop on its own screen. No other screens, no video decoding. If the screen stays black, start with `anx_off=radeon`: the processor draws, as before. |
 | Graphics of Intel's 4th generation Core processors (HD 4600) | AnathemaHSW | Not supported | In development. |
 | Other graphics cards: AMD, Intel, other NVIDIA | none | Not supported | The desktop is drawn by the processor. |

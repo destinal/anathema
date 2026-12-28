@@ -99,6 +99,8 @@ fn list(at: &str) -> Value {
 struct Pc {
     d: PathBuf,
     list: Value,
+    /// the firmware file the installation kept
+    kept: PathBuf,
 }
 
 impl Pc {
@@ -106,7 +108,14 @@ impl Pc {
         let d = std::env::temp_dir().join(format!("anathema-later-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("root/fw")).unwrap();
-        Pc { d, list: list(at) }
+        let kept = d.join("kept");
+        Pc { d, list: list(at), kept }
+    }
+
+    /// The Wi-Fi card's files, licence and notice, in a file on this PC.
+    fn keeps_wifi(&self) {
+        let files = ["a.txt", "d/note", "d/one.bin", "d/two.bin"].map(|p| format!("bytes of {p}").into_bytes());
+        fs::write(&self.kept, anathema_mediapack::firmware::build(&files).unwrap()).unwrap();
     }
 
     fn has(&self, dir: &str, name: &str, bytes: &[u8]) {
@@ -117,7 +126,7 @@ impl Pc {
     fn run(&self, args: &[&str], kexts: &[&str], room: u64) -> (i32, Vec<Value>) {
         let a = ask(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
         let driver = |k: &str| kexts.contains(&k);
-        let on = Installed::new(a.pci.clone(), a.usb.clone(), &driver).with(self.list.clone(), &self.d.join("root"));
+        let on = Installed::new(a.pci.clone(), a.usb.clone(), &driver).with(self.list.clone(), &self.d.join("root")).from_file(self.kept.clone());
         let mut said = Vec::new();
         let r = step(&a, &on, &List::of(&self.list), &self.d.join("cache"), Some(room), &mut |v| said.push(v));
         (r, said)
@@ -129,7 +138,7 @@ impl Pc {
         n
     }
 
-    fn accept(&self, licence: usize) -> String {
+    fn licence(&self, licence: usize) -> String {
         self.list["licences"][licence]["sha256"].as_str().unwrap().into()
     }
 }
@@ -146,10 +155,11 @@ const ROOM: u64 = 1 << 40;
 #[test]
 fn the_cards_are_arguments() {
     let a = |t: &[&str]| ask(&t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    let want = Ask { pci: vec![(0x8086, 0xa0f0), (0x10de, 0x2484)], usb: vec![(0x8087, 0x26, true), (0x46d, 0xc52b, false)], accepted: vec!["ab".into()], needed: true };
-    assert_eq!(a(&["--pci", "8086:a0f0,10de:2484", "--usb", "8087:0026:bt,046d:c52b", "--accept-licence", "ab", "--needed"]), Some(want));
+    let want = Ask { pci: vec![(0x8086, 0xa0f0), (0x10de, 0x2484)], usb: vec![(0x8087, 0x26, true), (0x46d, 0xc52b, false)], needed: true, ..Ask::default() };
+    assert_eq!(a(&["--pci", "8086:a0f0,10de:2484", "--usb", "8087:0026:bt,046d:c52b", "--needed"]), Some(want));
+    assert_eq!(a(&["--offline"]), Some(Ask { offline: true, ..Ask::default() }));
     assert_eq!(a(&[]), Some(Ask::default()));
-    for bad in [&["--pci"][..], &["--pci", "8086"], &["--pci", "8086:12345"], &["--usb", "8086:1:x"], &["--other", "1"]] {
+    for bad in [&["--pci"][..], &["--pci", "8086"], &["--pci", "8086:12345"], &["--usb", "8086:1:x"], &["--other", "1"], &["--accept-licence", "ab"]] {
         assert_eq!(a(bad), None, "{bad:?}");
     }
 }
@@ -176,7 +186,7 @@ fn says_what_is_missing_without_a_network() {
     let p = Pc::new("needed", &n.at);
     let needed = |usb: &str, kexts: &[&str]| p.run(&["--needed", "--pci", "8086:0001,10de:2484,8086:9999", "--usb", usb], kexts, ROOM);
     let (r, said) = needed("0bda:b85b:bt", &ALL);
-    let maker = |l: usize, part: &str, bytes: usize| json!({"licence": p.accept(l), "parts": [part], "bytes": bytes});
+    let maker = |l: usize, part: &str, bytes: usize| json!({"licence": p.licence(l), "parts": [part], "bytes": bytes});
     let mut makers = said[0]["makers"].as_array().unwrap().clone();
     makers.sort_by_key(|m| m["bytes"].as_u64());
     assert_eq!((r, said.len(), makers), (0, 1, vec![maker(1, "Bluetooth adapter", 13), maker(0, "Wi-Fi card", 26), maker(2, "graphics card", package().len())]));
@@ -193,17 +203,15 @@ fn says_what_is_missing_without_a_network() {
 }
 
 #[test]
-fn downloads_only_what_is_missing_and_only_after_the_yes() {
+fn downloads_only_what_is_missing_and_asks_nothing() {
     let n = net();
     let p = Pc::new("yes", &n.at);
     p.has("fw", "one.bin", b"bytes of d/one.bin");
-    let pci = ["--pci", "8086:0001,10de:2484"];
-    let (r, said) = p.run(&pci, &ALL, 0);
-    assert_eq!((r, said.len()), (3, 1), "a full disk is no reason not to show the licence: {said:?}");
-    assert!(!p.cache().iter().any(|f| f.contains(".bin") || f == "p.run"), "{:?}", p.cache());
-    let (r, said) = p.run(&[pci[0], pci[1], "--accept-licence", &p.accept(0)], &ALL, ROOM);
+    let (r, said) = p.run(&["--pci", "8086:0001"], &ALL, 0);
+    assert_eq!((r, &said[1]["code"]), (1, &json!("disk-full")));
+    let (r, said) = p.run(&["--pci", "8086:0001"], &ALL, ROOM);
     let names: Vec<&str> = said[1]["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().rsplit('/').next().unwrap()).collect();
-    assert_eq!((r, names), (0, vec!["A", "d-note", "two.bin"]), "the other maker's was declined");
+    assert_eq!((r, names), (0, vec!["A", "d-note", "two.bin"]));
     assert_eq!(said[1]["files"][2]["size"], 18);
     assert!(!n.asked.lock().unwrap().iter().any(|(f, _)| f == "p.run" || f == "d/one.bin"));
     let there: Vec<Vec<u8>> = said[1]["files"].as_array().unwrap().iter().map(|f| fs::read(f["path"].as_str().unwrap()).unwrap()).collect();
@@ -216,7 +224,7 @@ fn a_broken_download_goes_on() {
     let n = net();
     let p = Pc::new("broken", &n.at);
     *n.cut.lock().unwrap() = Some(120_000);
-    let (r, said) = p.run(&["--pci", "10de:2484", "--accept-licence", &p.accept(2)], &ALL, ROOM);
+    let (r, said) = p.run(&["--pci", "10de:2484"], &ALL, ROOM);
     assert_eq!(r, 0, "{said:?}");
     let asked: Vec<u64> = n.asked.lock().unwrap().iter().filter(|(f, _)| f == "p.run").map(|a| a.1).collect();
     assert_eq!(asked.last(), Some(&120_000), "{asked:?}");
@@ -228,10 +236,10 @@ fn a_broken_download_goes_on() {
 fn offline_wrong_bytes_and_a_full_disk_have_their_words() {
     let n = net();
     let p = Pc::new("faults", &n.at);
-    let (r, said) = p.run(&["--usb", "0bda:b85b:bt", "--accept-licence", &p.accept(1)], &ALL, ROOM);
+    let (r, said) = p.run(&["--usb", "0bda:b85b:bt"], &ALL, ROOM);
     assert_eq!((r, &said[1]["code"]), (1, &json!("wrong-file")), "{said:?}");
     assert!(!p.cache().iter().any(|f| f.starts_with("bad.bin")));
-    let gpu_only = ["--pci", "10de:2484", "--accept-licence", &p.accept(2)];
+    let gpu_only = ["--pci", "10de:2484"];
     let before = n.asked.lock().unwrap().len();
     let need = (package().len() + 2 * gpu().len() + (100 << 20)) as u64;
     let had: u64 = fs::read_dir(p.d.join("cache/firmware")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
@@ -243,4 +251,54 @@ fn offline_wrong_bytes_and_a_full_disk_have_their_words() {
     let q = Pc::new("offline", "http://127.0.0.1:1");
     let (r, said) = q.run(&["--pci", "8086:0001"], &ALL, ROOM);
     assert_eq!((r, &said[1]["code"]), (1, &json!("offline")), "{said:?}");
+}
+
+fn names(said: &Value) -> Vec<&str> {
+    said["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().rsplit('/').next().unwrap()).collect()
+}
+
+const WIFI: [&str; 4] = ["A", "d-note", "one.bin", "two.bin"];
+
+/// The file on this PC has the graphics card's firmware, too: nothing is downloaded, and its package's size is not counted.
+#[test]
+fn a_graphics_card_gets_its_files_from_this_pc() {
+    let n = net();
+    let p = Pc::new("graphics", &n.at);
+    let mut files = ["a.txt", "d/note", "d/one.bin", "d/two.bin"].map(|p| format!("bytes of {p}").into_bytes()).to_vec();
+    files.extend([gpu(), b"bytes of g.txt".to_vec()]);
+    fs::write(&p.kept, anathema_mediapack::firmware::build(&files).unwrap()).unwrap();
+    let pci = ["--offline", "--pci", "8086:0001,10de:2484"];
+    let (r, said) = p.run(&[pci[0], pci[1], pci[2], "--needed"], &ALL, ROOM);
+    assert_eq!((r, said[0]["makers"].as_array().unwrap().iter().map(|m| m["bytes"].as_u64().unwrap()).collect::<Vec<_>>()), (0, vec![0, 0]));
+    let (r, said) = p.run(&pci, &ALL, ROOM);
+    let mut got = names(&said[1]);
+    got.sort();
+    assert_eq!((r, got), (0, vec!["A", "G", "d-note", "g.bin", "one.bin", "two.bin"]));
+    assert_eq!(n.asked.lock().unwrap().len(), 0, "no server");
+}
+
+/// Without the internet: what this PC has goes in, only the card whose files are missing waits, and no server is tried.
+#[test]
+fn offline_adds_what_this_pc_has() {
+    let n = net();
+    let p = Pc::new("without", &n.at);
+    p.keeps_wifi();
+    let (r, said) = p.run(&["--offline", "--pci", "8086:0001,10de:2484"], &ALL, ROOM);
+    assert_eq!((r, names(&said[1])), (0, WIFI.to_vec()), "{said:?}");
+    let (r, said) = p.run(&["--offline", "--pci", "10de:2484"], &ALL, ROOM);
+    assert_eq!((r, &said[1]["code"]), (1, &json!("offline")));
+    // damaged on the disk: that is not "the wrong files were downloaded"
+    fs::remove_dir_all(p.d.join("cache")).unwrap();
+    let whole = fs::read(&p.kept).unwrap();
+    let at = whole.windows(18).position(|w| w == b"bytes of d/two.bin").unwrap();
+    let mut b = whole;
+    b[at] ^= 1;
+    fs::write(&p.kept, b).unwrap();
+    let (r, said) = p.run(&["--offline", "--pci", "8086:0001"], &ALL, ROOM);
+    assert_eq!((r, &said[1]["code"]), (1, &json!("offline")), "{said:?}");
+    assert_eq!(n.asked.lock().unwrap().len(), 0, "no server");
+    // online the same file is mended by a download
+    let (r, said) = p.run(&["--pci", "8086:0001"], &ALL, ROOM);
+    assert_eq!((r, names(&said[1])), (0, WIFI.to_vec()));
+    assert_eq!(n.asked.lock().unwrap().iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["d/two.bin"]);
 }

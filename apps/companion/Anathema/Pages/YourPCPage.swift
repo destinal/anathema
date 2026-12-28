@@ -11,7 +11,8 @@ struct YourPCPage: View {
             if let setup = model.cardSetup {
                 Section {
                     Row(title: setup.step == .added ? "Restart to finish setting up" : "Finish setting up your \(setup.parts)",
-                        about: setup.step == .added ? "Everything is in place." : "Files from the maker are missing. You can add them now.",
+                        about: setup.step == .added ? setup.left.isEmpty ? "Everything is in place." : "The files for your \(setup.parts) are in place."
+                            : setup.downloads ? "Files from the maker are missing. You can add them now." : "The files are already on this PC. You can add them now.",
                         symbol: "arrow.down.circle.fill", color: .blue) {
                         Button(setup.step == .added ? "Restart…" : "Continue…") { model.go(.cards) }.buttonStyle(.borderedProminent)
                     }

@@ -76,7 +76,7 @@ struct NoticeText: Equatable {
 
     init(cards: [String]) {
         title = "Finish setting up your \(CardSetup.names(cards))"
-        line = "Files from the maker are missing. You can add them now."
+        line = "Files from the maker still have to be added. You can do that now."
         button = "Open Anathema"
     }
 }
@@ -195,7 +195,7 @@ final class CheckProgram: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task {
             let cards = CardNotice(.standard)
-            if let parts = cards.due(await CardProgram().needs()), CardNotice.online, await show(NoticeText(cards: parts), updates: false) {
+            if let parts = cards.due(await CardProgram().needs(), online: CardNotice.online), await show(NoticeText(cards: parts), updates: false) {
                 cards.told(parts)
                 return
             }

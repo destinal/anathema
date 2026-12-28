@@ -85,9 +85,9 @@ Password only for `kept` and `on-trial`. For `trial-over`, `trial-failed`, `off-
 the service knows each file by its SHA-256 in the list built into it (`crates/anathema-core/data/firmware.json`), and takes name and folder from there. Files are root's and nobody else can change them.
 Answer `{"ok":true,"files":3}`; the driver reads them at the next start. `not-firmware` (+ `detail`): a file that isn't in the list, no firmware, or firmware without its licence; nothing is written then, and no password is asked for.
 
-Before that, the files are found and downloaded by `anathema-driver firmware [--needed] --pci V:D,... --usb V:D[:bt],... [--accept-licence SHA256,...]`, which has no rights and refuses to run as root. One JSON object a line:
+Before that, the files are found and downloaded by `anathema-driver firmware [--needed] [--offline] --pci V:D,... --usb V:D[:bt],...`, which has no rights and refuses to run as root. One JSON object a line:
 - `firmware-needed` with `makers` (`licence`: SHA-256 of its text, `parts`, `bytes`): what is missing or damaged on this system for these cards. Empty: nothing, and the download folder is deleted. With `--needed` it ends here, without the network.
-- `firmware-licence` (`sha256`, `text`, `from`) for each maker whose licence is not accepted yet; exit code 3 when nothing was accepted.
+- Files in `/Library/Anathema/Firmware/macos.firmware`, which the installer leaves there, are taken from this PC; only the rest is downloaded. With `--offline` nothing is downloaded. Nobody is asked about a licence: the texts are in `macos.firmware.txt` beside it.
 - `progress` (`done`, `total`, `unit`), then `firmware-ready` with `files` (`path`, `size`): what to send with `firmware`.
 - `error` with `code`: `offline`, `wrong-file`, `disk-full` (`needed_mb`, `free_mb`).
 Otherwise the codes below. A service from before 0.2.0 answers `bad-request`.
@@ -210,3 +210,4 @@ While something is on trial, or a notice is from this start, the service keeps `
   3. A driver that hangs: one press of the power button (hold it until the PC is off). The PC doesn't restart by itself then, as it does after a panic.
 - 12-27, 10 (addition): `firmware`.
 - 12-27, 11 (addition): the command `anathema-driver firmware`.
+- 12-28, 12 (change, before any release): `--offline`; `--accept-licence` and `firmware-licence` are gone.

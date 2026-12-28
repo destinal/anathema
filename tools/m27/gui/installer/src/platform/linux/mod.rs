@@ -234,6 +234,10 @@ impl Platform for Linux {
     fn notes(&self) -> Vec<String> {
         std::mem::take(&mut *self.notes.lock().unwrap())
     }
+    fn firmware_file(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/run/anathema/macos.firmware")).filter(|f| f.is_file())
+    }
+
     fn media(&self) -> Option<PathBuf> {
         // a TEST image takes the copy from a drive of its own: in a test VM the installer's drive has none
         if let Some(d) = disks::test_pack() {

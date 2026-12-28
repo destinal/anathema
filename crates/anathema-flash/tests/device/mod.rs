@@ -129,7 +129,7 @@ impl Files {
             };
             let out: &mut dyn Sink = &mut sink;
             if copy {
-                flow::write_disk_macos(env, &req, self.manifest.clone(), None, &self.pack, out)
+                flow::write_disk_macos(env, &req, self.manifest.clone(), &self.pack, out)
             } else {
                 flow::write_disk(env, &req, out)
             }

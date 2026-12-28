@@ -225,6 +225,11 @@ class Parts(unittest.TestCase):
             for q in (*s.PARTS, "/Library/Anathema/Drivers/state.json", "/Library/Anathema/Drivers/added/x"): f.write(f"{q}\tf\t644\t1\taa\n")
             f.flush(); self.assertEqual(sorted(s.Disk("", "disk", f.name).files), sorted(s.PARTS))
 
+    def test_the_disk_lists_the_cards_firmware_and_nothing_else_there(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".tsv") as f:
+            for q in (*s.FIRMWARE, "/Library/Anathema/Firmware/x"): f.write(f"{q}\tf\t644\t1\taa\n")
+            f.flush(); self.assertEqual(sorted(s.Disk("", "disk", f.name).files), sorted(s.FIRMWARE))
+
     def test_the_record_has_to_be_the_one_every_mac_makes(self):
         wifi = ["kernel", "ext0/AnxWiFi80211.kext/Contents/Info.plist"]
         self.assertIsNone(s.parts_wrong({"collection": "aa"}, "aa", wifi))

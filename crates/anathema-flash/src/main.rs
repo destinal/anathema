@@ -15,7 +15,7 @@ mod testrelease;
 use anathema_flash::event::{Event, Failure, JsonLines, Sink};
 use anathema_flash::flow::{self, Env, WriteRequest};
 use anathema_flash::safety::{Picked, Policy};
-use anathema_flash::{firmware, identity, macos, platform, MIN_DRIVE_BYTES};
+use anathema_flash::{identity, macos, platform, MIN_DRIVE_BYTES};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -174,13 +174,13 @@ fn main() {
                 Some(None) => Err(macos::unavailable()),
                 copy => flow::fetch(version.as_deref(), base.as_deref(), &cache, out.as_mut()).and_then(|f| match copy.flatten() {
                     None => Ok(()),
-                    Some(m) => macos::check_fit(&f.needs, &m).and_then(|()| macos::fetch_all(&m, firmware::list().as_ref(), &cache, out.as_mut())).map(|p| out.emit(Event::MacosFetched { path: p.display().to_string(), bytes: m.pack_len })),
+                    Some(m) => macos::check_fit(&f.needs, &m).and_then(|()| macos::fetch(&m, &cache, out.as_mut())).map(|p| out.emit(Event::MacosFetched { path: p.display().to_string(), bytes: m.pack_len })),
                 }),
             };
             report(out.as_mut(), r)
         }
         "macos-info" => {
-            sink(args.has("json")).emit(macos::info(macos::manifest().as_ref(), firmware::list().as_ref()));
+            sink(args.has("json")).emit(macos::info(macos::manifest().as_ref()));
             0
         }
         "write" => write_cmd(&args),
@@ -215,7 +215,7 @@ fn write_cmd(args: &Args) -> i32 {
     if let Some(to) = args.get("to-file") {
         let r = match copy {
             None => flow::write_file(&image, sha, &PathBuf::from(to), out.as_mut()),
-            Some((m, pack)) => flow::write_file_macos(&image, sha, &PathBuf::from(to), m, firmware::list().as_ref(), &pack, out.as_mut()),
+            Some((m, pack)) => flow::write_file_macos(&image, sha, &PathBuf::from(to), m, &pack, out.as_mut()),
         };
         return report(out.as_mut(), r);
     }
@@ -235,7 +235,7 @@ fn write_cmd(args: &Args) -> i32 {
     let env = if args.has("authopen") { Env::system_authorized() } else { Env::system() };
     let r = match copy {
         None => flow::write_disk(&env, &req, out.as_mut()),
-        Some((m, pack)) => flow::write_disk_macos(&env, &req, m, firmware::list().as_ref(), &pack, out.as_mut()),
+        Some((m, pack)) => flow::write_disk_macos(&env, &req, m, &pack, out.as_mut()),
     };
     report(out.as_mut(), r)
 }

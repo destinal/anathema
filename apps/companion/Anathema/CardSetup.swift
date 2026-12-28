@@ -4,7 +4,7 @@ import Foundation
 /// What this PC's cards still need from their makers, and how far adding it is.
 struct CardSetup: Equatable {
     enum Step: Equatable {
-        case offered, gettingLicences, reading([CardLicence])
+        case offered
         /// From 0 to 1, or nil before the first byte.
         case downloading(Double?)
         case password, adding, added
@@ -12,27 +12,47 @@ struct CardSetup: Equatable {
     }
     var makers: [CardNeed.Maker]
     var step = Step.offered
-    /// The licences this person agreed to.
-    var agreed: [String] = []
+    /// What the last click adds.
+    var plan: CardPlan?
 
-    /// "Wi-Fi card and Bluetooth adapter", of what is agreed to once something is.
-    var parts: String {
-        let these = agreed.isEmpty ? makers : makers.filter { agreed.contains($0.licence) }
-        return Self.names(these.flatMap(\.parts))
-    }
+    /// "Wi-Fi card and Bluetooth adapter", of what is being added once that is clear.
+    var parts: String { Self.names((plan?.now ?? makers).flatMap(\.parts)) }
+    /// What is left for later, because this PC isn't online.
+    var left: [CardNeed.Maker] { plan?.waiting ?? [] }
+    var downloads: Bool { (plan?.now ?? makers).contains { !$0.isHere } }
     static func names(_ parts: [String]) -> String {
         let order = ["graphics card", "Wi-Fi card", "Bluetooth adapter"]
         return Set(parts).sorted { (order.firstIndex(of: $0) ?? 9, $0) < (order.firstIndex(of: $1) ?? 9, $1) }.formatted(.list(type: .and))
     }
-    /// The verb after `parts`.
-    func verb(_ one: String, _ more: String) -> String { parts.contains(" and ") ? more : one }
+    static func isOne(_ makers: [CardNeed.Maker]) -> Bool { Set(makers.flatMap(\.parts)).count == 1 }
     var size: String { makers.reduce(0) { $0 + $1.bytes }.formatted(.byteCount(style: .file)) }
 
     var busy: Bool {
         switch step {
-        case .gettingLicences, .downloading, .password, .adding: true
+        case .downloading, .password, .adding: true
         default: false
         }
+    }
+
+    /// The page's first lines.
+    var about: String {
+        if step == .added {
+            guard !left.isEmpty else { return "Everything is in place. Restart this PC to use it." }
+            let one = Self.isOne(left), rest = Self.names(left.flatMap(\.parts))
+            return "The files for your \(parts) are in place. Restart this PC to use \(Self.isOne(plan?.now ?? []) ? "it" : "them"). Your \(rest) still \(one ? "needs" : "need") files from \(one ? "its maker" : "their makers"). Connect this PC to the internet, then come back here."
+        }
+        let these = plan.map(\.now) ?? makers, one = Self.isOne(these)
+        let needs = "Your \(parts) \(one ? "needs" : "need") files from \(one ? "its maker" : "their makers")."
+        let here = these.filter(\.isHere), not = these.filter { !$0.isHere }
+        if not.isEmpty { return needs + " They're already on this PC and only have to be added." }
+        if here.isEmpty { return needs + " They have to be downloaded." }
+        return needs + " Those for your \(Self.names(here.flatMap(\.parts))) are already on this PC. Those for your \(Self.names(not.flatMap(\.parts))) have to be downloaded."
+    }
+
+    /// Nothing can be added until this PC is online.
+    static func needsInternet(_ waiting: [CardNeed.Maker]) -> String {
+        let one = isOne(waiting)
+        return "Your \(names(waiting.flatMap(\.parts))) \(one ? "needs" : "need") files that have to be downloaded from \(one ? "its maker" : "their makers"), and this PC isn't online. Connect it with a cable or your phone and try again."
     }
 
     static func sentence(_ fault: DriverFault) -> String {
@@ -77,7 +97,7 @@ extension RealSource {
 
     func performCards(_ action: PCAction, on model: PCModel) {
         switch action {
-        case .setUpCards(let agreed): setUpCards(agreed, model)
+        case .setUpCards: setUpCards(model)
         case .stopCards: call?.cancel()
         case .restartForCards:
             if !installing.restart() { model.cardSetup?.step = .failed("This PC didn't accept the restart. Choose Restart from the Apple menu.") }
@@ -85,39 +105,39 @@ extension RealSource {
         }
     }
 
-    private func setUpCards(_ agreed: [String], _ model: PCModel) {
+    private func setUpCards(_ model: PCModel) {
         guard let setup = model.cardSetup, !setup.busy else { return }
         guard mayAdd() else { return fail(DriverFault("not-admin"), model) }
-        guard online() else { return fail(DriverFault("offline"), model) }
+        let plan = CardPlan(setup.makers, online: online())
+        guard !plan.now.isEmpty else {
+            model.cardSetup?.plan = nil
+            return fail(DriverFault("offline"), model, CardSetup.needsInternet(plan.waiting))
+        }
         let call = DriverCall()
         self.call = call
-        model.cardSetup?.agreed = agreed
-        model.cardSetup?.step = agreed.isEmpty ? .gettingLicences : .downloading(nil)
+        model.cardSetup?.plan = plan
+        model.cardSetup?.step = .downloading(nil)
         Task {
             do {
-                let answer = try await cardProgram().get(accepted: agreed, call: call) { done in
+                let files = try await cardProgram().get(plan, call: call) { done in
                     Task { @MainActor in if case .downloading = model.cardSetup?.step { model.cardSetup?.step = .downloading(done) } }
                 }
-                switch answer {
-                case .nothing: model.cardSetup = nil
-                case .licences(let texts): model.cardSetup?.step = .reading(texts)
-                case .ready(let files):
-                    model.cardSetup?.step = .password
-                    _ = try await changing(["do": "firmware"], files: files, call: call) { said in
-                        Task { @MainActor in if said == "writing", model.cardSetup?.step == .password { model.cardSetup?.step = .adding } }
-                    }
-                    defaults.set(Self.thisStart, forKey: "cardFilesAdded")
-                    model.cardSetup?.step = .added
+                guard !files.isEmpty else { model.cardSetup = nil; return }
+                model.cardSetup?.step = .password
+                _ = try await changing(["do": "firmware"], files: files, call: call) { said in
+                    Task { @MainActor in if said == "writing", model.cardSetup?.step == .password { model.cardSetup?.step = .adding } }
                 }
+                defaults.set(Self.thisStart, forKey: "cardFilesAdded")
+                model.cardSetup?.step = .added
             } catch {
                 fail(error as? DriverFault ?? DriverFault("internal"), model)
             }
         }
     }
 
-    private func fail(_ fault: DriverFault, _ model: PCModel) {
+    private func fail(_ fault: DriverFault, _ model: PCModel, _ why: String? = nil) {
         // several causes share a sentence: the log has the word for it
         NSLog("Finish Setting Up: %@ %@", fault.code, fault.detail ?? "")
-        model.cardSetup?.step = .failed(CardSetup.sentence(fault))
+        model.cardSetup?.step = .failed(why ?? CardSetup.sentence(fault))
     }
 }

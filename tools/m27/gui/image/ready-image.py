@@ -57,6 +57,12 @@ def main():
         get("::anathema/wifi.sqfs", work / "wifi.sqfs")
         get("::anathema/image-id", work / "image-id")
         get("::LICENSES", work / "LICENSES")
+        listed = subprocess.run(["mdir", "-b", "-i", old, "::anathema"], check=True, env=env, stdout=subprocess.PIPE, text=True).stdout
+        firmware = []
+        if "macos.firmware" in listed:  # images up to 0.1.4 have none
+            get("::anathema/macos.firmware", work / "macos.firmware")
+            get("::anathema/macos.firmware.txt", work / "macos.firmware.txt")
+            firmware = ["--macos-firmware", str(work / "macos.firmware")]
         pe = (work / "old.efi").read_bytes()
         part = {n: mkefi.get(pe, n) for n in (".linux", ".initrd", ".cmdline")}
         more = cpio({
@@ -69,7 +75,7 @@ def main():
         initrd = part[".initrd"] + bytes(-len(part[".initrd"]) % 4) + packed
         (work / "new.efi").write_bytes(mkefi.build(pe, part[".linux"], initrd, part[".cmdline"].split(b"\0")[0].decode()))
         subprocess.run([sys.executable, str(Path(__file__).with_name("mkimage.py")), "--efi", str(work / "new.efi"), "--pack", str(work / "wifi.sqfs"),
-                        "--id", (work / "image-id").read_text().strip(), "--licenses", str(work / "LICENSES"), "--out", str(a.out)], check=True)
+                        "--id", (work / "image-id").read_text().strip(), "--licenses", str(work / "LICENSES"), *firmware, "--out", str(a.out)], check=True)
     finally:
         shutil.rmtree(work)
     print(f"{a.out}: a TEST image, it uses ready files. Never give it to anyone.")

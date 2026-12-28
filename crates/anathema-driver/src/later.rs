@@ -1,9 +1,9 @@
-//! `anathema-driver firmware`: finds out which firmware this PC's cards lack and downloads it, as the person who asks.
+//! `anathema-driver firmware`: finds out which firmware this PC's cards lack and gets it, as the person who asks.
 //! Nothing here has rights: the files lie in that person's cache until the service (firmware.rs) takes their bytes,
 //! after the password, by its own list. The companion app starts this and reads the events, one JSON object a line.
 
 use crate::firmware::List;
-use anathema_core::firmware::{Installed, Lack};
+use anathema_core::firmware::{Installed, Lack, FILE, KEPT};
 use anathema_media::http;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -16,15 +16,16 @@ const DRIVERS: &str = "/Library/Anathema/Drivers";
 /// Left free beside the files themselves: a full disk stops more than a download.
 const SPARE: u64 = 100 << 20;
 
-const HELP: &str = "usage: anathema-driver firmware [--needed] [--pci VVVV:DDDD,...] [--usb VVVV:DDDD[:bt],...] [--accept-licence SHA256,...]";
+const HELP: &str = "usage: anathema-driver firmware [--needed] [--pci VVVV:DDDD,...] [--usb VVVV:DDDD[:bt],...] [--offline]";
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Ask {
     pub pci: Vec<(u16, u16)>,
     pub usb: Vec<(u16, u16, bool)>,
-    pub accepted: Vec<String>,
     /// only say what is missing: no network
     pub needed: bool,
+    /// add only what this PC already has: no network
+    pub offline: bool,
 }
 
 pub fn ask(args: &[String]) -> Option<Ask> {
@@ -35,8 +36,13 @@ pub fn ask(args: &[String]) -> Option<Ask> {
     let mut a = Ask::default();
     let mut args = args.iter();
     while let Some(k) = args.next() {
-        if k == "--needed" {
-            a.needed = true;
+        let flag = match k.as_str() {
+            "--needed" => Some(&mut a.needed),
+            "--offline" => Some(&mut a.offline),
+            _ => None,
+        };
+        if let Some(flag) = flag {
+            *flag = true;
             continue;
         }
         let v = args.next()?.split(',').filter(|t| !t.is_empty());
@@ -50,7 +56,6 @@ pub fn ask(args: &[String]) -> Option<Ask> {
                     })
                     .collect::<Option<_>>()?
             }
-            "--accept-licence" => a.accepted = v.map(str::to_string).collect(),
             _ => return None,
         }
     }
@@ -68,7 +73,7 @@ fn free(at: &Path) -> Option<u64> {
     }
 }
 
-/// One run: says what is missing, then asks about or downloads it. `room`: how much is free.
+/// One run: says what is missing, then takes it from this PC or downloads it. `room`: how much is free.
 pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64>, say: &mut dyn FnMut(Value)) -> i32 {
     let lacks = on.lacks();
     let parts = |l: &Lack| l.files.iter().filter_map(|f| list.part(f)).collect::<BTreeSet<&str>>();
@@ -82,22 +87,27 @@ pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64
     if a.needed {
         return 0;
     }
-    let accepted: Vec<&str> = a.accepted.iter().map(String::as_str).collect();
     let full = |needed: u64| json!({"event": "error", "code": "disk-full", "needed_mb": needed >> 20, "free_mb": room.unwrap_or(0) >> 20});
-    let bytes: u64 = lacks.iter().filter(|l| accepted.contains(&l.licence.as_str())).map(|l| l.room).sum();
+    let offline = |text: &str| json!({"event": "error", "code": "offline", "text": text});
+    let take: Vec<&Lack> = lacks.iter().filter(|l| !a.offline || l.bytes == 0).collect();
+    if take.is_empty() {
+        say(offline("all of it has to be downloaded"));
+        return 1;
+    }
+    let bytes: u64 = take.iter().map(|l| l.room).sum();
     // what an earlier try left is not needed again
     let had = had(&anathema_core::firmware::dir(cache));
     let needed = (bytes + SPARE).saturating_sub(had);
-    if bytes > 0 && room.is_some_and(|r| r < needed) {
+    if room.is_some_and(|r| r < needed) {
         say(full(needed));
         return 1;
     }
-    let files = on.fetch(cache, &accepted).and_then(|f| {
+    let of: Vec<&str> = take.iter().map(|l| l.licence.as_str()).collect();
+    let files = on.fetch(cache, &of, a.offline).and_then(|f| {
         let size = |p: &Path| p.metadata().map(|m| m.len()).with_context(|| p.display().to_string());
         f.iter().map(|p| Ok(json!({"path": p, "size": size(p)?}))).collect::<Result<Vec<Value>>>()
     });
     match files {
-        Ok(f) if f.is_empty() => 3,
         Ok(f) => {
             say(json!({"event": "firmware-ready", "files": f}));
             0
@@ -110,7 +120,8 @@ pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64
                     say(full(needed));
                     return 1;
                 }
-                () if http::is_network(&e) || text.contains("download failed") => "offline",
+                // the kept file is damaged: only a download helps
+                () if a.offline || http::is_network(&e) || text.contains("download failed") => "offline",
                 () => "wrong-file",
             };
             say(json!({"event": "error", "code": code, "text": text}));
@@ -146,6 +157,6 @@ pub fn run(args: &[String]) -> i32 {
     let drivers = drivers(Path::new(DRIVERS));
     let has = |k: &str| drivers.iter().any(|d| d == k);
     let cache = anathema_core::default_cache();
-    let on = Installed::new(a.pci.clone(), a.usb.clone(), &has);
+    let on = Installed::new(a.pci.clone(), a.usb.clone(), &has).from_file(Path::new(KEPT).join(FILE));
     step(&a, &on, &List::ours(), &cache, free(&cache), &mut |v| println!("{v}"))
 }

@@ -176,6 +176,7 @@ public struct DriverService: Sendable {
         public var path: String
         public var size: Int
         public var url: URL
+        public init(path: String, size: Int, url: URL) { self.path = path; self.size = size; self.url = url }
     }
 
     static let mostBytes = 256 << 20

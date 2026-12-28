@@ -14,6 +14,8 @@
 # --stick-licenses  a folder of licence texts (plain files: the GPL and LGPL texts of the base system, our
 #           notices) to put on the stick under LICENSES beside the firmware licences. The initramfs, and with it
 #           the image id, is the same with or without them.
+# ANATHEMA_FIRMWARE_HAVE  an earlier macos.firmware: firmware-file.py takes what still counts instead of downloading it
+# ANATHEMA_NVIDIA_PACKAGE  a copy of NVIDIA's driver package that firmware.json pins (550 MB), instead of downloading it
 # ANATHEMA_FWEXTRA  a folder that already has the files of board/firmware-extra.txt, instead of downloading them
 #
 # The release files and the licence archive of the finished image are made by licence-archive.py, beside this script.
@@ -221,8 +223,10 @@ python3 "$img/mkefi.py" --stub "$work/target-stub/x86_64-unknown-uefi/release/an
 	--initrd "$dist/initramfs.img" --cmdline "quiet loglevel=3 vt.global_cursor_default=0 console=tty0 " --out "$dist/anathema-installer.efi"
 python3 "$img/mkefi.py" --in "$dist/anathema-installer.efi" --out "$dist/anathema-installer-safe.efi" \
 	--add-cmdline "i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0 anathema.safe"
+say "the firmware macOS needs for Wi-Fi, Bluetooth and NVIDIA cards, for every drive"
+python3 "$img/firmware-file.py" "$dist/macos.firmware" ${ANATHEMA_FIRMWARE_HAVE:+--have "$ANATHEMA_FIRMWARE_HAVE"} ${ANATHEMA_NVIDIA_PACKAGE:+--package "$ANATHEMA_NVIDIA_PACKAGE"} --texts "$dist/macos-firmware-licences"
 mkdir "$work/stick-licenses"
-cp "$stage/pack/lib/firmware/LICENSES"/* "$img"/licenses/*.txt "$work/stick-licenses/"
+cp "$stage/pack/lib/firmware/LICENSES"/* "$img"/licenses/*.txt "$dist"/macos-firmware-licences/* "$work/stick-licenses/"
 if [ -n "$extra" ]; then
 	for f in "$extra"/*; do
 		[ -f "$f" ] || { echo "pack-from-bundle.sh: --stick-licenses: $(basename "$f") is not a plain file" >&2; exit 1; }
@@ -231,7 +235,7 @@ if [ -n "$extra" ]; then
 	done
 fi
 python3 "$img/mkimage.py" --efi "$dist/anathema-installer.efi" --pack "$dist/wifi.sqfs" --id "$id" \
-	--licenses "$work/stick-licenses" --out "$dist/anathema-installer.img"
+	--licenses "$work/stick-licenses" --macos-firmware "$dist/macos.firmware" --out "$dist/anathema-installer.img"
 
 say "checks on the finished files"
 # every archive of the initramfs, unpacked by a reader that needs no root (device nodes are skipped)

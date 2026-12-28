@@ -1,42 +1,49 @@
 import Foundation
 import SystemConfiguration
 
-// Files a card's maker gives out and its driver can't do without (firmware). A PC that was set up without the internet
-// can lack them. `anathema-driver firmware` finds out and downloads them as this person; the driver service puts them in
-// place, after the password and only when they are on its own list (docs/driver-manager.md).
+// Files a card's maker gives out and its driver can't do without (firmware). They come with Anathema and are kept on this PC; only what
+// isn't there is downloaded. `anathema-driver firmware` finds out what a card lacks and gets it as this person; the driver
+// service puts it in place, after the password and only when it is on its own list (docs/driver-manager.md).
 
 /// What this PC lacks.
 public struct CardNeed: Decodable, Sendable, Equatable {
     public struct Maker: Decodable, Sendable, Equatable {
-        /// The SHA-256 of the licence's text, which is how a person's yes is passed on.
-        public var licence: String
         /// "Wi-Fi card", "Bluetooth adapter", "graphics card".
         public var parts: [String]
+        /// What has to be downloaded. 0: the files are on this PC already.
         public var bytes: Int64
-        public init(licence: String, parts: [String], bytes: Int64) { self.licence = licence; self.parts = parts; self.bytes = bytes }
+        public var isHere: Bool { bytes == 0 }
+        public init(parts: [String], bytes: Int64) { self.parts = parts; self.bytes = bytes }
     }
     public var makers: [Maker]
     public init(makers: [Maker]) { self.makers = makers }
 }
 
-public struct CardLicence: Decodable, Sendable, Equatable, Identifiable {
-    public var id: String { sha256 }
-    public var sha256, text: String
-    /// The site the files come from.
-    public var from: String?
-    public init(sha256: String, text: String, from: String?) { self.sha256 = sha256; self.text = text; self.from = from }
+/// What one click adds.
+public struct CardPlan: Sendable, Equatable {
+    public var now: [CardNeed.Maker]
+    /// Has to be downloaded, and this PC isn't online.
+    public var waiting: [CardNeed.Maker]
+    /// For `anathema-driver firmware`.
+    public var arguments: [String]
+
+    public init(_ makers: [CardNeed.Maker], online: Bool) {
+        now = makers.filter { online || $0.isHere }
+        waiting = makers.filter { !online && !$0.isHere }
+        arguments = online ? [] : ["--offline"]
+    }
 }
 
 /// When the job that runs at login speaks of missing files, for somebody who never opens the app: once, and again only after nothing was
-/// missing in between (another card was put in). Not without a connection, because the files come from the internet.
+/// missing in between (another card was put in). Without a connection only of cards whose files are on this PC already.
 public struct CardNotice {
     let defaults: UserDefaults
     public init(_ defaults: UserDefaults) { self.defaults = defaults }
 
     /// Nil: nothing to say.
-    public func due(_ need: CardNeed?) -> [String]? {
+    public func due(_ need: CardNeed?, online: Bool = true) -> [String]? {
         guard let need else { defaults.removeObject(forKey: "toldCardFiles"); return nil }
-        let parts = Set(need.makers.flatMap(\.parts)).sorted()
+        let parts = Set(CardPlan(need.makers, online: online).now.flatMap(\.parts)).sorted()
         return parts.isEmpty || parts == defaults.stringArray(forKey: "toldCardFiles") ? nil : parts
     }
     public func told(_ parts: [String]) { defaults.set(parts, forKey: "toldCardFiles") }
@@ -50,14 +57,6 @@ public struct CardNotice {
         guard let way, SCNetworkReachabilityGetFlags(way, &flags) else { return false }
         return flags.contains(.reachable) && !flags.contains(.connectionRequired)
     }
-}
-
-public enum CardAnswer: Sendable, Equatable {
-    case nothing
-    /// To be read and agreed to first.
-    case licences([CardLicence])
-    /// Everything that was agreed to is downloaded and checked.
-    case ready([DriverService.File])
 }
 
 public struct CardProgram: Sendable {
@@ -88,42 +87,27 @@ public struct CardProgram: Sendable {
         return need.makers.isEmpty ? nil : CardNeed(makers: need.makers)
     }
 
-    /// Asks for the licences, or downloads what belongs to the accepted ones. `progress`: from 0 to 1.
-    public func get(accepted: [String], call: DriverCall, progress: @escaping @Sendable (Double) -> Void) async throws -> CardAnswer {
+    /// Gets the files of a plan and checks them; none when nothing is missing any more. `progress`: from 0 to 1.
+    public func get(_ plan: CardPlan, call: DriverCall, progress: @escaping @Sendable (Double) -> Void) async throws -> [DriverService.File] {
         let said = Said()
-        let code = try await run(accepted.isEmpty ? [] : ["--accept-licence", accepted.joined(separator: ",")], call) { line in
+        let code = try await run(plan.arguments, call) { line in
             said.took(line)
             if line.event == "progress", line.unit == "bytes", let done = line.done, let total = line.total, total > 0 { progress(min(1, done / total)) }
         }
         if call.wasCancelled { throw DriverFault("cancelled") }
         if let fault = said.fault { throw fault }
-        if !said.files.isEmpty { return .ready(said.files) }
-        if code == 3, !said.licences.isEmpty { return .licences(said.licences) }
-        if code == 0 { return .nothing }
-        throw DriverFault("internal", detail: "exit \(code)")
+        guard code == 0 else { throw DriverFault("internal", detail: "exit \(code)") }
+        return said.files
     }
 
     struct Line: Decodable {
         struct File: Decodable { var path: String; var size: Int }
         var event: String
         var makers: [CardNeed.Maker]?
-        var sha256, text, from, unit, code: String?
+        var unit, code: String?
         var done, total: Double?
         var neededMb, freeMb: Int?
-        /// The names in "firmware-licence" are of no use here.
         var files: [File]?
-        enum Key: String, CodingKey { case event, makers, sha256, text, from, unit, code, done, total, neededMb, freeMb, files }
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: Key.self)
-            event = try c.decode(String.self, forKey: .event)
-            makers = try c.decodeIfPresent([CardNeed.Maker].self, forKey: .makers)
-            sha256 = try? c.decode(String.self, forKey: .sha256); text = try? c.decode(String.self, forKey: .text)
-            from = try? c.decode(String.self, forKey: .from); unit = try? c.decode(String.self, forKey: .unit)
-            code = try? c.decode(String.self, forKey: .code)
-            done = try? c.decode(Double.self, forKey: .done); total = try? c.decode(Double.self, forKey: .total)
-            neededMb = try? c.decode(Int.self, forKey: .neededMb); freeMb = try? c.decode(Int.self, forKey: .freeMb)
-            files = try? c.decode([File].self, forKey: .files)
-        }
     }
 
     // both are filled on the one thread that reads, and read once it has ended
@@ -132,15 +116,11 @@ public struct CardProgram: Sendable {
         func set(_ m: [CardNeed.Maker]?) { makers = m ?? [] }
     }
     private final class Said: @unchecked Sendable {
-        var licences: [CardLicence] = [], files: [DriverService.File] = [], fault: DriverFault?
+        var files: [DriverService.File] = [], fault: DriverFault?
         func took(_ l: Line) {
             switch l.event {
-            case "firmware-licence":
-                if let sha = l.sha256, let text = l.text { licences.append(CardLicence(sha256: sha, text: text, from: l.from)) }
             case "firmware-ready":
                 files = (l.files ?? []).map { .init(path: ($0.path as NSString).lastPathComponent, size: $0.size, url: URL(filePath: $0.path)) }
-            // comes with every unanswered licence, also when nobody was asked yet: the texts are the answer then
-            case "error" where l.code == "licence": break
             case "error":
                 var f = DriverFault(l.code ?? "internal"); f.neededMb = l.neededMb; f.freeMb = l.freeMb
                 fault = f

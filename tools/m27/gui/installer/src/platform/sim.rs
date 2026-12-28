@@ -741,6 +741,12 @@ impl Platform for Sim {
     fn media(&self) -> Option<PathBuf> {
         self.sc.media.then(|| "/dev/sim-usb".into())
     }
+    fn firmware_file(&self) -> Option<PathBuf> {
+        (self.sc.stick != "absent").then(|| "/run/sim/macos.firmware".into())
+    }
+    fn firmware_texts(&self) -> Option<String> {
+        self.firmware_file().map(|_| "The made-up firmware licences.\n\n===== LICENSES/LICENCE.made_up =====\n\nRedistribution and use in binary form, without modification, are permitted.".into())
+    }
 
     fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
         let now = self.disks();
