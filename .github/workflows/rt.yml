@@ -50,6 +50,7 @@ jobs:
         with:
           ref: 558b94e29c1f64ea07d4c309ac6baddc4822f120
           path: companion
+          submodules: true # anathema-driver needs anathema-core, which reads a licence in tools/m27/kext
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
