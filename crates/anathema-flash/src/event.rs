@@ -75,7 +75,7 @@ impl Event {
 
 /// The ids and units are a closed set; reading one from a child process gives it the static lifetime.
 fn leak(s: &str) -> &'static str {
-    const KNOWN: &[&str] = &["sums", "download", "verify-image", "disks", "unmount", "write", "readback", "macos", "write-macos", "readback-macos", "table", "bytes", ""];
+    const KNOWN: &[&str] = &["sums", "download", "verify-image", "disks", "unmount", "write", "readback", "macos", "firmware", "write-macos", "readback-macos", "table", "bytes", ""];
     KNOWN.iter().find(|k| **k == s).copied().unwrap_or("other")
 }
 
