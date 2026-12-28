@@ -26,7 +26,7 @@ mark that ties them together, and with two different marks the processor draws.
 | NVIDIA RTX 30 (GA104, GA107) and RTX 50 | [NVClean](https://github.com/summythq/anathema-drivers/blob/main/NVClean/README.md) | NVK | Yes, once the user has let the installer fetch NVIDIA's firmware |
 | NVIDIA GTX 16, RTX 20 (Turing) | NVClean | NVK | The screen, yes. 3D only with `nvc_accel=1` |
 | AMD Ryzen 5000 graphics (Cezanne, 1002:1638) | [AnathemaRadeon](https://github.com/summythq/anathema-drivers/blob/main/AnathemaRadeon/README.md) | RADV | Yes. `radeon=off` turns it off |
-| Intel HD 4600 (Haswell) | [AnathemaHSW](https://github.com/summythq/anathema-drivers/blob/main/AnathemaHSW/README.md) | hasvk | No, and it isn't in the installer yet. `anhsw=1` |
+| Intel HD 4600 (Haswell) | [AnathemaHSW](https://github.com/summythq/anathema-drivers/blob/main/AnathemaHSW/README.md) | hasvk | Yes, on desktop processors (8086:0412). `anhsw=0` turns it off |
 | QEMU's virtio-gpu | AnathemaFB | Venus (the host's card) | Yes. `anvgpu3d=0` turns 3D off, `anfb=0` the driver |
 | Everything else | none | lavapipe (the processor), for tests only | The processor draws the desktop |
 
@@ -185,7 +185,7 @@ Say in your report which card (`lspci -nn`), which commit, which boot arguments,
   our layer and a real Mac in `mtlref`.
 - **An RTX 30 or RTX 50 card:** try it and report. Few cards have been tested.
 - **A Turing card:** 3D isn't on by default because too little of it was tested.
-- **An HD 4600:** the driver has run in virtual machines only. A start on a real PC is what keeps it out of the installer.
+- **An HD 4600:** the driver is on by default, but has run in virtual machines only. We need reports from real PCs: the first start, a second screen, sleep and waking.
 - **Another AMD chip:** AnathemaRadeon contains amdgpu, but is only offered the one chip it was tested with. Its README says how to try another.
 
 - **NVClean:** sleep. With the driver running, the card keeps the PC awake (`nvc_sleep=1` was only tested on a simulated card).

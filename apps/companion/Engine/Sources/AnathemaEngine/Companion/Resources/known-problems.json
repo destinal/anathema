@@ -108,7 +108,7 @@
     "id": "graphics",
     "title": "Animations are slow or only one screen works",
     "text": [
-      "Most graphics cards are not accelerated yet, so animations are slow and games don't work well. Some NVIDIA RTX 30 and RTX 50 cards have a driver, which needs NVIDIA's firmware. If you installed without the internet, connect this PC, open Your PC here in Anathema and choose Continue next to \"Finish setting up\". Only one screen works on PCs without a graphics driver for macOS."
+      "Most graphics cards are not accelerated yet, so animations are slow and games don't work well. Some NVIDIA RTX 30 and RTX 50 cards have a driver, which needs NVIDIA's firmware, and so has the Intel HD 4600 of 4th generation desktop processors. If you installed without the internet, connect this PC, open Your PC here in Anathema and choose Continue next to \"Finish setting up\". Only one screen works on PCs without a graphics driver for macOS."
     ],
     "action": {
       "kind": "page",

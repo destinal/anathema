@@ -153,7 +153,7 @@ Widgets don't show up yet on a PC without a graphics driver.
 
 ### Animations are slow
 
-Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, and the installer brings the firmware they need. If the Anathema app shows **Finish Setting Up**, choose it and follow it, then restart. Only one screen works on PCs without a graphics driver.
+Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, and the installer brings the firmware they need. If the Anathema app shows **Finish Setting Up**, choose it and follow it, then restart. The Intel HD 4600 of 4th generation desktop processors has a new driver as well, and it needs nothing more. Only one screen works on PCs without a graphics driver.
 
 ### You unplugged a USB keyboard or mouse
 

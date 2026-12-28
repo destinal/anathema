@@ -515,7 +515,7 @@ mod tests {
     fn what_this_version_ships() {
         let of = |s: Ship| all().iter().filter(|k| k.ship == s).map(|k| k.name.trim_start_matches("Anathema")).collect::<Vec<_>>();
         assert_eq!(of(Ship::Required), ["AMFI", "Sandbox", "ACPIPlatform", "Accel"]);
-        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "RNDIS", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "Platform", "PVSCSI"]);
+        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "RNDIS", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "HSW", "Platform", "PVSCSI"]);
         assert_eq!(of(Ship::Carried), ["GbE", "WiFi", "BTFirmware"]);
     }
 
@@ -534,6 +534,19 @@ mod tests {
         assert!(crate::check::gpu(0x1002, 0x1638).1.contains("AnathemaRadeon"));
         for other in [0x1636, 0x164c, 0x1681, 0x150e, 0x73bf] {
             assert!(!crate::check::gpu(0x1002, other).1.contains("AnathemaRadeon"), "{other:04x}");
+        }
+    }
+
+    /// Intel's 4th generation: the driver knows more chips than it draws the desktop on by itself, which is the one it ran on.
+    #[test]
+    fn the_haswell_driver_is_on_by_itself_for_the_chip_it_ran_on_only() {
+        assert!(linkable().any(|k| k.name == "AnathemaHSW"), "not in the collection");
+        assert!(pci_ids("AnathemaHSW").contains(&(0x8086, 0x0412)));
+        let desk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/m27/kext/shared/intel_desk.h")).unwrap();
+        assert!(desk.contains("return device == 0x0412;"), "the driver is on by itself for other chips too");
+        assert!(crate::check::gpu(0x8086, 0x0412).1.contains("please report"));
+        for (_, other) in pci_ids("AnathemaHSW").into_iter().filter(|&(_, d)| d != 0x0412) {
+            assert!(crate::check::gpu(0x8086, other).1.contains("is off here"), "{other:04x}");
         }
     }
 
