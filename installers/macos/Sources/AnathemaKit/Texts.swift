@@ -72,10 +72,11 @@ public enum Texts {
         if !volumes.isEmpty { return "On it now: " + volumes.joined(separator: ", ") + "." }
         return "On it now: " + (partitions == 0 ? "nothing we can read." : unreadablePartitions(partitions))
     }
-    public static func eraseType(name: String, size: String) -> String { "Type \(name) to confirm you want to erase this \(size) drive." }
+    public static func eraseType(size: String) -> String { "Type the line below to confirm you want to erase this \(size) drive." }
     public static let exactDriveName = "Name and end of serial number"
     public static let driveNameLabel = "Drive name and end of serial number"
-    public static let typeExactly = "Type it exactly, including capitals and spaces."
+    public static let typedWrong = "That doesn\u{2019}t match. Compare it with the line above, one character at a time."
+    public static let typedAlike = "Another drive looks almost the same. Type it exactly as shown, capitals included."
     public static let adminPrompt = "macOS will ask for your password."
     public static let cantCancel = "You can\u{2019}t cancel once writing starts."
     public static let eraseAndWrite = "Erase and write"

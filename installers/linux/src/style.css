@@ -73,6 +73,7 @@ entry.pfield {
   font-family: "Piazzolla", serif; font-size: 16px;
   caret-color: #111111;
 }
+entry.pfield-mono { font-family: "Martian Mono", "Martian Mono SemiExpanded", monospace; font-variant-ligatures: none; }
 entry.pfield text { background-color: transparent; color: #111111; }
 entry.pfield placeholder, entry.pfield text placeholder { color: #55555A; }
 entry.pfield:focus-within { outline: 2px solid #D7191F; outline-offset: 3px; }

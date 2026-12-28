@@ -19,4 +19,8 @@
     <ProjectReference Include="..\Kit\Anathema.Kit.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\..\..\apps\shared\confirm-cases.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
