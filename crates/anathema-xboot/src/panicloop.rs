@@ -269,7 +269,7 @@ impl LeaveOut {
                 "The last start of macOS did not get as far as the desktop.\nThis start is without the drivers Anathema added for: {drivers}.\nThere may be no network and no sound. The next restart uses them again."
             ),
             Safe::Stay => format!(
-                "macOS did not get as far as the desktop twice with all drivers, and it did without some.\nThe drivers for these stay off: {drivers}.\nTo turn them on again, open Anathema in Applications and click Drivers, or type this in Terminal:\n  anathema-driver use-all"
+                "macOS did not get as far as the desktop twice with all drivers, and it did without some.\nThe drivers for these stay off: {drivers}.\nTo turn them on again, open Anathema in Applications and click Turn On, or type this in Terminal:\n  anathema-driver use-all"
             ),
             _ => format!("macOS stopped several times in a row while it was starting.\nThis start is without the drivers for: {drivers}.\nThe next restart uses them again."),
         }

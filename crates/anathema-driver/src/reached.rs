@@ -96,12 +96,14 @@ mod tests {
     #[test]
     fn sleep_and_shutdown_before_a_login() {
         let mut w = Watch::default();
+        w.look(Nothing, s(0));
+        w.look(Unknown, s(20));
         // nothing drawn yet: a restart of the first minute belongs to an update or an installation
         assert!(w.ends(s(30)) && !w.ends(s(130)));
         assert!(!w.sleeps(true, Some(s(900))));
         w.look(LoginWindow, s(140));
         assert!(w.ends(s(150)) && w.sleeps(true, Some(s(1))) && w.sleeps(false, Some(s(90))));
         // a key at a black screen
-        assert!(!w.sleeps(false, Some(s(2))) && !w.sleeps(false, None));
+        assert!(!w.sleeps(false, Some(s(2))) && !w.sleeps(false, Some(s(59))) && !w.sleeps(false, None));
     }
 }

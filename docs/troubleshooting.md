@@ -58,6 +58,18 @@ The drive or space you chose has been erased at this point. Connect an Ethernet 
 4. Unplug all screens except one.
 5. Still there? Send us a photo of the screen and the names of your board and graphics card.
 
+### It hung or the screen stayed black, so I turned it off
+
+Hold the power button until the PC is off, then turn it on again. That start leaves the drivers Anathema adds out by itself: graphics, Wi-Fi, Bluetooth, sound, Ethernet and the ones you added. The drive, keyboard and mouse go on working. So this start has no internet, and the picture is plain.
+
+- Shut that start down or restart it as usual: the next one tries all drivers again.
+- If the start with all drivers fails a second time, they stay out until you say otherwise. Anathema says so after login. To turn them on again, open Anathema in Applications and click Turn On, or type `anathema-driver use-all` in Terminal. Then restart.
+- Did the start without them fail too? Then they are not the cause, and all are used again.
+
+It takes one start as failed when nobody logged in, the login window wasn't up for five minutes, and the PC wasn't shut down, restarted or put to sleep in order. What it can't see: a screen that stays black while macOS thinks it shows a picture, if the PC stays on longer than five minutes or somebody logs in blind. Turn it off within five minutes then. A screen that is black after sleep doesn't count either.
+
+A power cut within the first five minutes at the login window looks the same to it: the next start is without these drivers, the one after has them again.
+
 ### The PC restarts by itself
 
 1. Unplug all screens except one, then try again.

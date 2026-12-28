@@ -461,6 +461,50 @@ fn a_panic_text_still_in_memory_does_not_hide_a_hang() {
     assert_eq!(pc.start(|_| End::Good), 'X');
 }
 
+/// It panics without the added drivers too: they are not the cause, and all of them come back at once.
+#[test]
+fn a_panic_in_the_start_without_them_clears_the_drivers() {
+    let mut pc = Watched::new();
+    assert_eq!((pc.start(|_| End::Open), pc.start(|_| End::Panic)), ('-', 'X'));
+    assert_eq!(pc.start(|_| End::Open), '-');
+    assert_eq!(pc.get().safe(), Safe::Spent);
+    assert_eq!(pc.starts(3, |_| End::Open), "---");
+}
+
+/// The added drivers are out for good, and one that is still used panics: the count of three goes on for it.
+#[test]
+fn the_rule_for_panics_goes_on_while_the_drivers_stay_out() {
+    let mut pc = Watched::new();
+    pc.starts(4, hangs_with_hda);
+    let usb = |args: &str| args.split([',', ' ', '=']).any(|a| a == "usb1");
+    let mut without = Vec::new();
+    for _ in 0..5 {
+        let last = pc.0.panic.take();
+        let args = check(&mut pc.0, last.as_deref(), Start::Usual, &mut String::new()).with_args(ARGS);
+        assert!(args.contains("hda,re,"), "{args}");
+        pc.0.starts += 1;
+        without.push(usb(&args));
+        if usb(&args) { pc.close() } else { pc.0.panic = Some(panic(pc.0.starts, "usb1", 1)) }
+    }
+    assert_eq!(without[..4], [false, false, false, true]);
+}
+
+/// Drivers somebody added sit out the one start only; later their own count decides.
+#[test]
+fn added_drivers_sit_out_one_start() {
+    let mut pc = Watched::new();
+    let mut out = || {
+        let o = check(&mut pc.0, None, Start::Usual, &mut String::new());
+        (o.any(), o.without_added())
+    };
+    // nobody closes any of them: usual, without, all again
+    assert_eq!([out(), out(), out()], [(false, false), (true, true), (false, false)]);
+    let mut pc = Watched::new();
+    pc.starts(4, hangs_with_hda);
+    let o = check(&mut pc.0, None, Start::Usual, &mut String::new());
+    assert!(o.any() && !o.without_added());
+}
+
 /// Every order of ends, seven starts long: nothing alternates for ever, and nobody stays without drivers by one bad start.
 #[test]
 fn every_order_of_ends() {
