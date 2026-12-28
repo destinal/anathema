@@ -290,7 +290,7 @@ impl App {
                     // the copy on the drive has no Wi-Fi firmware: offline, nobody would be asked and macOS had no Wi-Fi
                     None if media => {
                         if let Some((radios, cards)) = stick_short {
-                            w::notice(ui, Tone::Note, &format!("Want {radios} in macOS? Connect now."), &format!("The {cards} in this PC needs firmware from its maker, and this USB drive doesn’t have it. Once connected, it’s downloaded during installation, after you accept its license."), |_| {});
+                            w::notice(ui, Tone::Note, &format!("Want {radios} in macOS? Connect now."), &format!("The {cards} in this PC needs firmware from its maker, and this USB drive doesn’t have it. Once connected, it’s downloaded during installation."), |_| {});
                         }
                     }
                     None => {
