@@ -114,6 +114,8 @@ public struct CardProgram: Sendable {
                 if let sha = l.sha256, let text = l.text { licences.append(CardLicence(sha256: sha, text: text, from: l.from)) }
             case "firmware-ready":
                 files = (l.files ?? []).map { .init(path: ($0.path as NSString).lastPathComponent, size: $0.size, url: URL(filePath: $0.path)) }
+            // comes with every unanswered licence, also when nobody was asked yet: the texts are the answer then
+            case "error" where l.code == "licence": break
             case "error":
                 var f = DriverFault(l.code ?? "internal"); f.neededMb = l.neededMb; f.freeMb = l.freeMb
                 fault = f
