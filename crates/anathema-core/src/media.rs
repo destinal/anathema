@@ -6,7 +6,7 @@ use crate::{ev, fail, fetch, Args};
 use anathema_media::blockstore::{self, Store};
 use anathema_media::kdk::{extract::MARKER, pin::KDK_27};
 use anathema_media::{http, readat::ReadAt};
-use anathema_mediapack::{gpt, At, Block, Manifest, Pack};
+use anathema_mediapack::{firmware::Files, gpt, At, Block, Manifest, Pack};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::fs::File;
@@ -24,7 +24,7 @@ pub(crate) fn KDK_NAME() -> &'static str {
 }
 
 /// Where a pack starts in a file or on a drive.
-struct Place(File, u64);
+pub(crate) struct Place(File, u64);
 
 impl At for Place {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -37,6 +37,8 @@ pub(crate) struct Media {
     /// the same bytes, to read without checking: reading and hashing then run side by side
     raw: Place,
     from_network: AtomicU64,
+    /// the bytes there are behind the pack's start
+    room: u64,
 }
 
 impl Media {
@@ -52,14 +54,16 @@ impl Media {
     /// `path`: a pack at the start (a file or the pack's partition), or a whole drive with the pack's partition.
     pub fn open(path: &Path, manifest: Manifest) -> io::Result<Media> {
         let file = File::open(path)?;
-        let at = |start: u64| -> io::Result<Media> {
+        let at = |start: u64, room: u64| -> io::Result<Media> {
             let pack = Pack::open(Place(file.try_clone()?, start), manifest.clone())?;
-            Ok(Media { pack, raw: Place(file.try_clone()?, start), from_network: AtomicU64::new(0) })
+            Ok(Media { pack, raw: Place(file.try_clone()?, start), from_network: AtomicU64::new(0), room })
         };
-        at(0).or_else(|e| {
+        // a block device has no length of its own to ask for, but an end
+        let end = io::Seek::seek(&mut &file, io::SeekFrom::End(0))?;
+        at(0, end).or_else(|e| {
             let mut front = vec![0u8; gpt::FRONT];
             match At::read_at(&file, 0, &mut front).ok().and_then(|()| gpt::find_pack(&front)) {
-                Some((start, len)) if len >= manifest.pack_len => at(start),
+                Some((start, len)) if len >= manifest.pack_len => at(start, len.min(end.saturating_sub(start))),
                 _ => Err(e),
             }
         })
@@ -67,6 +71,12 @@ impl Media {
 
     fn manifest(&self) -> &Manifest {
         self.pack.manifest()
+    }
+
+    /// The firmware files behind the pack. An older drive has none.
+    pub fn firmware(&self) -> io::Result<Files<Place>> {
+        let from = Place(self.raw.0.try_clone()?, self.raw.1);
+        Files::open(from, self.manifest().pack_len, self.room.saturating_sub(self.manifest().pack_len))
     }
 
     /// The block from the drive, or from the network when the drive's is no good.
@@ -586,6 +596,26 @@ mod tests {
         assert_eq!(media.block(&w.manifest.blocks[1]).unwrap(), &w.pkg[..PKG_CHUNK]);
         assert_eq!(w.fetch(&d, &drive, &["--accept-license"]).unwrap(), 0);
         w.assert_complete(&d);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A whole drive and a copied partition, each with and without firmware behind the pack; a table that promises more
+    /// than the drive has.
+    #[test]
+    fn firmware_is_found_behind_the_pack_and_the_pack_still_reads() {
+        use anathema_mediapack::firmware;
+        let w = world(false);
+        let file = vec![5u8; 9000];
+        let sha: [u8; 32] = Sha256::digest(&file).into();
+        let mut long = w.pack.clone();
+        long.extend(firmware::build(&[file.clone()]).unwrap());
+        let d = tmp("firmware");
+        assert_eq!(w.open(&d, &long).unwrap().firmware().unwrap().read(&sha).unwrap(), file);
+        assert_eq!(w.open(&d, &w.pack).unwrap().firmware().err().unwrap().kind(), io::ErrorKind::NotFound);
+        assert_eq!(w.fetch(&d, &long, &["--accept-license"]).unwrap(), 0);
+        w.assert_complete(&d);
+        let cut = w.open(&d, &long[..long.len() - 5000]).unwrap();
+        assert!(cut.firmware().unwrap().read(&sha).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
