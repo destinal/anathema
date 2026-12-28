@@ -31,7 +31,7 @@ LAYER_JOB = "/System/Library/LaunchDaemons/net.summyt.anathema.metalshaders.plis
 # crates/anathema-update/src/system.rs, the only ones the updater moves; the tests hold the two lists against each other)
 OLD_JOBS, JOBS = "/Library/LaunchDaemons/", "/System/Library/LaunchDaemons/"
 OUR_JOBS = ("com.anathema.bootfix", "com.anathema.bootlog", "com.anathema.necp", "com.anathema.netdetect",
-            "net.summyt.anathema.battery-empty", "net.summyt.anathema.driver", "net.summyt.anathema.login-audio", "net.summyt.anathema.metalshaders", "net.summyt.anathema.sleep-switch", "net.summyt.anathema.updater",
+            "net.summyt.anathema.battery-empty", "net.summyt.anathema.brightness", "net.summyt.anathema.driver", "net.summyt.anathema.login-audio", "net.summyt.anathema.metalshaders", "net.summyt.anathema.sleep-switch", "net.summyt.anathema.updater",
             "net.summyt.anathema.wifi-return")
 # macOS's plugin for new accounts, which the installer put aside up to 0.1.3 and has left alone since. The updater moves this
 # one folder in one step and only with exactly these files in it (LAUNCHER_OFF and LAUNCHER in
