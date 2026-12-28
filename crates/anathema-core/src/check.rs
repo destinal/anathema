@@ -505,4 +505,14 @@ mod tests {
         assert_eq!(of(&[usb(0x0c0300, 0x2934), usb(0x0c0330, 0xa36d)])[0].1, "partial");
         assert_eq!(of(&[usb(0x0c0300, 0x2934), usb(0x0c0320, 0x293a)])[0].1, "unsupported");
     }
+
+    /// The Mac apps carry a processor table of their own. macOS starts every processor, so it must not say otherwise
+    #[test]
+    fn the_apps_table_does_not_call_a_processor_single_core() {
+        let apps: Value = serde_json::from_str(include_str!("../../../installers/macos/Sources/AnathemaKit/Resources/compat.json")).unwrap();
+        for rule in apps["cpu"].as_array().unwrap() {
+            let says = format!("{} {}", rule["note"], rule["detail"]).to_lowercase();
+            assert!(!["one core", "single cpu", "smp is not working"].iter().any(|w| says.contains(w)), "{says}");
+        }
+    }
 }
