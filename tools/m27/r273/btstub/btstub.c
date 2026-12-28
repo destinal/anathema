@@ -99,7 +99,7 @@ static const char *const others[] = {
 
 typedef unsigned int io_object_t; // a mach port name
 typedef const void *CFTypeRef;
-extern const CFTypeRef kCFAllocatorDefault;
+extern const CFTypeRef kCFAllocatorDefault, kCFBooleanTrue;
 CFTypeRef CFStringCreateWithCString(CFTypeRef, const char *, unsigned);
 unsigned long CFGetTypeID(CFTypeRef), CFNumberGetTypeID(void);
 unsigned char CFNumberGetValue(CFTypeRef, long, void *);
@@ -177,12 +177,24 @@ static _Bool board(void) {
 	return mac;
 }
 
+// AnathemaBTFirmware tells bluetoothd, and nobody else, the name of a Mac with USB Bluetooth for this adapter (btboard.h there): we
+// see no board-id then, only this mark
+static _Bool told(io_object_t dev) {
+	CFTypeRef k = CFStringCreateWithCString(kCFAllocatorDefault, "AnathemaBTBoard", UTF8), v = k ? IORegistryEntryCreateCFProperty(dev, k, kCFAllocatorDefault, 0) : 0;
+	_Bool yes = v == kCFBooleanTrue;
+	if (v) CFRelease(v);
+	if (k) CFRelease(k);
+	return yes;
+}
+
+// those bluetoothd can use, on this PC
 static uint64_t adapters(void) {
 	io_object_t it, d;
 	uint64_t sum = 0, id;
+	_Bool mac = board();
 	if (IOServiceGetMatchingServices(0, IOServiceMatching("IOUSBHostDevice"), &it)) return 0;
 	while ((d = IOIteratorNext(it))) {
-		if (ready(d) && !IORegistryEntryGetRegistryEntryID(d, &id)) sum += id;
+		if (ready(d) && (mac || told(d)) && !IORegistryEntryGetRegistryEntryID(d, &id)) sum += id;
 		IOObjectRelease(d);
 	}
 	IOObjectRelease(it);
@@ -202,7 +214,7 @@ static void came(void *ctx, io_object_t it) {
 	(void)ctx;
 	for (io_object_t o; (o = IOIteratorNext(it));) IOObjectRelease(o);
 	uint64_t a = adapters();
-	if (a && a != given_up_with && board()) exit(0); // launchd starts us again, as root
+	if (a && a != given_up_with) exit(0); // launchd starts us again, as root
 }
 
 // "watch": the child of the job's process, which is bluetoothd by now. Awake time only: after waking an adapter comes back
@@ -246,7 +258,7 @@ int main(int argc, char **argv) {
 	}
 	if (argc > 1) return watch();
 	struct btpick was = { 0 };
-	uint64_t a = board() ? adapters() : 0;
+	uint64_t a = adapters();
 	int f = open("/private/var/run/anathema-bluetooth", RDWR_CREAT_NOFOLLOW_CLOEXEC, 0600); // empty after each start of macOS
 	if (f >= 0 && read(f, &was, sizeof was) != sizeof was) was = (struct btpick){ 0 };
 	_Bool go = btpick_start(&was, a, clock_gettime_nsec_np(MONOTONIC_RAW) / 1000000000);
