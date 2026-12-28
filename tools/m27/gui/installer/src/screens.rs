@@ -1687,10 +1687,10 @@ impl App {
         w::rule(ui);
         let gaps = self.snap.gaps;
         if let Some(radios) = gaps.radios() {
-            w::notice(ui, Tone::Note, &format!("{radios} isn’t set up in macOS."), &format!("This USB drive doesn’t have the firmware it needs. To add it, install macOS again with this PC connected to the internet.{}", if gaps.graphics { String::new() } else { format!(" {INSTALL_AGAIN_ERASES}") }), |_| {});
+            w::notice(ui, Tone::Note, &format!("{radios} isn’t set up in macOS."), &format!("This USB drive doesn’t have the firmware it needs. {ADD_LATER}"), |_| {});
         }
         if gaps.graphics {
-            w::notice(ui, Tone::Note, "The NVIDIA graphics card doesn’t help draw the desktop yet.", &format!("Its firmware only comes from NVIDIA over the internet. To add it, install macOS again with this PC connected. {INSTALL_AGAIN_ERASES}"), |_| {});
+            w::notice(ui, Tone::Note, "The NVIDIA graphics card doesn’t help draw the desktop yet.", &format!("Its firmware only comes from NVIDIA over the internet. {ADD_LATER}"), |_| {});
         }
         // above the steps: whoever restarts without scrolling down has to have seen it
         if let Some(t) = i.outcome.as_ref().and_then(|_| locked_windows(&self.snap.disks)) {
@@ -1741,7 +1741,7 @@ impl App {
 }
 
 /// Said where firmware was not there and only another installation can bring it: the app can't add it later.
-const INSTALL_AGAIN_ERASES: &str = "Installing again starts macOS fresh, so do it before you put your files on it.";
+const ADD_LATER: &str = "When this PC is online in macOS, with a cable or your phone, open the Anathema app and choose Finish Setting Up.";
 const RESIZE_BAR_WHERE: &str = "It is in the PC’s setup screen (BIOS), and may also be called Re-Size BAR or Smart Access Memory. If macOS still stops, turn off Above 4G Decoding too.";
 /// A drive card narrower than this (a 640 by 480 screen) keeps the model on one line.
 const WRAP_FROM: f32 = 320.0;

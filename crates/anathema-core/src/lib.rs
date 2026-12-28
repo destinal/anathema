@@ -12,7 +12,7 @@ mod compare;
 mod disks;
 mod ev;
 mod fetch;
-mod firmware;
+pub mod firmware;
 mod importcheck;
 mod inputs;
 mod direct;

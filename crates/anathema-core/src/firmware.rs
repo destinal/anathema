@@ -289,9 +289,14 @@ fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, acc
         ev::log("no card of this PC needs a firmware file");
         return Ok(0);
     }
+    take(l, d, &want, accepted, stick)
+}
+
+/// Asks about each licence of `want` and fetches the files of the accepted ones into `d`.
+fn take(l: &List, d: &Path, want: &[Want], accepted: &[&str], stick: Option<Stick>) -> Result<i32> {
     fs::create_dir_all(d)?;
     let mut left = 0;
-    for w in &want {
+    for w in want {
         let (name, sha) = (s(w.licence, "name"), s(w.licence, "sha256"));
         let file = d.join(name);
         if w.licence["embedded"] == true {
@@ -332,6 +337,81 @@ fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, acc
         return Ok(3);
     }
     Ok(0)
+}
+
+/// A macOS that runs already, and the cards of its PC. Installed without a connection, it can lack their firmware.
+pub struct Installed<'a> {
+    list: List,
+    pc: Pc,
+    /// Whether this macOS has the kext of that name: firmware for a driver that isn't there helps nobody.
+    driver: &'a dyn Fn(&str) -> bool,
+    root: PathBuf,
+}
+
+/// What the cards of one licence lack.
+pub struct Lack {
+    /// SHA-256 of the licence and of each missing file
+    pub licence: String,
+    pub files: Vec<String>,
+    /// what is downloaded, and the room it needs: the package, its files taken out, and the same files in their folder
+    pub bytes: u64,
+    pub room: u64,
+}
+
+impl<'a> Installed<'a> {
+    /// `usb`: with whether it is a Bluetooth controller.
+    pub fn new(pci: Vec<(u16, u16)>, usb: Vec<(u16, u16, bool)>, driver: &'a dyn Fn(&str) -> bool) -> Self {
+        Installed { list: List::ours(), pc: Pc { pci, usb }, driver, root: "/".into() }
+    }
+
+    /// For tests: another list, another volume.
+    pub fn with(mut self, list: Value, root: &Path) -> Self {
+        (self.list, self.root) = (List(list), root.into());
+        self
+    }
+
+    /// The wanted files that are not in their folder as the list has them. One nobody here may read counts as there.
+    fn want(&self) -> Vec<Want<'_>> {
+        let mut want = wanted(&self.list, Some(&self.pc), self.driver);
+        for w in &mut want {
+            let dir = self.root.join(self.list.dir(w.licence).trim_start_matches('/'));
+            w.files.retain(|f| match fs::read(dir.join(s(f, "file"))) {
+                Ok(b) => hash::sha256(&b) != s(f, "sha256"),
+                Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
+            });
+        }
+        want.retain(|w| !w.files.is_empty());
+        want
+    }
+
+    pub fn lacks(&self) -> Vec<Lack> {
+        let of = |w: Want| {
+            let size = |f: &Value| f["size"].as_u64().unwrap_or(0);
+            let packages: u64 = self.list.rows("packages").filter(|p| w.files.iter().any(|f| f["package"] == p["name"])).map(size).sum();
+            let files: u64 = w.files.iter().map(|f| size(f)).sum();
+            let single: u64 = w.files.iter().filter(|f| f["package"].is_null()).map(|f| size(f)).sum();
+            let files_of = w.files.iter().map(|f| s(f, "sha256").to_string()).collect();
+            Lack { licence: s(w.licence, "sha256").into(), files: files_of, bytes: packages + single, room: packages + 2 * files }
+        };
+        self.want().into_iter().map(of).collect()
+    }
+
+    /// The licence events and downloads of `firmware`, for what is missing only. The files to add, with the licence and
+    /// notices of each accepted maker, or none while a licence is still to be read.
+    pub fn fetch(&self, cache: &Path, accepted: &[&str]) -> Result<Vec<PathBuf>> {
+        let (d, want) = (dir(cache), self.want());
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        take(&self.list, &d, &want, accepted, None)?;
+        let mut out = Vec::new();
+        for w in want.iter().filter(|w| accepted.contains(&s(w.licence, "sha256"))) {
+            out.push(d.join(s(w.licence, "name")));
+            out.extend(notices(w).map(|n| d.join(s(n, "path").replace('/', "-"))));
+            out.extend(w.files.iter().map(|f| d.join(s(f, "file"))));
+        }
+        Ok(out)
+    }
 }
 
 /// The files in CACHE/firmware that go onto the volume, with their folder there: right by hash, and under a licence that
@@ -510,6 +590,42 @@ mod tests {
                 let got = names(&wanted(&l, Some(&pci(&[(0x10de, id)])), &|_| true));
                 assert_eq!(got, if name == on { vec!["gsp_tu10x.bin", "ucodes_tu10x.bin"] } else { vec![] }, "{id:04x} with only {on} on");
             }
+        }
+    }
+
+    /// The chips NVClean takes only with nvc_untested=1. The ids: supported-GPU list of NVIDIA's open-gpu-kernel-modules
+    /// 620.70.06 (README.md, src/nvidia/generated/g_nv_name_released.h).
+    #[test]
+    fn untried_nvidia_cards_have_rows_that_are_off() {
+        let untried = [
+            ("RTX 30 (GA102", vec![0x2203, 0x2204, 0x2206, 0x2238, 0x2414, 0x2460, 0x2503, 0x2504, 0x2560, 0x2571]),
+            ("RTX 40", vec![0x2684, 0x26ba, 0x2704, 0x2770, 0x2782, 0x27fb, 0x2803, 0x2860, 0x2882, 0x28f8]),
+        ];
+        // the sound function of an RTX 40, a data centre card of each neighbouring generation, a GA100
+        let never = [0x22bb, 0x2330, 0x2348, 0x20b0, 0x2901, 0x2941];
+        let of = |l: &List, id| names(&wanted(l, Some(&pci(&[(0x10de, id)])), &|_| true));
+        let ours = List::ours();
+        for id in untried.iter().flat_map(|(_, ids)| ids).chain(&never) {
+            assert!(of(&ours, *id).is_empty(), "{id:04x} as shipped");
+        }
+        for (row, ids) in &untried {
+            let mut l = List::ours();
+            let rows = l.0["cards"].as_array_mut().unwrap();
+            rows.retain(|c| c["cards"].as_str().is_some_and(|n| n.starts_with(row)));
+            assert_eq!((rows.len(), &rows[0]["on"]), (1, &json!(false)), "{row}");
+            rows[0]["on"] = json!(true);
+            for id in ids {
+                assert_eq!(of(&l, *id), ["gsp_ga10x.bin", "ucodes_ga10x.bin"], "{id:04x}");
+            }
+            // not the chips that have run either: their row is another one, and it is on
+            for id in never.iter().chain(&[0x2484, 0x24ff, 0x2582, 0x25a0, 0x2c02, 0x2d04]) {
+                assert!(of(&l, *id).is_empty(), "{id:04x} with {row}");
+            }
+        }
+        // no id has two rows
+        let ranges: Vec<(u16, u16)> = ours.rows("cards").flat_map(|c| rules(c, "pci")).filter_map(|r| r.strip_prefix("10de:")).map(|r| r.split_once('-').unwrap_or((r, r))).map(|(a, b)| (u16::from_str_radix(a, 16).unwrap(), u16::from_str_radix(b, 16).unwrap())).collect();
+        for (i, a) in ranges.iter().enumerate() {
+            assert!(ranges[i + 1..].iter().all(|b| a.1 < b.0 || b.1 < a.0), "{:04x}-{:04x} overlaps", a.0, a.1);
         }
     }
 

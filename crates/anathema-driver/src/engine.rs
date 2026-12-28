@@ -74,7 +74,7 @@ fn bad<T>(code: &'static str) -> Result<T, Bad> {
     Err(Bad(code, json!({})))
 }
 
-fn internal(e: impl std::fmt::Display) -> Bad {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Bad {
     let e = e.to_string();
     // ENOSPC, however deep it comes from: a full drive is nothing that "went wrong"
     if e.contains("(os error 28)") {
@@ -425,7 +425,7 @@ impl<W: World> Engine<W> {
         }
     }
 
-    fn admin(&self, peer: &Peer) -> Result<(), Bad> {
+    pub(crate) fn admin(&self, peer: &Peer) -> Result<(), Bad> {
         if peer.uid == 0 || peer.admin { Ok(()) } else { bad("not-admin") }
     }
 
@@ -832,7 +832,7 @@ impl<W: World> Engine<W> {
         }
     }
 
-    fn changing(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn changing(&self) -> MutexGuard<'_, ()> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner())
     }
 

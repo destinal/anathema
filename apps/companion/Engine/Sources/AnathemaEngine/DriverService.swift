@@ -126,14 +126,20 @@ public final class DriverCall: @unchecked Sendable {
     private let lock = NSLock()
     private var socket: Int32 = -1
     private var cancelled = false
+    private var stop: (() -> Void)?
 
     public init() {}
     func took(_ fd: Int32) -> Bool { lock.withLock { socket = fd; return !cancelled } }
-    func done() { lock.withLock { socket = -1 } }
+    /// A program instead of a connection. False when it was given up before.
+    func began(_ stop: @escaping () -> Void) -> Bool {
+        lock.withLock { if cancelled { stop() } else { self.stop = stop }; return !cancelled }
+    }
+    func done() { lock.withLock { socket = -1; stop = nil } }
     public func cancel() {
         lock.withLock {
             cancelled = true
             if socket >= 0 { shutdown(socket, SHUT_RDWR) }
+            stop?(); stop = nil
         }
     }
     var wasCancelled: Bool { lock.withLock { cancelled } }
@@ -211,7 +217,10 @@ public struct DriverService: Sendable {
     /// It waits on a thread of its own: the password window may stay open for a long time.
     public func ask(_ request: [String: any Sendable], files: [File] = [], call: DriverCall = DriverCall(),
                     progress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Data {
-        var line = try JSONSerialization.data(withJSONObject: request.merging(["v": 1]) { a, _ in a }, options: [.sortedKeys])
+        // the bytes that follow are cut up by this list, so it is made in the same place that sends them
+        var request = request.merging(["v": 1]) { a, _ in a }
+        if !files.isEmpty { request["files"] = files.map { ["path": $0.path, "size": $0.size] as [String: any Sendable] } }
+        var line = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
         line.append(0x0A)
         let path = socketPath, first = line
         return try await withCheckedThrowingContinuation { continuation in

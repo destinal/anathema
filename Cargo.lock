@@ -107,6 +107,7 @@ dependencies = [
 name = "anathema-driver"
 version = "0.1.0"
 dependencies = [
+ "anathema-core",
  "anathema-fat",
  "anathema-kc",
  "anathema-media",
