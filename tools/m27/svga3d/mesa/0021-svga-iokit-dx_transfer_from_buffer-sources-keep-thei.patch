@@ -1,0 +1,27 @@
+From 5e45a9cb0bc2ef21e0783a86588429516d2d9024 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:01:43 -0700
+Subject: [PATCH 21/29] svga: iokit: dx_transfer_from_buffer sources keep their
+ surface flag, the kext takes it since d9d80edd
+
+---
+ src/gallium/winsys/svga/drm/anasvga_iokit.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+index abc3051..5f9c671 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_iokit.c
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -213,8 +213,7 @@ new_surface(const struct drm_vmw_gb_surface_create_ext_req *q, struct drm_vmw_gb
+       return -EINVAL; /* the kernel has no such surfaces */
+    if (given != SVGA3D_INVALID_ID && !is_mob(given))
+       return -EINVAL;
+-   /* the kext (abi 1) allows DX_TRANSFER_FROM_BUFFER but refuses the flag for its source: left out until it takes it */
+-   const uint64_t flags = (q->base.svga3d_flags | (uint64_t)q->svga3d_flags_upper_32_bits << 32) & ~SVGA3D_SURFACE_TRANSFER_FROM_BUFFER;
++   const uint64_t flags = (q->base.svga3d_flags | (uint64_t)q->svga3d_flags_upper_32_bits << 32);
+    const struct ansvga_surface_create w = {
+       .flags = flags, .format = q->base.format,
+       .width = q->base.base_size.width, .height = q->base.base_size.height, .depth = q->base.base_size.depth,
+-- 
+2.98.0
+

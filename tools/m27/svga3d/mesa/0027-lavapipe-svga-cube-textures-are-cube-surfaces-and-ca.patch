@@ -1,0 +1,88 @@
+From 69a8cba369e5c80fea299a044bfdde32ec29d27a Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:31:37 -0700
+Subject: [PATCH 27/29] lavapipe, svga: cube textures are cube surfaces and can
+ be viewed as cubes; a texel buffer reads as zero instead of crashing
+
+---
+ src/gallium/drivers/svga/svga_state_constants.c |  3 ++-
+ src/gallium/frontends/lavapipe/asv_desc.h       |  6 +++---
+ src/gallium/frontends/lavapipe/lvp_image.c      | 10 ++++++++++
+ 3 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_state_constants.c b/src/gallium/drivers/svga/svga_state_constants.c
+index f32c4e8..9d8032b 100644
+--- a/src/gallium/drivers/svga/svga_state_constants.c
++++ b/src/gallium/drivers/svga/svga_state_constants.c
+@@ -73,7 +73,8 @@ svga_get_image_size_constant(const struct svga_context *svga, float **dest,
+                *dest_u++ = images[shader][i].desc.resource->depth0;
+             *dest_u++ = 1; // Later this can be used for sample counts
+          } else {
+-            *dest_u += 4;
++            memset(dest_u, 0, 4 * sizeof(*dest_u));
++            dest_u += 4;
+          }
+       }
+    }
+diff --git a/src/gallium/frontends/lavapipe/asv_desc.h b/src/gallium/frontends/lavapipe/asv_desc.h
+index d2df318..1906447 100644
+--- a/src/gallium/frontends/lavapipe/asv_desc.h
++++ b/src/gallium/frontends/lavapipe/asv_desc.h
+@@ -9,7 +9,7 @@
+ #include "asv_heap.h"
+ /* `functions` tells what a descriptor holds; llvmpipe keeps compiled code there */
+ struct lp_texture_handle { void *functions; uint32_t sampler_index; };
+-static struct lp_texture_handle asv_is_texture = { (void *)1, 0 }, asv_is_image = { (void *)2, 0 };
++static struct lp_texture_handle asv_is_texture = { (void *)1, 0 }, asv_is_image = { (void *)2, 0 }, asv_is_nothing;
+ struct lp_sampler_descriptor { struct pipe_sampler_state jit; uint32_t sampler_index; };
+ struct lp_image_descriptor {
+    union { struct pipe_sampler_view texture; struct pipe_image_view image; }; /* borrowed: the view keeps the reference */
+@@ -17,8 +17,8 @@ struct lp_image_descriptor {
+ };
+ struct lp_buffer_descriptor { struct { uint64_t address; uint64_t size; } jit; };
+ 
+-static inline struct lp_texture_handle *llvmpipe_create_texture_handle(struct pipe_screen *s, const struct pipe_sampler_view *v, const struct pipe_sampler_state *m) { return &asv_is_texture; }
+-static inline struct lp_texture_handle *llvmpipe_create_image_handle(struct pipe_screen *s, const struct pipe_image_view *v) { return &asv_is_image; }
++static inline struct lp_texture_handle *llvmpipe_create_texture_handle(struct pipe_screen *s, const struct pipe_sampler_view *v, const struct pipe_sampler_state *m) { return v && !v->texture ? &asv_is_nothing : &asv_is_texture; }
++static inline struct lp_texture_handle *llvmpipe_create_image_handle(struct pipe_screen *s, const struct pipe_image_view *v) { return v && v->resource ? &asv_is_image : &asv_is_nothing; }
+ static inline void llvmpipe_delete_texture_handle(struct pipe_screen *s, struct lp_texture_handle *h) {}
+ static inline void llvmpipe_delete_image_handle(struct pipe_screen *s, struct lp_texture_handle *h) {}
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+index ce10c43..6bd7671 100644
+--- a/src/gallium/frontends/lavapipe/lvp_image.c
++++ b/src/gallium/frontends/lavapipe/lvp_image.c
+@@ -57,6 +57,10 @@ lvp_alloc_plane(struct lvp_device *device,
+    default:
+    case VK_IMAGE_TYPE_2D:
+       template.target = pCreateInfo->arrayLayers > 1 ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
++      /* svga: only a surface made as a cube can be viewed as one. */
++      if ((pCreateInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
++          pCreateInfo->arrayLayers >= 6 && pCreateInfo->arrayLayers % 6 == 0)
++         template.target = PIPE_TEXTURE_CUBE_ARRAY;
+       break;
+    case VK_IMAGE_TYPE_3D:
+       template.target = PIPE_TEXTURE_3D;
+@@ -370,6 +374,8 @@ lvp_create_samplerview(struct lvp_image_view *iv, enum pipe_format pformat,
+       templ.target = PIPE_TEXTURE_1D;
+    if (iv->vk.view_type == VK_IMAGE_VIEW_TYPE_2D)
+       templ.target = PIPE_TEXTURE_2D;
++   if (iv->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
++      templ.target = PIPE_TEXTURE_2D_ARRAY;
+    if (iv->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE)
+       templ.target = PIPE_TEXTURE_CUBE;
+    if (iv->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+@@ -781,6 +787,10 @@ lvp_CreateBufferView(VkDevice _device,
+       view->image_handle = llvmpipe_create_image_handle(device->drv_pscreen, &view->iv);
+    }
+ 
++   /* svga: the heap takes no typed views yet, such a texture reads as if nothing were bound. */
++   if (!view->texture_handle) view->texture_handle = device->null_texture_handle;
++   if (!view->image_handle) view->image_handle = device->null_image_handle;
++
+    *pView = lvp_buffer_view_to_handle(view);
+ 
+    return VK_SUCCESS;
+-- 
+2.98.0
+

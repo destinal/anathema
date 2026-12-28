@@ -118,11 +118,27 @@ int main(int ac, char **av)
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue.color.float32 = { .25f, .25f, .25f, 1 } };
    VkRenderingInfo rn = { VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = sc, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &at };
    vkCmdBeginRendering(c, &rn);
-   vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
    VkDeviceSize zero = 0;
-   vkCmdBindVertexBuffers(c, 0, 1, &vb, &zero);
+   /* counted, clipped away, any, counted again, not at all: like a Metal pass with visibility results */
+   VkQueryPoolCreateInfo qc = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 64 }; VkQueryPool qp;
+   OK(vkCreateQueryPool(d, &qc, 0, &qp));
+   vkResetQueryPool(d, qp, 0, 64);
+   for (int i = 0; i < 4; i++) {
+      VkRect2D none = { { 0, 0 }, { 1, 1 } };
+      vkCmdSetScissor(c, 0, 1, i == 1 ? &none : &sc);
+      vkCmdBeginQuery(c, qp, i, i == 2 ? 0 : VK_QUERY_CONTROL_PRECISE_BIT);
+      if (!i) {
+         /* only now, as the Metal layer does it: the query begins before there is anything to draw with */
+         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+         vkCmdBindVertexBuffers(c, 0, 1, &vb, &zero);
+      }
+      vkCmdDraw(c, 3, 1, 0, 0);
+      vkCmdEndQuery(c, qp, i);
+   }
    vkCmdDraw(c, 3, 1, 0, 0);
    vkCmdEndRendering(c);
+   uint64_t *qm; VkBuffer qb = buffer(4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT, (void *)&qm);
+   vkCmdCopyQueryPoolResults(c, qp, 0, 4, qb, 0, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
    b1.srcAccessMask = b1.dstAccessMask; b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
    b1.oldLayout = b1.newLayout; b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, 1, &b1);
@@ -143,6 +159,10 @@ int main(int ac, char **av)
       fclose(f);
    }
    int good = o[2 * W * 4 + 8] == 64 && o[(32 * W + 128) * 4 + 2] > 200 && o[(128 * W + 128) * 4 + 1] > 40;
+   uint64_t want = 0;
+   for (int i = 0; i < W * H; i++) want += memcmp(o + 4 * i, o, 4) != 0;
+   printf("counted %llu %llu %llu %llu of %llu pixels\n", (unsigned long long)qm[0], (unsigned long long)qm[1], (unsigned long long)qm[2], (unsigned long long)qm[3], (unsigned long long)want);
+   good &= qm[0] == want && !qm[1] && qm[2] && qm[3] == want;
    if (getenv("ANASVGA_RECORD")) { puts("recording: pixels not checked"); return 0; }
    puts(good ? "vktri: pass" : "vktri: FAIL");
    return !good;
