@@ -230,6 +230,18 @@ fn a_record_that_cannot_be_written_or_read() {
     }
 }
 
+/// Two panics are on record and the third can't be: leaving drivers out without a record could never be ended.
+#[test]
+fn nothing_is_left_out_when_the_record_stops_taking_writes() {
+    let mut pc = Pc::default();
+    assert_eq!(pc.without(3, bad_nvidia), "---");
+    pc.read_only = true;
+    let before = pc.record();
+    let (args, log) = pc.start(bad_nvidia);
+    assert_eq!((args.as_str(), pc.record()), (ARGS, before));
+    assert!(!log.contains("THIS START IS WITHOUT"), "{log}");
+}
+
 #[test]
 fn the_record_stays_in_its_sector() {
     let mut pc = Pc::default();
