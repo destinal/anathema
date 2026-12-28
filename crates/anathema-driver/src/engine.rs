@@ -635,6 +635,8 @@ impl<W: World> Engine<W> {
                 return Err(e);
             }
             s.kept = new.as_ref().map(|(xkc, _)| sha256(xkc));
+            // before the tidying, which can fail: the record is the new one already
+            self.save(&s)?;
         }
         self.boot().tidy().map_err(no_esp)?;
         if !runs {

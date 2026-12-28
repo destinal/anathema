@@ -22,11 +22,20 @@ use support::*;
 const KPI: &str = "com.apple.kpi.iokit";
 const USUAL: &str = "anathema/xkc.bin";
 
+thread_local! {
+    /// Set: the drive fails to read a record that names a collection (not the folders around it).
+    static BAD_SECTOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A disk whose power goes after so many writes: what comes later is not on it.
 struct Disk(fs::File, Arc<AtomicI64>);
 impl Read for Disk {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(b)
+        let n = self.0.read(b)?;
+        if BAD_SECTOR.get() && b[..n].chunks(512).any(|s| s.starts_with(b"base=")) {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(n)
     }
 }
 impl Seek for Disk {
@@ -554,6 +563,65 @@ fn tidying_up_needs_to_read_the_records() {
     assert_eq!(Boot(&Shy(&s.e.world.esp, AtomicU32::new(0))).tidy(), Err("busy".into()));
     assert!(Boot(&s.e.world.esp).read(&file).unwrap().is_some());
     assert_eq!(s.restart(false), Some(added::Kind::Trial));
+}
+
+/// The same when the drive fails under the record itself: nothing is taken away, and nothing written over it.
+#[test]
+fn a_record_the_drive_fails_to_read_is_not_an_empty_one() {
+    let s = system("sector");
+    s.try_it(&s.mine("1.0"));
+    s.restart(false);
+    s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    let boot = Boot(&s.e.world.esp);
+    let file = boot.record(added::KEPT).unwrap().unwrap().file;
+    let is = boot.read(&file).unwrap().unwrap();
+    BAD_SECTOR.set(true);
+    let (tidied, wrote) = (boot.tidy(), boot.put(added::KEPT, b"another", "base", "Another"));
+    BAD_SECTOR.set(false);
+    assert!(tidied.is_err() && wrote.is_err(), "{tidied:?} {wrote:?}");
+    assert!(boot.read(&file).unwrap() == Some(is));
+    assert_eq!(s.restart(false), Some(added::Kind::Kept));
+    // a record that can be read and says nothing is no reason to stop
+    put_file(s.img(), added::KEPT, b"half a rec");
+    assert_eq!((boot.record(added::KEPT), boot.tidy()), (Ok(None), Ok(())));
+}
+
+/// The new record is written, only the tidying after it fails: what is noted has to be what is there.
+#[test]
+fn a_removal_whose_tidying_fails_is_still_noted() {
+    let s = system("untidy");
+    let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+    for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+        s.try_it(&k);
+        s.restart(false);
+        s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+    }
+    s.restart(false);
+    let on_disk = || Boot(&s.e.world.esp).record(added::KEPT).unwrap().unwrap().sha256;
+    let (old, before) = (on_disk(), fs::read(s.img()).unwrap());
+    let store = s.d.join("Drivers/store.json");
+    let noted = fs::read(&store).unwrap();
+    let mut remove_with = |writes: i64| {
+        let r = s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { s.power.store(writes, SeqCst) });
+        let used = writes - s.power.swap(i64::MAX, SeqCst);
+        let kept: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+        let now = (on_disk(), kept["kept"].clone());
+        fs::write(s.img(), &before).unwrap();
+        fs::write(&store, &noted).unwrap();
+        (r.is_ok(), used, now)
+    };
+    let (ok, all, _) = remove_with(i64::MAX);
+    assert!(ok);
+    let mut seen = false;
+    // the power goes before each of the last writes
+    for n in (all - 40).max(0)..all {
+        let (ok, _, (there, kept)) = remove_with(n);
+        if !ok && there != old {
+            assert_eq!(kept, json!(there), "{n} of {all}");
+            seen = true;
+        }
+    }
+    assert!(seen, "no failure after the new record left it noted");
 }
 
 #[test]
