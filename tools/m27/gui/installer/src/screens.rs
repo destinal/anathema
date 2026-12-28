@@ -22,15 +22,7 @@ impl App {
             Screen::Network if self.snap.media.is_some() && !self.snap.net.ready() => "Internet is optional.",
             Screen::Network => "Get online.",
             Screen::ThisPc => "Will it run here?",
-            Screen::Licence => match self.firmware_page().map(|t| t.maker) {
-                None => "Apple’s terms.",
-                Some("Intel") => "Intel’s terms.",
-                Some("MediaTek") => "MediaTek’s terms.",
-                Some("Qualcomm") => "Qualcomm’s terms.",
-                Some("Realtek") => "Realtek’s terms.",
-                Some("NVIDIA") => "NVIDIA’s terms.",
-                Some(_) => "One more license.",
-            },
+            Screen::Licence => "Apple’s terms.",
             Screen::Disk => "Choose a drive.",
             Screen::Region => "Where are you?",
             Screen::Account => "Choose a login.",
@@ -80,7 +72,6 @@ impl App {
                 Foot::default().link("Save a hardware report", Act::SaveReport).back(true).button(Btn::Primary, "Next", can && (s.hw.done || s.hw.error.is_some()), Act::Next)
             }
             Screen::Licence if self.texts_open => Foot::default().back(true),
-            Screen::Licence if self.firmware_page().is_some() => Foot::default().back(true).button(Btn::Plain, "Go on without", true, Act::Firmware(false)).button(Btn::Plain, "Agree", true, Act::Firmware(true)),
             // Agree has no ring and is not the default: Return never accepts (6.3)
             Screen::Licence => {
                 let ready = matches!(s.licence, Licence::Ready { .. });
@@ -861,20 +852,10 @@ impl App {
     }
 
     // ---- license (6.3) ---------------------------------------------------------------------------------------
-    fn firmware_page(&self) -> Option<&crate::model::FirmwareTerms> {
-        self.snap.firmware.get(self.terms_page.checked_sub(1)?)
-    }
-
     fn licence(&mut self, ui: &mut Ui) {
         if let Some(texts) = self.snap.firmware_texts.clone().filter(|_| self.texts_open) {
             w::para(ui, Type::Title, INK, "Licenses of the chip makers’ firmware");
             return self.terms_box(ui, &texts, "firmware", "They are installed on this PC along with the firmware.");
-        }
-        if let Some(t) = self.firmware_page().cloned() {
-            let (card, without) = if t.graphics { ("graphics card", "Without it the desktop works, but the graphics card doesn’t help drawing it.") } else { ("Wi-Fi card", "Without it Wi-Fi won’t work. Everything else is the same.") };
-            w::para(ui, Type::Title, INK, format!("The {card} in this PC needs {}’s firmware, which has a license of its own. {without}", t.maker));
-            let from = if t.from.is_empty() { "the internet" } else { &t.from };
-            return self.terms_box(ui, &t.text, t.maker, &format!("If you agree, the installation downloads another {} from {from}.", human_size(t.bytes)));
         }
         match self.snap.licence.clone() {
             Licence::Idle | Licence::Loading => w::waiting(ui, "Getting Apple’s license…", "This takes a few seconds."),
@@ -909,7 +890,7 @@ impl App {
                 if self.snap.firmware_texts.is_some() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = S8;
-                        w::text_nowrap(ui, Type::Small, MUTED, "The chip makers’ Wi-Fi and Bluetooth firmware is installed too.");
+                        w::text_nowrap(ui, Type::Small, MUTED, "The chip makers’ firmware is installed too.");
                         if w::link(ui, "Their licenses").clicked() {
                             self.texts_open = true;
                         }
@@ -1704,7 +1685,7 @@ impl App {
             w::notice(ui, Tone::Note, &format!("{radios} isn’t set up in macOS."), &format!("This USB drive doesn’t have the firmware it needs. {ADD_LATER}"), |_| {});
         }
         if gaps.graphics {
-            w::notice(ui, Tone::Note, "The NVIDIA graphics card doesn’t help draw the desktop yet.", &format!("Its firmware only comes from NVIDIA over the internet. {ADD_LATER}"), |_| {});
+            w::notice(ui, Tone::Note, "The NVIDIA graphics card doesn’t help draw the desktop yet.", &format!("This USB drive doesn’t have the firmware it needs. {ADD_LATER}"), |_| {});
         }
         // above the steps: whoever restarts without scrolling down has to have seen it
         if let Some(t) = i.outcome.as_ref().and_then(|_| locked_windows(&self.snap.disks)) {

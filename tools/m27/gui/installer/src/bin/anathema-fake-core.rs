@@ -11,7 +11,6 @@
 //!   FAKE_CORE_PC=newcpu  the sample PC with an Intel processor the macOS kernel does not know
 //!   FAKE_CORE_LEAK=1     print the account password and the names in the log, as a misbehaving core might
 
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -211,43 +210,27 @@ fn main() {
             }
             replay(FETCH, speed, fail_at);
         }
-        // as the real core: each licence with its text, exit 3 while one of them isn't accepted
         Some("firmware") => {
-            let cards = if std::env::var_os("FAKE_CORE_FIRMWARE").is_some() { &[("8086:2723", 1_368_100u64), ("10de:2484", 549_763_565)][..] } else { &[] };
-            let accepted: Vec<&str> = opt(&args, "--accept-licence").map(|v| v.split(',').collect()).unwrap_or_default();
+            let mut cards = if std::env::var_os("FAKE_CORE_FIRMWARE").is_some() { vec!["8086:2723", "10de:2484"] } else { vec![] };
             emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("fake core: {}", args.join(" "))}).to_string());
-            // FAKE_CORE_STICK: what the drive's firmware file holds: "full", "none" (nothing) or "damaged" (one Bluetooth file)
+            // FAKE_CORE_STICK: what the drive's firmware file holds: "full", "none" (nothing), "damaged" (one Bluetooth file)
+            // or "nvidia" (not NVIDIA's)
             let stick = opt(&args, "--from").map(|_| std::env::var("FAKE_CORE_STICK").unwrap_or_else(|_| "full".into()));
-            let offline = args.iter().any(|a| a == "--offline");
-            let mut cards = cards.to_vec();
             if stick.as_deref() == Some("damaged") && !cards.is_empty() {
-                cards.push(("8087:0029", 700_000));
+                cards.push("8087:0029");
             }
-            let mut left = 0;
-            for (card, bytes) in &cards {
-                // as the real core: a maker's package never is in the file, and only NVIDIA's licence is asked
-                let package = card.starts_with("10de");
+            for card in cards.iter().filter(|_| args.iter().any(|a| a == "--offline")) {
                 let gone = match stick.as_deref() {
-                    _ if package => true,
                     Some("none") => true,
                     Some("damaged") => card.starts_with("8087"),
+                    Some("nvidia") => card.starts_with("10de"),
                     _ => false,
                 };
-                if offline && gone {
+                if gone {
                     let name = if card.starts_with("8087") { "LICENCE.ibt_firmware" } else { card };
-                    emit(&serde_json::json!({"event": "firmware-missing", "name": name, "cards": [card], "online": package}).to_string());
-                    continue;
+                    emit(&serde_json::json!({"event": "firmware-missing", "name": name, "cards": [card], "package": card.starts_with("10de")}).to_string());
                 }
-                if !package {
-                    continue;
-                }
-                let text = format!("The made-up firmware licence for {card}.\nIt has a second line.");
-                let sha: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-                left += !accepted.contains(&sha.as_str()) as u32;
-                emit(&serde_json::json!({"event": "firmware-licence", "name": card, "sha256": sha, "text": text, "files": [], "bytes": bytes, "from": if card.starts_with("10de") { "download.nvidia.com" } else { "gitlab.com" }, "cards": [card]}).to_string());
             }
-            emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("firmware: {} accepted", accepted.len())}).to_string());
-            std::process::exit(if left > 0 { 3 } else { 0 });
         }
         Some("build") => {
             let mut password = String::new();

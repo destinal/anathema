@@ -145,7 +145,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.wait("the disks", |s| s.disks_loaded)?;
         let disk = st.app.backend.state(|s| s.disks[0].clone());
         let sha = st.app.agreed_sha256.clone().unwrap();
-        st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, firmware: vec![], macos: None, place: Place::Whole });
+        st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, macos: None, place: Place::Whole });
         st.app.full_name = "Ada Lovelace".into();
         st.app.user = "ada".into();
         if account {
@@ -304,13 +304,12 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         Ok(())
     })?;
     // offline, with a copy of macOS on the USB drive
-    let stick_licence = |st: &mut Stage, page: usize| -> Result<(), String> {
+    let stick_licence = |st: &mut Stage| -> Result<(), String> {
         offline(st)?;
         st.app.go(Screen::Network);
         st.wait("the look at the drive", |s| s.stick_gaps.is_some())?;
         st.app.go(Screen::Licence);
         st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;
-        st.app.terms_page = page;
         Ok(())
     };
     shot("13f-network-stick-no-wifi-firmware", "net=none,media,firmware,stick=none", &|st| {
@@ -324,13 +323,13 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.wait("the look at the drive", |s| s.stick_gaps.is_some())
     })?;
     shot("16d-firmware-licences-on-the-drive", "net=none,media,firmware", &|st| {
-        stick_licence(st, 0)?;
+        stick_licence(st)?;
         st.app.texts_open = true;
         Ok(())
     })?;
-    for (name, scenario) in [("30c-done-stick-no-firmware", "net=none,media,firmware,stick=none,speed=900"), ("30d-done-stick-graphics", "net=none,media,firmware,speed=900")] {
+    for (name, scenario) in [("30c-done-stick-no-firmware", "net=none,media,firmware,stick=none,speed=900"), ("30d-done-stick-graphics", "net=none,media,firmware,stick=nvidia,speed=900")] {
         shot(name, scenario, &|st| {
-            stick_licence(st, 0)?;
+            stick_licence(st)?;
             st.app.agreed_sha256 = st.app.backend.state(|s| match &s.licence {
                 Licence::Ready { sha256, .. } => Some(sha256.clone()),
                 _ => None,
@@ -339,7 +338,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
             st.wait("the disks", |s| s.disks_loaded)?;
             let disk = st.app.backend.state(|s| s.disks[0].clone());
             let sha = st.app.agreed_sha256.clone().unwrap();
-            st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, firmware: vec![], macos: None, place: Place::Whole });
+            st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, macos: None, place: Place::Whole });
             st.app.user = "ada".into();
             st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into(), region: crate::region::RegionChoice { zone: "Europe/London".into(), country: "GB".into(), language: "en".into() }, identity: false }));
             st.wait("the end", |s| s.install.phase == Phase::Done)?;
@@ -376,13 +375,6 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         online(st)?;
         st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;
         st.app.go(Screen::Licence);
-        Ok(())
-    })?;
-    shot("16c-firmware-graphics", "firmware", &|st| {
-        online(st)?;
-        st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;
-        st.app.go(Screen::Licence);
-        st.app.terms_page = 1;
         Ok(())
     })?;
     shot("17-licence-disagree", "", &|st| {
@@ -671,7 +663,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         let d = pick(st, "nvme0n1")?;
         let sha = st.app.agreed_sha256.clone().unwrap();
         let r = d.regions().remove(0);
-        st.app.backend.send(Cmd::InstallStart { disk: d, licence_sha256: sha, firmware: vec![], macos: None, place: Place::Beside(r) });
+        st.app.backend.send(Cmd::InstallStart { disk: d, licence_sha256: sha, macos: None, place: Place::Beside(r) });
         st.app.full_name = "Ada Lovelace".into();
         st.app.user = "ada".into();
         st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into(), region: crate::region::RegionChoice { zone: "Europe/London".into(), country: "GB".into(), language: "en".into() }, identity: false }));

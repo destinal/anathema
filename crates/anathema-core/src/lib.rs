@@ -42,9 +42,9 @@ const USAGE: &str = "usage: anathema-core <command>
   check
   disks
   fetch --accept-license [--license-sha256 HEX] [--cache DIR] [--full] [--lazy] [--media PATH]
-  firmware [--cache DIR] [--all] [--from FILE [--offline]] [--accept-licence SHA256[,SHA256]]    the Wi-Fi firmware this PC's cards need (--all: every card's), from
-                          linux-firmware into CACHE/firmware; shows each licence, fetches only under the accepted ones;
-                          --from: the installer drive's firmware file, a server only for what it lacks (--offline: none)
+  firmware [--cache DIR] [--all] [--from FILE [--offline]]    the firmware this PC's Wi-Fi, Bluetooth and NVIDIA cards need (--all: every
+                          card's), into CACHE/firmware with each maker's licence; --from: the installer drive's firmware
+                          file, a server only for what it lacks (--offline: none)
   build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-glue clang|cranelift] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--full-name TEXT] [--keyboard LAYOUT] [--timezone ZONE] [--region CC] [--language TAG] [--grow-to BYTES] [--test-autologin] [--allow-dev-rt] [--installed [--need-every-program]] [--keep-store] [--aot-during-extract] [--target PARTITION [--target-reserve BYTES] [--store target]]
   write-stick --disk image:PATH --confirm image:PATH --out DIR
   collection --out DIR --installed-xkc XKC [--cache DIR] [--assets DIR] [--with-parts]    only the kernel collection, as DIR/xkc-try.bin: an

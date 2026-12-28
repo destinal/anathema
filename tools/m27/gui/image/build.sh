@@ -179,8 +179,8 @@ say "the USB stick image"
 # start-up does it): for PCs that freeze or show nothing with the usual kernel arguments.
 python3 "$here/mkefi.py" --in "$dist/anathema-installer.efi" --out "$dist/anathema-installer-safe.efi" \
 	--add-cmdline "i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0 anathema.safe"
-say "the firmware macOS needs for Wi-Fi and Bluetooth, for every drive"
-python3 "$here/firmware-file.py" "$dist/macos.firmware" ${ANATHEMA_FIRMWARE_HAVE:+--have "$ANATHEMA_FIRMWARE_HAVE"} --texts "$dist/macos-firmware-licences"
+say "the firmware macOS needs for Wi-Fi, Bluetooth and NVIDIA cards, for every drive"
+python3 "$here/firmware-file.py" "$dist/macos.firmware" ${ANATHEMA_FIRMWARE_HAVE:+--have "$ANATHEMA_FIRMWARE_HAVE"} ${ANATHEMA_NVIDIA_PACKAGE:+--package "$ANATHEMA_NVIDIA_PACKAGE"} --texts "$dist/macos-firmware-licences"
 cp "$here"/licenses/*.txt "$dist"/macos-firmware-licences/* "$stage/pack/lib/firmware/LICENSES/"
 python3 "$here/mkimage.py" --efi "$dist/anathema-installer.efi" --pack "$dist/wifi.sqfs" --id "$id" \
 	--licenses "$stage/pack/lib/firmware/LICENSES" --macos-firmware "$dist/macos.firmware" --out "$dist/anathema-installer.img"
