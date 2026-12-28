@@ -428,7 +428,7 @@ fn an_original_left_in_the_work_folder_is_kept() {
     d.process(&app).unwrap();
     let slot = std::fs::read_dir(root.join("state/apps")).unwrap().next().unwrap().unwrap().path();
     let (work, original) = (slot.join("work/Demo.app"), slot.join("original/Demo.app"));
-    let id = |p: &Path| std::fs::metadata(p).map(|m| format!("{} {}", m.dev(), m.ino())).unwrap();
+    let id = |p: &Path| std::fs::metadata(p).unwrap().ino().to_string();
     // after it: the app is the translated folder, the original still in `work`
     std::fs::create_dir_all(slot.join("work")).unwrap();
     std::fs::rename(&original, &work).unwrap();
@@ -471,7 +471,120 @@ fn later(old_install: bool) {
     }
     run("");
     assert_eq!(kind(&std::fs::read(&helper).unwrap()), Kind::HasX86);
+    // a cut before the exchange leaves the app of the first run there: both are known
+    for note in ["installed", "exchange"] {
+        assert_eq!(std::fs::read_to_string(the_slot(&root).join(note)).unwrap().lines().count(), 2, "{note}");
+    }
     Daemon::new(root.join("state"), root.join("m27aot")).unwrap().undo(&app).unwrap();
     assert!((std::fs::read(&exe).unwrap(), std::fs::read(&helper).unwrap()) == before);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+fn the_slot(root: &Path) -> PathBuf {
+    std::fs::read_dir(root.join("state/apps")).unwrap().next().unwrap().unwrap().path()
+}
+
+/// An app whose main executable runs here as it came, so that its checksum says nothing about whether we touched the
+/// app, with a helper the first translator can't do. The second one can.
+#[cfg(unix)]
+fn half_done(name: &str) -> (PathBuf, PathBuf, PathBuf, impl Fn(&str)) {
+    let root = tmp(name);
+    let app = app(&root);
+    put(&app, "Contents/MacOS/demo", &fat(&[(ARM, thin(ARM, &[], &[])), (X86, thin(X86, &[], &[]))], false));
+    let helper = put(&app, "Contents/Helpers/late", &thin(ARM, &[], &[]));
+    let (r, a) = (root.clone(), app.clone());
+    let run = move |also: &str| Daemon::new(r.join("state"), translator(&r, also)).unwrap().installing(true).process(&a).unwrap();
+    run("case \"$*\" in *'--name late'*) exit 3;; esac");
+    assert_eq!(kind(&std::fs::read(&helper).unwrap()), Kind::Arm64Only);
+    assert_eq!(kind(&std::fs::read(app.join("Contents/Frameworks/lazy.dylib")).unwrap()), Kind::HasX86);
+    (root, app, helper, run)
+}
+
+/// Another folder in the app's place: the translated app out of a backup, or the app as it came, downloaded again.
+#[cfg(unix)]
+#[test]
+fn an_app_in_another_folder_is_known_by_what_is_in_it() {
+    for again in [false, true] {
+        let (root, app, _, run) = half_done(&format!("folder-{again}"));
+        let lazy = app.join("Contents/Frameworks/lazy.dylib");
+        let from = if again { the_slot(&root).join("original/Demo.app") } else { app.clone() };
+        let copy = root.join("copy.app");
+        assert!(std::process::Command::new("cp").arg("-R").arg(from).arg(&copy).status().unwrap().success());
+        std::fs::rename(&app, root.join("before.app")).unwrap();
+        std::fs::rename(&copy, &app).unwrap();
+        let readme = put(&app, "Contents/Resources/readme.txt", b"this one");
+        run("");
+        Daemon::new(root.join("state"), root.join("m27aot")).unwrap().undo(&app).unwrap();
+        assert_eq!(kind(&std::fs::read(&lazy).unwrap()), Kind::Arm64Only, "{again}");
+        assert_eq!(std::fs::read(&readme).unwrap(), if again { &b"this one"[..] } else { b"hello" });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// The power goes while an undo tidies up: asked again, it finishes instead of putting the translated app back.
+#[cfg(unix)]
+#[test]
+fn an_undo_that_was_cut_short_is_finished() {
+    let (root, app, helper, _) = half_done("undo-cut");
+    let (slot, lazy) = (the_slot(&root), app.join("Contents/Frameworks/lazy.dylib"));
+    let d = Daemon::new(root.join("state"), root.join("m27aot")).unwrap().installing(true);
+    // the exchange was made, nothing after it
+    let (kept, aside) = (slot.join("original/Demo.app"), root.join("aside"));
+    std::fs::copy(slot.join("installed"), slot.join("undone")).unwrap();
+    std::fs::rename(&app, &aside).unwrap();
+    std::fs::rename(&kept, &app).unwrap();
+    std::fs::rename(&aside, &kept).unwrap();
+    d.undo(&app).unwrap();
+    assert_eq!((kind(&std::fs::read(&lazy).unwrap()), kind(&std::fs::read(&helper).unwrap())), (Kind::Arm64Only, Kind::Arm64Only));
+    assert!(!kept.exists() && !slot.join("installed").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The original of the version before can't be taken away (locked files): the new version stays as it is.
+#[cfg(unix)]
+#[test]
+fn an_old_original_that_stays_stops_the_exchange() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("locked");
+    let app = app(&root);
+    let exe = app.join("Contents/MacOS/demo");
+    let d = Daemon::new(root.join("state"), translator(&root, "")).unwrap().installing(true);
+    d.process(&app).unwrap();
+    let locked = the_slot(&root).join("original/Demo.app/Contents/Resources");
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    // an update
+    let new = thin(ARM, &["/usr/lib/libSystem.B.dylib"], &[]);
+    put(&app, "Contents/MacOS/demo", &new);
+    mode(0o500);
+    if std::fs::write(locked.join("x"), b"").is_err() {
+        assert!(d.process(&app).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), new);
+    } // else we are root, whom nothing stops
+    mode(0o700);
+    d.process(&app).unwrap();
+    d.undo(&app).unwrap();
+    assert_eq!(std::fs::read(&exe).unwrap(), new);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The notes that say whose app this is can't be written: they stay as they were, and so does everything else.
+#[cfg(unix)]
+#[test]
+fn notes_are_never_half_written() {
+    for file in ["installed", "exchange"] {
+        let (root, app, helper, run) = half_done(&format!("notes-{file}"));
+        let slot = the_slot(&root);
+        let before = std::fs::read(slot.join(file)).unwrap();
+        // in the way of the new note
+        std::fs::create_dir(slot.join(format!("{file}.new"))).unwrap();
+        assert!(Daemon::new(root.join("state"), translator(&root, "")).unwrap().installing(true).process(&app).is_err());
+        assert_eq!(std::fs::read(slot.join(file)).unwrap(), before);
+        assert_eq!(kind(&std::fs::read(&helper).unwrap()), Kind::Arm64Only);
+        std::fs::remove_dir(slot.join(format!("{file}.new"))).unwrap();
+        run("");
+        Daemon::new(root.join("state"), root.join("m27aot")).unwrap().undo(&app).unwrap();
+        assert_eq!(kind(&std::fs::read(app.join("Contents/Frameworks/lazy.dylib")).unwrap()), Kind::Arm64Only);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

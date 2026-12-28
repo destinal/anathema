@@ -119,7 +119,9 @@ pub fn write_new(path: &Path, data: &[u8], uid: u32, gid: u32, mode: u32) -> io:
     f.write_all(data)?;
     fchown(&f, Some(uid), Some(gid))?;
     // never hand a set-id bit to a file we generated
-    f.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+    f.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+    // the app is exchanged for the one with this file: a power cut must not leave it empty there
+    f.sync_all()
 }
 
 /// Makes the folder `path` if it is missing. A link or a file in its place is an error.
