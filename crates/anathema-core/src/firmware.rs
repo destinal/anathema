@@ -587,6 +587,15 @@ mod tests {
     }
 
     #[test]
+    fn the_7000_family_gets_its_files() {
+        let l = List::ours();
+        for (id, file) in [(0x08b1, "7260"), (0x08b2, "7260"), (0x08b3, "3160"), (0x08b4, "3160"), (0x095a, "7265"), (0x095b, "7265")] {
+            let w = wanted(&l, Some(&pci(&[(0x8086, id)])), &|_| true);
+            assert_eq!(names(&w), [format!("iwlwifi-{file}-17.ucode")], "8086:{id:04x}");
+        }
+    }
+
+    #[test]
     fn the_log_names_the_wifi_cards() {
         for id in [(0x8086, 0x2723), (0x14c3, 0x0616), (0x17cb, 0x1103), (0x10ec, 0xc852), (0x10ec, 0xc821), (0x168c, 0x0032)] {
             assert_eq!(wifi_cards(Some(&[(0x8086, 0x15bc), id])), format!("Wi-Fi: driver included, for card {:04x}:{:04x}", id.0, id.1));
