@@ -176,6 +176,21 @@ impl<W: World> Engine<W> {
         Ok(())
     }
 
+    /// The news of this start before the installed collection and the devices are looked at: about these it says what was
+    /// known last.
+    fn publish_early(&self, s: &Store) -> Result<(), Bad> {
+        let last: Value = fs::read(self.dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut state = self.state_with(s, &Err("starting"), None);
+        for k in ["ready", "why_not", "builtin"] {
+            if !last[k].is_null() || k == "why_not" && last["ready"] == true {
+                state[k] = last[k].clone();
+            }
+        }
+        write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(internal)?, 0o644).map_err(internal)?;
+        self.world.login_window(true);
+        Ok(())
+    }
+
     // ------------------------------------------------------------- what is there
 
     fn installed(&self) -> Result<Vec<u8>, Bad> {
@@ -212,9 +227,11 @@ impl<W: World> Engine<W> {
     }
 
     pub fn state_of(&self, s: &Store) -> Value {
-        let left_out = self.left_out();
+        self.state_with(s, &self.left_out(), self.world.in_use())
+    }
+
+    fn state_with(&self, s: &Store, left_out: &Result<Vec<String>, &'static str>, used: Option<Vec<String>>) -> Value {
         let why = left_out.as_ref().err();
-        let used = self.world.in_use();
         // in the collection is not at work: with two drivers for a device macOS takes one of them
         let in_use = |d: &Driver| used.as_ref().map(|u| d.running && u.contains(&d.id));
         // who has the device: the added driver, or one of ours it was to stand in for
@@ -709,6 +726,10 @@ impl<W: World> Engine<W> {
             trial: boot.record(TRIAL).map_err(no_esp)?, kept: boot.record(KEPT).map_err(no_esp)?,
             left_out: boot.starts().map_err(no_esp)?.and_then(|r| Some((why_out(&r)?, r.left_out().into_iter().map(Into::into).collect()))),
         });
+        // it can take a minute after a login until all is read, and the PC can be off again by then
+        if s.left_out.as_ref().is_some_and(|l| l.new) {
+            self.publish_early(&s)?;
+        }
         // all that takes long comes before the changes. Joining unpacks the parts too, which writes this list.
         if !self.list_is_current() && !todo.join_again {
             let _ = self.unpacked();
@@ -883,7 +904,7 @@ impl<W: World> Engine<W> {
         self.new_start()?;
         let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.load();
-        let Some(l) = s.left_out.as_mut() else { return bad("all-in-use") };
+        let Some(l) = s.left_out.as_mut().filter(|l| l.why != "was") else { return bad("all-in-use") };
         (l.back, l.new) = (true, false);
         let _held = self.world.hold_boot().ok_or(Bad("busy", json!({})))?;
         let changes = self.changing();
@@ -918,9 +939,10 @@ impl<W: World> Engine<W> {
     }
 }
 
-/// Why this start is without some drivers, None when it has all.
+/// Why this start is without some drivers, None when it has all. "was": the last one was without them.
 fn why_out(r: &Starts) -> Option<&'static str> {
     match r.safe() {
+        Safe::Trial => Some("was"),
         _ if r.left_out().is_empty() => None,
         Safe::Once => Some("once"),
         Safe::Stay => Some("stay"),

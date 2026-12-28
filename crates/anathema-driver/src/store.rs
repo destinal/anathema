@@ -63,7 +63,8 @@ pub struct Notice {
 #[serde(default)]
 pub struct LeftOut {
     /// "once": the last start never got to a desktop, the next one uses all again. "stay": it was the second one, so they
-    /// are out until somebody turns them on. "panics": it stopped several times while it was starting.
+    /// are out until somebody turns them on. "panics": it stopped several times while it was starting. "was": this start has
+    /// all, the last one was a "once" that ended before the service could tell anybody.
     pub why: String,
     /// what they are for, in words for people
     pub drivers: Vec<String>,
@@ -244,8 +245,10 @@ impl Store {
         if todo.kept_off {
             self.kept = None;
         }
-        let known = self.left_out.take().is_some_and(|l| l.why == "stay" && !l.back);
-        self.left_out = s.left_out.clone().map(|(why, drivers)| LeftOut {
+        let last = self.left_out.take();
+        let known = last.as_ref().is_some_and(|l| l.why == "stay" && !l.back);
+        let told = last.is_some_and(|l| l.why == "once");
+        self.left_out = s.left_out.clone().filter(|(why, _)| *why != "was" || !told).map(|(why, drivers)| LeftOut {
             why: why.into(),
             drivers,
             added: self.drivers.iter().filter(|d| why == "once" && d.state == KEPT && !d.running).map(|d| d.name.clone()).collect(),

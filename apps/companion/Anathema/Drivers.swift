@@ -344,7 +344,10 @@ struct DriversLeftOut: Equatable {
     /// They stay off until a person turns them on.
     var stay: Bool { why == "stay" }
 
-    var title: String { stay ? "Some drivers are off" : "This start is without some drivers" }
+    /// This start has them all: the last one was without, and nobody was told then.
+    var over: Bool { why == "was" }
+
+    var title: String { over ? "All drivers are in use again" : stay ? "Some drivers are off" : "This start is without some drivers" }
 
     var about: String {
         var what = drivers.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
@@ -352,6 +355,7 @@ struct DriversLeftOut: Equatable {
         if back { return "Restart, and all drivers are used again." }
         return switch why {
         case "once": "The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for \(what). The next restart uses them again. If that one goes wrong too, they stay off until you turn them on."
+        case "was": "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it. If this start goes wrong too, they stay off until you turn them on."
         case "stay": "Twice this PC didn't get as far as the desktop with all drivers, and without some it did. The drivers for \(what) are off until you turn them on."
         default: "macOS stopped several times in a row while it was starting. This start leaves out the drivers for \(what). The next restart uses them again."
         }

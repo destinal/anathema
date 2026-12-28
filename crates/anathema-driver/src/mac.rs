@@ -710,9 +710,9 @@ pub fn notice() -> i32 {
     if matches!(page, Some(anathema_media::plist::Value::Int(1))) {
         return i32::from(!Command::new("/usr/bin/open").args(["-b", "net.summyt.anathema"]).status().is_ok_and(|s| s.success()));
     }
-    // a login can be faster than the service
+    // a login can be faster than the service, by minutes on a slow disk, and this runs once
     let session = sysctl_text(c"kern.bootsessionuuid");
-    for _ in 0..60 {
+    for _ in 0..900 {
         let state: Option<Value> = std::fs::read(Path::new(DIR).join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         if let Some(s) = state.filter(|s| s["session"] == session.as_str()) {
             let Some((head, text, wrong)) = words::window(&s) else { return 0 };

@@ -428,7 +428,7 @@ struct LeftOutNote: View {
 
     var body: some View {
         Section {
-            Row(title: out.title, about: out.about, symbol: "exclamationmark.triangle.fill", color: .orange) {
+            Row(title: out.title, about: out.about, symbol: out.over ? "checkmark.circle.fill" : "exclamationmark.triangle.fill", color: out.over ? .green : .orange) {
                 if out.stay, !out.back, model.facts.administrator {
                     Button("Turn On") { withAnimation { model.useAllDrivers() } }
                 }

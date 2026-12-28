@@ -177,6 +177,11 @@ pub fn left_out(l: &Value) -> Option<(String, String, bool)> {
             format!("The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for {what}. There may be no network and no sound.\n\nYou don't have to do anything: the next restart uses them again. If that one goes wrong too, they stay off until you turn them on."),
             true,
         ),
+        "was" => (
+            "All drivers are in use again".into(),
+            "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it.\n\nYou don't have to do anything. If this start goes wrong too, they stay off until you turn them on.".into(),
+            false,
+        ),
         "stay" => (
             "Some drivers are off".into(),
             format!("Twice this PC didn't get as far as the desktop with all drivers, and without some it did. The drivers for {what} are off until you turn them on. There may be no network and no sound.\n\nTo turn them on, {by_hand}"),

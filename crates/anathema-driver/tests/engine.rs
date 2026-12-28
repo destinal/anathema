@@ -1158,6 +1158,8 @@ enum Went {
     Black,
     /// it hung in the kernel
     Hung,
+    /// shut down in order before the service had looked at it
+    Untold,
 }
 
 /// A start as main.rs of the loader makes it, and what the service does in it. What was left out, for people.
@@ -1170,7 +1172,9 @@ fn start(s: &Sys, went: Went) -> Vec<&'static str> {
     s.e.world.session.fetch_add(1, SeqCst);
     *s.e.world.args.lock().unwrap() = added::with_arg("-v", a.as_ref());
     let names = Boot(&s.e.world.esp).starts().unwrap().map_or(vec![], |r| r.left_out());
-    if went != Went::Hung {
+    if went == Went::Untold {
+        s.e.close_start(false).unwrap();
+    } else if went != Went::Hung {
         s.e.new_start().unwrap();
         s.e.end(false);
     }
@@ -1226,6 +1230,48 @@ fn one_bad_start_is_one_without_the_drivers_and_a_second_one_ends_it() {
         }
         assert_eq!(line(s.e.use_all(&ADMIN))["code"], "all-in-use");
     }
+}
+
+/// The devices and the installed collection take long to read right after a login. The PC may be off again by then.
+#[test]
+fn what_was_left_out_is_said_before_the_long_look() {
+    let s = with_a_kept_driver("safe-early");
+    for w in [Went::Good, Went::Good, Went::Hung] {
+        start(&s, w);
+    }
+    let ready = s.state()["ready"].clone();
+    s.e.world.window.store(false, SeqCst);
+    s.e.world.stuck.store(true, SeqCst);
+    std::thread::scope(|t| {
+        let going = t.spawn(|| start(&s, Went::Good));
+        while !s.e.world.asking.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (st, window) = (s.state(), s.e.world.window.load(SeqCst));
+        s.e.world.stuck.store(false, SeqCst);
+        assert!(!going.join().unwrap().is_empty());
+        assert!(st["left_out"]["why"] == "once" && st["left_out"]["added"] == json!(["My Driver"]) && window, "{st}");
+        assert_eq!((&st["session"], &st["ready"]), (&s.state()["session"], &ready));
+    });
+}
+
+/// A start without the drivers that ended before the service had looked at it: the next one says it, once.
+#[test]
+fn a_start_without_drivers_that_told_nobody_is_said_afterwards() {
+    let s = with_a_kept_driver("safe-untold");
+    for w in [Went::Good, Went::Good, Went::Hung] {
+        start(&s, w);
+    }
+    assert!(!start(&s, Went::Untold).is_empty());
+    assert!(start(&s, Went::Good).is_empty());
+    let (head, text, wrong) = words::window(&s.state()).unwrap();
+    assert!(head == "All drivers are in use again" && text.contains("lost its power") && !wrong, "{head} {text}");
+    assert_eq!((line(s.e.use_all(&ADMIN))["code"].clone(), s.state()["restart_needed"].clone()), (json!("all-in-use"), json!(false)));
+    assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+    // told in time: not a second time
+    start(&s, Went::Hung);
+    assert!(!start(&s, Went::Good).is_empty() && s.state()["left_out"]["why"] == "once");
+    assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
 }
 
 #[test]

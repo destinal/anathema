@@ -35,6 +35,8 @@ import Testing
         #expect(facts.driversLeftOut?.stay == true && facts.driversLeftOut?.about.contains("until you turn them on") == true)
         real.apply(try state(#"{"why":"stay","drivers":["graphics"],"back":true}"#), to: &facts)
         #expect(facts.driversLeftOut?.about == "Restart, and all drivers are used again.")
+        real.apply(try state(#"{"why":"was","drivers":[],"new":true}"#), to: &facts)
+        #expect(facts.driversLeftOut?.title == "All drivers are in use again" && facts.driversLeftOut?.stay == false)
         real.apply(try state("null"), to: &facts)
         #expect(facts.driversLeftOut == nil)
     }
