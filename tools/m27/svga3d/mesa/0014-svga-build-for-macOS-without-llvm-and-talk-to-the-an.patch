@@ -1,0 +1,707 @@
+From 0153eb8e764a2fa370e3bc5cbf25073827278f6e Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 01:00:50 -0700
+Subject: [PATCH 14/15] svga: build for macOS without llvm and talk to the
+ anathema kext
+
+---
+ meson.build                                   |   6 +-
+ .../nir/lvp_nir_lower_cooperative_matrix.c    |   2 +-
+ src/gallium/targets/lavapipe/meson.build      |   3 +-
+ src/gallium/winsys/svga/drm/AnathemaSVGA3D.h  |  93 +++++
+ src/gallium/winsys/svga/drm/anasvga_iokit.c   | 386 ++++++++++++++++++
+ src/gallium/winsys/svga/drm/darwin/drm.h      |   6 +
+ src/gallium/winsys/svga/drm/darwin/libsync.h  |   8 +
+ src/gallium/winsys/svga/drm/darwin/xf86drm.h  |   2 +
+ src/gallium/winsys/svga/drm/meson.build       |  15 +-
+ src/vulkan/util/vk_entrypoints_gen.py         |  29 +-
+ 10 files changed, 536 insertions(+), 14 deletions(-)
+ create mode 100644 src/gallium/winsys/svga/drm/AnathemaSVGA3D.h
+ create mode 100644 src/gallium/winsys/svga/drm/anasvga_iokit.c
+ create mode 100644 src/gallium/winsys/svga/drm/darwin/drm.h
+ create mode 100644 src/gallium/winsys/svga/drm/darwin/libsync.h
+ create mode 100644 src/gallium/winsys/svga/drm/darwin/xf86drm.h
+
+diff --git a/meson.build b/meson.build
+index 1f98967..9df6ab8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -329,11 +329,11 @@ with_asahi_vk = _vulkan_drivers.contains('asahi')
+ with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
+ with_any_vk = _vulkan_drivers.length() != 0
+ 
++# this lavapipe draws with the svga driver only, so it needs no LLVM
+ with_llvm = with_llvm \
+-  .enable_if(with_swrast_vk, error_message : 'Lavapipe Vulkan driver requires LLVM') \
+   .enable_if(with_amd_vk and with_aco_tests, error_message : 'RadV ACO tests require LLVM')
+ 
+-with_any_llvmpipe = with_gallium_llvmpipe or with_swrast_vk
++with_any_llvmpipe = with_gallium_llvmpipe
+ with_gallium_or_lvp = with_gallium or with_swrast_vk
+ 
+ freedreno_kmds = get_option('freedreno-kmds')
+@@ -2075,7 +2075,7 @@ if dep_llvm.found()
+   pre_args += '-DMESA_LLVM_VERSION_STRING="@0@"'.format(dep_llvm.version())
+   pre_args += '-DLLVM_IS_SHARED=@0@'.format(_shared_llvm.to_int())
+ 
+-  if (with_swrast_vk or with_gallium_llvmpipe) and not draw_with_llvm
++  if with_gallium_llvmpipe and not draw_with_llvm
+     error('Lavapipe and llvmpipe require LLVM draw support.')
+   endif
+ 
+diff --git a/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_cooperative_matrix.c b/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_cooperative_matrix.c
+index edbc38e..540c0a8 100644
+--- a/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_cooperative_matrix.c
++++ b/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_cooperative_matrix.c
+@@ -4,8 +4,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "lvp_nir.h"
++#include "asv_desc.h"
+ 
+-extern unsigned lp_native_vector_width;
+ 
+ #define MAX_CMAT_LEN 16
+ #define CMAT_LEN (lp_native_vector_width / 32)
+diff --git a/src/gallium/targets/lavapipe/meson.build b/src/gallium/targets/lavapipe/meson.build
+index 04f0637..2ce2a61 100644
+--- a/src/gallium/targets/lavapipe/meson.build
++++ b/src/gallium/targets/lavapipe/meson.build
+@@ -8,7 +8,8 @@ libvulkan_lvp = shared_library(
+   link_whole : [ liblavapipe_st ],
+   link_with : [libpipe_loader_static, libgallium, libwsw, libswdri, libws_null, libswkmsdri ],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections],
++  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections,
++               host_machine.system() == 'darwin' ? ['-Wl,-exported_symbol,_vk_icd*'] : []],
+   link_depends : vulkan_icd_link_depends,
+   # On Apple systems, "weak" is actually "weak_import", which is slightly different.
+   # The linker still expects a definition for weak symbols at build time, just not at runtime.
+diff --git a/src/gallium/winsys/svga/drm/AnathemaSVGA3D.h b/src/gallium/winsys/svga/drm/AnathemaSVGA3D.h
+new file mode 100644
+index 0000000..0e7c06e
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/AnathemaSVGA3D.h
+@@ -0,0 +1,93 @@
++// AnathemaSVGA3D: the 3D side of VMware's SVGA3D card (15ad:0405) as programs see it. Service "AnathemaSVGA3D", user client type 0.
++// One connection is what a DRM file is on Linux: own handles, own contexts, own fences; all of it goes when the connection closes or
++// its task dies. Close to vmwgfx_drm.h, so that Mesa's svga winsys needs little change; selectors, structures and numbers are ours.
++// Plain C, for the kext, the winsys and the tests. The words of the contract: INTERFACE.md of the job. SPDX-License-Identifier: MIT
++#ifndef ANATHEMA_SVGA3D_H
++#define ANATHEMA_SVGA3D_H
++#include <stdint.h>
++
++#define ANSVGA_SERVICE "AnathemaSVGA3D"
++#define ANSVGA_ABI 1
++
++enum {                                 /* scalars are uint64_t, structs exactly as long as declared */
++	ANSVGA_GETPARAM = 0,           /* scalar in: param            scalar out: value */
++	ANSVGA_GET_CAPS = 1,           /* struct out: uint32_t caps[n], the card's device capabilities 0..n-1 (n <= 512) */
++	ANSVGA_CONTEXT_CREATE = 2,     /* scalar out: cid */
++	ANSVGA_CONTEXT_DESTROY = 3,    /* scalar in: cid */
++	ANSVGA_BO_CREATE = 4,          /* scalar in: bytes, flags (0) scalar out: handle, bytes (rounded up to pages) */
++	ANSVGA_BO_FROM_MEMORY = 5,     /* scalar in: address, bytes, flags (0)   scalar out: handle */
++	ANSVGA_BO_MAP = 6,             /* scalar in: handle           scalar out: address, bytes */
++	ANSVGA_BO_UNMAP = 7,           /* scalar in: handle */
++	ANSVGA_BO_DESTROY = 8,         /* scalar in: handle */
++	ANSVGA_BO_WAIT = 9,            /* scalar in: handle, timeout in ns (0: only look) */
++	ANSVGA_SURFACE_CREATE = 10,    /* struct in: ansvga_surface_create   struct out: ansvga_surface_created */
++	ANSVGA_SURFACE_DESTROY = 11,   /* scalar in: sid */
++	ANSVGA_SUBMIT = 12,            /* struct in: ansvga_submit    scalar out: fence */
++	ANSVGA_FENCE_WAIT = 13,        /* scalar in: fence, timeout in ns (UINT64_MAX: for ever) */
++	ANSVGA_FENCE_DONE = 14,        /* scalar out: the last fence of this connection that is reached */
++	ANSVGA_SELECTOR_COUNT
++};
++
++enum {                                 /* ANSVGA_GETPARAM; an unknown one: kIOReturnUnsupported */
++	ANSVGA_PARAM_ABI = 0,
++	ANSVGA_PARAM_HW_CAPS = 1,      /* SVGA_REG_CAPABILITIES */
++	ANSVGA_PARAM_HW_CAPS2 = 2,     /* SVGA_REG_CAP2 */
++	ANSVGA_PARAM_MAX_BO = 3,       /* bytes in one memory object */
++	ANSVGA_PARAM_MAX_MEMORY = 4,   /* bytes this program may have in memory objects */
++	ANSVGA_PARAM_MAX_STREAM = 5,   /* bytes in one submit */
++	ANSVGA_PARAM_SM = 6,           /* 40, 41, 50; 51 when the card also has what OpenGL 4.3 needs */
++	ANSVGA_PARAM_LOST = 7,         /* 1: the card is lost for this connection: open a new one */
++	ANSVGA_PARAM_REFUSED_AT = 0x100,   /* byte offset, in the last refused submit, of the command refused */
++	ANSVGA_PARAM_REFUSED_CMD = 0x101,  /* its number */
++	ANSVGA_PARAM_REFUSED_WHY = 0x102,  /* ANSVGA_WHY_* */
++	ANSVGA_PARAM_OBJECTS = 0x103,  /* objects this connection has now, those that wait for the card too (tests) */
++};
++
++enum ansvga_why {
++	ANSVGA_WHY_NONE = 0,
++	ANSVGA_WHY_COMMAND = 1,        /* not in the table of allowed commands */
++	ANSVGA_WHY_SIZE = 2,           /* the length does not fit the command, or runs over the end of the stream */
++	ANSVGA_WHY_OBJECT = 3,         /* no such surface, memory object or context in this connection */
++	ANSVGA_WHY_ID = 4,             /* an id of the context that is not defined, or over the limit */
++	ANSVGA_WHY_SLOT = 5,           /* a binding place, shader stage or count over the limit */
++	ANSVGA_WHY_RANGE = 6,          /* a range outside its object */
++	ANSVGA_WHY_VALUE = 7,          /* another field with a value that is not allowed */
++	ANSVGA_WHY_LIMIT = 8,          /* too much for one submit (split it), or no memory for the tables */
++};
++
++#define ANSVGA_INVALID 0xffffffffu     /* "none", as SVGA3D_INVALID_ID */
++#define ANSVGA_MAX_STREAM (508u << 10)
++#define ANSVGA_MAX_CONTEXTS 16u        /* per connection */
++#define ANSVGA_MAX_SURFACES 16384u     /* per connection */
++#define ANSVGA_MAX_BOS 16384u          /* per connection */
++/* ids of a context (they are the program's own choice, from 0): below these */
++#define ANSVGA_MAX_VIEWS 16384u        /* each of: shader resource, render target, depth stencil, unordered access views */
++#define ANSVGA_MAX_STATES 4096u        /* each of: element layouts, blend, depth stencil, rasterizer, sampler states, stream outputs */
++#define ANSVGA_MAX_SHADERS 16384u
++#define ANSVGA_MAX_QUERIES 4096u
++
++struct ansvga_surface_create {
++	uint64_t flags;                /* SVGA3dSurfaceAllFlags; the allowed ones are in INTERFACE.md */
++	uint32_t format;               /* SVGA3dSurfaceFormat */
++	uint32_t width, height, depth;
++	uint32_t mip_levels;           /* 1.. */
++	uint32_t array_size;           /* 1..; cubes: 6 per cube */
++	uint32_t samples;              /* 0 or 1, 2, 4, 8 */
++	uint32_t byte_stride;          /* structured buffers, else 0 */
++	uint32_t bo;                   /* memory object to use, ANSVGA_INVALID: a new one is made */
++	uint32_t pad;                  /* 0 */
++};
++struct ansvga_surface_created {
++	uint32_t sid;
++	uint32_t bo;                   /* the memory object behind it: map it to fill the surface */
++	uint64_t bytes;                /* bytes of it the surface uses */
++};
++
++struct ansvga_submit {
++	uint64_t stream;               /* user address, multiple of 4 */
++	uint32_t bytes;                /* multiple of 4, 0 (only a fence) to ANSVGA_MAX_STREAM */
++	uint32_t cid;                  /* the context the commands run in; ANSVGA_INVALID: none (only surface commands) */
++	uint32_t flags;                /* 0 */
++	uint32_t pad;                  /* 0 */
++};
++#endif
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+new file mode 100644
+index 0000000..6c47506
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -0,0 +1,386 @@
++/*
++ * Copyright (c) 2026 The Anathema project
++ * SPDX-License-Identifier: MIT
++ *
++ * The door of anasvga.h in macOS: the winsys' drmCommand calls as calls of AnathemaFB's service "AnathemaSVGA3D".
++ * One connection for the whole program, kept until it ends. What differs from a DRM file and is evened out here:
++ *  - the kext's numbers start at 0, which the winsys takes for "none": an object nobody uses holds number 0;
++ *  - the kext has create and destroy, the winsys counts references (a surface and its buffer): counted here;
++ *  - fences are 64 bits wide there, 32 here.
++ * No wait holds the lock.
++ */
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <IOKit/IOKitLib.h>
++
++#include "AnathemaSVGA3D.h"
++#include "anasvga.h"
++#include "svga3d_reg.h"
++#include "svga_reg.h"
++#include "svga_winsys.h"
++#include "vmw_msg.h"
++#include "vmw_screen.h"
++#include "vmwgfx_drm.h"
++
++struct mob { uint64_t size; char *map; uint32_t refs; };
++struct surf { uint32_t mob, refs; };
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static io_connect_t port;
++static struct mob mobs[ANSVGA_MAX_BOS];
++static struct surf surfs[ANSVGA_MAX_SURFACES];
++static uint64_t last_fence;
++static bool always_wait;
++
++static int
++error(IOReturn r)
++{
++   switch (r) {
++   case kIOReturnSuccess: return 0;
++   case kIOReturnNoMemory:
++   case kIOReturnNoSpace:
++   case kIOReturnNoResources: return -ENOMEM;
++   case kIOReturnTimeout:
++   case kIOReturnBusy: return -EBUSY;
++   case kIOReturnNotResponding:
++   case kIOReturnOffline: return -EIO;
++   default: return -EINVAL;
++   }
++}
++
++static IOReturn
++call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nout)
++{
++   return IOConnectCallScalarMethod(port, sel, in, nin, out, nout ? &nout : NULL);
++}
++
++static uint64_t
++param(uint64_t which)
++{
++   uint64_t v = 0;
++   return call(ANSVGA_GETPARAM, &which, 1, &v, 1) == kIOReturnSuccess ? v : 0;
++}
++
++static IOReturn
++make_surface(const struct ansvga_surface_create *q, struct ansvga_surface_created *made)
++{
++   size_t n = sizeof(*made);
++   return IOConnectCallStructMethod(port, ANSVGA_SURFACE_CREATE, q, sizeof(*q), made, &n);
++}
++
++static int
++new_mob(uint64_t size, uint32_t *id)
++{
++   const uint64_t in[2] = { size, 0 };
++   uint64_t out[2];
++   const IOReturn r = call(ANSVGA_BO_CREATE, in, 2, out, 2);
++   if (r != kIOReturnSuccess)
++      return error(r);
++   *id = out[0];
++   mobs[*id] = (struct mob){ .size = out[1], .refs = 1 };
++   return 0;
++}
++
++static bool
++is_mob(uint32_t id)
++{
++   return id && id < ANSVGA_MAX_BOS && mobs[id].refs;
++}
++
++/* the kext keeps the memory itself until the card has done with it */
++static void
++unref_mob(uint32_t id)
++{
++   if (!is_mob(id) || --mobs[id].refs)
++      return;
++   const uint64_t in = id;
++   if (mobs[id].map)
++      call(ANSVGA_BO_UNMAP, &in, 1, NULL, 0);
++   mobs[id].map = NULL;
++   call(ANSVGA_BO_DESTROY, &in, 1, NULL, 0);
++}
++
++static bool
++connect_service(void)
++{
++   io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(ANSVGA_SERVICE));
++   if (!s)
++      return false; /* no such card, or its 3D is off */
++   const IOReturn r = IOServiceOpen(s, mach_task_self(), 0, &port);
++   IOObjectRelease(s);
++   if (r != kIOReturnSuccess) {
++      fprintf(stderr, "anasvga: the card's 3D doesn't open: 0x%x\n", r);
++      port = 0;
++      return false;
++   }
++   uint32_t bo = ~0u;
++   struct ansvga_surface_created made = { .sid = ~0u };
++   if (param(ANSVGA_PARAM_ABI) == ANSVGA_ABI && param(ANSVGA_PARAM_SM) >= 50 && !new_mob(4096, &bo) && bo == 0) {
++      const struct ansvga_surface_create q = {
++         .flags = SVGA3D_SURFACE_BIND_SHADER_RESOURCE, .format = SVGA3D_R8_UNORM, .width = 1, .height = 1, .depth = 1,
++         .mip_levels = 1, .array_size = 1, .bo = bo,
++      };
++      if (make_surface(&q, &made) == kIOReturnSuccess && made.sid == 0) {
++         mobs[0].refs = 0;
++         always_wait = getenv("ANASVGA_SYNC") != NULL;
++         return true;
++      }
++   }
++   fprintf(stderr, "anasvga: not the kernel side expected (abi %llu, shader model %llu, first numbers %u %u)\n",
++           param(ANSVGA_PARAM_ABI), param(ANSVGA_PARAM_SM), bo, made.sid);
++   IOServiceClose(port);
++   port = 0;
++   return false;
++}
++
++int
++anasvga_open(void)
++{
++   pthread_mutex_lock(&lock);
++   const bool ok = port || connect_service();
++   pthread_mutex_unlock(&lock);
++   return ok ? open("/dev/null", O_RDWR | O_CLOEXEC) : -1; /* the winsys wants a file number to copy and close */
++}
++
++anasvga_version *
++anasvga_get_version(int fd)
++{
++   anasvga_version *v = calloc(1, sizeof(*v));
++   if (v)
++      v->version_major = 2, v->version_minor = 21;
++   return v;
++}
++
++static int
++new_surface(const struct drm_vmw_gb_surface_create_ext_req *q, struct drm_vmw_gb_surface_create_rep *rep)
++{
++   const uint32_t given = q->base.buffer_handle;
++   if (q->base.drm_surface_flags & drm_vmw_surface_flag_coherent)
++      return -EINVAL; /* the kernel has no such surfaces */
++   if (given != SVGA3D_INVALID_ID && !is_mob(given))
++      return -EINVAL;
++   /* the kext (abi 1) allows DX_TRANSFER_FROM_BUFFER but refuses the flag for its source: left out until it takes it */
++   const uint64_t flags = (q->base.svga3d_flags | (uint64_t)q->svga3d_flags_upper_32_bits << 32) & ~SVGA3D_SURFACE_TRANSFER_FROM_BUFFER;
++   const struct ansvga_surface_create w = {
++      .flags = flags, .format = q->base.format,
++      .width = q->base.base_size.width, .height = q->base.base_size.height, .depth = q->base.base_size.depth,
++      .mip_levels = q->base.mip_levels, .array_size = MAX2(q->base.array_size, 1), .samples = q->base.multisample_count,
++      .byte_stride = q->buffer_byte_stride, .bo = given,
++   };
++   struct ansvga_surface_created made;
++   const IOReturn r = make_surface(&w, &made);
++   if (r != kIOReturnSuccess) {
++      fprintf(stderr, "anasvga: no surface: 0x%x (flags 0x%llx format %u %ux%ux%u mips %u array %u samples %u stride %u)\n", r,
++              w.flags, w.format, w.width, w.height, w.depth, w.mip_levels, w.array_size, w.samples, w.byte_stride);
++      return error(r);
++   }
++   if (given == SVGA3D_INVALID_ID)
++      mobs[made.bo] = (struct mob){ .size = align64(made.bytes, 4096), .refs = 1 };
++   else
++      mobs[made.bo].refs++;
++   surfs[made.sid] = (struct surf){ .mob = made.bo, .refs = 1 };
++   *rep = (struct drm_vmw_gb_surface_create_rep){ .handle = made.sid, .backup_size = made.bytes, .buffer_handle = SVGA3D_INVALID_ID };
++   if (q->base.drm_surface_flags & drm_vmw_surface_flag_create_buffer || given != SVGA3D_INVALID_ID) {
++      mobs[made.bo].refs++; /* the caller's own */
++      rep->buffer_handle = made.bo, rep->buffer_size = mobs[made.bo].size, rep->buffer_map_handle = (uint64_t)made.bo << 32;
++   }
++   return 0;
++}
++
++/* the 64-bit fence that a 32-bit number of the winsys stands for */
++static uint64_t
++long_fence(uint32_t f)
++{
++   const uint64_t last = __atomic_load_n(&last_fence, __ATOMIC_ACQUIRE);
++   return last - (uint32_t)((uint32_t)last - f);
++}
++
++static int
++exec_buffer(const struct drm_vmw_execbuf_arg *a)
++{
++   const struct ansvga_submit w = { .stream = a->commands, .bytes = a->command_size, .cid = a->context_handle };
++   uint64_t fence = 0, done = 0;
++   uint32_t n = 1;
++   pthread_mutex_lock(&lock); /* so that fences reach last_fence in their order */
++   const IOReturn r = IOConnectCallMethod(port, ANSVGA_SUBMIT, NULL, 0, &w, sizeof(w), &fence, &n, NULL, NULL);
++   if (r == kIOReturnSuccess)
++      __atomic_store_n(&last_fence, fence, __ATOMIC_RELEASE);
++   else
++      fprintf(stderr, "anasvga: %u bytes refused: 0x%x, at %llu command %llu why %llu, lost %llu\n", w.bytes, r,
++              param(ANSVGA_PARAM_REFUSED_AT), param(ANSVGA_PARAM_REFUSED_CMD), param(ANSVGA_PARAM_REFUSED_WHY), param(ANSVGA_PARAM_LOST));
++   pthread_mutex_unlock(&lock);
++   if (r != kIOReturnSuccess)
++      return error(r);
++   if (always_wait) {
++      const uint64_t in[2] = { fence, UINT64_MAX };
++      call(ANSVGA_FENCE_WAIT, in, 2, NULL, 0);
++   }
++   if (a->fence_rep) {
++      call(ANSVGA_FENCE_DONE, NULL, 0, &done, 1);
++      *(struct drm_vmw_fence_rep *)(uintptr_t)a->fence_rep =
++         (struct drm_vmw_fence_rep){ .handle = fence, .mask = ~0u, .seqno = fence, .passed_seqno = done, .fd = -1 };
++   }
++   return 0;
++}
++
++static int
++sync_cpu(const struct drm_vmw_synccpu_arg *a)
++{
++   if (a->op != drm_vmw_synccpu_grab)
++      return 0;
++   const uint64_t in[2] = { a->handle, a->flags & drm_vmw_synccpu_dontblock ? 0 : UINT64_MAX };
++   return error(call(ANSVGA_BO_WAIT, in, 2, NULL, 0));
++}
++
++static int
++fence_wait(const struct drm_vmw_fence_wait_arg *a)
++{
++   const uint64_t in[2] = { long_fence(a->handle), a->timeout_us * 1000 };
++   return error(call(ANSVGA_FENCE_WAIT, in, 2, NULL, 0));
++}
++
++static int
++fence_signaled(struct drm_vmw_fence_signaled_arg *a)
++{
++   uint64_t done = 0;
++   const IOReturn r = call(ANSVGA_FENCE_DONE, NULL, 0, &done, 1);
++   a->signaled = done >= long_fence(a->handle), a->passed_seqno = done, a->signaled_flags = a->signaled ? a->flags : 0;
++   return error(r);
++}
++
++static int
++get_param(struct drm_vmw_getparam_arg *a)
++{
++   const uint64_t sm = param(ANSVGA_PARAM_SM);
++   switch (a->param) {
++   case DRM_VMW_PARAM_3D:
++   case DRM_VMW_PARAM_SCREEN_TARGET: a->value = 1; return 0;
++   case DRM_VMW_PARAM_DX: a->value = sm >= 40; return 0;
++   case DRM_VMW_PARAM_SM4_1: a->value = sm >= 41; return 0;
++   case DRM_VMW_PARAM_SM5: a->value = sm >= 50; return 0;
++   case DRM_VMW_PARAM_GL43: a->value = sm >= 51; return 0;
++   case DRM_VMW_PARAM_HW_CAPS: a->value = param(ANSVGA_PARAM_HW_CAPS); return 0;
++   case DRM_VMW_PARAM_HW_CAPS2: a->value = param(ANSVGA_PARAM_HW_CAPS2); return 0;
++   case DRM_VMW_PARAM_FIFO_HW_VERSION: a->value = SVGA3D_HWVERSION_WS8_B1; return 0;
++   case DRM_VMW_PARAM_MAX_MOB_MEMORY: a->value = param(ANSVGA_PARAM_MAX_MEMORY); return 0;
++   case DRM_VMW_PARAM_MAX_MOB_SIZE: a->value = param(ANSVGA_PARAM_MAX_BO); return 0;
++   case DRM_VMW_PARAM_3D_CAPS_SIZE: a->value = SVGA3D_DEVCAP_MAX * 4; return 0;
++   case DRM_VMW_PARAM_DEVICE_ID: a->value = 0x0405; return 0;
++   default: return -EINVAL;
++   }
++}
++
++/* everything that only makes or lets go of something; under the lock */
++static int
++command(unsigned long nr, void *data)
++{
++   switch (nr) {
++   case DRM_VMW_GET_3D_CAP: {
++      const struct drm_vmw_get_3d_cap_arg *a = data;
++      uint32_t caps[SVGA3D_DEVCAP_MAX] = { 0 };
++      size_t n = sizeof(caps);
++      const IOReturn r = IOConnectCallStructMethod(port, ANSVGA_GET_CAPS, NULL, 0, caps, &n);
++      memcpy((void *)(uintptr_t)a->buffer, caps, MIN2(a->max_size, sizeof(caps)));
++      return error(r);
++   }
++   case DRM_VMW_CREATE_CONTEXT:
++   case DRM_VMW_CREATE_EXTENDED_CONTEXT: {
++      uint64_t cid = 0;
++      const IOReturn r = call(ANSVGA_CONTEXT_CREATE, NULL, 0, &cid, 1);
++      ((struct drm_vmw_context_arg *)data)->cid = cid; /* the first word of both answers */
++      return error(r);
++   }
++   case DRM_VMW_UNREF_CONTEXT: {
++      const uint64_t cid = (uint32_t)((struct drm_vmw_context_arg *)data)->cid;
++      return error(call(ANSVGA_CONTEXT_DESTROY, &cid, 1, NULL, 0));
++   }
++   case DRM_VMW_GB_SURFACE_CREATE: {
++      union drm_vmw_gb_surface_create_arg *a = data;
++      const struct drm_vmw_gb_surface_create_ext_req q = { .base = a->req };
++      return new_surface(&q, &a->rep);
++   }
++   case DRM_VMW_GB_SURFACE_CREATE_EXT: {
++      union drm_vmw_gb_surface_create_ext_arg *a = data;
++      const struct drm_vmw_gb_surface_create_ext_req q = a->req;
++      return new_surface(&q, &a->rep);
++   }
++   case DRM_VMW_UNREF_SURFACE: {
++      const uint64_t id = (uint32_t)((struct drm_vmw_surface_arg *)data)->sid;
++      if (!id || id >= ANSVGA_MAX_SURFACES || !surfs[id].refs)
++         return -EINVAL;
++      if (--surfs[id].refs)
++         return 0;
++      const IOReturn r = call(ANSVGA_SURFACE_DESTROY, &id, 1, NULL, 0);
++      unref_mob(surfs[id].mob);
++      return error(r);
++   }
++   case DRM_VMW_ALLOC_BO: {
++      union drm_vmw_alloc_bo_arg *a = data;
++      uint32_t id;
++      const int r = new_mob(a->req.size, &id);
++      if (!r)
++         a->rep = (struct drm_vmw_bo_rep){ .map_handle = (uint64_t)id << 32, .handle = id, .cur_gmr_id = id };
++      return r;
++   }
++   case DRM_VMW_HANDLE_CLOSE: unref_mob(((struct drm_vmw_handle_close_arg *)data)->handle); return 0;
++   default: return -ENOSYS;
++   }
++}
++
++int
++anasvga_command(int fd, unsigned long nr, void *data, unsigned long size)
++{
++   switch (nr) {
++   case DRM_VMW_GET_PARAM: return get_param(data);
++   case DRM_VMW_SYNCCPU: return sync_cpu(data);
++   case DRM_VMW_EXECBUF: return exec_buffer(data);
++   case DRM_VMW_FENCE_SIGNALED: return fence_signaled(data);
++   case DRM_VMW_FENCE_WAIT: return fence_wait(data);
++   case DRM_VMW_FENCE_UNREF: return 0;
++   }
++   pthread_mutex_lock(&lock);
++   const int ret = command(nr, data);
++   pthread_mutex_unlock(&lock);
++   return ret;
++}
++
++/* one mapping an object, there until the object goes */
++void *
++anasvga_map(int fd, uint64_t map_handle, size_t size)
++{
++   const uint64_t id = map_handle >> 32;
++   void *p = MAP_FAILED;
++   pthread_mutex_lock(&lock);
++   if (is_mob(id) && size <= mobs[id].size) {
++      uint64_t out[2];
++      if (!mobs[id].map && call(ANSVGA_BO_MAP, &id, 1, out, 2) == kIOReturnSuccess)
++         mobs[id].map = (char *)(uintptr_t)out[0];
++      if (mobs[id].map)
++         p = mobs[id].map;
++   }
++   pthread_mutex_unlock(&lock);
++   return p;
++}
++
++int
++anasvga_unmap(void *p, size_t size)
++{
++   return 0;
++}
++
++/* only the recording has a use for it */
++void
++anasvga_expect(uint32_t mob, uint32_t offset, uint32_t bytes, uint32_t row, uint32_t w, uint32_t h, uint32_t format)
++{
++}
++
++/* the line for VMware's own log goes through a port that no program in macOS may touch */
++void
++vmw_svga_winsys_host_log(struct svga_winsys_screen *sws, const char *log)
++{
++}
+diff --git a/src/gallium/winsys/svga/drm/darwin/drm.h b/src/gallium/winsys/svga/drm/darwin/drm.h
+new file mode 100644
+index 0000000..d67825b
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/darwin/drm.h
+@@ -0,0 +1,6 @@
++/* SPDX-License-Identifier: MIT */
++#include "drm-uapi/drm.h"
++#include <errno.h>
++#ifndef ERESTART
++#define ERESTART 85 /* Linux's: an interrupted ioctl; never comes from anasvga_iokit.c */
++#endif
+diff --git a/src/gallium/winsys/svga/drm/darwin/libsync.h b/src/gallium/winsys/svga/drm/darwin/libsync.h
+new file mode 100644
+index 0000000..693392c
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/darwin/libsync.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: MIT
++ * Fences have no file numbers in macOS (every drm_vmw_fence_rep has fd -1), so nothing here is ever called with one. */
++#ifndef ANASVGA_LIBSYNC_H
++#define ANASVGA_LIBSYNC_H
++#include <errno.h>
++static inline int sync_wait(int fd, int timeout) { errno = ENOSYS; return -1; }
++static inline int sync_accumulate(const char *name, int *fd1, int fd2) { errno = ENOSYS; return -1; }
++#endif
+diff --git a/src/gallium/winsys/svga/drm/darwin/xf86drm.h b/src/gallium/winsys/svga/drm/darwin/xf86drm.h
+new file mode 100644
+index 0000000..891ef95
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/darwin/xf86drm.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: MIT
++ * There is no libdrm in macOS; what the winsys calls of it is in anasvga.h. */
+diff --git a/src/gallium/winsys/svga/drm/meson.build b/src/gallium/winsys/svga/drm/meson.build
+index c2aadd3..92ef40d 100644
+--- a/src/gallium/winsys/svga/drm/meson.build
++++ b/src/gallium/winsys/svga/drm/meson.build
+@@ -2,12 +2,10 @@
+ # SPDX-License-Identifier: MIT
+ 
+ files_svgadrm = files(
+-  'anasvga_record.c',
+   'pb_buffer_simple_fenced.c',
+   'vmw_buffer.c',
+   'vmw_context.c',
+   'vmw_fence.c',
+-  'vmw_msg.c',
+   'vmw_screen.c',
+   'vmw_screen_dri.c',
+   'vmw_screen_ioctl.c',
+@@ -18,6 +16,16 @@ files_svgadrm = files(
+   'vmw_query.c',
+ )
+ 
++svgadrm_inc = []
++svgadrm_deps = []
++if host_machine.system() == 'darwin'
++  files_svgadrm += files('anasvga_iokit.c')
++  svgadrm_inc += include_directories('darwin')
++  svgadrm_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
++else
++  files_svgadrm += files('anasvga_record.c', 'vmw_msg.c')
++endif
++
+ libsvgadrm = static_library(
+   'svgadrm',
+   files_svgadrm,
+@@ -26,6 +34,7 @@ libsvgadrm = static_library(
+   include_directories : [
+     inc_src, inc_include, inc_gallium, inc_gallium_aux,
+     include_directories('../../../drivers/svga', '../../../drivers/svga/include'),
++    svgadrm_inc,
+   ],
+-  dependencies : [dep_libdrm, idep_mesautil],
++  dependencies : [dep_libdrm, idep_mesautil, svgadrm_deps],
+ )
+diff --git a/src/vulkan/util/vk_entrypoints_gen.py b/src/vulkan/util/vk_entrypoints_gen.py
+index b664ce1..c36c5bd 100644
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -207,7 +207,7 @@ const struct vk_${type}_entrypoint_table ${p}_${type}_entrypoints = {
+     % if e.guard is not None:
+ #ifdef ${e.guard}
+     % endif
+-    .${e.name} = ${p}_${e.name},
++    .${e.name} = ${'NULL' if f'{p}_{e.name}' in missing else f'{p}_{e.name}'},
+     % if e.guard is not None:
+ #elif defined(_MSC_VER)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+@@ -242,6 +242,16 @@ ${entrypoint_table('device', device_entrypoints, device_prefixes)}
+ """)
+ 
+ 
++def write_if_different(path, contents):
++    """Leaves an unchanged header's date alone, for what includes it."""
++    if os.path.exists(path):
++        with open(path, 'r', encoding='utf-8') as f:
++            if f.read() == contents:
++                return
++    with open(path, 'w', encoding='utf-8') as f:
++        f.write(contents)
++
++
+ def main():
+     parser = argparse.ArgumentParser()
+     parser.add_argument('--out-c', required=True, help='Output C file.')
+@@ -315,14 +325,21 @@ def main():
+         'filename': os.path.basename(__file__),
+     }
+ 
++    # Mach-O has no hidden undefined symbols: on macOS an entry point that nothing
++    # implements stays in the library, and dyld searches every library of the
++    # process for it, whenever the driver is loaded.  With a list of those names
++    # (from a first link) the tables say NULL themselves.
++    environment['missing'] = set()
++    if os.environ.get('VK_ENTRYPOINTS_MISSING'):
++        with open(os.environ['VK_ENTRYPOINTS_MISSING'], encoding='utf-8') as f:
++            environment['missing'] = set(f.read().split())
++
+     # For outputting entrypoints.h we generate a anv_EntryPoint() prototype
+     # per entry point.
+     try:
+-        with open(args.out_h, 'w', encoding='utf-8') as f:
+-            guard = os.path.basename(args.out_h).replace('.', '_').upper()
+-            f.write(TEMPLATE_H.render(guard=guard, **environment))
+-        with open(args.out_c, 'w', encoding='utf-8') as f:
+-            f.write(TEMPLATE_C.render(**environment))
++        guard = os.path.basename(args.out_h).replace('.', '_').upper()
++        write_if_different(args.out_h, TEMPLATE_H.render(guard=guard, **environment))
++        write_if_different(args.out_c, TEMPLATE_C.render(**environment))
+ 
+     except Exception:
+         # In the event there's an error, this imports some helpers from mako
+-- 
+2.98.0
+
