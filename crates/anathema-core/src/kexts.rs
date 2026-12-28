@@ -542,6 +542,19 @@ mod tests {
         }
     }
 
+    /// Intel's 4th generation: the driver knows more chips than it draws the desktop on by itself, which is the one it ran on.
+    #[test]
+    fn the_haswell_driver_is_on_by_itself_for_the_chip_it_ran_on_only() {
+        assert!(linkable().any(|k| k.name == "AnathemaHSW"), "not in the collection");
+        assert!(pci_ids("AnathemaHSW").contains(&(0x8086, 0x0412)));
+        let desk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/m27/kext/shared/intel_desk.h")).unwrap();
+        assert!(desk.contains("return device == 0x0412;"), "the driver is on by itself for other chips too");
+        assert!(crate::check::gpu(0x8086, 0x0412).1.contains("please report"));
+        for (_, other) in pci_ids("AnathemaHSW").into_iter().filter(|&(_, d)| d != 0x0412) {
+            assert!(crate::check::gpu(0x8086, other).1.contains("is off here"), "{other:04x}");
+        }
+    }
+
     /// The hardware check doesn't promise a driver that isn't there, and nobody is asked for its firmware.
     #[test]
     fn a_left_out_driver_is_not_mentioned() {
