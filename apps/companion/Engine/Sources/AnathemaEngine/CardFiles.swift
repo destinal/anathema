@@ -27,6 +27,31 @@ public struct CardLicence: Decodable, Sendable, Equatable, Identifiable {
     public init(sha256: String, text: String, from: String?) { self.sha256 = sha256; self.text = text; self.from = from }
 }
 
+/// When the job that runs at login speaks of missing files, for somebody who never opens the app: once, and again only after nothing was
+/// missing in between (another card was put in). Not without a connection, because the files come from the internet.
+public struct CardNotice {
+    let defaults: UserDefaults
+    public init(_ defaults: UserDefaults) { self.defaults = defaults }
+
+    /// Nil: nothing to say.
+    public func due(_ need: CardNeed?) -> [String]? {
+        guard let need else { defaults.removeObject(forKey: "toldCardFiles"); return nil }
+        let parts = Set(need.makers.flatMap(\.parts)).sorted()
+        return parts.isEmpty || parts == defaults.stringArray(forKey: "toldCardFiles") ? nil : parts
+    }
+    public func told(_ parts: [String]) { defaults.set(parts, forKey: "toldCardFiles") }
+
+    /// A way out of this PC, of any kind. Nothing is sent.
+    public static var online: Bool {
+        var any = sockaddr_in(), flags = SCNetworkReachabilityFlags()
+        any.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        any.sin_family = sa_family_t(AF_INET)
+        let way = withUnsafePointer(to: &any) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { SCNetworkReachabilityCreateWithAddress(nil, $0) } }
+        guard let way, SCNetworkReachabilityGetFlags(way, &flags) else { return false }
+        return flags.contains(.reachable) && !flags.contains(.connectionRequired)
+    }
+}
+
 public enum CardAnswer: Sendable, Equatable {
     case nothing
     /// To be read and agreed to first.

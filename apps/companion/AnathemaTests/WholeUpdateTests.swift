@@ -278,6 +278,7 @@ import Testing
     @Test func itNamesOneVersion() {
         #expect(NoticeText(versions: ["0.2.0"]).title == "Anathema 0.2.0 is ready.")
         #expect(NoticeText(versions: ["0.2.0", "0.2.1"]).title == "New versions of Anathema are ready.")
+        #expect(NoticeText(cards: ["graphics card"]).title == "Finish setting up your graphics card")
     }
 
     @Test func itNeverTakesTheKeyboard() {

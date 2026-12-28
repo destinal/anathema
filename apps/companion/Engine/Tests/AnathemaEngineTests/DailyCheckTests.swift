@@ -145,3 +145,21 @@ final class DailyCheckTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: j.file.path), "two jobs would ask twice")
     }
 }
+
+final class CardNoticeTests: XCTestCase {
+    func testItSpeaksOnceUntilNothingWasMissing() {
+        let name = "cards-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let notice = CardNotice(defaults)
+        func need(_ parts: String...) -> CardNeed { CardNeed(makers: parts.map { .init(licence: "l", parts: [$0], bytes: 1) }) }
+        XCTAssertNil(notice.due(nil))
+        XCTAssertEqual(notice.due(need("graphics card")), ["graphics card"])
+        XCTAssertEqual(notice.due(need("graphics card")), ["graphics card"], "a message that couldn't be shown is tried again")
+        notice.told(["graphics card"])
+        XCTAssertNil(notice.due(need("graphics card")))
+        XCTAssertEqual(notice.due(need("Wi-Fi card", "graphics card")), ["Wi-Fi card", "graphics card"], "another card")
+        XCTAssertNil(notice.due(nil))
+        XCTAssertEqual(notice.due(need("graphics card")), ["graphics card"], "a card that was put in later")
+    }
+}
