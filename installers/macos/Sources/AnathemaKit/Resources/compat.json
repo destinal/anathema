@@ -73,8 +73,8 @@
     70
    ],
    "name": "Intel Haswell (4th gen Core)",
-   "note": "Your processor is supported. It runs on one core for now",
-   "detail": "a Dell OptiPlex 9020 (i5-4570) booted 27.3 natively to the login window and full desktop (hub #541, #572; older pipeline). Also boots under QEMU/KVM with a Haswell cpu model. Single cpu; SMP is not working yet",
+   "note": "Your processor is supported",
+   "detail": "a Dell OptiPlex 9020 (i5-4570) booted 27.3 natively to the login window and full desktop (hub #541, #572; older pipeline). Also boots under QEMU/KVM with a Haswell cpu model. macOS starts every processor",
    "vendor": "intel",
    "verdict": "supported"
   },

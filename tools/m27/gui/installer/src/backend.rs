@@ -28,6 +28,8 @@ pub enum Cmd {
     /// write the hardware report to the installer's USB drive
     SaveReport,
     LicenceFetch,
+    /// offline with a copy of macOS on the USB drive: is the firmware this PC needs there too?
+    StickFirmware,
     Disks,
     /// The user confirmed erasing this disk, having agreed to the licence with this digest.
     InstallStart { disk: Disk, licence_sha256: String, firmware: Vec<String>, macos: Option<u64>, place: Place },
@@ -67,6 +69,9 @@ pub struct Shared {
     licence_sha: Mutex<String>,
     /// the firmware licences that were agreed to
     firmware_sha: Mutex<Vec<String>>,
+    /// the drive the licences on the screen were read from; the installation takes the files from there
+    firmware_media: Mutex<Option<std::path::PathBuf>>,
+    stick_looked: AtomicBool,
     macos_size: Mutex<Option<u64>>,
     busy_net: AtomicBool,
     /// the newest network command that arrived while another one was under way; it runs when that one ends
@@ -173,6 +178,8 @@ impl Backend {
             target: Mutex::new(None),
             licence_sha: Mutex::new(String::new()),
             firmware_sha: Mutex::new(vec![]),
+            firmware_media: Mutex::new(None),
+            stick_looked: AtomicBool::new(false),
             macos_size: Mutex::new(None),
             busy_net: AtomicBool::new(false),
             net_next: Mutex::new(None),
@@ -300,6 +307,7 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
         Cmd::HwCheck => guarded(&sh.busy_hw, || hw_check(sh)),
         Cmd::SaveReport => save_report(sh),
         Cmd::LicenceFetch => guarded(&sh.busy_licence, || licence_fetch(sh)),
+        Cmd::StickFirmware => stick_look(sh),
         Cmd::Disks => {
             let d = sh.platform.disks();
             // asked before the lists are shown: once a drive is chosen it may be erased, and the answer with it
@@ -511,6 +519,10 @@ fn online(sh: &Arc<Shared>, iface: &str, ip: Ipv4, manual: bool) {
         s.net.manual = manual;
         s.net.problem = None;
     });
+    if sh.firmware_media.lock().unwrap().is_some() {
+        let sh = sh.clone();
+        std::thread::spawn(move || firmware_again_online(&sh));
+    }
     check_apple(sh);
 }
 
@@ -1003,7 +1015,10 @@ fn licence_fetch(sh: &Arc<Shared>) {
         CoreEvent::Log { text, .. } | CoreEvent::Text(text) => sh.core_log("info", text),
         _ => {}
     });
-    let firmware = if matches!(r, Ok(3)) { firmware_terms(sh, &cache) } else { vec![] };
+    // with a connection firmware is downloaded as ever; without one, only the drive can give it
+    let stick = stick_without_network(sh);
+    let (firmware, gaps) = if matches!(r, Ok(3)) { firmware_terms(sh, &cache, stick.as_deref()) } else { Default::default() };
+    *sh.firmware_media.lock().unwrap() = stick;
     let _ = std::fs::remove_dir_all(&cache);
     let lic = match (r, got) {
         // exit 3 is the core saying "here is the licence, nothing was downloaded"
@@ -1025,11 +1040,56 @@ fn licence_fetch(sh: &Arc<Shared>) {
     sh.set(|s| {
         s.licence = lic;
         s.firmware = firmware;
+        s.gaps = gaps;
     });
 }
 
-fn firmware_args(cmd: &core::CoreCmd, cache: String) -> Vec<String> {
+fn stick_without_network(sh: &Shared) -> Option<std::path::PathBuf> {
+    let s = sh.state.lock().unwrap();
+    s.media.clone().filter(|_| s.net.phase != NetPhase::Online)
+}
+
+/// For the network page: says there, while connecting can still help, that the drive lacks this PC's firmware.
+fn stick_look(sh: &Arc<Shared>) {
+    let Some(media) = stick_without_network(sh) else { return };
+    if sh.stick_looked.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let cache = sh.platform.temp_dir().join("stick-look");
+    let _ = std::fs::remove_dir_all(&cache);
+    let (_, gaps) = firmware_terms(sh, &cache, Some(&media));
+    let _ = std::fs::remove_dir_all(&cache);
+    sh.set(|s| s.stick_gaps = Some(gaps));
+}
+
+/// A connection came after the licences were read from a drive that lacked something: ask the maker's servers, so that
+/// the pages are there when the person comes back to the licence.
+fn firmware_again_online(sh: &Arc<Shared>) {
+    guarded(&sh.busy_licence, || {
+        {
+            let s = sh.state.lock().unwrap();
+            if s.gaps == Gaps::default() || !matches!(s.licence, Licence::Ready { .. }) || s.install.phase != Phase::Idle {
+                return;
+            }
+        }
+        let cache = sh.platform.temp_dir().join("licence-preview");
+        let (firmware, _) = firmware_terms(sh, &cache, None);
+        let _ = std::fs::remove_dir_all(&cache);
+        if !firmware.is_empty() {
+            *sh.firmware_media.lock().unwrap() = None;
+            sh.set(|s| {
+                s.firmware = firmware;
+                s.gaps = Gaps::default();
+            });
+        }
+    })
+}
+
+fn firmware_args(cmd: &core::CoreCmd, cache: String, media: Option<&std::path::Path>) -> Vec<String> {
     let mut a = vec!["firmware".to_string(), "--cache".into(), cache];
+    if let Some(m) = media {
+        a.extend(["--media".to_string(), m.display().to_string()]);
+    }
     if let Some(d) = &cmd.assets {
         a.extend(["--assets".to_string(), d.display().to_string()]);
     }
@@ -1038,10 +1098,10 @@ fn firmware_args(cmd: &core::CoreCmd, cache: String) -> Vec<String> {
 
 /// The licences of the firmware this PC's cards need. Whatever goes wrong here is no reason to stop: then nobody is
 /// asked, and the card stays without its firmware.
-fn firmware_terms(sh: &Arc<Shared>, cache: &std::path::Path) -> Vec<FirmwareTerms> {
+fn firmware_terms(sh: &Arc<Shared>, cache: &std::path::Path, media: Option<&std::path::Path>) -> (Vec<FirmwareTerms>, Gaps) {
     let cmd = sh.platform.core();
-    let mut terms = vec![];
-    let r = core::run(&cmd, &firmware_args(&cmd, cache.display().to_string()), None, &Running::default(), &|l| sh.raw_event(l), &mut |e| match e {
+    let (mut terms, mut gaps) = (vec![], Gaps::default());
+    let r = core::run(&cmd, &firmware_args(&cmd, cache.display().to_string(), media), None, &Running::default(), &|l| sh.raw_event(l), &mut |e| match e {
         CoreEvent::FirmwareLicence { sha256, text, card, bytes, from } => {
             let digest: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
             let maker = match card.split(':').next() {
@@ -1053,9 +1113,19 @@ fn firmware_terms(sh: &Arc<Shared>, cache: &std::path::Path) -> Vec<FirmwareTerm
                 _ => "The maker",
             };
             if digest == sha256 && !text.trim().is_empty() {
-                terms.push(FirmwareTerms { maker, graphics: maker == "NVIDIA", text: text.into(), sha256, bytes, from });
+                terms.push(FirmwareTerms { maker, graphics: maker == "NVIDIA", text: text.into(), sha256, bytes, from, stick: media.is_some() });
             } else {
                 sh.log("warn", format!("firmware: {maker}'s licence does not match its checksum"));
+            }
+        }
+        CoreEvent::FirmwareMissing { name, online } => {
+            sh.log("warn", format!("firmware: {name} is not on the USB drive"));
+            if online {
+                gaps.graphics = true;
+            } else if name.contains("ibt") || name.contains("ar3k") {
+                gaps.bluetooth = true;
+            } else {
+                gaps.wifi = true;
             }
         }
         CoreEvent::Error { code, text, .. } if code != "licence" => sh.core_log("warn", text),
@@ -1063,7 +1133,7 @@ fn firmware_terms(sh: &Arc<Shared>, cache: &std::path::Path) -> Vec<FirmwareTerm
         _ => {}
     });
     sh.log("info", format!("firmware: {} licences to ask about ({})", terms.len(), match r { Ok(c) => format!("exit {c}"), Err(e) => e }));
-    terms
+    (terms, gaps)
 }
 
 /// `fetch --media` when the installer's USB drive has a copy of macOS.
@@ -1465,20 +1535,26 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
 
     // the cards' firmware comes beside macOS. It never fails the installation: a card without it is said in the log
     let accepted = sh.firmware_sha.lock().unwrap().clone();
+    let from_stick = sh.firmware_media.lock().unwrap().clone();
     let beside = (!accepted.is_empty()).then(|| {
         let (sh, cache) = (sh.clone(), cache.clone());
         std::thread::spawn(move || {
             let cmd = sh.platform.core();
-            let mut args = firmware_args(&cmd, cache);
+            let mut args = firmware_args(&cmd, cache, from_stick.as_deref());
             args.extend(["--accept-licence".to_string(), accepted.join(",")]);
             let r = core::run(&cmd, &args, None, &sh.firmware_core, &|l| sh.raw_event(l), &mut |e| match e {
                 CoreEvent::Error { text, .. } => sh.core_log("warn", text),
+                // it was fine when the licence was shown and isn't now: the card goes without, and the last page says it
+                CoreEvent::FirmwareMissing { name, online: false } => {
+                    sh.log("warn", format!("firmware: {name} could not be read from the USB drive"));
+                    sh.set(|s| if name.contains("ibt") || name.contains("ar3k") { s.gaps.bluetooth = true } else { s.gaps.wifi = true });
+                }
                 CoreEvent::Log { text, .. } | CoreEvent::Text(text) => sh.core_log("info", text),
                 _ => {}
             });
             match r {
-                Ok(0) | Ok(3) => sh.log("info", "firmware: downloaded"),
-                Ok(c) => sh.log("warn", format!("firmware: not downloaded (exit {c}); that card stays without it")),
+                Ok(0) | Ok(3) => sh.log("info", if from_stick.is_some() { "firmware: copied from the USB drive" } else { "firmware: downloaded" }),
+                Ok(c) => sh.log("warn", format!("firmware: not {} (exit {c}); that card stays without it", if from_stick.is_some() { "copied" } else { "downloaded" })),
                 Err(e) => sh.log("warn", format!("firmware: {e}")),
             }
         })

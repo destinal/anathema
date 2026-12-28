@@ -10,14 +10,16 @@
 //!   `write`     image to drive, read back from the drive, compared by SHA-256
 //!   `elevate`   running `write` as administrator and following its events
 //!   `macos`     the optional copy of macOS: downloaded, checked, put behind the image (`anathema-mediapack`)
+//!   `firmware`  the Wi-Fi files that go along with that copy, from linux-firmware
 //!
-//! Without that copy nothing here downloads macOS, and nothing here ever builds it: that happens on the PC that boots
+//! Without that copy nothing here downloads macOS or those files, and nothing here ever builds it: that happens on the PC that boots
 //! the USB drive.
 
 pub mod disks;
 pub mod download;
 pub mod elevate;
 pub mod event;
+pub mod firmware;
 pub mod flow;
 pub mod identity;
 pub mod macos;

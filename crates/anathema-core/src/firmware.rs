@@ -4,9 +4,10 @@
 //!
 //! Wi-Fi firmware cannot be fetched over the Wi-Fi it is for, so a front end calls this while it has another network:
 //! when the stick is made, or in the installer before the volume is written. `build` then puts what lies in
-//! CACHE/firmware onto the volume.
+//! CACHE/firmware onto the volume. For a PC with no other network the USB writer puts the same files on the installer's
+//! drive, behind its copy of macOS: `--media` takes texts and files from there and asks no server.
 
-use crate::{default_cache, ev, kexts, package, Args};
+use crate::{default_cache, ev, kexts, media::Media, package, Args};
 use anathema_media::{download, hash, http};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -136,22 +137,40 @@ pub fn dir(cache: &Path) -> PathBuf {
     cache.join("firmware")
 }
 
+/// Bytes by their SHA-256, from the installer's USB drive.
+type Stick<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>>;
+
+/// The files of `w` this drive can't give, by path; what a person agrees to has to be there whole.
+fn not_on_stick(w: &Want, stick: Stick) -> Option<anyhow::Error> {
+    let texts = std::iter::once(w.licence).chain(notices(w));
+    texts.chain(w.files.iter().copied()).find_map(|f| stick(s(f, "sha256")).with_context(|| s(f, "path").to_string()).err())
+}
+
+/// The notice of a chip lies beside its files.
+fn notices<'a>(w: &'a Want) -> impl Iterator<Item = &'a Value> {
+    let folder = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string());
+    w.licence["notices"].as_array().into_iter().flatten().filter(move |n| w.files.iter().any(|f| folder(s(f, "path")) == folder(s(n, "path"))))
+}
+
 /// linux-firmware's file `path`, from the first place that has it with the right hash. The largest is 7.5 MB: whole or not
 /// at all, no part files.
-fn get(l: &List, path: &str, target: &Path, sha256: &str) -> Result<()> {
+fn get(l: &List, path: &str, target: &Path, sha256: &str, stick: Option<Stick>) -> Result<()> {
     if target.is_file() && hash::sha256(&fs::read(target)?) == sha256 {
         return Ok(());
+    }
+    let save = |b: Vec<u8>| {
+        let part = target.with_extension("part");
+        fs::write(&part, b).and_then(|()| fs::rename(&part, target)).with_context(|| target.display().to_string())
+    };
+    if let Some(stick) = stick {
+        return save(stick(sha256)?);
     }
     let client = http::client()?;
     let mut last = anyhow!("no source in the list");
     for base in l.rows("sources").filter_map(Value::as_str) {
         let url = base.replace("%s", path);
         match http::get_bytes(&client, &url) {
-            Ok(b) if hash::sha256(&b) == sha256 => {
-                let part = target.with_extension("part");
-                fs::write(&part, b).and_then(|()| fs::rename(&part, target)).with_context(|| target.display().to_string())?;
-                return Ok(());
-            }
+            Ok(b) if hash::sha256(&b) == sha256 => return save(b),
             Ok(_) => last = anyhow!("{url} is not the file this version was made with"),
             Err(e) => last = e,
         }
@@ -239,11 +258,33 @@ pub fn run(a: &Args) -> Result<i32> {
     let accepted: Vec<&str> = a.opt("accept-licence").map(|v| v.split(',').collect()).unwrap_or_default();
     let assets = crate::build::assets_dir(a)?;
     let there = |k: &str| kexts::linkable().any(|x| x.name == k) && kexts::has(&assets, k);
-    fetch(&List::ours(), &d, pc.as_ref(), &there, &accepted)
+    let Some(media) = a.path("media") else {
+        return fetch(&List::ours(), &d, pc.as_ref(), &there, &accepted, None);
+    };
+    let files = Media::embedded(&media).and_then(|m| m.firmware());
+    let stick = |sha: &str| -> Result<Vec<u8>> {
+        let f = files.as_ref().map_err(|e| anyhow!("{e}"))?;
+        Ok(f.read(&anathema_mediapack::unhex(sha).context("a bad SHA-256 in the list")?)?)
+    };
+    fetch(&List::ours(), &d, pc.as_ref(), &there, &accepted, Some(&stick))
 }
 
-fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, accepted: &[&str]) -> Result<i32> {
-    let want = wanted(l, pc, driver);
+/// `stick`: everything from the USB drive. What it can't give is said in a `firmware-missing` event, is not asked about
+/// and is no failure.
+fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, accepted: &[&str], stick: Option<Stick>) -> Result<i32> {
+    let mut want = wanted(l, pc, driver);
+    if let Some(stick) = stick {
+        want.retain(|w| {
+            // a maker's package never goes on the drive
+            let package = w.files.iter().any(|f| !f["package"].is_null());
+            let why = if package { Some(anyhow!("only from the maker's server")) } else { not_on_stick(w, stick) };
+            if let Some(e) = &why {
+                ev::log(format!("the firmware for {} is not taken from the USB drive: {e:#}", w.cards.join(", ")));
+                ev::emit(json!({"event": "firmware-missing", "name": s(w.licence, "name"), "cards": w.cards, "online": package}));
+            }
+            why.is_none()
+        });
+    }
     if want.is_empty() {
         ev::log("no card of this PC needs a firmware file");
         return Ok(0);
@@ -257,7 +298,7 @@ fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, acc
             fs::write(&file, NVIDIA_LICENCE)?;
             ensure!(hash::sha256(NVIDIA_LICENCE.as_bytes()) == sha, "{name} in this program is not the pinned text");
         } else {
-            get(l, s(w.licence, "path"), &file, sha).with_context(|| format!("the licence {name}"))?;
+            get(l, s(w.licence, "path"), &file, sha, stick).with_context(|| format!("the licence {name}"))?;
         }
         // what comes over the network: a package counts whole
         let packages: Vec<&Value> = l.rows("packages").filter(|p| w.files.iter().any(|f| f["package"] == p["name"])).collect();
@@ -270,13 +311,8 @@ fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, acc
             continue;
         }
         fs::write(accepted_mark(d, w.licence), format!("sha256 {sha}\n"))?;
-        for n in w.licence["notices"].as_array().into_iter().flatten() {
-            // the notice of a chip lies beside its files
-            let folder = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string());
-            if w.files.iter().any(|f| folder(s(f, "path")) == folder(s(n, "path"))) {
-                let t = d.join(s(n, "path").replace('/', "-"));
-                get(l, s(n, "path"), &t, s(n, "sha256"))?;
-            }
+        for n in notices(w) {
+            get(l, s(n, "path"), &d.join(s(n, "path").replace('/', "-")), s(n, "sha256"), stick)?;
         }
         for p in packages {
             let files: Vec<&Value> = w.files.iter().copied().filter(|f| f["package"] == p["name"]).collect();
@@ -284,7 +320,7 @@ fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, acc
         }
         let (mut prog, mut done) = (ev::Progress::new("bytes"), 0);
         for f in w.files.iter().filter(|f| f["package"].is_null()) {
-            get(l, s(f, "path"), &d.join(s(f, "file")), s(f, "sha256")).with_context(|| format!("the firmware {}", s(f, "file")))?;
+            get(l, s(f, "path"), &d.join(s(f, "file")), s(f, "sha256"), stick).with_context(|| format!("the firmware {}", s(f, "file")))?;
             done += f["size"].as_u64().unwrap_or(0);
             prog.at(done, bytes);
         }
@@ -531,15 +567,15 @@ mod tests {
         let pc = pci(&[(0x8086, 1), (0x17cb, 2)]);
         let bins = || asked.lock().unwrap().iter().filter(|p| p.ends_with(".bin")).cloned().collect::<Vec<_>>();
         // the texts only
-        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[]).unwrap(), 3);
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[], None).unwrap(), 3);
         assert!(bins().is_empty() && ready(&l, &d).is_empty(), "{:?}", bins());
-        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt")]).unwrap(), 3, "one of two");
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt")], None).unwrap(), 3, "one of two");
         assert_eq!(bins(), ["one.bin"]);
         assert_eq!(ready(&l, &d), [("/private/var/x".to_string(), vec![d.join("one.bin"), d.join("A")])]);
-        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt"), &sha("b.txt")]).unwrap(), 0);
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt"), &sha("b.txt")], None).unwrap(), 0);
         assert_eq!(bins(), ["one.bin", "two.bin"], "what is there already is not fetched again");
         assert_eq!(ready(&l, &d)[0].1.len(), 4);
-        assert!(fetch(&l, &d, Some(&pci(&[(0x17cb, 3)])), &|_| true, &[&sha("b.txt")]).is_err(), "the wrong bytes");
+        assert!(fetch(&l, &d, Some(&pci(&[(0x17cb, 3)])), &|_| true, &[&sha("b.txt")], None).is_err(), "the wrong bytes");
         assert!(!d.join("bad.bin").exists());
         fs::remove_dir_all(&d).unwrap();
     }
@@ -574,5 +610,46 @@ mod tests {
         out(b"other words").unwrap();
         assert_eq!(fs::read(d.join("x.bin")).unwrap(), b"image");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// No network and the drive's files: the same texts and the same question; whatever is missing or wrong costs that
+    /// maker's cards their firmware and nothing else. Every server of the list would be an error here.
+    #[test]
+    fn from_the_stick_without_a_network() {
+        use std::cell::RefCell;
+        let b = |p: &str| format!("bytes of {p}").into_bytes();
+        let sha = |p: &str| hash::sha256(&b(p));
+        let file = |p: &str, l: &str| json!({"file": p, "path": format!("x/{p}"), "size": b(p).len(), "sha256": sha(p), "licence": l});
+        let mut packed = file("gsp.bin", "N");
+        packed["package"] = json!("p");
+        let l = List(json!({
+            "dir": "/private/var/x", "sources": ["http://127.0.0.1:1/%s"],
+            "licences": [{"name": "A", "path": "a.txt", "sha256": sha("a.txt"), "notices": [{"path": "x/note.txt", "sha256": sha("note")}]}, {"name": "B", "path": "b.txt", "sha256": sha("b.txt")}, {"name": "N", "sha256": sha("n")}],
+            "packages": [{"name": "p", "file": "p.run", "size": 5, "sources": []}],
+            "files": [file("one.bin", "A"), file("two.bin", "B"), packed],
+            "cards": [{"kexts": ["K"], "pci": ["8086:0001"], "files": ["one.bin"]}, {"kexts": ["K"], "pci": ["17cb:0002"], "files": ["two.bin"]}, {"kexts": ["K"], "pci": ["10de:0003"], "files": ["gsp.bin"]}],
+        }));
+        let there = RefCell::new(vec!["a.txt", "note", "one.bin", "b.txt", "two.bin", "n", "gsp.bin"]);
+        let stick = |want: &str| there.borrow().iter().find(|p| sha(p) == want).map(|p| b(p)).ok_or_else(|| anyhow!("not here"));
+        let d = std::env::temp_dir().join(format!("anathema-fwstick-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let pc = pci(&[(0x8086, 1), (0x17cb, 2), (0x10de, 3)]);
+        let (a, bt) = (sha("a.txt"), sha("b.txt"));
+        let run = |accepted: &[&str]| fetch(&l, &d, Some(&pc), &|_| true, accepted, Some(&stick)).unwrap();
+        assert_eq!(run(&[]), 3);
+        assert!(ready(&l, &d).is_empty() && !d.join("one.bin").exists(), "nothing before the yes");
+        there.borrow_mut().retain(|p| *p != "two.bin");
+        assert_eq!(run(&[&a]), 0, "B's file is not there: nobody is asked about B, nor about a maker's package, wherever its files are");
+        assert_eq!(ready(&l, &d), [("/private/var/x".to_string(), vec![d.join("one.bin"), d.join("A"), d.join("x-note.txt")])]);
+        // agreed to, then the drive fails
+        assert_eq!(run(&[&a, &bt]), 0);
+        assert!(!d.join("two.bin").exists());
+        fs::remove_dir_all(&d).unwrap();
+        for gone in ["a.txt", "note", "one.bin"] {
+            *there.borrow_mut() = ["a.txt", "note", "one.bin"].into_iter().filter(|p| *p != gone).collect();
+            assert_eq!(run(&[&a]), 0, "without {gone}");
+            assert!(ready(&l, &d).is_empty(), "without {gone}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 }

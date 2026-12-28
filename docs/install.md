@@ -55,6 +55,22 @@ Releases offer the apps. The program inside them that writes the drive, `anathem
 
 Drives inside the computer and the drive it runs from are never offered, and the program refuses them even if asked by name. How it works and how it is tested: [apps/shared/FLASHER.md](../apps/shared/FLASHER.md).
 
+## Install without internet
+
+A USB drive can carry macOS, so that the PC you install on doesn't have to download it. This also works on a PC whose only connection is Wi-Fi.
+
+1. On a computer with internet, open the USB flasher and choose a drive of 16 GB or more.
+2. Tick "Also put macOS on this drive". It downloads about 10.5 GB more, once. By ticking it you agree to Apple's software license.
+3. Write the drive, then start the PC you want macOS on from it. On the Network page, choose Next without connecting.
+
+The drive also carries the firmware that Wi-Fi and Bluetooth need in macOS, from their makers. The installer shows each maker's license, and copies the firmware only after you accept. If the flasher couldn't get those files, it says so and makes the drive without them. A drive made by an older flasher doesn't have them either. macOS still installs.
+
+What still needs a connection:
+
+- NVIDIA graphics acceleration. NVIDIA's firmware, about 550 MB, only comes from NVIDIA. A macOS that is already installed can't fetch it: install again with the PC connected, after copying your files elsewhere.
+- The installer's own Wi-Fi on PCs with some Broadcom cards, which needs a download first. Wi-Fi in macOS is a separate matter: see [which cards work](hardware.md#wi-fi).
+- After you first log in, macOS downloads some files of its own.
+
 ## Experimental installers
 
 These are separate proposals outside `main`. Check which tool produced your media before following the [installer app instructions](#the-installer-app).
