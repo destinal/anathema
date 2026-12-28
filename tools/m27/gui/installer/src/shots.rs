@@ -279,6 +279,46 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.go(Screen::Network);
         Ok(())
     })?;
+    // offline, with a copy of macOS on the USB drive
+    let stick_licence = |st: &mut Stage, page: usize| -> Result<(), String> {
+        offline(st)?;
+        st.app.go(Screen::Network);
+        st.wait("the look at the drive", |s| s.stick_gaps.is_some())?;
+        st.app.go(Screen::Licence);
+        st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;
+        st.app.terms_page = page;
+        Ok(())
+    };
+    shot("13d-network-stick-no-wifi-firmware", "net=none,media,firmware,stick=none", &|st| {
+        offline(st)?;
+        st.app.go(Screen::Network);
+        st.wait("the look at the drive", |s| s.stick_gaps.is_some())
+    })?;
+    shot("13e-network-stick-no-bluetooth-firmware", "net=none,media,firmware,stick=damaged", &|st| {
+        offline(st)?;
+        st.app.go(Screen::Network);
+        st.wait("the look at the drive", |s| s.stick_gaps.is_some())
+    })?;
+    shot("16d-firmware-from-the-stick", "net=none,media,firmware", &|st| stick_licence(st, 1))?;
+    for (name, scenario) in [("30-done-stick-no-firmware", "net=none,media,firmware,stick=none,speed=900"), ("30b-done-stick-graphics", "net=none,media,firmware,speed=900")] {
+        shot(name, scenario, &|st| {
+            stick_licence(st, 0)?;
+            st.app.agreed_sha256 = st.app.backend.state(|s| match &s.licence {
+                Licence::Ready { sha256, .. } => Some(sha256.clone()),
+                _ => None,
+            });
+            st.app.backend.send(Cmd::Disks);
+            st.wait("the disks", |s| s.disks_loaded)?;
+            let disk = st.app.backend.state(|s| s.disks[0].clone());
+            let sha = st.app.agreed_sha256.clone().unwrap();
+            st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, firmware: vec![], macos: None, place: Place::Whole });
+            st.app.user = "ada".into();
+            st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into(), region: crate::region::RegionChoice { zone: "Europe/London".into(), country: "GB".into(), language: "en".into() }, identity: false }));
+            st.wait("the end", |s| s.install.phase == Phase::Done)?;
+            st.app.go(Screen::Done);
+            Ok(())
+        })?;
+    }
     shot("14-this-pc", "", &|st| {
         online(st)?;
         st.wait("the hardware check", |s| s.hw.done)?;
