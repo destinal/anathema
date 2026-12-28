@@ -829,6 +829,12 @@ mod tests {
             assert_eq!(run(true).unwrap(), 0, "without {gone}");
             assert!(ready(&l, &d).is_empty(), "without {gone}");
         }
+        // listed in the file but not readable from it: no download is tried
+        for (id, gone) in [((0x8086, 1), "one.bin"), ((0x10de, 3), "gsp.bin")] {
+            *there.borrow_mut() = all.into_iter().filter(|p| *p != gone).collect();
+            let e = take(&l, &d, &wanted(&l, Some(&pci(&[id])), &|_| true), Some(Stick { read: &stick, offline: true })).unwrap_err();
+            assert!(["not here", "gsp.bin is not in the firmware file"].iter().any(|t| format!("{e:#}").ends_with(t)), "{e:#}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 }
