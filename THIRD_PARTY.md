@@ -213,7 +213,7 @@ Realtek's firmware (`rtw89/rtw8852a_fw-1.bin`, `rtw89/rtw8852c_fw-2.bin` in linu
 PC fetches it after Realtek's licence was shown and accepted. A build with `RTW89_FW_DIR` embeds it in the kext; a built kext
 or stick that is handed out that way must carry the licence (`LICENCE.rtlwifi_firmware.txt`).
 
-## Linux rtw88 (Wi-Fi driver, Realtek RTL8821CE, RTL8822BE, RTL8822CE, RTL8723DE)
+## Linux rtw88 (Wi-Fi driver, Realtek RTL8821CE, RTL8822BE, RTL8822CE, RTL8723DE, RTL8723BE)
 
 `tools/m27/kext/AnathemaWiFi/src/rtw88/linux/` is Realtek's rtw88 from Linux v7.3.8 (`drivers/net/wireless/realtek/rtw88`). Every file says
 `SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause` and is used under **BSD-3-Clause**, with its own header kept; the full terms are in
@@ -223,7 +223,14 @@ Copyright (c) 2018-2025 Realtek Corporation; `rtw8723x.c` and `.h` (c) 2024 Fion
 Blumenstingl and Jernej Skrabec (each file says so itself). The same holds for it as for rtw89 above: a copy that is handed out comes with the notice,
 conditions and disclaimer, and nothing GPL-only was read or used.
 
-Realtek's firmware (`rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin` in linux-firmware) is not in this
+`rtw8723b.c`, `.h`, `rtw8723b_table.c` and `.h` came into Linux later and are from commit a79543c10b2022bbe6bc557a4c2f945f3b959e9e, under the same
+two licences and used under the same one.
+
+What the RTL8723BE needs on PCI Express is not in Linux's files. `src/rtw88/rtw88_linked.h` and the places marked "ANX" in `linux/pci.c` and `linux/rtw8723b.c` have
+its registers, descriptors and order of steps from FreeBSD's rtwn(4) (`sys/dev/rtwn`, commit d61163828ccb: `rtl8723b/pci/`, `pci/`, `rtl8192c/pci/`), BSD-2-Clause,
+Copyright (c) 2026 Mir Saheb Ali, (c) 2026 Ahmad Khalifa, (c) 2015-2016 Andriy Voskoboinyk. The code is ours. Nothing of Linux's rtlwifi was read.
+
+Realtek's firmware (`rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin`, `rtw8723b_fw.bin` in linux-firmware) is not in this
 repository and not in a release either: fetched on the person's PC, under the same licence (`LICENCE.rtlwifi_firmware.txt`). A build with
 `RTW88_FW_DIR=dir` embeds it, and a kext or stick handed out that way must carry the licence.
 

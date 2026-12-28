@@ -361,9 +361,9 @@ mod tests {
         assert_eq!(bcm.0, if kexts::linkable().any(|k| k.name == "AnathemaBGE") { "partial" } else { "unsupported" });
         let other = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x14e4, "device": 0x1657}));
         assert_eq!(other.0, "unsupported");
-        // Realtek Wi-Fi: the RTL8852AE, the RTL8852CE and four older chips have a driver; the sisters of the first two are named as not there yet
+        // Realtek Wi-Fi: the RTL8852AE, the RTL8852CE and five older chips have a driver; the sisters of the first two are named as not there yet
         let wifi = |d: u32| judge(&rules, "network", &json!({"class": 0x280, "vendor": 0x10ec, "device": d}));
-        for ours in [0x8852, 0xa85a, 0xc852, 0xb821, 0xc821, 0xb822, 0xc822, 0xc82f, 0xd723] {
+        for ours in [0x8852, 0xa85a, 0xc852, 0xb821, 0xc821, 0xb822, 0xc822, 0xc82f, 0xd723, 0xb723] {
             assert_eq!(wifi(ours).0, "partial", "{ours:x}");
         }
         for sister in [0xb852, 0xb851, 0x8922] {
