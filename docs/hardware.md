@@ -38,6 +38,7 @@ This list is checked by a test against `crates/anathema-core/data/kexts.json`, t
 | Aquantia 2.5 to 10 gigabit | AnathemaAQ | Tried on a model only | Marked "New". |
 | Intel 10 gigabit: 82599, X540, X550 | AnathemaIX | Tried on a model only | Marked "New". |
 | Marvell Yukon 2 | AnathemaMSK | Tried on a model only | Marked "New". |
+| Phones on the USB cable that share their internet by RNDIS (Android before 14) | AnathemaRNDIS | Tried on a model only | Marked "New". No real phone yet. Not for iPhones. |
 | USB adapters with ASIX AX88178A or AX88179 | AnathemaAXEN | Not supported | It stopped macOS on 26C62 with the emulated adapter, so it is left out. |
 
 ### Wi-Fi

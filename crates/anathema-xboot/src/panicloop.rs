@@ -26,7 +26,7 @@ const OFF: &str = "off";
 const ANX_OFF: &str = "anx_off=";
 
 /// Drivers a start can do without: the end of the kext's id, for the screen, and is it a graphics driver.
-pub const DRIVERS: [(&str, &str, bool); 21] = [
+pub const DRIVERS: [(&str, &str, bool); 22] = [
     ("nvclean", "NVIDIA graphics", true),
     ("radeon", "AMD graphics", true),
     ("hsw", "Intel graphics", true),
@@ -48,6 +48,7 @@ pub const DRIVERS: [(&str, &str, bool); 21] = [
     ("sd", "the card reader", false),
     ("usb1", "USB 1", false),
     ("usb2", "USB 2", false),
+    ("rndis", "internet from a phone", false),
 ];
 /// These two have a switch of their own instead of a name in `anx_off=`.
 pub const OWN_SWITCH: [(&str, &str); 2] = [("nvclean", "nvc="), ("fb", "anfb=")];
