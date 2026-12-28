@@ -19,6 +19,25 @@ namespace air2spv {
 
 std::unique_ptr<Module> loadModule(LLVMContext &ctx, const void *bitcode, size_t size); // translate.cpp
 
+static const char *const kMark = "ana-function-pointers";
+
+void markFunctionPointers(CallInst *c)
+{
+	c->getFunction()->addFnAttr(kMark);
+}
+
+bool usesFunctionPointers(const Function &entry)
+{
+	std::vector<const Function *> seen = {&entry};
+	for (size_t i = 0; i < seen.size(); i++) {
+		if (seen[i]->hasFnAttribute(kMark)) return true;
+		for (const Instruction &in : instructions(*seen[i]))
+			if (auto *c = dyn_cast<CallInst>(&in))
+				if (auto *g = dyn_cast<Function>(c->getCalledOperand()->stripPointerCasts()); g && !is_contained(seen, g)) seen.push_back(g);
+	}
+	return false;
+}
+
 void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options::Linked> &linked)
 {
 	std::vector<CallInst *> gets, others;
@@ -31,6 +50,7 @@ void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options:
 				}
 	Type *i64 = Type::getInt64Ty(ctx), *i32 = Type::getInt32Ty(ctx), *i8 = Type::getInt8Ty(ctx);
 	for (CallInst *c : others) {
+		markFunctionPointers(c);
 		IRBuilder<> ib(c);
 		Value *t = c->getArgOperand(0);
 		if (c->getType()->isIntegerTy(1)) { // is_null: address 0 in an argument buffer, which must not be read, or a buffer without entries (nothing bound)
@@ -85,6 +105,7 @@ void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options:
 			if (auto *c = dyn_cast<CallInst>(&in))
 				if (Function *g = c->getCalledFunction(); g && g->getName().starts_with("air.get_function_pointer_visible_function_table") && !is_contained(gets, c)) gets.push_back(c);
 	for (CallInst *g : gets) {
+		markFunctionPointers(g);
 		IRBuilder<> ib(g);
 		Value *at = ib.CreateAdd(ib.CreateMul(ib.CreateZExtOrTrunc(g->getArgOperand(1), i64), ib.getInt64(8)), ib.getInt64(ANA_FNTABLE_ENTRIES));
 		Value *id = ib.CreateAlignedLoad(i32, ib.CreateGEP(i8, g->getArgOperand(0), at), Align(4));
@@ -96,6 +117,7 @@ void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options:
 		for (Instruction &in : instructions(f))
 			if (auto *c = dyn_cast<CallInst>(&in); c && indirect(c)) calls.push_back(c);
 	for (CallInst *call : calls) {
+		markFunctionPointers(call);
 		Value *id = IRBuilder<>(call).CreatePtrToInt(call->getCalledOperand(), i32);
 		Type *rt = call->getType();
 		BasicBlock *before = call->getParent(), *after = SplitBlock(before, call);

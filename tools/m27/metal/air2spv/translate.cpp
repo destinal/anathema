@@ -307,13 +307,22 @@ void Translator::run(std::vector<uint32_t> &out)
 	auto *inputs = cast<MDNode>(entry->getOperand(2));
 	if (inputs->getNumOperands() != F.arg_size())
 		throw Unsupported("malformed AIR: argument nodes do not match the parameters");
+	bool pointers = usesFunctionPointers(F), argumentBuffer = false;
 	for (unsigned i = 0; i < inputs->getNumOperands(); i++) {
 		auto *n = cast<MDNode>(inputs->getOperand(i));
 		if (mdInt(n->getOperand(0)) != (int64_t)i)
 			throw Unsupported("malformed AIR: argument node order");
 		roles.push_back(parseArgNode(n, 1));
-		if (roles.back().role == "air.visible_function_table") roles.back().role = "air.buffer"; // fntables.cpp
+		if (stage == Stage::Kernel && roles.back().role == "air.visible_function_table") { // (render pipelines have no tables yet)
+			roles.back().role = "air.buffer"; // fntables.cpp
+			pointers = true;
+		}
+		argumentBuffer |= roles.back().role == "air.indirect_buffer";
 	}
+	// There is no argument encoder yet: a program that asks for one is ended by Metal's own check. So it must not get as far as
+	// that because of what fntables.cpp can do; with a refused pipeline it can take another way
+	if (pointers && argumentBuffer)
+		throw Unsupported("function pointers or tables together with an argument buffer");
 
 	// fast math: the compile options say whether IEEE semantics are required (03 §9)
 	precise = false;
@@ -706,6 +715,7 @@ static void linkVisibleFunctions(LLVMContext &ctx, Module &m, const std::vector<
 		bool same = c->getType() == g->getReturnType() && c->arg_size() > g->arg_size();
 		for (unsigned i = 0; same && i < g->arg_size(); i++) same = c->getArgOperand(i)->getType() == g->getArg(i)->getType();
 		if (!same) continue;
+		markFunctionPointers(c);
 		CallInst *d = CallInst::Create(g, SmallVector<Value *, 8>(c->arg_begin(), c->arg_begin() + g->arg_size()), "", c->getIterator());
 		c->replaceAllUsesWith(d);
 		c->eraseFromParent();

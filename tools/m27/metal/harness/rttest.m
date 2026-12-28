@@ -1144,6 +1144,39 @@ int main(int argc, char **argv)
 			}
 			result(65, p && !bad, @"%d of 64 wrong%@", bad, p ? @"" : [@", no pipeline: " stringByAppendingString:e.localizedDescription]);
 		}
+		if (want(only, 71)) { // tables in or beside an argument buffer, and in a render pipeline: refused, as there is no argument encoder and a render pipeline has no tables
+			NSError *e = nil;
+			id<MTLLibrary> l = [dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; using fn_t = float(float);\n[[visible]] float twice(float a) { return 2 * a; }\n"
+				"struct In { visible_function_table<fn_t> t [[id(0)]]; }; struct Num { device float *f [[id(0)]]; };\n"
+				"kernel void inside(device float *o [[buffer(0)]], constant In &a [[buffer(1)]], uint i [[thread_position_in_grid]]) { o[i] = a.t[0](i); }\n"
+				"kernel void beside(device float *o [[buffer(0)]], constant Num &a [[buffer(1)]], visible_function_table<fn_t> t [[buffer(2)]], uint i [[thread_position_in_grid]]) { o[i] = t[0](a.f[i]); }\n"
+				"kernel void without(device float *o [[buffer(0)]], constant Num &a [[buffer(1)]], uint i [[thread_position_in_grid]]) { o[i] = a.f[i]; }\n"
+				"vertex float4 vs(uint i [[vertex_id]]) { return float4(i & 1, i >> 1, 0, 1); }\n"
+				"fragment float4 fs(float4 p [[position]], visible_function_table<fn_t> t [[buffer(0)]]) { return t[0](p.x); }" options:nil error:&e];
+			NSMutableString *s = [NSMutableString string];
+			int bad = l ? 0 : 1;
+			for (NSString *n in l ? @[ @"inside", @"beside", @"without" ] : @[]) {
+				MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+				cd.computeFunction = [l newFunctionWithName:n];
+				cd.linkedFunctions = [MTLLinkedFunctions new];
+				cd.linkedFunctions.functions = @[ [l newFunctionWithName:@"twice"] ];
+				NSError *pe = nil;
+				id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&pe];
+				bad += [n isEqual:@"without"] ? !p : p || !pe;
+				[s appendFormat:@"%@: %@; ", n, p ? @"pipeline" : pe.localizedDescription];
+			}
+			if (l) {
+				MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+				rd.vertexFunction = [l newFunctionWithName:@"vs"];
+				rd.fragmentFunction = [l newFunctionWithName:@"fs"];
+				rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+				NSError *pe = nil;
+				id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:rd error:&pe];
+				bad += p || !pe;
+				[s appendFormat:@"fragment: %@", p ? @"pipeline" : pe.localizedDescription];
+			}
+			result(71, !bad, @"%d of 4 wrong: %@", bad, l ? s : e.localizedDescription);
+		}
 		if (want(only, 56)) { // T-AIR-56: reflection from the AIR metadata, air.arg_unused -> isUsed NO
 			MTLComputePipelineReflection *r = nil;
 			NSError *e = nil;
