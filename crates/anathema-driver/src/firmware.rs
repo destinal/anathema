@@ -27,7 +27,8 @@ struct Place {
     part: Option<&'static str>,
 }
 
-pub struct List(BTreeMap<String, Place>);
+/// By content. One content may have several names, for chips that want the same bytes under different ones.
+pub struct List(BTreeMap<String, Vec<Place>>);
 
 fn text(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().to_string()
@@ -43,12 +44,12 @@ impl List {
     }
 
     pub fn of(l: &Value) -> Self {
-        let mut all = BTreeMap::new();
+        let mut all: BTreeMap<String, Vec<Place>> = BTreeMap::new();
         for licence in rows(l, "licences") {
             let dir = licence["dir"].as_str().or(l["dir"].as_str()).unwrap_or_default().to_string();
             let of = text(licence, "name");
             let mut add = |f: &Value, name: String, part| {
-                all.insert(text(f, "sha256"), Place { dir: dir.clone(), name, licence: of.clone(), part });
+                all.entry(text(f, "sha256")).or_default().push(Place { dir: dir.clone(), name, licence: of.clone(), part });
             };
             for f in rows(l, "files").filter(|f| f["licence"] == licence["name"]) {
                 let mut kexts = rows(l, "cards").filter(|c| rows(c, "files").any(|n| *n == f["file"])).flat_map(|c| rows(c, "kexts"));
@@ -67,9 +68,14 @@ impl List {
         List(all)
     }
 
+    /// The names of the files with this content.
+    pub fn names(&self, sha256: &str) -> impl Iterator<Item = &str> {
+        self.0.get(sha256).into_iter().flatten().map(|p| p.name.as_str())
+    }
+
     /// What a person calls the card this file is for.
     pub fn part(&self, sha256: &str) -> Option<&'static str> {
-        self.0.get(sha256)?.part
+        self.0.get(sha256)?.iter().find_map(|p| p.part)
     }
 }
 
@@ -165,11 +171,14 @@ fn write(root: &Path, owner: (u32, u32), all: &[(&Place, &str, &[u8])]) -> io::R
 pub fn add<W: World>(e: &Engine<W>, list: &List, root: &Path, owner: (u32, u32), peer: &Peer, sent: &Files, proof: &Proof, tell: &mut dyn FnMut(&str)) -> Answer {
     e.admin(peer)?;
     let no = |why: &str| Err(Bad("not-firmware", json!({"detail": why})));
-    let mut all = Vec::new();
+    let mut all: Vec<(&Place, &str, &[u8])> = Vec::new();
+    let mut seen = BTreeSet::new();
     for (_, bytes) in sent.iter() {
         let sha = sha256(bytes);
-        let Some((sha, p)) = list.0.get_key_value(&sha) else { return no("a file that is not in the list") };
-        all.push((p, sha.as_str(), bytes.as_slice()));
+        let Some((sha, places)) = list.0.get_key_value(&sha) else { return no("a file that is not in the list") };
+        if seen.insert(sha) {
+            all.extend(places.iter().map(|p| (p, sha.as_str(), bytes.as_slice())));
+        }
     }
     let parts: BTreeSet<&str> = all.iter().filter_map(|(p, ..)| p.part).collect();
     if parts.is_empty() {
