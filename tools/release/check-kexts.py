@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""python3 tools/release/check-kexts.py COLLECTION FOLDER...: stops (exit 1) unless every kext of ours in a linked collection
-is the one in FOLDER (where the kexts were just built, all of them, from the source of this release).
+"""python3 tools/release/check-kexts.py --assets DIR COLLECTION FOLDER...: stops (exit 1) unless every kext of ours in a linked
+collection is the one in FOLDER (where the kexts were just built, all of them, from the source of this release), and unless every
+kext that data/kexts.json ships is in the collection and, with the files it needs beside it, in the assets DIR.
 
 Round u's collection held AnathemaACPIPlatform 1.0.13 while the source was at 1.0.14: nobody had rebuilt it, the parts
 folder still had the build of an earlier round. Compared are the name, the version and the program's SHA-256, taken on both
-sides without what linking itself fills in: relocated words, the Mach-O header, kmod_info and the trust list's slot."""
-import hashlib, plistlib, re, struct, sys
+sides without what linking itself fills in: relocated words, the Mach-O header, kmod_info and the trust list's slot.
+
+Rounds w and x had no AnathemaHSW: it was built, but the round before had not had it in its assets, and this check asked only
+whether what is linked was built. Its Vulkan driver, which goes in with it, was missing too: no 3D on an HD 4600."""
+import argparse, hashlib, json, plistlib, re, struct, sys
 from pathlib import Path
 
 OURS = re.compile(r"^(Anathema|Anx|NVClean)")
+LIST = Path(__file__).resolve().parents[2] / "crates/anathema-core/data/kexts.json"
 SLOT = b"AnathemaTCSlot1\0"
 KMOD = 8 + 4 + 4 + 64 + 64 + 4 + 8 + 8 + 8 + 8 + 8 + 8      # xnu's kmod_info
 
@@ -91,12 +96,39 @@ def check(b, folders):
     return len(linked), faults
 
 
+
+def shipped(b, kexts, assets):
+    """-> what data/kexts.json (`kexts`) ships and the collection or the assets lack. "carried" is a kext the assets may have
+    (AnathemaGbE and AnathemaEM drive the same cards and never go in together): one that is there must be linked."""
+    linked, faults = collection(b), []
+    has = lambda name: (assets / f"{name}.kext/Contents/Info.plist").is_file()
+    for k in kexts:
+        name, ship = k["kext"], k["ship"]
+        always = ship in ("required", "always")
+        if always and not has(name):
+            faults.append(f"{name}: ships ({ship}), but is not in the assets")
+        if name not in linked and (always or ship == "carried" and has(name)):
+            faults.append(f"{name}: ships ({ship}), but is not in the collection")
+        if name in linked and ship == "no":
+            faults.append(f"{name}: in the collection, but must not ship")
+        for f in k.get("beside", []) if always or has(name) else []:
+            if not (assets / f).is_file():
+                faults.append(f"{name}: {f} is not in the assets, and it does nothing without it")
+    known = {k["kext"] for k in kexts}
+    return faults + [f"{name}: in the collection, but not in data/kexts.json" for name in sorted(linked) if name not in known]
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        sys.exit(__doc__)
-    n, faults = check(Path(sys.argv[1]).read_bytes(), sys.argv[2:])
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("--assets", type=Path, required=True, help="the folder the installer's parts come from")
+    a.add_argument("collection", type=Path)
+    a.add_argument("folder", nargs="+")
+    o = a.parse_args()
+    b = o.collection.read_bytes()
+    n, faults = check(b, o.folder)
+    faults += shipped(b, json.loads(LIST.read_text())["kexts"], o.assets)
     for f in faults:
         print("STOP", f)
     if faults:
         sys.exit(1)
-    print(f"all {n} kexts of ours in the collection are the ones just built")
+    print(f"all {n} kexts of ours in the collection are the ones just built, and none that ships is missing")

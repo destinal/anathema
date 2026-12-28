@@ -56,6 +56,37 @@ class T(unittest.TestCase):
     def test_none_of_ours(self):
         self.assertIn("no kext of ours", self.run_check([])[1][0])
 
+    def run_shipped(self, in_assets, in_collection, files=("half.tar.gz",)):
+        kexts = [{"kext": "AnathemaA", "ship": "always", "beside": ["half.tar.gz"]}, {"kext": "AnathemaR", "ship": "required"},
+                 {"kext": "AnathemaC", "ship": "carried"}, {"kext": "AnathemaN", "ship": "no"}]
+        with tempfile.TemporaryDirectory() as d:
+            for name in in_assets:
+                Path(d, name + ".kext/Contents").mkdir(parents=True)
+                Path(d, name + ".kext/Contents/Info.plist").write_bytes(b"")
+            for f in files:
+                Path(d, f).write_bytes(b"")
+            return c.shipped(linked([(n, "1", b"x") for n in in_collection]), kexts, Path(d))
+
+    def test_all_that_ships(self):
+        self.assertEqual(self.run_shipped("AnathemaA AnathemaR".split(), "AnathemaA AnathemaR".split()), [])
+        self.assertEqual(self.run_shipped("AnathemaA AnathemaR AnathemaC".split(), "AnathemaA AnathemaR AnathemaC".split()), [])
+
+    def test_a_kext_that_ships_and_is_nowhere(self):
+        """rounds w and x: AnathemaHSW"""
+        f = self.run_shipped(["AnathemaR"], ["AnathemaR"], ())
+        self.assertEqual([x.split(": ", 1)[1].split(",")[0] for x in f], ["ships (always)", "ships (always)", "half.tar.gz is not in the assets"])
+
+    def test_in_the_assets_and_not_linked(self):
+        self.assertEqual(self.run_shipped("AnathemaA AnathemaR".split(), ["AnathemaR"]), ["AnathemaA: ships (always), but is not in the collection"])
+        self.assertEqual(self.run_shipped("AnathemaA AnathemaR AnathemaC".split(), "AnathemaA AnathemaR".split()), ["AnathemaC: ships (carried), but is not in the collection"])
+
+    def test_without_the_file_beside_it(self):
+        self.assertIn("half.tar.gz", self.run_shipped("AnathemaA AnathemaR".split(), "AnathemaA AnathemaR".split(), ())[0])
+
+    def test_one_that_must_not_ship(self):
+        self.assertIn("must not ship", self.run_shipped("AnathemaA AnathemaR".split(), "AnathemaA AnathemaN AnathemaR".split())[0])
+        self.assertIn("not in data/kexts.json", self.run_shipped("AnathemaA AnathemaR".split(), "AnathemaA AnathemaR AnathemaX".split())[0])
+
 
 if __name__ == "__main__":
     unittest.main()

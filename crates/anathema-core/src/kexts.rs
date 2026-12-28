@@ -566,6 +566,15 @@ mod tests {
         }
     }
 
+    /// tools/release/check-kexts.py reads the files beside a kext from the list, the core from payload.rs.
+    #[test]
+    fn the_list_names_the_same_vulkan_halves() {
+        let v: serde_json::Value = serde_json::from_str(LIST).unwrap();
+        let beside: Vec<_> = v["kexts"].as_array().unwrap().iter().filter(|e| !e["beside"].is_null()).map(|e| (e["kext"].as_str().unwrap(), e["beside"].clone())).collect();
+        let want = [("NVClean", GPU_NVK), ("AnathemaRadeon", GPU_RADV), ("AnathemaHSW", GPU_HASVK)].map(|(k, half)| (k, serde_json::json!([half])));
+        assert_eq!(beside, want);
+    }
+
     #[test]
     fn a_graphics_driver_needs_its_vulkan_half() {
         vulkan_half("NVClean", GPU_NVK, crate::payload::has_nvk);
