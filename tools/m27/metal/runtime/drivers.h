@@ -23,6 +23,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_icd.h>
 #include <crt_externs.h>
+#include "closedenv.h"
 
 // The folder carries the mark of the sources (mark.sh; build-macos.sh gives it), as AnathemaAccel expects it: only the
 // drivers of this very build are used.
@@ -131,18 +132,11 @@ static inline void anaCloseEnvironment(void)
 		setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 	if (!anaProtected())
 		return;
-	// (Khronos' VK_ variables stay: no driver reads them, and a program that brings a Vulkan of its own may have set them itself)
-	static const char *const prefixes[] = {"MESA_", "GALLIVM_", "GALLIUM_", "LP_", "LVP_", "VN_", "VTEST_", "NVK_", "NAK_", "NV50_", "NOUVEAU_", "ANV_",
-	                                       "INTEL_", "ISL_", "JAY_", "HASVK_", "NIR_", "TGSI_", "DRAW_", "LIBGL_", "ZINK_", "JIT_SYMBOL_MAP_DIR", "PERF_BUILDID_DIR", "LLVM_",
-	                                       "ANATHEMA_METAL_"};
 	char **e = *_NSGetEnviron();
 	while (e && *e) {
 		const char *eq = strchr(*e, '=');
-		bool ours = false;
-		for (size_t i = 0; eq && i < sizeof prefixes / sizeof *prefixes; i++)
-			ours |= !strncmp(*e, prefixes[i], strlen(prefixes[i]));
 		char name[256];
-		if (ours && (size_t)(eq - *e) < sizeof name) {
+		if (anaClosedName(*e) && (size_t)(eq - *e) < sizeof name) {
 			memcpy(name, *e, (size_t)(eq - *e));
 			name[eq - *e] = 0;
 			if (!unsetenv(name)) {

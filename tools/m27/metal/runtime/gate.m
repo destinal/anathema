@@ -596,6 +596,8 @@ static void plainPanels(void)
 		if (ws && gpuDisplayPath(&path)) drawInSoftware(why); // turned away for whatever reason, but the pipes are there
 		return nil;
 	}
+	static dispatch_once_t closed; // the layer reads variables while it is loaded, before it makes its device
+	dispatch_once(&closed, ^{ anaCloseEnvironment(); });
 	NSBundle *me = [NSBundle bundleForClass:[AnathemaMetalDevice class]];
 	NSString *lib = [me.bundlePath stringByAppendingPathComponent:@"Contents/Frameworks/libanametal.dylib"];
 	void *h = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
