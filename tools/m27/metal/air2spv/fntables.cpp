@@ -32,8 +32,18 @@ void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options:
 	Type *i64 = Type::getInt64Ty(ctx), *i32 = Type::getInt32Ty(ctx), *i8 = Type::getInt8Ty(ctx);
 	for (CallInst *c : others) {
 		IRBuilder<> ib(c);
-		Value *n = ib.CreateAlignedLoad(i32, c->getArgOperand(0), Align(4));
-		c->replaceAllUsesWith(c->getType()->isIntegerTy(1) ? ib.CreateICmpEQ(n, ib.getInt32(0)) : ib.CreateZExtOrTrunc(n, c->getType()));
+		Value *t = c->getArgOperand(0);
+		if (c->getType()->isIntegerTy(1)) { // is_null: address 0 in an argument buffer, which must not be read, or a buffer without entries (nothing bound)
+			Value *some = ib.CreateICmpNE(ib.CreatePtrToInt(t, i64), ib.getInt64(0));
+			BasicBlock *before = c->getParent();
+			Instruction *then = SplitBlockAndInsertIfThen(some, c, false);
+			Value *none = new ICmpInst(then, ICmpInst::ICMP_EQ, new LoadInst(i32, t, "", false, Align(4), then), ib.getInt32(0));
+			PHINode *phi = PHINode::Create(c->getType(), 2, "", c->getIterator());
+			phi->addIncoming(ib.getTrue(), before);
+			phi->addIncoming(none, then->getParent());
+			c->replaceAllUsesWith(phi);
+		} else
+			c->replaceAllUsesWith(ib.CreateZExtOrTrunc(ib.CreateAlignedLoad(i32, t, Align(4)), c->getType()));
 		c->eraseFromParent();
 	}
 	// Functions as values: a pointer to one is its position in the pipeline's list plus one, or, for a function of the module

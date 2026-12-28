@@ -1077,7 +1077,8 @@ int main(int argc, char **argv)
 					const int a = i % 3 ? 1 : 0, own = i % 5 < 2 ? 2 : 0, all[3] = {a, own, 1};
 					float x = i, *g = (float *)o.contents + 4 * i;
 					for (int k = 0; k < i % 4; k++) x = call(k & 1 ? own : a, x, k);
-					bad += g[0] != x || g[1] != call(all[i % 3], i, 2) || g[2] != 200 || g[3] != call(i & 1 ? a : own, 1, i);
+					const float w[4] = {x, call(all[i % 3], i, 2), 200, call(i & 1 ? a : own, 1, i)};
+					if (memcmp(g, w, 16) && !bad++) NSLog(@"RT-1-63: %d is %g %g %g %g, not %g %g %g %g", i, g[0], g[1], g[2], g[3], w[0], w[1], w[2], w[3]);
 				}
 			}
 			result(63, p && !bad, @"%d of 64 wrong%@", bad, p ? @"" : [@", no pipeline: " stringByAppendingString:e.localizedDescription]);
@@ -1106,6 +1107,42 @@ int main(int argc, char **argv)
 				for (int i = 0; i < 64; i++) bad += ((float *)o.contents)[i] != i * i + 8;
 			}
 			result(64, p && !bad, @"%d of 64 wrong%@", bad, p ? @"" : [@", no pipeline: " stringByAppendingString:e.localizedDescription]);
+		}
+		if (want(only, 65)) { // tables: how many entries, one that was never set, and both ends of one that is
+			NSError *e = nil;
+			id<MTLLibrary> l = [dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; using fn_t = float(float);\n[[visible]] float twice(float a) { return 2 * a; }\n"
+				"kernel void tn(device float4 *o [[buffer(0)]], visible_function_table<fn_t> t [[buffer(1)]], visible_function_table<fn_t> u [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+				"  o[i] = float4(is_null_visible_function_table(t), is_null_visible_function_table(u), t.size(), t[i % 4 == 1 ? 1 : 4](i)); }" options:nil error:&e];
+			MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+			cd.computeFunction = [l newFunctionWithName:@"tn"];
+			cd.linkedFunctions = [MTLLinkedFunctions new];
+			if (l) cd.linkedFunctions.functions = @[ [l newFunctionWithName:@"twice"] ];
+			id<MTLComputePipelineState> p = l ? [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&e] : nil;
+			id<MTLBuffer> o = buf(64 * 16);
+			int bad = 0;
+			if (p) {
+				MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new];
+				td.functionCount = 5;
+				id<MTLVisibleFunctionTable> t = [p newVisibleFunctionTableWithDescriptor:td];
+				id<MTLFunctionHandle> h = [p functionHandleWithFunction:cd.linkedFunctions.functions[0]];
+				[t setFunction:h atIndex:1];
+				[t setFunction:h atIndex:4];
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+				[en setComputePipelineState:p];
+				[en setBuffer:o offset:0 atIndex:0];
+				[en setVisibleFunctionTable:t atBufferIndex:1];
+				[en setVisibleFunctionTable:nil atBufferIndex:2];
+				[en dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+				[en endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+				for (int i = 0; i < 64; i++) {
+					const float *g = (float *)o.contents + 4 * i;
+					if ((g[0] != 0 || g[1] != 1 || g[2] != 5 || g[3] != 2 * i) && !bad++) NSLog(@"RT-1-65: %d is %g %g %g %g, not 0 1 5 %d", i, g[0], g[1], g[2], g[3], 2 * i);
+				}
+			}
+			result(65, p && !bad, @"%d of 64 wrong%@", bad, p ? @"" : [@", no pipeline: " stringByAppendingString:e.localizedDescription]);
 		}
 		if (want(only, 56)) { // T-AIR-56: reflection from the AIR metadata, air.arg_unused -> isUsed NO
 			MTLComputePipelineReflection *r = nil;
