@@ -107,33 +107,37 @@ pub fn left_out(list: &[Kext], assets: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The cards a kext in the assets matches by PCI id, (vendor, device).
-fn cards(assets: &Path, k: &Kext) -> Vec<(u16, u16)> {
+/// What one personality of a kext asks of a PCI card, (value, mask) each: any of `ids` (device above vendor) and any of
+/// `classes` (the class register, revision lowest). An empty list asks nothing.
+struct Wants {
+    ids: Vec<(u32, u32)>,
+    classes: Vec<(u32, u32)>,
+}
+
+impl Wants {
+    /// The PC's cards and their classes come as two lists, so an id and a class may be those of two cards: never too few drivers.
+    fn here(&self, pci: &[(u16, u16)], classes: &[u32]) -> bool {
+        let any = |want: &[(u32, u32)], has: Vec<u32>| want.is_empty() || has.iter().any(|h| want.iter().any(|(v, m)| h & m == v & m));
+        let ids = pci.iter().map(|(v, d)| (*d as u32) << 16 | *v as u32).collect();
+        any(&self.ids, ids) && any(&self.classes, classes.iter().map(|c| c << 8).collect())
+    }
+}
+
+/// The PCI cards a kext in the assets starts for, as its personalities have it.
+fn wants(assets: &Path, k: &Kext) -> Vec<Wants> {
     let Ok(p) = plist::Value::from_file(assets.join(k.folder()).join("Contents/Info.plist")) else { return Vec::new() };
+    let hex = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok();
+    let pairs = |q: &plist::Dictionary, key: &str| -> Vec<(u32, u32)> {
+        let m = q.get(key).and_then(|v| v.as_string()).unwrap_or_default();
+        m.split_whitespace().filter_map(|m| m.split_once('&').map_or_else(|| Some((hex(m)?, u32::MAX)), |(v, mask)| Some((hex(v)?, hex(mask)?)))).collect()
+    };
     let people = p.as_dictionary().and_then(|d| d.get("IOKitPersonalities")).and_then(|v| v.as_dictionary());
-    let keys = |q: &plist::Dictionary| ["IOPCIMatch", "IOPCIPrimaryMatch"].iter().filter_map(|m| q.get(*m)?.as_string().map(str::to_string)).collect::<Vec<_>>();
     people
         .into_iter()
         .flat_map(|d| d.values())
         .filter_map(|q| q.as_dictionary())
-        .flat_map(keys)
-        .flat_map(|m| m.split_whitespace().filter_map(|i| u32::from_str_radix(i.trim_start_matches("0x"), 16).ok()).collect::<Vec<_>>())
-        .map(|i| (i as u16, (i >> 16) as u16))
-        .collect()
-}
-
-/// What a kext in the assets matches by class, for any maker's card (an SD card reader): value and mask of the class register,
-/// which has the class above the revision.
-fn class_matches(assets: &Path, k: &Kext) -> Vec<(u32, u32)> {
-    let Ok(p) = plist::Value::from_file(assets.join(k.folder()).join("Contents/Info.plist")) else { return Vec::new() };
-    let hex = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok();
-    let people = p.as_dictionary().and_then(|d| d.get("IOKitPersonalities")).and_then(|v| v.as_dictionary());
-    people
-        .into_iter()
-        .flat_map(|d| d.values())
-        .filter_map(|q| q.as_dictionary()?.get("IOPCIClassMatch")?.as_string())
-        .flat_map(|m| m.split_whitespace())
-        .filter_map(|m| m.split_once('&').map_or_else(|| Some((hex(m)?, u32::MAX)), |(id, mask)| Some((hex(id)?, hex(mask)?))))
+        .map(|q| Wants { ids: [pairs(q, "IOPCIMatch"), pairs(q, "IOPCIPrimaryMatch")].concat(), classes: pairs(q, "IOPCIClassMatch") })
+        .filter(|w| !w.ids.is_empty() || !w.classes.is_empty())
         .collect()
 }
 
@@ -144,9 +148,7 @@ pub fn untried(assets: &Path, pci: Option<&[(u16, u16)]>, classes: &[u32]) -> Ve
 }
 
 fn untried_of<'a>(list: impl Iterator<Item = &'a Kext>, assets: &Path, pci: Option<&[(u16, u16)]>, classes: &[u32]) -> Vec<&'a str> {
-    let here = |k: &Kext| {
-        cards(assets, k).iter().any(|c| pci.is_none_or(|p| p.contains(c))) || pci.is_some() && class_matches(assets, k).iter().any(|(want, mask)| classes.iter().any(|c| (c << 8) & mask == want & mask))
-    };
+    let here = |k: &Kext| wants(assets, k).iter().any(|w| pci.is_none_or(|p| w.here(p, classes)));
     list.filter(|k| k.on_trial() && has(assets, &k.name) && here(k)).map(|k| k.name.as_str()).collect()
 }
 
@@ -362,6 +364,31 @@ mod tests {
         assert_eq!(untried_of(all().iter(), &d, Some(&[(0x1217, 0x8621)]), &[0x080501]), ["AnathemaSD"]);
         assert_eq!(untried_of(all().iter(), &d, Some(&[(0x10ec, 0x525a)]), &[0xff0000]), ["AnathemaSD"]);
         assert!(untried_of(all().iter(), &d, Some(&[(0x1217, 0x8621)]), &[0x088000, 0x058000]).is_empty(), "other classes");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// NVClean asks for a display class AND NVIDIA: every PC with a graphics card counted as an NVIDIA one (2026-12-27).
+    #[test]
+    fn a_card_counts_by_class_and_vendor_together() {
+        let d = std::env::temp_dir().join(format!("anathema-untried-gpu-{}", std::process::id()));
+        fs::create_dir_all(d.join("NVClean.kext/Contents")).unwrap();
+        let person = |class: &str| format!("<dict><key>IOPCIClassMatch</key><string>{class}</string><key>IOPCIMatch</key><string>0x000010de&amp;0x0000ffff</string></dict>");
+        let text = format!(
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>IOKitPersonalities</key><dict><key>FB</key>{}<key>Render</key>{}</dict></dict></plist>",
+            person("0x03000000&amp;0xff000000"),
+            person("0x03020000&amp;0xffff0000")
+        );
+        fs::write(d.join("NVClean.kext/Contents/Info.plist"), text).unwrap();
+        let on = |pci: &[(u16, u16)], classes: &[u32]| !untried_of(all().iter(), &d, Some(pci), classes).is_empty();
+        assert!(on(&[(0x10de, 0x2d04), (0x10de, 0x22eb)], &[0x030000, 0x040300]), "NVIDIA");
+        assert!(on(&[(0x8086, 0x3e92), (0x10de, 0x249d)], &[0x030000, 0x030200]), "a laptop with Intel and NVIDIA");
+        assert!(!on(&[(0x8086, 0x3e92)], &[0x030000]), "Intel");
+        assert!(!on(&[(0x1002, 0x73bf)], &[0x030000]), "AMD");
+        assert!(!on(&[(0x1af4, 0x1050)], &[0x030000]), "virtio");
+        assert!(!on(&[(0x1af4, 0x1050)], &[0x038000]), "virtio without VGA");
+        assert!(!on(&[(0x10de, 0x22eb)], &[0x040300]), "only NVIDIA's sound");
+        assert!(!on(&[], &[]), "no card");
+        assert_eq!(untried_of(all().iter(), &d, None, &[]), ["NVClean"], "an unknown PC");
         fs::remove_dir_all(&d).unwrap();
     }
 

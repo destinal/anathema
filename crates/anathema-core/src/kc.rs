@@ -513,9 +513,53 @@ pub fn try_once(a: &crate::Args) -> Result<()> {
     Ok(())
 }
 
+/// `drivers-check`: the kernel step of an installation, on the computer that packs the image, for a PC that has the card of
+/// every driver on trial, and then for each of these drivers alone. On the user's PC this step comes when the drive is
+/// already erased (its kexts are Apple's download), so an image whose drivers fail it must not be made.
+pub fn drivers_check(a: &crate::Args) -> Result<()> {
+    use anathema_media::trustcache as tc;
+    let out = PathBuf::from(a.need("out")?);
+    ensure!(!out.exists(), "{} exists already: give a folder that does not", out.display());
+    fs::create_dir_all(&out)?;
+    let one = tc::Entry { cdhash: [1; 20], hash_type: tc::HASH_SHA256, flags: tc::FLAG_M27AOT };
+    let list = tc::encode(&[1; 16], &[one])?;
+    fs::write(out.join(crate::build::TRUST_CACHE), &list)?;
+    let ctx = host_ctx(&a.path("cache").unwrap_or_else(crate::default_cache), &crate::build::assets_dir(a)?, &out, None);
+    let made = out.join("parts");
+    parts(&ctx, &made)?;
+    build(&ctx, &made, &out.join("kernel"))?;
+    let new = parts::record(&made)?.and_then(|r| r.without_new).map(|w| w.drivers).unwrap_or_default();
+    let (all, alone, second) = (out.join("all"), out.join("alone"), out.join("second"));
+    parts::unpack(&made, &all)?;
+    let mut wrong = Vec::new();
+    for id in &new {
+        let one = [id.clone()];
+        let (record, _) = parts::pack_with_new(&parts::config(&all)?, &one, &alone)?;
+        parts::unpack(&alone, &second)?;
+        parts::leave_out(&second, &one)?;
+        let xkc = parts::complete(link(&parts::config(&second)?)?, &list)?;
+        if record.made(&xkc) != Some(&one[..]) {
+            wrong.push(id.as_str());
+        }
+        fs::remove_dir_all(&alone)?;
+        fs::remove_dir_all(&second)?;
+    }
+    fs::remove_dir_all(&out)?;
+    ensure!(wrong.is_empty(), "the parts do not make the collection without {}", wrong.join(", "));
+    ev::log(format!("the collection without the new drivers comes out right for all {} together and for each alone: {}", new.len(), new.join(", ")));
+    Ok(())
+}
+
 /// [`build`] on the machine itself: `list` is the folder with the list of system programs.
 pub(crate) fn link_from(cache: &Path, assets: &Path, list: &Path, work: &Path) -> Result<()> {
-    let ctx = Ctx {
+    // the loader starts it once and goes back by itself: no second collection without the new drivers
+    let ctx = host_ctx(cache, assets, list, Some(Vec::new()));
+    let parts_dir = list.join("parts");
+    parts(&ctx, &parts_dir).and_then(|()| build(&ctx, &parts_dir, work))
+}
+
+fn host_ctx(cache: &Path, assets: &Path, list: &Path, pci: Option<Vec<(u16, u16)>>) -> Ctx {
+    Ctx {
         cache: cache.into(),
         out: list.into(),
         assets: assets.into(),
@@ -527,12 +571,9 @@ pub(crate) fn link_from(cache: &Path, assets: &Path, list: &Path, work: &Path) -
         aot_glue: String::new(),
         test_vm: false,
         every_program: true,
-        // the loader starts it once and goes back by itself: no second collection without the new drivers
-        pci: Some(Vec::new()),
+        pci,
         classes: Vec::new(),
-    };
-    let parts_dir = list.join("parts");
-    parts(&ctx, &parts_dir).and_then(|()| build(&ctx, &parts_dir, work))
+    }
 }
 
 /// The installed system runs with the kexts of its own collection: without its sandbox kext, for one, launchd restarts the

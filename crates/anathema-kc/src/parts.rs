@@ -180,21 +180,26 @@ pub fn pack_with_new(cfg: &Config, new: &[String], dir: &Path) -> Result<(Record
         tar.append_data(&mut h, name, &data[..])?;
     }
     tar.into_inner()?.finish()?.flush()?;
-    let record = Record {
+    let mut record = Record {
         sha256: hash::sha256(&fs::read(&path)?),
         collection: bare(&finish(linked.xkc.clone())?)?,
         kernel: hash::sha256(&files[KERNEL]),
         kexts: linked.chosen.len() as u64,
-        without_new: match new {
-            [] => None,
-            _ => {
-                let mut less = cfg.clone();
-                less.roots.retain(|r| !new.contains(r));
-                let xkc = link(&less).context("linking the kexts without the new drivers")?.xkc;
-                Some(WithoutNew { collection: bare(&finish(xkc)?)?, drivers: new.to_vec() })
-            }
-        },
+        without_new: None,
     };
+    fs::write(dir.join(RECORD), record.to_json())?;
+    if new.is_empty() {
+        return Ok((record, linked));
+    }
+    // Made the way everybody makes it later: from the parts, with the drivers' folders gone. Without its root alone a driver
+    // came back when an Apple kext is bound to it (rebind), and the installation stopped at a collection the record didn't know.
+    let less = dir.join("without-new");
+    let _ = fs::remove_dir_all(&less);
+    unpack(dir, &less)?;
+    leave_out(&less, new)?;
+    let xkc = link(&config(&less)?).context("linking the kexts without the new drivers")?.xkc;
+    fs::remove_dir_all(&less)?;
+    record.without_new = Some(WithoutNew { collection: bare(&finish(xkc)?)?, drivers: new.to_vec() });
     fs::write(dir.join(RECORD), record.to_json())?;
     Ok((record, linked))
 }

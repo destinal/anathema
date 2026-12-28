@@ -1,6 +1,6 @@
 mod support;
 
-use anathema_kc::{link, Config};
+use anathema_kc::{link, parts, Config};
 use anathema_media::plist::{self, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -459,4 +459,22 @@ fn ehci_is_left_out_whole_when_it_does_not_fit_the_helper() {
         let text = out.report.to_string();
         assert!(text.contains(&format!("LEFT OUT {EHCI_PCI}: {EHCI}: {why}")), "{tag}: {text}");
     }
+}
+
+/// AnathemaUSB2 is a driver on trial and AppleUSBEHCI is bound to it: the collection without the new drivers has neither,
+/// and the record knows the very one that the parts make. An installation stopped here with the drive erased (2026-12-27).
+#[test]
+fn the_record_knows_the_collection_without_a_new_helper() {
+    let mut set = ehci_set("ehci-new-helper", ehci_imports(), Some(5));
+    set.roots.push(USB2.into());
+    let d = set.kernel.parent().unwrap().to_path_buf();
+    let (record, all) = parts::pack_with_new(&set, &[USB2.into()], &d.join("parts")).unwrap();
+    assert!(all.map.contains(EHCI));
+    parts::unpack(&d.join("parts"), &d.join("second")).unwrap();
+    parts::leave_out(&d.join("second"), &[USB2.into()]).unwrap();
+    let less = link(&parts::config(&d.join("second")).unwrap()).unwrap();
+    assert!(!less.map.contains(USB2) && !less.map.contains(EHCI) && less.map.contains("com.test.neighbour "), "{}", less.map);
+    assert_eq!(record.without_new.unwrap().collection, parts::bare(&parts::finish(less.xkc).unwrap()).unwrap());
+    let left: Vec<_> = fs::read_dir(d.join("parts")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left.len(), 2, "only the archive and its record stay: {left:?}");
 }

@@ -29,6 +29,7 @@
 #   - the bundle's core can bind a download to the licence that was read, its m27aot has the Cranelift backend and its
 #     runtime objects are new enough for that m27aot
 #   - no test-runtime marker (the bundle's runtime must have its manifest), nothing that uses ready files
+#   - the kernel step of an installation works with the bundle's drivers, for a PC with the card of every new one
 #   - the bundle has AnathemaDriveGuard.kext: without it macOS changes the drives of a firmware RAID
 #   - the debug port: its code is in the installer and stays closed unless a boot parameter (anathema.debug)
 #     opens it; no command line made here has that parameter, the stick's cmdline.txt has only comment lines,
@@ -101,11 +102,25 @@ grep -aq 'license-sha256' "$b/anathema-core" || { echo "pack-from-bundle.sh: thi
 "$b/assets/m27aot" --check-rt-release "$b/assets/rt" || { echo "pack-from-bundle.sh: the bundle's runtime does not go with its m27aot: build both from the same commit (tools/m27/rt-manifest.sh)" >&2; exit 1; }
 # every kext of data/kexts.json that ships, and the Metal layer: a missing one is a card without its driver on the user's PC
 "$b/anathema-core" assets --assets "$b/assets" || { echo "pack-from-bundle.sh: the bundle's assets are not complete" >&2; exit 1; }
+# The installer links the kernel collection when the drive is already erased: here first, for a PC with the card of every new driver
+# (needs the KDK in the core's cache, ANATHEMA_CACHE names another one)
+drivers_check() { # CORE ASSETS SCRATCH
+	"$1" drivers-check --assets "$2" --out "$3" ${ANATHEMA_CACHE:+--cache "$ANATHEMA_CACHE"} || { echo "pack-from-bundle.sh: the installer would stop at the kernel with these drivers, with the drive already erased" >&2; exit 1; }
+}
+drivers_check "$b/anathema-core" "$b/assets" "$work/drivers-check"
 # Releases reuse bundles, and the app in one is a built program: a new version number in the source does not reach it.
 want=$(sed -n 's/^pub const SYSTEM_VERSION: &str = "\(.*\)";$/\1/p' "$src/crates/anathema-rootapply/src/lib.rs")
 got=$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb"))["CFBundleShortVersionString"])' "$b/assets/Anathema.app/Contents/Info.plist")
 [ -n "$want" ] && [ "$got" = "$want" ] || { echo "pack-from-bundle.sh: the bundle's Anathema.app is version $got, this release is $want: build the app again (apps/companion/make-app.sh)" >&2; exit 1; }
 [ "${release%%-*}" = "$want" ] || { echo "pack-from-bundle.sh: this is release $release, but an installation made with it would call itself $want (SYSTEM_VERSION in crates/anathema-rootapply)" >&2; exit 1; }
+# The installer translates the app's programs on the user's PC and stops at one that isn't thin arm64, with the drive already erased.
+app_programs() { # APP
+	python3 -c 'import sys
+for n in ("Anathema", "anathema-driver", "anathema-update-helper"):
+    head = open(sys.argv[1] + "/Contents/MacOS/" + n, "rb").read(8)
+    if head != bytes.fromhex("cffaedfe0c000001"): sys.exit(f"pack-from-bundle.sh: {n} in the bundle'"'"'s Anathema.app is not a thin arm64 program")' "$1"
+}
+app_programs "$b/assets/Anathema.app"
 # anathema-core only logs that it is missing, for test builds, and nobody reads that in a release
 guard=$b/assets/AnathemaDriveGuard.kext/Contents
 [ -s "$guard/MacOS/AnathemaDriveGuard" ] && grep -q '>net\.summyt\.anathema\.driveguard<' "$guard/Info.plist" || { echo "pack-from-bundle.sh: the bundle has no AnathemaDriveGuard.kext: macOS would mount and change the drives of a firmware RAID. Build it (tools/m27/kext/AnathemaDriveGuard/build.sh) and put it into the bundle's assets" >&2; exit 1; }
