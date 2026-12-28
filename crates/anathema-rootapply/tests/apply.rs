@@ -535,6 +535,7 @@ fn applies_like_apply_sh() {
     assert_eq!(m["/usr/libexec/init_featureflags"], (0, 0, 0o755));
     assert_eq!(m["/Library/Anathema/anathema-bootfix"], (0, 0, 0o755));
     assert_eq!(m["/Library/Anathema/anathema-datavol"], (0, 0, 0o755));
+    assert_eq!(m["/usr/libexec/mantashutdownhelper"], (0, 0, 0o755));
     assert_eq!(m["/System/Library/LaunchDaemons/com.anathema.bootfix.plist"], (0, 0, 0o644));
     assert_eq!(m["/Library/Anathema"], (0, 0, 0o755));
     assert_eq!(m["/Library/Anathema/anathema-battery-empty"], (0, 0, 0o755));

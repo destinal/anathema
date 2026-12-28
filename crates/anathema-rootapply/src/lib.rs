@@ -25,6 +25,7 @@ const KEYBOARDS: &str = include_str!("../data/keyboards.tsv");
 const HYBRIDSEARCH: &[u8] = include_bytes!("../data/GenerativeLearningPlatform.plist");
 // apply.sh takes these from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
+const UNMOUNT_FAT_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-unmount-fat.sh");
 const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
 const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
 // Shuts the PC down in order when the battery driver says the battery is empty; launchd starts it on that and never without a battery.
@@ -728,6 +729,10 @@ impl Applier {
         say(&format!("installed {}", rel(np)));
         let np = "/System/Library/LaunchDaemons/com.anathema.bootfix.plist";
         self.t.write_bytes(np, BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        say("== FAT volumes leave before launchd stops the programs behind them");
+        let np = "/usr/libexec/mantashutdownhelper";
+        self.t.write_bytes(np, UNMOUNT_FAT_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
         say("== shut down in order when a laptop battery is empty");
         self.helper_dir()?;
