@@ -259,6 +259,11 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.go(Screen::Network);
         Ok(())
     })?;
+    shot("11b-network-b43-macos-on-the-drive", "net=b43,media,firmware", &|st| {
+        offline(st)?;
+        st.app.go(Screen::Network);
+        st.wait("the look at the drive", |s| s.stick_gaps.is_some())
+    })?;
     shot("12-network-wl-only", "net=wl", &|st| {
         offline(st)?;
         st.app.go(Screen::Network);

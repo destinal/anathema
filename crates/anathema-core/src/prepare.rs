@@ -97,6 +97,19 @@ impl Recipe {
     }
 }
 
+/// A file of the kit's own. One that is worth it (the cards' firmware) comes compressed, as `NAME.zst`.
+fn ours(from: &Path, to: &Path) -> Result<()> {
+    let packed = PathBuf::from(format!("{}.zst", from.display()));
+    if !packed.exists() {
+        return clone(from, to);
+    }
+    let what = || packed.display().to_string();
+    let mut d = ruzstd::StreamingDecoder::new(std::io::BufReader::new(File::open(&packed).with_context(what)?)).map_err(|e| anyhow::anyhow!("{}: {e}", what()))?;
+    let mut f = File::create(to).with_context(|| to.display().to_string())?;
+    std::io::copy(&mut d, &mut f).with_context(what)?;
+    Ok(f.sync_all()?)
+}
+
 /// path (with the first /) and hash of every file that has to be there at the end
 fn wanted(b: &[u8]) -> Result<BTreeMap<String, String>> {
     let v: Value = serde_json::from_slice(b)?;
@@ -455,11 +468,10 @@ pub fn run(a: &crate::Args) -> Result<()> {
             let new = anathema_rootapply::software_update_strings(&fs::read(&old).with_context(|| old.display().to_string())?)?;
             fs::write(&part, new.with_context(|| format!("{p} has nothing to change"))?)?;
         } else {
-            let from = match recipe.copy.get(*p) {
-                Some(q) => under(&system, q),
-                None => under(&kit.join("files"), p),
-            };
-            clone(&from, &part)?;
+            match recipe.copy.get(*p) {
+                Some(q) => clone(&under(&system, q), &part)?,
+                None => ours(&under(&kit.join("files"), p), &part)?,
+            }
         }
         check(finish(&part, &to, &list[*p], p), p)?;
     }
@@ -523,6 +535,21 @@ mod tests {
         // a Mac reads 1.6 GB instead of 22 MB when the pinned index doesn't name them
         let ix = anathema_media::chunkindex::pinned().iter().find(|i| i.member.ends_with("cryptex-system-arm64e")).unwrap();
         assert!(crate::root::CRYPTEX_OS_PROGRAMS.iter().all(|p| ix.only.iter().any(|o| o == p)));
+    }
+
+    #[test]
+    fn a_file_of_the_kit_may_come_compressed() {
+        let t = std::env::temp_dir().join(format!("anathema-packed-{}", std::process::id()));
+        fs::create_dir_all(&t).unwrap();
+        fs::write(t.join("plain"), "x").unwrap();
+        fs::write(t.join("fw.zst"), b"\x28\xb5\x2f\xfd\x04\x68\x41\x00\x00\x66\x69\x72\x6d\x77\x61\x72\x65\xe1\x90\x93\x0a").unwrap();
+        fs::write(t.join("bad.zst"), "no zstd").unwrap();
+        let get = |p: &str| ours(&t.join(p), &t.join("to")).map(|()| fs::read(t.join("to")).unwrap());
+        assert_eq!(get("plain").unwrap(), b"x");
+        assert_eq!(get("fw").unwrap(), b"firmware");
+        assert!(get("bad").unwrap_err().to_string().contains("bad.zst"));
+        assert!(get("none").is_err());
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

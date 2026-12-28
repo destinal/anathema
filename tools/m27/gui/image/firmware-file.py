@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The firmware every installer drive carries for Wi-Fi, Bluetooth and NVIDIA cards: one file, anathema/macos.firmware.
 
-    firmware-file.py OUT [--have FILE] [--package FILE] [--texts DIR] [--list firmware.json]
+    firmware-file.py OUT [--have FILE [--only-have]] [--package FILE] [--texts DIR] [--list firmware.json]
 
 What goes in is what crates/anathema-core/data/firmware.json pins: linux-firmware's WHENCE, every licence with its
 notices, and the files of every card that is on. NVIDIA's come out of its driver package, unchanged; a card that gets
@@ -10,6 +10,7 @@ crates/anathema-mediapack/src/firmware.rs. Beside OUT, OUT.txt holds all licence
 also writes them one by one into DIR, for the drive's LICENSES folder.
 
 --have takes what an earlier OUT already holds (gitlab turns away who asks for all of it twice in an hour).
+With --only-have nothing is fetched: a file that FILE lacks is an error (tools/release/check-kit.py).
 --package is a copy of NVIDIA's package that is already here (550 MB); without it, and only if --have lacks one of its
 files, it is downloaded beside OUT and deleted again.
 The result is never committed to git.
@@ -171,6 +172,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
     ap.add_argument("--have")
+    ap.add_argument("--only-have", action="store_true")
     ap.add_argument("--package")
     ap.add_argument("--texts")
     ap.add_argument("--list", default=LIST)
@@ -184,6 +186,8 @@ def main():
             with open(os.path.join(DATA, r["name"]), "rb") as f:
                 text = f.read()
             have[sha(text)] = text
+    if a.only_have and (lacks := [name(r) for r in rows if r["sha256"] not in have]):
+        sys.exit(f"firmware-file.py: {a.have} lacks {', '.join(lacks[:5])}")
     pinned = {name(r): r["sha256"] for r in v["licences"]}
     for p in v.get("packages", []):
         packed = [r for r in rows if r.get("package") == p["name"] and r["sha256"] not in have]

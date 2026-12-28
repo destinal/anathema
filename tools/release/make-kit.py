@@ -85,6 +85,9 @@ def pack(a, out, download):
     for q in open(os.path.join(st, "own.txt"), encoding="utf-8").read().splitlines():
         to = os.path.join(kit, "files" + q); os.makedirs(os.path.dirname(to), exist_ok=True)
         shutil.copy(os.path.join(REPO, allowed["files" + q].removeprefix("repo ")), to)
+    for n in os.listdir(os.path.join(st, "firmware")) if os.path.isdir(os.path.join(st, "firmware")) else ():
+        to = os.path.join(kit, "files/Library/Anathema/Firmware", n + ".zst"); os.makedirs(os.path.dirname(to), exist_ok=True)
+        subprocess.run(["zstd", "-19", "-T4", "-q", os.path.join(st, "firmware", n), "-o", to], check=True)
     json.dump({"format": 1, "source": a.source, "spare": a.spare, "download": download, "minutes": a.minutes, **json.load(open(os.path.join(st, "recipe-part.json")))}, open(os.path.join(kit, "recipe.json"), "w"))
     shutil.copy(os.path.join(st, "parts.json"), out)
     if os.path.isdir(os.path.join(a.assets, "AnathemaMetal.bundle")):

@@ -37,6 +37,7 @@ fn service() -> Vec<u8> {
 }
 
 const PARTS: &str = "Library/Anathema/Drivers/parts/parts.tgz";
+const FIRMWARE: &str = "Library/Anathema/Firmware/macos.firmware";
 
 fn sha(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
@@ -96,8 +97,10 @@ impl Mac {
         let laid = Paths::new(&r).whole_system().join(v).join("files");
         fs::create_dir_all(laid.join("usr/bin")).unwrap();
         fs::create_dir_all(laid.join("usr/libexec")).unwrap();
-        fs::create_dir_all(laid.join(PARTS).parent().unwrap()).unwrap();
-        fs::write(laid.join(PARTS), "parts").unwrap();
+        for (p, text) in [(PARTS, "parts"), (FIRMWARE, "firmware")] {
+            fs::create_dir_all(laid.join(p).parent().unwrap()).unwrap();
+            fs::write(laid.join(p), text).unwrap();
+        }
         let mut files = Vec::new();
         for i in 0..N {
             let (o, n) = (format!("old {i}"), format!("new {i}"));
@@ -110,6 +113,7 @@ impl Mac {
         fs::write(r.join("usr/libexec/gone"), "old").unwrap();
         files.push(Part { was: None, path: "/usr/libexec/added".into(), old: vec![], new: Some(sha(b"new")), mode: 0o755, own: false });
         files.push(Part { was: None, path: format!("/{PARTS}"), old: vec![], new: Some(sha(b"parts")), mode: 0o644, own: false });
+        files.push(Part { was: None, path: format!("/{FIRMWARE}"), old: vec![], new: Some(sha(b"firmware")), mode: 0o644, own: false });
         files.push(Part { was: None, path: "/usr/libexec/gone".into(), old: vec![sha(b"old")], new: None, mode: 0, own: false });
         for d in [r.join(job(OLD_DIR, "x")), r.join(job(NEW_DIR, "x")), laid.join(job(NEW_DIR, "x"))] {
             fs::create_dir_all(d.parent().unwrap()).unwrap();
@@ -215,6 +219,7 @@ impl Mac {
         all.push(self.root().join("usr/libexec/added").exists());
         all.push(!self.root().join("usr/libexec/gone").exists());
         all.push(self.root().join(PARTS).exists());
+        all.push(self.root().join(FIRMWARE).exists());
         if !self.no_progress {
             all.extend(self.progress());
         }
@@ -398,26 +403,29 @@ fn a_job_in_the_new_place_already_only_changes_there() {
     assert!(!old.exists() && fs::read_to_string(&new).unwrap().starts_with("old"));
 }
 
-/// 0.1.2 has no folder for the parts drivers are added with. The update makes it, and going back takes it away, but never
-/// with something in it that somebody else put there.
+/// 0.1.2 has no folder for the parts drivers are added with, 0.1.3 none for the cards' firmware. The update makes them, and going back takes them away, but never
+/// one with something in it that somebody else put there.
 #[test]
-fn the_folder_of_driver_parts_comes_and_goes() {
+fn the_folders_of_driver_parts_and_firmware_come_and_go() {
     for added in [false, true] {
         let m = Mac::new();
         let drivers = m.root().join("Library/Anathema/Drivers");
-        assert!(!drivers.exists());
+        let firmware = m.root().join("Library/Anathema/Firmware");
+        assert!(!drivers.exists() && !firmware.exists());
         m.ready();
         m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
         assert_eq!(fs::read_to_string(m.root().join(PARTS)).unwrap(), "parts");
-        for d in [drivers.clone(), drivers.join("parts")] {
+        assert_eq!(fs::read_to_string(m.root().join(FIRMWARE)).unwrap(), "firmware");
+        for d in [drivers.clone(), drivers.join("parts"), firmware.clone()] {
             assert_eq!(fs::metadata(&d).unwrap().mode() & 0o777, 0o755);
         }
         if added {
             fs::write(drivers.join("state.json"), "{}").unwrap();
+            fs::write(firmware.join("mine"), "").unwrap();
         }
         m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
         assert!(!drivers.join("parts").exists());
-        assert_eq!(drivers.exists(), added);
+        assert_eq!((drivers.exists(), firmware.exists()), (added, added));
     }
 }
 
@@ -518,7 +526,7 @@ fn the_list_only_names_system_files() {
         Parts::parse(&serde_json::to_vec(&p).unwrap(), version)
     };
     parse("/usr/bin/a", "0.1.3").unwrap();
-    for p in ["/Library/Anathema/Drivers/parts/parts.json", "/Library/Anathema/anathema-driver", "/Library/LaunchDaemons/com.anathema.bootfix.plist", "/Library/Preferences/FeatureFlags/Domain/FuseBoard.plist"] {
+    for p in ["/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt", "/Library/Anathema/Drivers/parts/parts.json", "/Library/Anathema/anathema-driver", "/Library/LaunchDaemons/com.anathema.bootfix.plist", "/Library/Preferences/FeatureFlags/Domain/FuseBoard.plist"] {
         parse(p, "0.1.3").unwrap();
     }
     // our jobs move out of /Library/LaunchDaemons and nothing of ours comes there; nobody else's file moves
@@ -534,7 +542,7 @@ fn the_list_only_names_system_files() {
     }
     let brings = |path: &str| Parts::parse(format!(r#"{{"format":1,"version":"0.1.3","files":[{{"path":"{path}","new":"{}","mode":420}}]}}"#, sha(b"a")).as_bytes(), "0.1.3").is_ok();
     assert!(brings(&new) && !brings(&old) && !brings(&old.to_uppercase().replace("/LIBRARY/LAUNCHDAEMONS", "/Library/LaunchDaemons")));
-    for p in ["/Library/Anathema/Drivers/state.json", "/Library/Anathema/Drivers/added/x", "/Library/Anathema/install.json", "/Library/LaunchDaemons/../../Users/ada/x", "/Library/LaunchDaemons", "/Library/Preferences/com.apple.loginwindow.plist", "/Users/ada/x", "/usr/../Users/ada/x", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/System/Volumes/Data/Users/x", "usr/bin/a"] {
+    for p in ["/Library/Anathema/Firmware/x", "/Library/Anathema/Drivers/state.json", "/Library/Anathema/Drivers/added/x", "/Library/Anathema/install.json", "/Library/LaunchDaemons/../../Users/ada/x", "/Library/LaunchDaemons", "/Library/Preferences/com.apple.loginwindow.plist", "/Users/ada/x", "/usr/../Users/ada/x", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/System/Volumes/Data/Users/x", "usr/bin/a"] {
         assert!(parse(p, "0.1.3").is_err(), "{p}");
     }
     assert!(parse("/usr/bin/a", "0.1.4").is_err());

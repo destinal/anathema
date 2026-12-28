@@ -418,6 +418,15 @@ fn a_kit_goes_out_without_the_kext_collection() {
     };
     refused("holds Apple's kexts", &|f| drop(f.insert("keep/xkc.bin", b"x".to_vec())));
     refused("nothing in the kit makes /usr/libexec/init_featureflags", &|f| drop(f.remove("files/usr/libexec/init_featureflags")));
+    let packed = |data: &[u8]| {
+        std::fs::write(p("fw"), data).unwrap();
+        Command::new("zstd").args(["-qc"]).arg(p("fw")).output().expect("zstd").stdout
+    };
+    let (fw, txt) = ("files/Library/Anathema/Firmware/macos.firmware.zst", "files/Library/Anathema/Firmware/macos.firmware.txt.zst");
+    refused("comes without macos.firmware.txt", &|f| drop(f.insert(fw, packed(b"x"))));
+    refused("macos.firmware in the kit is damaged", &|f| f.extend([(fw, b"x".to_vec()), (txt, packed(b"x"))]));
+    let empty = [&b"ANATHEMA-FIRM-1\n"[..], &[0; (64 << 10) - 16]].concat();
+    refused("not what crates/anathema-core/data/firmware.json lists", &|f| f.extend([(fw, packed(&empty)), (txt, packed(b"x"))]));
     refused("no bin/m27aot in the kit", &|f| drop(f.remove("bin/m27aot")));
     refused("names a home folder: /Users/someone/", &|f| drop(f.insert("bin/m27aot", b"\0/Users/someone/src/a.rs\0".to_vec())));
     refused("not from Apple", &|f| drop(f.insert("recipe.json", recipe.to_string().replace("swcdn.apple.com", "10.0.2.2").into_bytes())));

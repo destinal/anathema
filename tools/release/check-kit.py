@@ -5,7 +5,7 @@ The kit is handed out, so it may hold our own work and nothing else: every file 
 (kit-files.txt) and has to be what that list says it is. FILEs are the other files of the release; they need a line in
 SUMS too ("sha256  name", as sha256sum writes it, made where the files were built). Then: does the kit make every file of
 PARTS.json, and does the Metal layer belong to the kext collection KC? PREPARE.json gets what a Mac needs for it."""
-import hashlib, json, os, re, struct, sys, tarfile
+import hashlib, json, os, re, struct, subprocess, sys, tarfile, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
@@ -67,6 +67,21 @@ def index(data):
     return out
 
 
+def firmware(have):
+    """The makers' files for cards, unchanged, with every licence: what firmware-file.py makes of them has to be the same again."""
+    with tempfile.TemporaryDirectory() as d:
+        for n in ("macos.firmware", "macos.firmware.txt"):
+            z = have.get(f"files/Library/Anathema/Firmware/{n}.zst")
+            if not z: no(f"the firmware in the kit comes without {n}")
+            r = subprocess.run(["zstd", "-dcq"], input=z, stdout=subprocess.PIPE)
+            if r.returncode: no(f"{n} in the kit is damaged")
+            with open(os.path.join(d, n), "wb") as f: f.write(r.stdout)
+        out = os.path.join(d, "again")
+        r = subprocess.run([sys.executable, "-I", os.path.join(REPO, "tools/m27/gui/image/firmware-file.py"), out, "--have", os.path.join(d, "macos.firmware"), "--only-have"], stdout=subprocess.DEVNULL)
+        if r.returncode or any(open(out + e, "rb").read() != open(os.path.join(d, "macos.firmware" + e), "rb").read() for e in ("", ".txt")):
+            no("the firmware in the kit is not what crates/anathema-core/data/firmware.json lists")
+
+
 def main(kit, listed, collection, sums, dest, *others):
     listed = json.load(open(listed, encoding="utf-8"))
     layer = listed.get("layer") or {"mark": None, "files": []}
@@ -108,6 +123,7 @@ def main(kit, listed, collection, sums, dest, *others):
     for n in ("bin/anathema-core", "bin/m27aot", "recipe.json", "files.txt", "trustcache.bin"):
         if n not in have: no(f"no {n} in the kit")
 
+    if any(n.startswith("files/Library/Anathema/Firmware/") for n in have): firmware(have)
     size = index(have["files.txt"])
     r = json.loads(have["recipe.json"])
     if set(r) - {"format", "source", "spare", "download", "minutes", "translate", "place", "patch", "insert", "copy", "absent", "strings", "link"}: no("recipe.json of the kit holds more than a recipe")
@@ -125,7 +141,7 @@ def main(kit, listed, collection, sums, dest, *others):
     theirs = {h for _, h in size.values()} | {h for f in listed["files"] if f["path"] in makes for h in [f.get("new"), *f.get("old", [])] if h}
     for n, data in have.items():
         if sha(data) in theirs: no(f"{n} in the kit is a file of Apple's")
-    missing = [f["path"] for f in listed["files"] if f.get("new") and f["path"] not in makes and "files" + f["path"] not in have]
+    missing = [f["path"] for f in listed["files"] if f.get("new") and f["path"] not in makes and "files" + f["path"] not in have and "files" + f["path"] + ".zst" not in have]
     if missing: no(f"nothing in the kit makes {', '.join(missing[:5])}" + (f" and {len(missing) - 5} more" if len(missing) > 5 else ""))
 
     # only what we hand out ourselves may go without the list of system programs
