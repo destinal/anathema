@@ -365,7 +365,7 @@ mod tests {
     const WIFI7: [u16; 4] = [0x272b, 0x4d40, 0x7740, 0xa840];
 
     /// Intel's 7260, 3160, 7265, 8260 and 8265: off without anxwifi_7000=1 or anxwifi_8000=1 (gen1/IwlGen1.inc).
-    const OLD_INTEL: [u16; 9] = [0x08b1, 0x08b2, 0x08b3, 0x08b4, 0x095a, 0x095b, 0x24f3, 0x24f4, 0x24fd];
+    const OLD_INTEL: [u16; 11] = [0x08b1, 0x08b2, 0x08b3, 0x08b4, 0x095a, 0x095b, 0x24f3, 0x24f4, 0x24f5, 0x24f6, 0x24fd];
 
     /// What the hardware check tells people about a wired card is what the installation does.
     #[test]

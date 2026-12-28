@@ -219,7 +219,7 @@
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:08b3", "8086:08b4"], "files": ["iwlwifi-3160-17.ucode"]},
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:095a", "8086:095b"], "files": ["iwlwifi-7265-17.ucode", "iwlwifi-7265D-29.ucode"]},
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:24fd"], "files": ["iwlwifi-8265-36.ucode"]},
-    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:24f3", "8086:24f4"], "files": ["iwlwifi-8000C-36.ucode"]},
+    {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:24f3", "8086:24f4", "8086:24f5", "8086:24f6"], "files": ["iwlwifi-8000C-36.ucode"]},
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:272b"], "files": ["iwlwifi-gl-c0-fm-c0-92.ucode", "iwlwifi-gl-c0-fm-c0.pnvm"]},
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:a840", "8086:7740", "8086:4d40"], "files": ["iwlwifi-bz-b0-fm-c0-93.ucode", "iwlwifi-bz-b0-fm-c0.pnvm"]},
     {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["14c3:7961", "14c3:0608"], "files": ["WIFI_MT7961_patch_mcu_1_2_hdr.bin", "WIFI_RAM_CODE_MT7961_1.bin"]},
