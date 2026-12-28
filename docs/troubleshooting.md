@@ -62,7 +62,7 @@ The drive or space you chose has been erased at this point. Connect an Ethernet 
 
 Hold the power button until the PC is off, then turn it on again. That start leaves the drivers Anathema adds out by itself: graphics, Wi-Fi, Bluetooth, sound, Ethernet and the ones you added. The drive, keyboard and mouse go on working. So this start has no internet, and the picture is plain.
 
-- Shut that start down or restart it as usual: the next one tries all drivers again.
+- Shut that start down or restart it as usual: the next one tries all drivers again. If you never saw the message in the start without them, because you didn't log in, the next start tells you afterwards: "All drivers are in use again".
 - If the start with all drivers fails a second time, they stay out until you say otherwise. Anathema says so after login. To turn them on again, open Anathema in Applications and click Turn On, or type `anathema-driver use-all` in Terminal. Then restart.
 - Did the start without them fail too? Then they are not the cause, and all are used again.
 
