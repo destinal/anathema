@@ -11,6 +11,6 @@ exports:
                _xpc_dictionary_set_string, _xpc_dictionary_set_value,
                __xpc_type_connection, __xpc_type_dictionary, _dispatch_main, __dispatch_main_q,
                __NSConcreteStackBlock, __NSConcreteGlobalBlock, __Block_object_assign, __Block_object_dispose,
-               _open, _close, _read, _pwrite, _execv, _setuid, _setgid, _setgroups, _exit, _clock_gettime_nsec_np,
+               _getppid, _kill, _posix_spawn, _environ, _dispatch_after_f, _dispatch_time, _open, _close, _read, _pwrite, _execv, _setuid, _setgid, _setgroups, _exit, _clock_gettime_nsec_np,
                ___stack_chk_fail, ___stack_chk_guard ]
 ...

@@ -4,9 +4,13 @@
 // Why not bluetoothd alone: without an adapter it ends itself every 15 to 20 s for good. Why one job for both: a name belongs
 // to one job, and launchd's jobs can't be switched while macOS runs (SIP). So launchd starts this program, which looks before
 // it touches a name: an adapter bluetoothd can use, and it executes bluetoothd in its own place (same process, same job).
-// Otherwise it gives up root, answers, and ends when an adapter comes; launchd starts it again. When bluetoothd ends because
-// its adapter is gone, the next start finds none and answers again. btpick.h says which adapters count, and when a bluetoothd
+// Otherwise it gives up root, answers, and ends when an adapter comes; launchd starts it again. bluetoothd stays when its last
+// adapter is pulled out, and says "On" for good: a second copy of this program beside it ("watch") ends it then, as an
+// ordinary SIGTERM, and the next start finds no adapter and answers again. btpick.h says which adapters count, and when a bluetoothd
 // that keeps ending is left alone.
+//
+// "bluetool" answers in the place of Apple's BlueTool: bluetoothd asks it to run the scripts "boot" and "init" for a Mac's
+// built-in Bluetooth chip and waits for the answer. A PC has no such chip and no scripts; an empty answer means "done".
 //
 // general.xpc: with nobody behind it, ContextStoreAgent and sharingd look the name up again without a pause, thousands of
 // times a second, and keep launchd and logd busy with it (about 3 cores). Given a connection, they ask once and stop.
@@ -99,6 +103,9 @@ extern const CFTypeRef kCFAllocatorDefault;
 CFTypeRef CFStringCreateWithCString(CFTypeRef, const char *, unsigned);
 unsigned long CFGetTypeID(CFTypeRef), CFNumberGetTypeID(void);
 unsigned char CFNumberGetValue(CFTypeRef, long, void *);
+unsigned long CFDataGetTypeID(void);
+const char *CFDataGetBytePtr(CFTypeRef);
+long CFDataGetLength(CFTypeRef);
 void CFRelease(CFTypeRef);
 void *IOServiceMatching(const char *);
 void *IONotificationPortCreate(unsigned);
@@ -138,6 +145,38 @@ static _Bool ready(io_object_t dev) {
 	return bt && !busy;
 }
 
+// a Bluetooth adapter in any state: also one that has no firmware yet, as after waking
+static _Bool present(void) {
+	io_object_t it, c;
+	_Bool yes = 0;
+	static const char *const cls[] = { "IOUSBHostDevice", "IOUSBHostInterface", "AnathemaBTFirmware" };
+	for (int i = 0; i < 3 && !yes; i++) {
+		if (IOServiceGetMatchingServices(0, IOServiceMatching(cls[i]), &it)) continue;
+		while ((c = IOIteratorNext(it))) {
+			// the driver is attached to an adapter only as long as it works on it
+			yes |= i == 2 || (i == 1 ? class_of(c, "bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol") : class_of(c, "bDeviceClass", "bDeviceSubClass", "bDeviceProtocol"));
+			IOObjectRelease(c);
+		}
+		IOObjectRelease(it);
+	}
+	return yes;
+}
+
+static _Bool board(void) {
+	io_object_t it, e;
+	_Bool mac = 0;
+	if (IOServiceGetMatchingServices(0, IOServiceMatching("IOPlatformExpertDevice"), &it)) return 0;
+	while ((e = IOIteratorNext(it))) {
+		CFTypeRef k = CFStringCreateWithCString(kCFAllocatorDefault, "board-id", UTF8), v = k ? IORegistryEntryCreateCFProperty(e, k, kCFAllocatorDefault, 0) : 0;
+		if (v && CFGetTypeID(v) == CFDataGetTypeID()) mac |= btpick_board(CFDataGetBytePtr(v), CFDataGetLength(v));
+		if (v) CFRelease(v);
+		if (k) CFRelease(k);
+		IOObjectRelease(e);
+	}
+	IOObjectRelease(it);
+	return mac;
+}
+
 static uint64_t adapters(void) {
 	io_object_t it, d;
 	uint64_t sum = 0, id;
@@ -163,19 +202,60 @@ static void came(void *ctx, io_object_t it) {
 	(void)ctx;
 	for (io_object_t o; (o = IOIteratorNext(it));) IOObjectRelease(o);
 	uint64_t a = adapters();
-	if (a && a != given_up_with) exit(0); // launchd starts us again, as root
+	if (a && a != given_up_with && board()) exit(0); // launchd starts us again, as root
 }
 
-int main(void) {
+// "watch": the child of the job's process, which is bluetoothd by now. Awake time only: after waking an adapter comes back
+// a few seconds late. launchd ends this process with the job.
+enum { GONE_S = 20, SIGTERM = 15 };
+int getppid(void), kill(int, int), posix_spawn(int *, const char *, const void *, const void *, char *const *, char *const *);
+extern char **environ;
+void dispatch_after_f(uint64_t, struct dispatch_queue_s *, void *, void (*)(void *));
+uint64_t dispatch_time(uint64_t, int64_t);
+
+static _Bool looking;
+static void look(void *ctx) {
+	(void)ctx;
+	looking = 0;
+	if (getppid() <= 1) exit(0);
+	if (!present()) kill(getppid(), SIGTERM); // it may take a while, or be ignored: once is enough, a new adapter helps it too
+}
+
+static void went(void *ctx, io_object_t it) {
+	(void)ctx;
+	for (io_object_t o; (o = IOIteratorNext(it));) IOObjectRelease(o);
+	if (looking || present()) return;
+	looking = 1;
+	dispatch_after_f(dispatch_time(0, GONE_S * 1000000000ll), &_dispatch_main_q, 0, look);
+}
+
+static int watch(void) {
+	io_object_t it;
+	void *port = IONotificationPortCreate(0);
+	if (!port) return 1;
+	IONotificationPortSetDispatchQueue(port, &_dispatch_main_q);
+	if (IOServiceAddMatchingNotification(port, "IOServiceTerminate", IOServiceMatching("IOUSBHostDevice"), went, 0, &it)) return 1;
+	went(0, it);
+	dispatch_main();
+}
+
+int main(int argc, char **argv) {
+	if (argc > 1 && argv[1][0] == 'b') { // "bluetool", as nobody (its job says so)
+		serve("com.apple.BlueTool", 0);
+		dispatch_main();
+	}
+	if (argc > 1) return watch();
 	struct btpick was = { 0 };
-	uint64_t a = adapters();
+	uint64_t a = board() ? adapters() : 0;
 	int f = open("/private/var/run/anathema-bluetooth", RDWR_CREAT_NOFOLLOW_CLOEXEC, 0600); // empty after each start of macOS
 	if (f >= 0 && read(f, &was, sizeof was) != sizeof was) was = (struct btpick){ 0 };
 	_Bool go = btpick_start(&was, a, clock_gettime_nsec_np(MONOTONIC_RAW) / 1000000000);
 	// without a place to count, a bluetoothd that keeps ending would do so for good
 	if (f < 0 || pwrite(f, &was, sizeof was, 0) != sizeof was) go = 0;
 	if (go) {
-		char *const v[] = { "/usr/sbin/bluetoothd", 0 };
+		char *const v[] = { "/usr/sbin/bluetoothd", 0 }, *const w[] = { "/Library/Anathema/anathema-btstub", "watch", 0 };
+		int pid;
+		(void)posix_spawn(&pid, w[0], 0, 0, w, environ); // without it bluetoothd only says "On" too long
 		execv(v[0], v);
 	}
 	if (f >= 0) close(f);

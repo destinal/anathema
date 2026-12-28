@@ -10,6 +10,8 @@ int main(void) {
 	OK(btpick_class(0xe0, 1, 1) && btpick_class(0xff, 1, 1));
 	OK(!btpick_class(0xff, 0, 0) && !btpick_class(0x0b, 1, 1) && !btpick_class(0xe0, 1, 2) && !btpick_class(0, 0, 0)); // readers, RNDIS-like
 
+	OK(btpick_board("Mac-F60DEB81FF30ACF6", 21) && !btpick_board("PRIME-B550M-A", 14) && !btpick_board("Mac-", 4) && !btpick_board(0, 0));
+
 	struct btpick b = { 0 };
 	OK(!btpick_start(&b, 0, 5));                       // no adapter
 	OK(btpick_start(&b, 77, 9));                       // the first comes
@@ -24,6 +26,9 @@ int main(void) {
 	OK(btpick_start(&b, 79, t += 15) && b.fails == 1);
 	OK(btpick_start(&b, 79, t += 3600) && b.fails == 0); // a long run forgives the short ones
 	OK(btpick_start(&b, 79, 3) && b.fails == 0);       // left by an earlier start of the PC
+	struct btpick slow = { 0 };
+	for (int i = 0; i < BTPICK_TRIES; i++) OK(btpick_start(&slow, 5, 1000 + 90 * i));
+	OK(!btpick_start(&slow, 5, 1000 + 90 * BTPICK_TRIES)); // each run 90 s: given up too
 	struct btpick odd = { 79, 5, 4000000000u, 0 };
 	OK(!btpick_start(&odd, 79, 6) && odd.given_up);
 	struct btpick zero = { 0 };

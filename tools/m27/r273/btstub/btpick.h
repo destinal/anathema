@@ -19,10 +19,16 @@ static inline bool btpick_class(uint32_t class, uint32_t subclass, uint32_t prot
 	return (class == 0xe0 || class == 0xff) && subclass == 1 && protocol == 1;
 }
 
+// It takes the way to its controller from the board-id. Without one, or with a PC's own, it looks for a built-in PCIe one only,
+// and starts again every 90 s for good whatever is plugged in. Says nothing about a Mac's id: some of those don't work either.
+static inline bool btpick_board(const char *id, long len) {
+	return len > 4 && id[0] == 'M' && id[1] == 'a' && id[2] == 'c' && id[3] == '-';
+}
+
 // bluetoothd ends itself when it can't use what is there, and launchd would start it again for good: about every 15 s, each
 // time with a burst of work and log lines. After TRIES short runs in a row with the same adapters the stub answers until
 // another adapter comes.
-enum { BTPICK_SHORT = 60, BTPICK_TRIES = 4 }; // seconds, runs
+enum { BTPICK_SHORT = 120, BTPICK_TRIES = 4 }; // seconds (some of its failed starts take 90), runs
 
 struct btpick {
 	uint64_t adapters; // which ones were there: a sum over their registry ids, which are never used twice
