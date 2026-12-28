@@ -18,7 +18,7 @@ struct CardsPage: View {
 
     private func about(_ setup: CardSetup) -> String {
         if setup.step == .added { return "Everything is in place. Restart this PC to use it." }
-        return "Your \(setup.parts) \(setup.verb("needs", "need")) files that only \(setup.verb("its maker gives", "their makers give")) out. They weren't there when macOS was installed without the internet."
+        return "Your \(setup.parts) \(setup.verb("needs", "need")) files that only \(setup.verb("its maker gives", "their makers give")) out. They aren't on this PC yet."
     }
 
     @ViewBuilder private func step(_ setup: CardSetup) -> some View {
