@@ -861,6 +861,47 @@ fn the_plugin_for_new_accounts_comes_back_only_as_we_know_it() {
     assert_eq!(m.plugin(), [true, false]);
 }
 
+/// 0.1.3's disks: the bytes are right, but another bundle's file is the same one. It gets a file of its own, and whoever
+/// writes to the other name later doesn't reach the plugin.
+#[test]
+fn a_plugin_that_shares_a_file_gets_its_own() {
+    let file = |m: &Mac, place: &str| m.root().join(&place[1..]).join(PLUGIN[0].0);
+    let shared = |m: &Mac| fs::hard_link(file(m, LAUNCHER_OFF), m.root().join("shared")).unwrap();
+    let m = Mac::new();
+    shared(&m);
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    assert_eq!((m.version("new"), m.plugin()), ("new", [false, true]));
+    fs::write(m.root().join("shared"), "changed later").unwrap();
+    assert_eq!(fs::read_to_string(file(&m, LAUNCHER)).unwrap(), PLUGIN[0].1);
+    assert_eq!(fs::metadata(file(&m, LAUNCHER)).unwrap().mode() & 0o7777, 0o755);
+    m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+    assert_eq!((m.version("old"), m.plugin()), ("old", [true, false]));
+
+    // other bytes stay refused, and nobody's file is touched
+    let m = Mac::new();
+    shared(&m);
+    fs::write(m.root().join("shared"), "bad").unwrap();
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    assert_eq!((m.plugin(), fs::metadata(m.root().join("shared")).unwrap().nlink()), ([true, false], 2));
+
+    // the power goes at any moment of it: the file is whole, nothing is left in the bundle, the next time it works
+    for n in 0.. {
+        let m = Mac::new();
+        shared(&m);
+        let whole = m.run("a", Some(n), |s| s.ready(&m.parts)).0.is_some();
+        assert_eq!(fs::read_to_string(file(&m, LAUNCHER_OFF)).unwrap(), PLUGIN[0].1, "cut {n}");
+        m.ready();
+        m.run("d", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!((m.version("new"), m.plugin()), ("new", [false, true]), "cut {n}");
+        if whole {
+            assert!(n > 2, "{n}");
+            break;
+        }
+    }
+}
+
 /// The old system waits for the plugin for ever: before the exchange it must not be there, whatever starts in between.
 #[test]
 fn the_old_system_never_finds_the_plugin() {

@@ -26,10 +26,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::CStr;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{chown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const PARTS_MAX: usize = 8192;
@@ -433,9 +433,10 @@ fn folder_ino(p: &Path) -> u64 {
     fs::symlink_metadata(p).map_or(0, |m| if m.is_dir() { m.ino() } else { 0 })
 }
 
-/// Whether `dir` holds exactly `files` and nothing else, all of `uid` and written by nobody but them.
-fn holds_exactly(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result<(), String> {
-    let (mut left, mut found) = (vec![dir.to_path_buf()], 0);
+/// Whether `dir` holds exactly `files` and nothing else, all of `uid` and written by nobody but them. Gives those that
+/// have another name too.
+fn known_files(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result<Vec<PathBuf>, String> {
+    let (mut left, mut found, mut linked) = (vec![dir.to_path_buf()], 0, Vec::new());
     while let Some(at) = left.pop() {
         let m = fs::symlink_metadata(&at).map_err(fe)?;
         let name = at.strip_prefix(dir).ok().and_then(Path::to_str).ok_or("a name nobody can read")?;
@@ -453,12 +454,42 @@ fn holds_exactly(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Resu
             continue;
         }
         let want = files.get(name).ok_or_else(|| format!("{name:?} is not known"))?;
-        if !m.is_file() || m.nlink() != 1 || sha256(File::open(&at).map_err(fe)?).map_err(fe)? != *want {
+        if !m.is_file() || sha256(File::open(&at).map_err(fe)?).map_err(fe)? != *want {
             return Err(format!("{name:?} is another one"));
+        }
+        if m.nlink() != 1 {
+            linked.push(at);
         }
         found += 1;
     }
-    if found == files.len() { Ok(()) } else { Err("files are missing".into()) }
+    if found == files.len() { Ok(linked) } else { Err("files are missing".into()) }
+}
+
+/// [`known_files`], and none of them has a name anywhere else, through which it could change later.
+fn holds_exactly(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result<(), String> {
+    match known_files(dir, files, uid)?.first() {
+        None => Ok(()),
+        Some(at) => Err(format!("{:?} has another name too", at.strip_prefix(dir).unwrap_or(at))),
+    }
+}
+
+/// Puts a file of its own, with the same bytes, where `at` shares one with another name. The other name keeps its file.
+/// `aside` is on the same volume and belongs to the update, so a power cut leaves nothing in the system's folder.
+fn own_file(at: &Path, aside: &Path, before_write: &dyn Fn()) -> Result<(), String> {
+    let m = plain(at)?.ok_or("it is gone")?;
+    let bytes = fs::read(at).map_err(fe)?;
+    match fs::remove_file(aside) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(fe(e)),
+        _ => {}
+    }
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(aside).map_err(fe)?;
+    f.write_all(&bytes).map_err(fe)?;
+    chown(aside, Some(m.uid()), Some(m.gid())).map_err(fe)?;
+    f.set_permissions(fs::Permissions::from_mode(m.mode() & 0o7777)).map_err(fe)?;
+    f.sync_all().map_err(fe)?;
+    before_write();
+    fs::rename(aside, at).map_err(fe)?;
+    sync_dir(at.parent().unwrap())
 }
 
 fn ino(p: &Path) -> Result<u64, String> {
@@ -958,7 +989,14 @@ impl System<'_> {
         let uid = fs::metadata(on.parent().unwrap()).map_err(fe)?.uid();
         match folder_ino(&off) {
             0 => Err("it is in neither place".into()),
-            n => holds_exactly(&off, &parts.launcher, uid).map(|()| n),
+            n => {
+                // 0.1.3's disks have such a file: version.plist, whose bytes other bundles have too
+                for at in known_files(&off, &parts.launcher, uid)? {
+                    (self.before_write)();
+                    own_file(&at, &self.prepared(&parts.version).with_extension("own"), &self.before_write)?;
+                }
+                holds_exactly(&off, &parts.launcher, uid).map(|()| n)
+            }
         }
     }
 
