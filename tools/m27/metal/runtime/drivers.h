@@ -133,7 +133,7 @@ static inline void anaCloseEnvironment(void)
 		return;
 	// (Khronos' VK_ variables stay: no driver reads them, and a program that brings a Vulkan of its own may have set them itself)
 	static const char *const prefixes[] = {"MESA_", "GALLIVM_", "GALLIUM_", "LP_", "LVP_", "VN_", "VTEST_", "NVK_", "NAK_", "NV50_", "NOUVEAU_", "ANV_",
-	                                       "INTEL_", "ISL_", "JAY_", "HASVK_", "NIR_", "TGSI_", "DRAW_", "LIBGL_", "ZINK_", "JIT_SYMBOL_MAP_DIR", "PERF_BUILDID_DIR", "LLVM_",
+	                                       "INTEL_", "ISL_", "JAY_", "HASVK_", "NIR_", "TGSI_", "DRAW_", "LIBGL_", "ZINK_", "SVGA_", "ANASVGA_", "JIT_SYMBOL_MAP_DIR", "PERF_BUILDID_DIR", "LLVM_",
 	                                       "ANATHEMA_METAL_"};
 	char **e = *_NSGetEnviron();
 	while (e && *e) {
