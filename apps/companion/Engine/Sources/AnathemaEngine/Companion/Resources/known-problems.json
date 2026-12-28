@@ -83,7 +83,7 @@
     "id": "hardware",
     "title": "No sound, Wi-Fi or wired network",
     "text": [
-      "Built-in Wi-Fi is new and slow, and no real PC has run it yet. It needs the maker's firmware: say yes when the installer asks about it. If it isn't there, install macOS again with this PC connected to the internet, after copying your files elsewhere. Keep an Ethernet cable at hand.",
+      "Built-in Wi-Fi is new and slow, and no real PC has run it yet. It needs the maker's firmware: say yes when the installer asks about it. If you installed without the internet, connect with a cable or your phone, open Your PC here in Anathema and choose Continue next to \"Finish setting up\". Keep an Ethernet cable at hand.",
       "Realtek 2.5 Gbit Ethernet (RTL8125) has a driver since 0.1.3. We have seen it work on one real PC, at 1 Gbit. If yours doesn't work, use another network adapter and tell us.",
       "Sound has been confirmed on two PCs so far.",
       "Save your work before you unplug a USB keyboard or mouse. On one PC that ended the session."
@@ -108,7 +108,7 @@
     "id": "graphics",
     "title": "Animations are slow or only one screen works",
     "text": [
-      "Most graphics cards are not accelerated yet, so animations are slow and games don't work well. Some NVIDIA RTX 30 and RTX 50 cards have a driver, if NVIDIA's firmware was downloaded during the installation. If it wasn't, install macOS again with this PC connected to the internet, after copying your files elsewhere. Only one screen works on PCs without a graphics driver for macOS."
+      "Most graphics cards are not accelerated yet, so animations are slow and games don't work well. Some NVIDIA RTX 30 and RTX 50 cards have a driver, which needs NVIDIA's firmware. If you installed without the internet, connect this PC, open Your PC here in Anathema and choose Continue next to \"Finish setting up\". Only one screen works on PCs without a graphics driver for macOS."
     ],
     "action": {
       "kind": "page",

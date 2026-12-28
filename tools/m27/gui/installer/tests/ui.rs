@@ -2574,7 +2574,8 @@ fn offline_without_the_files_one_sentence_and_the_installation_goes_on() {
     finish_offline(&mut st);
     let done = flat(&st);
     assert!(done.contains("Wi-Fi isn’t set up in macOS."), "{done}");
-    assert!(done.contains("install macOS again with this PC connected to the internet"), "{done}");
+    assert!(done.contains("open the Anathema app and choose Finish Setting Up"), "{done}");
+    assert!(!done.contains("install macOS again"), "{done}");
 }
 
 #[test]

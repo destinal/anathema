@@ -27,9 +27,9 @@ struct CardsPage: View {
             Section {
                 LabeledContent("Download", value: setup.size)
                 action("Continue") { go([]) }
-            } footer: { Text("You'll see the maker's licence first, and enter your password at the end.") }
+            } footer: { Text("You'll see the maker's license first, and enter your password at the end.") }
         case .gettingLicences:
-            Section { waiting("Getting the licence…") }
+            Section { waiting("Getting the license…") }
         case .reading(let licences):
             ForEach(licences) { licence in
                 Section {
@@ -37,7 +37,7 @@ struct CardsPage: View {
                         Text(licence.text).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(height: licences.count == 1 ? 260 : 150)
-                    Toggle("I agree to this licence", isOn: Binding { agreed.contains(licence.id) } set: { if $0 { agreed.insert(licence.id) } else { agreed.remove(licence.id) } })
+                    Toggle("I agree to this license", isOn: Binding { agreed.contains(licence.id) } set: { if $0 { agreed.insert(licence.id) } else { agreed.remove(licence.id) } })
                 } header: { Text(title(licence, setup)) }
             }
             Section {
@@ -45,6 +45,12 @@ struct CardsPage: View {
             } footer: {
                 Text(licences.count == 1 ? "Without a yes, nothing is downloaded." : "Only what you agree to is downloaded.")
             }
+        // the last byte is there, but NVIDIA's package still has to be checked and unpacked: over a minute
+        case .downloading(let done) where (done ?? 0) >= 1:
+            Section {
+                waiting("Checking the files…")
+                HStack { Spacer(); Button("Stop") { model.source.perform(.stopCards, on: model) } }
+            } footer: { Text("This can take a few minutes.") }
         case .downloading(let done):
             Section {
                 VStack(alignment: .leading, spacing: 6) {
@@ -71,7 +77,7 @@ struct CardsPage: View {
     private func go(_ agreed: [String]) { model.source.perform(.setUpCards(agreed), on: model) }
 
     private func title(_ licence: CardLicence, _ setup: CardSetup) -> String {
-        guard let maker = setup.makers.first(where: { $0.licence == licence.sha256 }) else { return "Licence" }
+        guard let maker = setup.makers.first(where: { $0.licence == licence.sha256 }) else { return "License" }
         let from = licence.from.map { ", from \($0)" } ?? ""
         return "For your \(CardSetup.names(maker.parts)): \(maker.bytes.formatted(.byteCount(style: .file)))\(from)"
     }

@@ -67,7 +67,7 @@ The drive also carries the firmware that Wi-Fi and Bluetooth need in macOS, from
 
 What still needs a connection:
 
-- NVIDIA graphics acceleration. NVIDIA's firmware, about 550 MB, only comes from NVIDIA. A macOS that is already installed can't fetch it: install again with the PC connected, after copying your files elsewhere.
+- NVIDIA graphics acceleration. NVIDIA's firmware, about 550 MB, only comes from NVIDIA. You can add it later: when macOS is online, open the Anathema app and choose **Finish Setting Up**. It shows NVIDIA's license, asks, downloads the files and asks for your password. Then restart.
 - The installer's own Wi-Fi on PCs with some Broadcom cards, which needs a download first. Wi-Fi in macOS is a separate matter: see [which cards work](hardware.md#wi-fi).
 - After you first log in, macOS downloads some files of its own.
 
