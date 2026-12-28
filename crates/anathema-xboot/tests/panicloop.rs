@@ -154,7 +154,7 @@ fn a_panic_that_names_nobody_leaves_the_graphics_out() {
     let run = |a: &str, n: u32| (!has(a, "anfb=0")).then(|| panic(n, "", 1));
     pc.without(3, run);
     let (args, _) = pc.start(run);
-    assert_eq!(args, "-v keepsyms=1 debug=0x14e nvc_accel=2 kernel_stack_pages=8 nvc=0 anfb=0 anx_off=radeon,hsw");
+    assert_eq!(args, "-v keepsyms=1 debug=0x14e nvc_accel=2 kernel_stack_pages=8 nvc=0 anfb=0 anametal=0 anx_off=radeon,hsw");
 }
 
 #[test]
@@ -327,28 +327,104 @@ fn every_driver_at_once_fits() {
     assert_eq!(DRIVERS.iter().map(|d| d.0).collect::<BTreeSet<_>>().len(), DRIVERS.len(), "a name twice");
 }
 
-/// The names are the ones the drivers ask for, and no security or platform driver is among them.
+/// Our kexts that a start keeps, and why. A kext that is neither here nor in `DRIVERS` fails the test below: a driver
+/// nobody can leave out is one that no safe start gets rid of.
+const KEPT: [(&str, &str); 18] = [
+    ("AnathemaACPIPlatform", "the PC's tables, power off"),
+    ("AnathemaAMDGPIO", "a laptop's touchpad"),
+    ("AnathemaAMFI", "security"),
+    ("AnathemaAXEN", "not shipped"),
+    ("AnathemaCPPC", "speed of the processor"),
+    ("AnathemaDriveGuard", "drives"),
+    ("AnathemaI2CHID", "a laptop's touchpad"),
+    ("AnathemaPS2", "keyboard"),
+    ("AnathemaPVSCSI", "drives"),
+    ("AnathemaPlatform", "the PC itself"),
+    ("AnathemaRAID", "drives"),
+    ("AnathemaSandbox", "security"),
+    ("AnathemaUSBConsole", "a developer's tool"),
+    ("AnathemaUSBMap", "keyboard and mouse"),
+    ("AnathemaVMD", "drives"),
+    ("AnathemaWiFi", "AnxWiFi80211 ships instead of it"),
+    // they work for a screen's driver, and go with all of those by anametal=0
+    ("AnathemaAccel", "anametal"),
+    ("AnathemaMetalNub", "anametal"),
+];
+
+/// Every kext of ours can be left out by a switch that it asks for itself, or it stands in `KEPT`. No security or platform
+/// driver can be left out.
 #[test]
 fn the_pinned_drivers_know_these_switches() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/kext");
-    let mut text = String::new();
-    for dir in std::fs::read_dir(&root).expect("Run: git submodule update --init").flatten() {
-        for sub in ["", "src", "src/kext"] {
-            for f in std::fs::read_dir(dir.path().join(sub)).into_iter().flatten().flatten() {
-                if f.path().extension().is_some_and(|e| e == "cpp") {
-                    text += &std::fs::read_to_string(f.path()).unwrap_or_default();
-                }
+    fn sources(dir: &std::path::Path, text: &mut String) {
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
+            let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if f.is_dir() && !["test", "tests", "tools", "probe"].contains(&name.as_str()) {
+                sources(&f, text);
+            } else if f.extension().is_some_and(|e| e == "cpp") {
+                *text += &std::fs::read_to_string(&f).unwrap_or_default();
             }
         }
     }
-    for (name, _, _) in DRIVERS {
-        let asks = match OWN_SWITCH.iter().find(|o| o.0 == name) {
-            Some((_, switch)) => format!("boot_arg(\"{}\"", switch.trim_end_matches('=')),
-            None => format!("anxOff(\"{name}\")"),
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/kext");
+    let mut left: BTreeSet<&str> = DRIVERS.iter().map(|d| d.0).collect();
+    let mut kept: BTreeSet<&str> = KEPT.iter().map(|k| k.0).collect();
+    for dir in std::fs::read_dir(&root).expect("Run: git submodule update --init").flatten().map(|d| d.path()) {
+        let Some(info) = ["Info.plist", "src/kext/Info.plist"].iter().find_map(|i| std::fs::read_to_string(dir.join(i)).ok()) else { continue };
+        let folder = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let mut text = String::new();
+        sources(&dir, &mut text);
+        let asks = |arg: &str| text.contains(&format!("boot_arg(\"{arg}\"")) || text.contains(&format!("boot_argn(\"{arg}\""));
+        if let Some((k, why)) = KEPT.iter().find(|k| k.0 == folder) {
+            kept.remove(k);
+            assert!(*why != "anametal" || asks(why), "{folder} doesn't ask {why}");
+            continue;
+        }
+        let name = DRIVERS.iter().map(|d| d.0).find(|d| info.contains(&format!("<string>net.summyt.anathema.{d}</string>")));
+        let name = name.unwrap_or_else(|| panic!("{folder} is neither in DRIVERS (panicloop.rs) nor in KEPT: no safe start can leave it out"));
+        left.remove(name);
+        let ok = match OWN_SWITCH.iter().find(|o| o.0 == name) {
+            Some((_, switch)) => asks(switch.trim_end_matches('=')),
+            None => text.contains(&format!("anxOff(\"{name}\")")),
         };
-        assert!(text.contains(&asks) || text.contains(&asks.replace("boot_arg(", "boot_argn(")), "{name}: no driver asks {asks}");
-        assert!(!["amfi", "sandbox", "platform", "acpiplatform", "vmd", "pvscsi", "raid", "driveguard"].contains(&name));
+        assert!(ok, "{folder} is in DRIVERS as {name}, but doesn't ask whether it is left out");
+        assert!(!["amfi", "sandbox", "platform", "acpi", "vmd", "pvscsi", "raid", "driveguard"].contains(&name));
     }
+    assert!(left.is_empty() && kept.is_empty(), "no such kext: {left:?} {kept:?}");
+}
+
+/// Metal goes with the last graphics driver, whoever turned it on: on virtio-gpu it would stay on without AnathemaFB.
+#[test]
+fn without_graphics_drivers_metal_is_off_too() {
+    const OFF: &str = "anfb=0 anametal=0 anx_off=";
+    for (by_hand, stays) in [
+        ("-v anametal=2 anaiop=1 anvgpu3d=1", "-v"),
+        ("anametal=1 keepsyms=1", "keepsyms=1"),
+        ("-v", "-v"),
+        // virtio-gpu, its screen driver already off by hand
+        ("-v anfb=0 anametal=1", "-v"),
+        // others that only begin like them
+        ("-v anametalx=1 xanaiop=1", "-v anametalx=1 xanaiop=1"),
+    ] {
+        let mut pc = Watched::new();
+        pc.start(|_| End::Open);
+        let out = check(&mut pc.0, None, Start::Usual, &mut String::new());
+        let args = out.with_args(by_hand);
+        assert!(args.starts_with(&format!("{stays} nvc=0 {OFF}")), "{by_hand}: {args}");
+        for a in ["anametal=", "anfb="] {
+            assert_eq!(args.split(' ').filter(|t| t.starts_with(a)).count(), 1, "{args}");
+        }
+        assert!(out.on_screen().contains(METAL_OFF) && pc.get().left_out().contains(&METAL_OFF));
+        // with the drivers it is back as it was
+        assert_eq!(LeaveOut::default().with_args(by_hand), by_hand);
+    }
+    // one driver less is no reason to take Metal from the others
+    let mut pc = Pc::default();
+    let mut out = LeaveOut::default();
+    for n in 0..3 {
+        out = check(&mut pc, Some(&panic(n, "nvclean", 1)), Start::Usual, &mut String::new());
+    }
+    assert_eq!(out.with_args("anametal=1"), "anametal=1 nvc=0");
+    assert_eq!(Record::parse(pc.record().as_bytes()).unwrap().left_out(), ["NVIDIA graphics"]);
 }
 
 // ---- starts that hung or stayed black, with a system that closes good ones

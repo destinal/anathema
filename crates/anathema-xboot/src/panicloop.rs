@@ -54,6 +54,11 @@ pub const DRIVERS: [(&str, &str, bool); 22] = [
 const ALWAYS: [&str; 3] = ["sd", "usb1", "usb2"];
 /// These two have a switch of their own instead of a name in `anx_off=`.
 pub const OWN_SWITCH: [(&str, &str); 2] = [("nvclean", "nvc="), ("fb", "anfb=")];
+/// Set by hand, these keep Metal and the desktop's 3D path on without the graphics drivers. AnathemaAccel and
+/// AnathemaMetalNub have no switch of their own: `anametal=0` is it.
+const METAL: [&str; 3] = ["anametal=", "anaiop=", "anvgpu3d="];
+/// What goes with them, for the person.
+pub const METAL_OFF: &str = "3D graphics (Metal)";
 const ID: &str = "net.summyt.anathema.";
 
 /// Bit n = `DRIVERS[n]`.
@@ -61,6 +66,11 @@ type Set = u32;
 
 fn graphics() -> Set {
     DRIVERS.iter().enumerate().filter(|(_, d)| d.2).fold(0, |s, (i, _)| s | 1 << i)
+}
+
+/// With no graphics driver left, Metal has to go as well: the fault may be in it, or in an argument that turned it on.
+fn metal_off(set: Set) -> bool {
+    set & graphics() == graphics()
 }
 
 fn all_added() -> Set {
@@ -79,8 +89,9 @@ fn list(set: Set) -> String {
     each(set).map(|d| d.0).collect::<Vec<_>>().join(",")
 }
 
-fn for_screen(set: Set) -> String {
-    each(set).map(|d| d.1).collect::<Vec<_>>().join(", ")
+/// For the person: what goes without these drivers.
+fn names(set: Set) -> Vec<&'static str> {
+    each(set).map(|d| d.1).chain(metal_off(set).then_some(METAL_OFF)).collect()
 }
 
 fn sum(of: &[u8]) -> String {
@@ -202,7 +213,7 @@ impl Record {
 
     /// For the person: the drivers that this start leaves out.
     pub fn left_out(&self) -> Vec<&'static str> {
-        each(self.out).map(|d| d.1).collect()
+        names(self.out)
     }
 
     /// Their names in kext ids.
@@ -233,12 +244,13 @@ impl LeaveOut {
         self.1 == Safe::Once
     }
 
-    /// `args` with the switches of the drivers that are left out.
+    /// `args` with the switches of the drivers that are left out. The file they come from stays as it is.
     pub fn with_args(&self, args: &str) -> String {
         if !self.any() {
             return args.into();
         }
         let own = |name: &str| OWN_SWITCH.iter().find(|o| o.0 == name).map(|o| o.1);
+        let metal = metal_off(self.0);
         let mut names: Vec<&str> = each(self.0).map(|d| d.0).filter(|n| own(n).is_none()).collect();
         let switches: Vec<&str> = each(self.0).filter_map(|d| own(d.0)).collect();
         let mut out: Vec<&str> = Vec::new();
@@ -247,12 +259,16 @@ impl LeaveOut {
                 // somebody left drivers out by hand: they stay out
                 Some(theirs) => names.extend(theirs.split(',').filter(|n| !n.is_empty())),
                 None if switches.iter().any(|s| t.starts_with(s)) => {}
+                None if metal && METAL.iter().any(|m| t.starts_with(m)) => {}
                 None => out.push(t),
             }
         }
         let mut out = out.join(" ");
         for s in switches {
             let _ = write!(out, " {s}0");
+        }
+        if metal {
+            out += " anametal=0";
         }
         if !names.is_empty() {
             let _ = write!(out, " {ANX_OFF}{}", names.join(","));
@@ -263,7 +279,7 @@ impl LeaveOut {
 
     /// For the person in front of the PC, who may have no network now.
     pub fn on_screen(&self) -> String {
-        let drivers = for_screen(self.0);
+        let drivers = names(self.0).join(", ");
         match self.1 {
             Safe::Once => format!(
                 "The last start of macOS did not get as far as the desktop.\nThis start is without the drivers Anathema added for: {drivers}.\nThere may be no network and no sound. The next restart uses them again."
