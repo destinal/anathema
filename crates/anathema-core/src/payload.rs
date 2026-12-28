@@ -68,7 +68,7 @@ macro_rules! patch {
 
 /// 27.3 26C62 (cache 2faf0e8b-2109-3e8d-a587-e0885e369d8f): the file offsets gen_cache.py's symbol lookup gives for its
 /// sites, with the same expected bytes (tools/m27/r273/PORT-26C62.md). A new build needs new offsets here.
-const PATCHES: [Patch; 25] = [
+const PATCHES: [Patch; 26] = [
     // CoreDisplay keeps IOPresentment off when no framebuffer's class name is Intel's, AMD's, NVIDIA's or Apple's paravirtual
     // one. The byte is what its classifier answers for "none of them" (1, unknown); 2 is the integrated GPU's answer, without
     // naming our classes after a GPU maker. It only lets CoreDisplay look for display pipes: at every start it goes back to
@@ -128,6 +128,8 @@ const PATCHES: [Patch; 25] = [
     // which lies in the zeros behind Core Image; the other patch is the call that leads to it.
     Patch { file: "", at: 499878720, old: &[0; 207], old_sha256: None, must_fit: true, new: include_bytes!("../../../tools/m27/r273/pipeline/cisoft.26C62.bin"), what: "fix273ci CoreImage: WindowServer draws in software without Metal, never with OpenGL" },
     patch!("", 493337625, [0xe8, 0xea, 0xd8, 0x0d, 0x00, 0x84, 0xc0, 0x0f, 0x84, 0x9d, 0x03, 0x00, 0x00], [0xe8, 0x22, 0xcf, 0x63, 0x00, 0x84, 0xc0, 0x0f, 0x84, 0x9d, 0x03, 0x00, 0x00], "fix273ci CoreImage: WindowServer draws in software without Metal, never with OpenGL (the call)"),
+    // the file system extensions stayed after SIGTERM and launchd waited 5 s for them at a restart. gen_cache.py explains it.
+    patch!(".02", 366166921, [0xe8, 0x2b, 0x72, 0x01, 0x00, 0x48, 0x89, 0xc7, 0xe8, 0x48, 0xb2, 0x06, 0x00], [0x31, 0xff, 0xb8, 0x01, 0x00, 0x00, 0x02, 0x0f, 0x05, 0x90, 0x90, 0x90, 0x90], "fix273fs FSKit extension without volumes exits on SIGTERM"),
     patch!("", 144140761, [0x9b, 0x04, 0x00, 0x00, 0x00], [0x1b, 0x48, 0x1b, 0xbc, 0xfa], "unwind273 libdispatch CIE personality -> ___objc_personality_v0"),
     // no CPU device in OpenCL, as on an arm64 Mac: without Metal, Core Image then draws with OpenGL in software
     // instead of libraries that dyld refuses (Preview's pictures were blank). gen_cache.py's opencl_site says it all.

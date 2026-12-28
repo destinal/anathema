@@ -49,14 +49,13 @@ pub(crate) fn require_safari(present: bool) -> Result<()> {
 }
 
 const TEMPLATE: &str = "System/Library/Templates/Data/";
-const SKIP: [&str; 10] = [
+const SKIP: [&str; 9] = [
     "System/Volumes/",
     "System/Library/AssetsV2/",
     "System/Library/Templates/",
     "System/Library/Kernels/",
     "System/Library/Assistant/",
     "System/Library/Caches/com.apple.kernelcaches/",
-    "System/Library/Desktop Pictures/.thumbnails/",
     "System/Library/dyld/",
     "usr/standalone/firmware/",
     "System/Library/KernelCollections/",
@@ -1340,6 +1339,13 @@ mod tests {
         let failed = translate_all(&t.join("none"), &t, how, &queue, 1, &t.join("out"), &|n| heard.lock().unwrap().push(n));
         fs::remove_dir_all(&t).unwrap();
         assert_eq!((failed.len(), heard.into_inner().unwrap()), (3, vec![700, 30, 5]));
+    }
+
+    /// System Settings' Wallpaper page draws its choices from these (each .madesktop names one in thumbnailPath).
+    #[test]
+    fn the_wallpaper_thumbnails_are_not_skipped() {
+        let p = "System/Library/Desktop Pictures/.thumbnails/Big Sur Road.heic";
+        assert!(SKIP.iter().all(|s| !p.starts_with(s)));
     }
 
     #[test]

@@ -64,7 +64,7 @@ The drive or space you chose has been erased at this point. Connect an Ethernet 
 2. Try once more. A crash during start has happened on a real PC where the next start was fine.
 3. Still restarting? Tell us what the screen said last. A phone video helps.
 
-PCs with low-power Pentium, Celeron and Atom processors most likely stop while macOS starts. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
+PCs with low-power Pentium, Celeron and Atom processors stopped while macOS starts up to 0.1.4. 0.2.0 has new start code for them that has only been tried in virtual machines. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
 
 ## Which system starts
 
