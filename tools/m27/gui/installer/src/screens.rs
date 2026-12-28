@@ -279,7 +279,12 @@ impl App {
                     Some(p) => {
                         w::notice(ui, Tone::Warn, "Not connected yet.", p, |_| {});
                     }
-                    None if media => {}
+                    // the copy on the drive has no Wi-Fi firmware: offline, nobody would be asked and macOS had no Wi-Fi
+                    None if media => {
+                        if n.ifaces.iter().any(|i| i.kind == IfKind::Wifi) {
+                            w::notice(ui, Tone::Note, "Want Wi-Fi in macOS? Connect now.", "Many Wi-Fi cards need their maker’s firmware, which is not on this USB drive. It can be downloaded during installation, after you accept its license.", |_| {});
+                        }
+                    }
                     None => {
                         w::para(ui, Type::Title, INK, "macOS is downloaded from Apple, so this PC needs a connection. Plug in an Ethernet cable, or choose a Wi-Fi network.");
                     }
