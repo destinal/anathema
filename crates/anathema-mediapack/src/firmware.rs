@@ -145,6 +145,9 @@ mod tests {
         assert!(t.read(&sha(&files[0])).is_ok() && t.read(&sha(&files[2])).is_ok());
         let t = open(&d[..d.len() - 1]).unwrap();
         assert!(t.read(&sha(&files[2])).is_err() && t.read(&sha(&files[1])).is_ok());
+        // the partition ends inside the last file, the drive goes on
+        let t = Files::open(d.clone(), 8192, d.len() as u64 - 8192 - 1).unwrap();
+        assert!(t.read(&sha(&files[2])).is_err() && t.read(&sha(&files[1])).is_ok());
     }
 
     #[test]

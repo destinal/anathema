@@ -629,17 +629,17 @@ mod tests {
             "files": [file("one.bin", "A"), file("two.bin", "B"), packed],
             "cards": [{"kexts": ["K"], "pci": ["8086:0001"], "files": ["one.bin"]}, {"kexts": ["K"], "pci": ["17cb:0002"], "files": ["two.bin"]}, {"kexts": ["K"], "pci": ["10de:0003"], "files": ["gsp.bin"]}],
         }));
-        let there = RefCell::new(vec!["a.txt", "note", "one.bin", "b.txt", "two.bin"]);
+        let there = RefCell::new(vec!["a.txt", "note", "one.bin", "b.txt", "two.bin", "n", "gsp.bin"]);
         let stick = |want: &str| there.borrow().iter().find(|p| sha(p) == want).map(|p| b(p)).ok_or_else(|| anyhow!("not here"));
         let d = std::env::temp_dir().join(format!("anathema-fwstick-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let pc = pci(&[(0x8086, 1), (0x17cb, 2), (0x10de, 3)]);
         let (a, bt) = (sha("a.txt"), sha("b.txt"));
         let run = |accepted: &[&str]| fetch(&l, &d, Some(&pc), &|_| true, accepted, Some(&stick)).unwrap();
-        assert_eq!(run(&[]), 3, "two questions");
+        assert_eq!(run(&[]), 3);
         assert!(ready(&l, &d).is_empty() && !d.join("one.bin").exists(), "nothing before the yes");
         there.borrow_mut().retain(|p| *p != "two.bin");
-        assert_eq!(run(&[&a]), 0, "B's file is not there: nobody is asked about B");
+        assert_eq!(run(&[&a]), 0, "B's file is not there: nobody is asked about B, nor about a maker's package, wherever its files are");
         assert_eq!(ready(&l, &d), [("/private/var/x".to_string(), vec![d.join("one.bin"), d.join("A"), d.join("x-note.txt")])]);
         // agreed to, then the drive fails
         assert_eq!(run(&[&a, &bt]), 0);
