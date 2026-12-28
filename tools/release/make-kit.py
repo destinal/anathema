@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""make-kit.py --new DISK --old DISK [--also DISK]... --version V --assets DIR --rt DIR --bin DIR --tools DIR --kdk DIR --source URL
+"""make-kit.py --new DISK --old DISK [--also DISK]... [--tags FILE] --version V --assets DIR --rt DIR --bin DIR --tools DIR --kdk DIR --source URL
              --notes FILE [--key PEM] (--sums FILE | --test) [--package FILE] [--minutes N] [--jobs N] --out OUT
 
 From one installation of the new version that has started to a signed update of the whole system, OUT/release. Everything
@@ -17,6 +17,7 @@ way a Mac makes them and have to be the installation's, or there is no release. 
   --tools    for this machine: anathema-core and anathema-media of this checkout, m27aot as in --bin. On a Mac --bin's will do
   --kdk      the unpacked Kernel Debug Kit (the folder named like the build)
   --source   the address of the InstallAssistant.pkg at Apple; --package is a copy of it, or its SharedSupport.dmg, here
+  --tags     output of git tag --list "installer-v*", where the tools run outside a checkout
   --sums     hashes of our files, written where they were built. With --test they are taken from the kit itself: such a
              release is for our own machines and says so; a disk with another number is taken then
   --key      the Ed25519 key. Without it the run ends with OUT/to-sign, a small folder with sign.sh for the computer
@@ -147,13 +148,13 @@ r=$?; [ $r = 0 ] || tail -3 try.log; echo "programs made on this Mac: $(find out
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for n in ("new", "old", "version", "assets", "rt", "bin", "tools", "kdk", "source", "notes", "out"): p.add_argument("--" + n, required=True)
-    p.add_argument("--also", action="append", default=[]); p.add_argument("--key"); p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
+    p.add_argument("--also", action="append", default=[]); p.add_argument("--tags"); p.add_argument("--key"); p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
     p.add_argument("--spare", type=int, default=7 << 29); p.add_argument("--minutes", type=int, default=45); p.add_argument("--jobs", type=int, default=os.cpu_count())
     a = p.parse_args()
     if bool(a.sums) == a.test: no("--sums FILE for a release, or --test for one of our own machines")
     for n in ("new", "old", "assets", "rt", "bin", "tools", "kdk", "notes", "out"): setattr(a, n, os.path.abspath(getattr(a, n)))
     a.also = [os.path.abspath(d) for d in a.also]
-    a.key = a.key and os.path.abspath(a.key); a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums)
+    a.key = a.key and os.path.abspath(a.key); a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums); a.tags = a.tags and os.path.abspath(a.tags)
     o = lambda n: os.path.join(a.out, n)
     a.set = o("set"); media, core = (os.path.join(a.tools, n) for n in ("anathema-media", "anathema-core"))
     os.makedirs(o("tmp"), exist_ok=True)
@@ -209,6 +210,8 @@ def main():
             absent = [x for l in lines("absent.txt") for x in ("--absent", l)]
             run("started-set.py", ["nice", "-n", "19", sys.executable, "-I", os.path.join(HERE, "started-set.py"), "--media", media, "--old", old, o("old.tsv"), "--new", new, o("new.tsv"), "--version", a.version, "--from", oldest, *(x for d, n in zip(also, names[2:]) for x in ("--also", d, o(n + ".tsv"))), *absent, "--out", to], o("set.log"))
         step("set", the_set); recipe = json.load(open(o("set/recipe-part.json"))); say(open(o("set.log")).read().strip().splitlines()[-1])
+        # before the long steps: a released version or variant left out here shows only on users' PCs
+        if subprocess.run([sys.executable, "-I", os.path.join(HERE, "check-released.py"), o("set/parts.json"), "--version", a.version, *(["--tags", a.tags] if a.tags else [])]).returncode: no("the kit leaves released installations out (above)")
         step("system", lambda to: tree(a, old, o("old.tsv"), recipe, to))
     finally:
         for v in views: v.close()
