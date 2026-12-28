@@ -153,7 +153,7 @@ Widgets don't show up yet on a PC without a graphics driver.
 
 ### Animations are slow
 
-Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, but only if NVIDIA's firmware was downloaded during the installation. If it wasn't, install macOS again with the PC connected to the internet, after copying your files elsewhere. Without it, install again and say yes to the download. Only one screen works on PCs without a graphics driver.
+Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, but only if NVIDIA's firmware was downloaded during the installation. If it wasn't, copy your files elsewhere, install macOS again with the PC connected to the internet, and say yes to the download. Only one screen works on PCs without a graphics driver.
 
 ### You unplugged a USB keyboard or mouse
 
