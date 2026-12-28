@@ -126,7 +126,7 @@ def tree(a, old, listing, recipe, to):
 
 def prepare(a, core, kit, parts, out, keep, system, collection, log):
     """`anathema-core prepare`, as the update's helper calls it."""
-    r = subprocess.run(["nice", "-n", "19", core, "prepare", "--kit", kit, "--parts", parts, "--out", out, "--work", keep, "--system", system, "--collection-sha256", collection, "--jobs", str(a.jobs), "--source", a.package or a.source],
+    r = subprocess.run(["nice", "-n", "19", core, "prepare", "--kit", kit, "--parts", parts, "--out", out, "--work", keep, "--system", system, "--collection-sha256", collection, "--jobs", str(a.jobs), "--source", a.package or a.source, "--list-wrong"],
                        stdout=open(log, "wb"), stderr=subprocess.STDOUT, env={**os.environ, "TMPDIR": os.path.join(a.out, "tmp")}).returncode
     return r, open(log, encoding="utf-8", errors="replace").read()
 
@@ -212,7 +212,7 @@ def main():
     def index(to):
         run("kit-index", ["nice", "-n", "19", core, "kit-index", "--source", a.package or a.source, "--build", a.build, "--recipe", o("set/recipe-part.json"), "--out", to], o("index.log"), env={**os.environ, "TMPDIR": o("tmp")})
     step("files.txt", index)
-    download = int(re.findall(r"(\d+) bytes to download", open(o("index.log")).read())[-1]) + 60_000_000
+    download = int(re.findall(r"(\d+) bytes to download", open(o("index.log")).read())[-1]) + 85_000_000
     def packed(to): os.makedirs(to); pack(a, to, download)
     step("pack", packed); say(f"the kit is packed; each Mac fetches {download / 1e6:.0f} MB")
 

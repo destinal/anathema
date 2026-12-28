@@ -230,16 +230,30 @@ fn clone(from: &Path, to: &Path) -> Result<()> {
 /// Safari's part of the system is a disk image of its own in Apple's package, not in the archive the index is about.
 const APP: &str = "System/Cryptexes/App/";
 
-/// Files of that image: it is small (some 40 MB) and comes whole. `work` is gone afterwards.
-fn from_app_image(source: &str, paths: &[&str], work: &Path, put: &mut dyn FnMut(&str, &Path) -> Result<()>) -> Result<()> {
-    let _ = fs::remove_dir_all(work);
-    let inside = |p: &str| p[APP.len()..].to_string();
-    let opts = anathema_media::m27::ExtractOpts { parts: vec!["cryptex-app".into()], filter: paths.iter().map(|p| inside(p)).collect(), work: Some(work.join("image")), ..Default::default() };
-    anathema_media::m27::extract(source, work, &opts)?;
-    for p in paths {
-        put(p, &work.join("cryptex-app").join(inside(p)))?;
+/// Those of `paths` that lie in a disk image of Apple's package beside the archive, by image: Safari, and the programs
+/// Apple has only in the arm64 system cryptex (root.rs). The installer takes both from there too.
+fn by_image<'a>(paths: &[&'a str]) -> Vec<(&'static str, Vec<&'a str>)> {
+    let of = |part, is: &dyn Fn(&str) -> bool| (part, paths.iter().copied().filter(|p| is(p)).collect::<Vec<_>>());
+    let all = [of("cryptex-app", &|p| p.starts_with(APP)), of("cryptex-os", &|p| crate::root::CRYPTEX_OS_PROGRAMS.contains(&p))];
+    all.into_iter().filter(|(_, l)| !l.is_empty()).collect()
+}
+
+/// Files of these images. The App image is small (some 40 MB) and comes whole; of the system's (1.6 GB) only the chunks its
+/// pinned index names for these programs are read, each checked against it. `work` is gone afterwards.
+fn from_images(source: &str, paths: &[&str], work: &Path, put: &mut dyn FnMut(&str, &Path) -> Result<()>) -> Result<()> {
+    for (part, paths) in by_image(paths) {
+        let _ = fs::remove_dir_all(work);
+        let inside = |p: &str| p.strip_prefix(APP).unwrap_or(p).to_string();
+        let mut opts = anathema_media::m27::ExtractOpts { parts: vec![part.into()], work: Some(work.join("image")), ..Default::default() };
+        if part == "cryptex-os" {
+            opts.only = paths.iter().map(|p| (part.to_string(), inside(p))).collect();
+        }
+        anathema_media::m27::extract(source, work, &opts)?;
+        for p in paths {
+            put(p, &work.join(part).join(inside(p)))?;
+        }
+        let _ = fs::remove_dir_all(work);
     }
-    let _ = fs::remove_dir_all(work);
     Ok(())
 }
 
@@ -250,21 +264,18 @@ pub fn kit_index(a: &crate::Args) -> Result<()> {
     let recipe: Value = serde_json::from_slice(&fs::read(a.need("recipe")?)?)?;
     let want: Vec<&str> = recipe["translate"].as_object().context("the recipe has no programs")?.keys().map(String::as_str).collect();
     let mut ix = anathema_media::sysindex::make(anathema_media::m27::open_any(source)?, a.need("build")?, &|p| want.contains(&p))?;
-    let app: Vec<&str> = want.iter().copied().filter(|p| p.starts_with(APP)).collect();
     let out = PathBuf::from(a.need("out")?);
-    if !app.is_empty() {
-        from_app_image(source, &app, &out.with_extension("app"), &mut |p, from| {
-            let sha256 = hash_of(from)?.with_context(|| format!("{p} is not in the App image"))?;
-            ix.files.insert(p.to_string(), anathema_media::sysindex::Place { at: 0, size: fs::metadata(from)?.len(), sha256 });
-            Ok(())
-        })?;
-    }
+    from_images(source, &want, &out.with_extension("app"), &mut |p, from| {
+        let sha256 = hash_of(from)?.with_context(|| format!("{p} is not in its image"))?;
+        ix.files.insert(p.to_string(), anathema_media::sysindex::Place { at: 0, size: fs::metadata(from)?.len(), sha256 });
+        Ok(())
+    })?;
     let lost: Vec<&&str> = want.iter().filter(|p| !ix.files.contains_key(**p)).collect();
     ensure!(lost.is_empty(), "not in Apple's package: {lost:?}");
     fs::write(&out, ix.format())?;
-    // for make-kit.py --download, which adds the App image
+    // for make-kit.py --download, which adds the two images
     let bytes = Files::open(anathema_media::m27::open_any(source)?, &ix)?.cost(&(0..ix.chunks.len()).collect())?;
-    println!("{} programs, {} chunks, {bytes} bytes to download, of the App image more", ix.files.len(), ix.chunks.len());
+    println!("{} programs, {} chunks, {bytes} bytes to download, of the images more", ix.files.len(), ix.chunks.len());
     Ok(())
 }
 
@@ -286,20 +297,19 @@ fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: 
         let mut got = HashSet::new();
         let mut have = total - size(&left);
         say(have);
-        let (app, volume): (Vec<&str>, Vec<&str>) = left.iter().partition(|p| p.starts_with(APP));
-        let r = if app.is_empty() { Ok(()) } else {
-            from_app_image(source, &app, &dir.with_extension("app"), &mut |p, from| {
-                let want = &index.files[p];
-                ensure!(hash_of(from)?.as_deref() == Some(&want.sha256), "{p} is not the one in the index");
-                let to = dir.join(p);
-                fs::rename(from, part_of(&to)?)?;
-                fs::rename(part_name(&to), &to)?;
-                have += want.size;
-                got.insert(p.to_string());
-                say(have);
-                Ok(())
-            })
-        };
+        let beside: HashSet<&str> = by_image(&left).into_iter().flat_map(|(_, l)| l).collect();
+        let volume: Vec<&str> = left.iter().copied().filter(|p| !beside.contains(p)).collect();
+        let r = from_images(source, &left, &dir.with_extension("app"), &mut |p, from| {
+            let want = &index.files[p];
+            ensure!(hash_of(from)?.as_deref() == Some(&want.sha256), "{p} is not the one in the index");
+            let to = dir.join(p);
+            fs::rename(from, part_of(&to)?)?;
+            fs::rename(part_name(&to), &to)?;
+            have += want.size;
+            got.insert(p.to_string());
+            say(have);
+            Ok(())
+        });
         let r = r.and_then(|_| anathema_media::m27::open_any(source)).and_then(|src| {
             Files::open(src, index)?.read(volume.iter().copied(), &mut |p, data| {
                 let to = dir.join(p);
@@ -340,6 +350,17 @@ pub fn run(a: &crate::Args) -> Result<()> {
         fs::create_dir_all(d)?;
     }
     let under = |root: &Path, p: &str| root.join(p.trim_start_matches('/'));
+    // for whoever makes the update: every file that comes out wrong in one run. It fails all the same, at the end.
+    let every = a.flag("list-wrong");
+    let mut wrong: Vec<String> = Vec::new();
+    let mut check = |r: Result<()>, p: &str| match r {
+        Err(e) if every => {
+            ev::log(format!("WRONG {p}: {e:#}"));
+            wrong.push(p.to_string());
+            Ok(())
+        }
+        r => r,
+    };
 
     // what an earlier run left; how much of both has been read is all there is to say meanwhile
     let mut todo = Vec::new();
@@ -401,14 +422,15 @@ pub fn run(a: &crate::Args) -> Result<()> {
         let failed = crate::root::translate_part(&tools, &part, &all, jobs, &work, &|bytes| count(1, bytes), &volume)?;
         for (_, p) in &batch {
             if failed.contains(*p) {
-                return crate::fail("wrong-file", format!("/{p} could not be prepared correctly"), "nothing on this Mac was changed");
+                check(crate::fail("wrong-file", format!("/{p} could not be prepared correctly"), "nothing on this Mac was changed"), p)?;
+                continue;
             }
             let at = format!("/{}", recipe.place_of(p));
             let to = under(&out, &at);
             let tmp = part_of(&to)?;
             fs::rename(work.join(crate::root::finished(p)), &tmp)?;
             queue_icons(&tmp, &at, &list[&at])?;
-            finish(&tmp, &to, &list[&at], &at)?;
+            check(finish(&tmp, &to, &list[&at], &at), &at)?;
         }
     }
     let _ = fs::remove_dir_all(&work);
@@ -439,7 +461,10 @@ pub fn run(a: &crate::Args) -> Result<()> {
             };
             clone(&from, &part)?;
         }
-        finish(&part, &to, &list[*p], p)?;
+        check(finish(&part, &to, &list[*p], p), p)?;
+    }
+    if !wrong.is_empty() {
+        return crate::fail("wrong-file", format!("{} files could not be prepared correctly", wrong.len()), "nothing on this Mac was changed");
     }
 
     if link {
@@ -484,6 +509,20 @@ mod tests {
         assert_eq!((r.place_of("usr/libexec/ff"), r.place_of("usr/bin/x")), ("usr/libexec/ff.real", "usr/bin/x"));
         // our own script has Apple's name
         assert!(r.programs(&["/usr/libexec/ff"]).is_empty());
+    }
+
+    /// Not in the archive of the system: without this the release stops at "not in Apple's package".
+    #[test]
+    fn programs_only_in_apples_images_are_read_there() {
+        let safari = "System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari";
+        let mut all = vec!["usr/bin/x", safari];
+        assert_eq!(by_image(&all), [("cryptex-app", vec![safari])]);
+        all.extend(crate::root::CRYPTEX_OS_PROGRAMS);
+        assert_eq!(by_image(&all), [("cryptex-app", vec![safari]), ("cryptex-os", crate::root::CRYPTEX_OS_PROGRAMS.to_vec())]);
+        assert!(by_image(&["usr/bin/x"]).is_empty());
+        // a Mac reads 1.6 GB instead of 22 MB when the pinned index doesn't name them
+        let ix = anathema_media::chunkindex::pinned().iter().find(|i| i.member.ends_with("cryptex-system-arm64e")).unwrap();
+        assert!(crate::root::CRYPTEX_OS_PROGRAMS.iter().all(|p| ix.only.iter().any(|o| o == p)));
     }
 
     #[test]
