@@ -26,11 +26,17 @@ const OFF: &str = "off";
 const ANX_OFF: &str = "anx_off=";
 
 /// Drivers a start can do without: the end of the kext's id, for the screen, and is it a graphics driver.
-pub const DRIVERS: [(&str, &str, bool); 15] = [
+pub const DRIVERS: [(&str, &str, bool); 21] = [
     ("nvclean", "NVIDIA graphics", true),
     ("radeon", "AMD graphics", true),
     ("hsw", "Intel graphics", true),
     ("fb", "the accelerated screen", true),
+    ("hda", "sound", false),
+    ("re", "Realtek Ethernet", false),
+    ("rge", "Realtek 2.5 gigabit Ethernet", false),
+    ("em", "Intel gigabit Ethernet", false),
+    ("igc", "Intel 2.5 gigabit Ethernet", false),
+    ("gbe", "older Intel Ethernet", false),
     ("alc", "Killer and Atheros Ethernet", false),
     ("aq", "Aquantia Ethernet", false),
     ("bge", "Broadcom Ethernet", false),
