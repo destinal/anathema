@@ -50,7 +50,7 @@ Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware is not in the 
 | MediaTek MT7921, MT7922 (AMD RZ608, RZ616) | AnxWiFi80211 | Tried on a model only | An earlier version joined a network on a real PC with an MT7921. |
 | Qualcomm WCN6855 | AnxWiFi80211 | Tried on a model only | |
 | Realtek RTL8852AE, RTL8852CE | AnxWiFi80211 | Tried on a model only | An earlier version joined a network on a real PC with an RTL8852CE. |
-| Realtek RTL8821CE, 8822BE, 8822CE, 8723DE, 8723BE | AnxWiFi80211 | Tried on a model only | Only with a simulated RTL8821CE. The 8822BE, 8822CE, 8723DE and 8723BE have not been tried in macOS at all. |
+| Realtek RTL8821CE, 8822BE, 8822CE, 8723DE, 8723BE | AnxWiFi80211 | Tried on a model only | In macOS only with simulated RTL8821CE, 8822CE (WPA2 and WPA3) and 8723BE (WPA2). The 8822BE and 8723DE have not been tried in macOS at all. |
 | Atheros AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565 | AnxWiFi80211 | Tried on a model only | The driver loads in macOS and was tested on a made-up card; it has not joined a network yet. No firmware needed. |
 | Bluetooth controllers on USB of Intel (8087:*), Realtek, MediaTek (MT7921, MT7922, MT7925) and Qualcomm Atheros (AR3012) | AnathemaBTFirmware | Tried on a model only | Only loads their firmware, no Bluetooth driver. |
 | Intel cards older than the AC 9260, Realtek RTL8851BE, 8852BE, 8922AE | none | Not supported | The hardware check says so. |
