@@ -136,7 +136,8 @@ static void calibrate(void)
 {
 	id<MTLBuffer> o = buf(64);
 	(void)pso(@"busy"); // the pipeline is made before the timing
-	uint32_t it = 1 << 16;
+	uint32_t it = 0; // first what a command buffer takes by itself: 40 ms on the simulated VMware card, which looked like work
+	double empty = 0;
 	for (;;) {
 		double t = 1e9;
 		for (int k = 0; k < 3; k++) { // the shortest: lavapipe compiles in the first run, and a busy machine makes one long (cases 38 and 41 then got far too little work)
@@ -147,13 +148,26 @@ static void calibrate(void)
 			[cb waitUntilCompleted];
 			t = MIN(t, CACurrentMediaTime() - t0);
 		}
-		if (t > 0.02 || it >= (1u << 30)) { // times 4 once more is 0: without an end on a card that does nothing
+		if (!it) {
+			empty = t;
+			it = 1 << 16;
+			continue;
+		}
+		t = MAX(t - empty, 1e-6);
+		if (t > 0.02 + empty || it >= (1u << 30)) { // times 4 once more is 0: without an end on a card that does nothing
 			busyIters = (uint32_t)(it * (0.05 / t));
-			printf("busy kernel: %u iterations for ~50 ms\n", busyIters);
+			printf("busy kernel: %u iterations for ~50 ms, an empty command buffer %.1f ms\n", busyIters, empty * 1e3);
 			return;
 		}
 		it *= 4;
 	}
+}
+
+// a case by itself (rttest 38) calibrates here: with 0 iterations 38 and 41 fail and 24 and 31 test nothing
+static uint32_t busy(void)
+{
+	if (!busyIters) calibrate();
+	return busyIters;
 }
 
 // when the running child printed its first line: how long a process takes to start (seconds on a busy machine) is not the test
@@ -699,7 +713,7 @@ int main(int argc, char **argv)
 		if (want(only, 23)) {
 			id<MTLBuffer> o = buf(64);
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
-			encodeBusy(cb, o, busyIters);
+			encodeBusy(cb, o, busy());
 			__block _Atomic int stop = 0;
 			__block NSMutableArray *seen = [NSMutableArray array];
 			NSThread *th = [[NSThread alloc] initWithBlock:^{
@@ -727,7 +741,7 @@ int main(int argc, char **argv)
 		if (want(only, 24)) {
 			id<MTLBuffer> o = buf(64);
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
-			encodeBusy(cb, o, busyIters / 5);
+			encodeBusy(cb, o, busy() / 5);
 			NSMutableArray *log = [NSMutableArray array];
 			for (int i = 0; i < 3; i++) {
 				[cb addScheduledHandler:^(id<MTLCommandBuffer> c) { @synchronized(log) { [log addObject:[NSString stringWithFormat:@"s%d:%ld", i, (long)c.status]]; } }];
@@ -860,7 +874,7 @@ int main(int argc, char **argv)
 		}
 		if (want(only, 31)) {
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
-			encodeBusy(cb, buf(64), busyIters * 2 / 5);
+			encodeBusy(cb, buf(64), busy() * 2 / 5);
 			__block CFTimeInterval s = 0, en = 0, now = 0;
 			[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { s = c.GPUStartTime; en = c.GPUEndTime; now = CACurrentMediaTime(); }];
 			[cb commit];
@@ -990,7 +1004,7 @@ int main(int argc, char **argv)
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
 			encodeBusy(cb, buf(64), 1000);
 			[cb encodeSignalEvent:ev value:1];
-			encodeBusy(cb, buf(64), busyIters * 4);
+			encodeBusy(cb, buf(64), busy() * 4);
 			[cb encodeSignalEvent:ev value:2];
 			[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { done = CACurrentMediaTime(); }];
 			[cb commit];
@@ -1059,20 +1073,19 @@ int main(int argc, char **argv)
 			int st = 0, st2 = 0;
 			double secs = 0, secs2 = 0;
 			NSString *o1 = child(@[@"--child41"], @{@"ANATHEMA_METAL_TEST_LOSE": @"lose"}, 20, &st, &secs);
-			NSString *o2 = child(@[@"--child41w", [NSString stringWithFormat:@"%u", busyIters * 40]], @{@"ANATHEMA_METAL_WATCHDOG_MS": [dev.name hasPrefix:@"Processor"] ? @"80" : @"500"}, 20, &st2, &secs2); // the processor gets six times as long
+			NSString *o2 = child(@[@"--child41w", [NSString stringWithFormat:@"%u", busy() * 40]], @{@"ANATHEMA_METAL_WATCHDOG_MS": [dev.name hasPrefix:@"Processor"] ? @"80" : @"500"}, 20, &st2, &secs2); // the processor gets six times as long
 			BOOL ok = WIFEXITED(st) && !WEXITSTATUS(st) && secs < 10 && WIFEXITED(st2) && !WEXITSTATUS(st2) && secs2 < 10;
 			result(41, ok, @"loss (test hook): %.1f s, %@; watchdog 500 ms on a ~2 s kernel: %.1f s, %@", secs,
 			       [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "], secs2, [o2 stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
 		}
 		if (want(only, 43)) {
-			if (!busyIters) calibrate(); // the case by itself
 			NSUInteger before = crashReports();
 			int st = 0, st2 = 0;
 			double secs = 0, secs2 = 0;
-			NSString *o1 = child(@[@"--child43", [NSString stringWithFormat:@"%u", busyIters * 40]], @{}, 30, &st, &secs);
+			NSString *o1 = child(@[@"--child43", [NSString stringWithFormat:@"%u", busy() * 40]], @{}, 30, &st, &secs);
 			int st3 = 0;
 			double secs3 = 0;
-			(void)child(@[@"--child43s", [NSString stringWithFormat:@"%u", busyIters * 10]], @{}, 30, &st3, &secs3);
+			(void)child(@[@"--child43s", [NSString stringWithFormat:@"%u", busy() * 10]], @{}, 30, &st3, &secs3);
 			sleep(3); // crash reports are written after the fact
 			double started = childSpokeAt, exitSecs = secs - started; // from "exiting" to gone
 			NSUInteger after = crashReports();

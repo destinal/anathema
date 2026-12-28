@@ -12,6 +12,8 @@ Mesa's Vulkan front (lavapipe's) on Mesa's svga driver. Base: Mesa main 31ffcd5 
 - `tests/vkafter.c` (draws read what the pass before stored), `tests/vktargets.c` (stores beside one and two colour targets), `tests/vkself.c` (draws read the target they draw into, as a texture and as an input attachment).
 - `tests/vktexel.c`: texel buffers of ten formats, read, stored and measured, 4 elements past the end included (12-28, Linux: all right; before 0030 they read zero).
 - `MESA=folder tests/words.py FILE`: every command with its words, out of a recording or out of a stream macOS wrote (`ANASVGA_TRACE=file`).
-  12-28, Metal in macOS 27.3, same setup, patches 0017 to 0032: vkrun 39 of 39 (34 before 0031); r2test 140 results right, 1 wrong (argument-arrays-textures: needs descriptor indexing); surfperf and perf ran to their end (they only
-  measure); rttest 44 of 46 (38: listener 44 ms early, 42: no 64 MiB buffer). No result: msaa-shader-resolve (the model of the card aborts in it) and cbleak (over 100 s). compressed (21 of the 140) ran with 0032, most others with 0031,
-  tex and texperf with both. Before 0017 to 0032, 112 of those results were 74 right and 38 wrong.
+  12-28, Metal in macOS 27.3, same setup, patches 0017 to 0033, one driver for all: vkrun 39 of 39; r2test 140 results right, 1 wrong (argument-arrays-textures: needs descriptor indexing); rttest 46 of 46 (38 and 41 got
+  too little work until the harness took off the 40 to 90 ms an empty command buffer needs here; 42 needed 0033). surfperf and perf ran to their end with 0031 (they only measure). No result: msaa-shader-resolve (the model of the
+  card aborts in it) and cbleak (over 100 s). Before 0017, 112 of the r2test results were 74 right and 38 wrong.
+- `tests/beside.sh` (in macOS): programs that lose their device (ANASVGA_SPOIL=N refuses their Nth stream) beside three that work. 12-28: 16 of 16 positions end by themselves with status "device lost", 12 of 12 runs beside
+  them right; before 0033 positions 9 to 12 hung.
