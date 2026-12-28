@@ -2430,6 +2430,24 @@ mod uefi_app {
         let added_trial = added.as_ref().is_some_and(|a| a.kind == anathema_xboot::added::Kind::Trial);
         let (trial_args, trial_kc) = (args_try.is_some(), kc_try.is_some() || added_trial);
         let test_boot = trial_args || trial_kc;
+        // a driver that panics at every start is left out once (panicloop.rs)
+        let left_out = {
+            let panic = prev.as_ref().map(|p| String::from_utf8_lossy(&p.panic));
+            let usual = !test_boot && update == anathema_xboot::update::Outcome::Nothing;
+            let (mut note, mut out) = (String::new(), Default::default());
+            with_volume(|v| {
+                out = anathema_xboot::panicloop::check(v, panic.as_deref(), usual, &mut note);
+                true
+            });
+            print!("{}", note);
+            com1(&note);
+            try_note.push_str(&note);
+            if out.any() {
+                println!("\n{}\n", out.on_screen());
+                boot::stall(core::time::Duration::from_secs(5));
+            }
+            out
+        };
         checkpoint!("kernel read: {} bytes; trial args: {}; trial kexts: {}", kernel_file.len(), trial_args, trial_kc);
         let args: String = match args_try.map(Ok).unwrap_or_else(|| fs.read(cstr16!("\\anathema\\xargs.txt"))) {
             Ok(d) => String::from_utf8_lossy(&d).trim().into(),
@@ -2468,6 +2486,7 @@ mod uefi_app {
             }
             with
         };
+        let args = left_out.with_args(&args);
         // a graphics card that the firmware put above 4 GiB and that has no room below: macOS may leave it there
         let mut pci64_note = String::from("pci64: no MCFG, not checked");
         // BARs too large for macOS: address, size
