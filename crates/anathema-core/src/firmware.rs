@@ -572,7 +572,7 @@ mod tests {
         }
         assert!(wanted(&l, Some(&pci(&[(0x10ec, 0xb852), (0x10ec, 0xb851), (0x10ec, 0x8922)])), &|_| true).is_empty());
         // the older ones have a file each and the same licence; Atheros's cards need none
-        for (id, file) in [(0xb821, "rtw8821c_fw.bin"), (0xc821, "rtw8821c_fw.bin"), (0xb822, "rtw8822b_fw.bin"), (0xc822, "rtw8822c_fw.bin"), (0xc82f, "rtw8822c_fw.bin"), (0xd723, "rtw8723d_fw.bin")] {
+        for (id, file) in [(0xb821, "rtw8821c_fw.bin"), (0xc821, "rtw8821c_fw.bin"), (0xb822, "rtw8822b_fw.bin"), (0xc822, "rtw8822c_fw.bin"), (0xc82f, "rtw8822c_fw.bin"), (0xd723, "rtw8723d_fw.bin"), (0xb723, "rtl8723befw_36.bin")] {
             let rtl = wanted(&l, Some(&pci(&[(0x10ec, id)])), &|_| true);
             assert_eq!((names(&rtl), s(rtl[0].licence, "name")), (vec![file.to_string()], "LICENCE.rtlwifi_firmware.txt"), "{id:x}");
         }
