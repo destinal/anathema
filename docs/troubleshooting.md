@@ -68,6 +68,8 @@ Hold the power button until the PC is off, then turn it on again. That start lea
 
 It takes one start as failed when nobody logged in, the login window wasn't up for five minutes, and the PC wasn't shut down, restarted or put to sleep in order. What it can't see: a screen that stays black while macOS thinks it shows a picture, if the PC stays on longer than five minutes or somebody logs in blind. Turn it off within five minutes then. A screen that is black after sleep doesn't count either.
 
+In a start without the graphics drivers, 3D graphics (Metal) is off too, also if you had turned it on by hand with `anametal=`, `anaiop=` or `anvgpu3d=`. Maps and other programs that need it show no picture until the drivers are back. Your own boot arguments are not changed.
+
 A power cut within the first five minutes at the login window looks the same to it: the next start is without these drivers, the one after has them again.
 
 ### The PC restarts by itself
