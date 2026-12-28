@@ -17,6 +17,7 @@ const HELP: &str = "anathema-driver adds a driver (.kext, .zip or .dmg) to this 
   anathema-driver list           show the drivers you added
   anathema-driver check FILE     only look whether a driver fits
   anathema-driver cancel         take back a driver that waits for the restart
+  anathema-driver use-all        use the drivers again that a bad start left out
   anathema-driver report [FILE]  text for a bug report
 
 FILE: type the command and a space, then drag the file from the Finder into this window.";
@@ -302,6 +303,11 @@ pub fn run(args: Vec<String>) -> i32 {
                 if as_json { println!("{v}") } else { println!("Cancelled. The next restart is without the driver.") }
                 Ok(0)
             }
+            ["use-all"] => {
+                let v = end(talk(socket, &json!({"v": 1, "do": "use-all"}), None, !as_json))?;
+                if as_json { println!("{v}") } else { println!("The next restart uses all drivers again.") }
+                Ok(0)
+            }
             [] | ["list"] => {
                 let v = end(talk(socket, &json!({"v": 1, "do": "state"}), None, false))?;
                 if as_json {
@@ -311,6 +317,10 @@ pub fn run(args: Vec<String>) -> i32 {
                 let all = v["state"]["drivers"].as_array().cloned().unwrap_or_default();
                 if all.is_empty() {
                     println!("You have added no drivers.");
+                }
+                let out = &v["state"]["left_out"];
+                if let Some((_, text, _)) = words::left_out(out).filter(|_| out["back"] != true) {
+                    println!("{text}");
                 }
                 for d in &all {
                     // with two of one name the id is what tells them apart
