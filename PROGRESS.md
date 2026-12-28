@@ -75,6 +75,10 @@ These were in the status table before. They have been tried in QEMU and on the m
 
 ## Log
 
+### 2026-12-26
+
+- Kernel collection tests on Fedora reproduced a saved 0.1.2 xkernel and xkc.bin byte for byte (91 entries). The CLI now distinguishes unreadable prelink data from a missing system program list. No boot test.
+
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
 ### 2026-12-28

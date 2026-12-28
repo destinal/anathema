@@ -599,9 +599,16 @@ fn fits(installed: &[u8], new: &[u8]) -> Result<()> {
 }
 
 fn installed_list(image: &[u8], xkc: &Path) -> Result<Vec<u8>> {
-    anathema_media::trustcache::embedded(image)
+    if let Some(list) = anathema_media::trustcache::embedded(image)
         .with_context(|| format!("the list of system programs in {}", xkc.display()))?
-        .with_context(|| format!("{} has no list of system programs: that system is older than {} and needs a test kit made for it", xkc.display(), anathema_rootapply::FIRST_WITH_LIST))
+    {
+        return Ok(list);
+    }
+    // A wrong file also has no slot. Check the prelink info before suggesting a release-specific kit.
+    anathema_kc::drvcov::catalog::xkc_versions(image)
+        .with_context(|| format!("cannot read {} as a kernel collection", xkc.display()))?;
+    bail!("{} has no list of system programs. Check that you copied this installation's xkc.bin. For releases older than {}, use a test kit for the exact installed release (docs/boot-report.md).",
+        xkc.display(), anathema_rootapply::FIRST_WITH_LIST)
 }
 
 /// OUT gets parts.tgz and parts.json: the patched kernel and kexts of the collection, all but the volume's list of system
@@ -1174,7 +1181,13 @@ mod tests {
         put(Some(&[entry(1, tc::FLAG_M27AOT)])).unwrap();
         assert_eq!(installed_list(&fs::read(&kext).unwrap(), &kext).unwrap(), fs::read(&list).unwrap());
         assert!(installed_list(&image, &kext).is_err(), "an installed collection without its list");
-        assert!(format!("{:#}", installed_list(b"a collection from before 0.1.3", &kext).unwrap_err()).contains("older than 0.1.3"));
+        let wrong = installed_list(b"wrong file", &kext).unwrap_err();
+        assert!(wrong.to_string().contains("cannot read"));
+        let mut legacy = collection(&[("net.summyt.anathema.amfi", "1.0.0")], &tc::encode(&[7; 16], &[entry(1, tc::FLAG_M27AOT)]).unwrap());
+        legacy[64..64 + 16].fill(0); // no trust cache slot
+        assert!(installed_list(&legacy, &kext).unwrap_err().to_string().contains("older than 0.1.3"));
+        legacy[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(installed_list(&legacy, &kext).unwrap_err().to_string().contains("cannot read"));
         assert!(put(Some(&[])).is_err(), "an empty list");
         assert!(put(Some(&[entry(1, tc::FLAG_APPLE | tc::FLAG_NO_PLATFORM), entry(2, 0)])).is_err(), "nothing it would mark");
         let mut bad = tc::encode(&[7; 16], &[entry(1, tc::FLAG_M27AOT)]).unwrap();

@@ -90,8 +90,9 @@ pub fn xkc_plist(xkc: &[u8]) -> Result<&[u8]> {
     if word(0)? != MAGIC {
         bail!("not an xkc.bin (magic {:#x})", word(0)?);
     }
-    let (off, len) = (64 + word(3)? as usize, word(4)? as usize);
-    let p = xkc.get(off..off + len).context("prelink info beyond the end of xkc.bin")?;
+    let off = 64usize.checked_add(usize::try_from(word(3)?)?).context("invalid prelink offset")?;
+    let len = usize::try_from(word(4)?)?;
+    let p = xkc.get(off..).and_then(|tail| tail.get(..len)).context("prelink info beyond the end of xkc.bin")?;
     Ok(p.strip_suffix(&[0]).unwrap_or(p))
 }
 
