@@ -213,7 +213,10 @@ public struct DriverService: Sendable {
     /// It waits on a thread of its own: the password window may stay open for a long time.
     public func ask(_ request: [String: any Sendable], files: [File] = [], call: DriverCall = DriverCall(),
                     progress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Data {
-        var line = try JSONSerialization.data(withJSONObject: request.merging(["v": 1]) { a, _ in a }, options: [.sortedKeys])
+        // the bytes that follow are cut up by this list, so it is made in the same place that sends them
+        var request = request.merging(["v": 1]) { a, _ in a }
+        if !files.isEmpty { request["files"] = files.map { ["path": $0.path, "size": $0.size] as [String: any Sendable] } }
+        var line = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
         line.append(0x0A)
         let path = socketPath, first = line
         return try await withCheckedThrowingContinuation { continuation in

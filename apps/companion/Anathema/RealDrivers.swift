@@ -89,8 +89,7 @@ extension RealSource {
         self.call = call
         do {
             let files = try await Task.detached { try DriverService.files(of: url) }.value
-            let sent = files.map { ["path": $0.path, "size": $0.size] as [String: any Sendable] }
-            let answer = try await drivers.ask(["do": "check", "name": url.lastPathComponent, "files": sent], files: files, call: call)
+            let answer = try await drivers.ask(["do": "check", "name": url.lastPathComponent], files: files, call: call)
             guard let check = DriverCheck.parse(answer) else { return file }
             return Self.file(from: check, fileName: url.lastPathComponent)
         } catch let fault as DriverFault {

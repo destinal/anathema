@@ -115,5 +115,9 @@ extension RealSource {
         }
     }
 
-    private func fail(_ fault: DriverFault, _ model: PCModel) { model.cardSetup?.step = .failed(CardSetup.sentence(fault)) }
+    private func fail(_ fault: DriverFault, _ model: PCModel) {
+        // several causes share a sentence: the log has the word for it
+        NSLog("Finish Setting Up: %@ %@", fault.code, fault.detail ?? "")
+        model.cardSetup?.step = .failed(CardSetup.sentence(fault))
+    }
 }

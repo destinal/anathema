@@ -181,6 +181,17 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(String(decoding: sent[(end + 1)...], as: UTF8.self) == "plistprogram")
     }
 
+    @Test func everyRequestWithBytesListsThem() async throws {
+        let at = FileManager.default.temporaryDirectory.appending(path: "card-\(UUID().uuidString).ucode")
+        try Data("bytes".utf8).write(to: at)
+        defer { try? FileManager.default.removeItem(at: at) }
+        let fake = FakeService(answer: Data(#"{"v":1,"ok":true}"#.utf8) + Data("\n".utf8), expect: 5)
+        _ = try await fake.service.ask(["do": "firmware"], files: [.init(path: "card.ucode", size: 5, url: at)])
+        let end = try #require(fake.received.firstIndex(of: 0x0A))
+        let line = String(decoding: fake.received[..<end], as: UTF8.self)
+        #expect(line.contains(#""files":[{"path":"card.ucode","size":5}]"#))
+    }
+
     @Test func aClosedLineAndACancel() async throws {
         let closed = FakeService(answer: Data(#"{"progress":"checking"}"#.utf8))
         await #expect(throws: DriverFault.self) { _ = try await closed.service.ask(["do": "state"]) }
