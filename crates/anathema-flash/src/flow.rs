@@ -7,6 +7,7 @@
 use crate::disks::{self, Disk};
 use crate::download::{self, Source};
 use crate::event::{Event, Failure, Sink};
+use crate::firmware;
 use crate::macos;
 use crate::texts;
 use crate::safety::{self, Picked, Policy, Refusal};
@@ -272,10 +273,10 @@ pub fn write_disk(env: &Env, req: &WriteRequest, out: &mut dyn Sink) -> Result<(
 
 /// `write_disk` with the copy of macOS in `pack`. The image and the pack are both checked before the drive is looked
 /// up, so the gate knows how large the drive has to be.
-pub fn write_disk_macos(env: &Env, req: &WriteRequest, manifest: Manifest, pack: &Path, out: &mut dyn Sink) -> Result<(), Failure> {
+pub fn write_disk_macos(env: &Env, req: &WriteRequest, manifest: Manifest, firmware: Option<&firmware::List>, pack: &Path, out: &mut dyn Sink) -> Result<(), Failure> {
     let held = hold_picked(env, req);
     let image = write::check_image(req.image, req.sha256, out)?;
-    let copy = macos::PackCopy::check(manifest, pack, out)?;
+    let copy = macos::PackCopy::check(manifest, firmware, pack, out)?;
     gate_and_write(env, req, held, image, Some(copy), out)
 }
 
@@ -351,11 +352,16 @@ fn gate_and_write(env: &Env, req: &WriteRequest, held: Result<Box<dyn Held>, Str
         still(out)
     };
     check(open.as_mut(), out)?;
+    let lacks_firmware = copy.as_ref().is_some_and(|c| c.lacks_firmware);
     match copy.as_mut().zip(size) {
         None => write::write_open(req.image, &image, dest.as_ref(), open, &mut check, out)?,
         Some((c, size)) => write::write_open_with_copy(req.image, &image, c, dest.as_ref(), open, size, &mut check, out)?,
     }
-    out.emit(Event::Next(NEXT_STEPS.iter().map(|s| s.to_string()).collect()));
+    let mut steps: Vec<String> = NEXT_STEPS.iter().map(|s| s.to_string()).collect();
+    if lacks_firmware {
+        steps.push(texts::NO_FIRMWARE_ON_DRIVE.into());
+    }
+    out.emit(Event::Next(steps));
     out.emit(Event::Done);
     Ok(())
 }
@@ -369,13 +375,13 @@ pub fn write_file(image: &Path, sha256: &str, to: &Path, out: &mut dyn Sink) -> 
 }
 
 /// `write_file` with the copy of macOS: a file as large as the smallest drive that takes both.
-pub fn write_file_macos(image: &Path, sha256: &str, to: &Path, manifest: Manifest, pack: &Path, out: &mut dyn Sink) -> Result<(), Failure> {
+pub fn write_file_macos(image: &Path, sha256: &str, to: &Path, manifest: Manifest, firmware: Option<&firmware::List>, pack: &Path, out: &mut dyn Sink) -> Result<(), Failure> {
     let same = |a: &Path| std::fs::canonicalize(to).ok().is_some_and(|t| std::fs::canonicalize(a).ok() == Some(t));
-    if same(image) || same(pack) {
+    if same(image) || same(pack) || same(&firmware::beside(pack)) {
         return Err(Failure::new("io", "The file to write is one of the files to read. Nothing was written.", "Give another name."));
     }
     let scan = write::check_image(image, sha256, out)?;
-    let mut copy = macos::PackCopy::check(manifest, pack, out)?;
+    let mut copy = macos::PackCopy::check(manifest, firmware, pack, out)?;
     let dest = write::FileDest { path: to.to_path_buf() };
     let w = write::open_for_copy(&scan, &copy, &dest)?;
     let size = write::room_for_copy(w.as_ref(), &scan, &copy, &dest, None)?;
@@ -410,7 +416,7 @@ mod tests {
         let list = || Ok(vec![disk.clone()]);
         let env = Env { list: &list, release: &|_| panic!("unmounted"), dest: &|_| panic!("opened"), hold: &hold_nothing };
         let req = WriteRequest { image: Path::new("unused"), sha256: "", picked: Picked::of(&disk), confirm: "Stick", policy: Policy { allow_fixed: false, image_len: 5 } };
-        let copy = macos::PackCopy::check(m, &path, &mut Collect::default()).unwrap();
+        let copy = macos::PackCopy::check(m, None, &path, &mut Collect::default()).unwrap();
         let scan = write::Scan { file_sha: String::new(), raw_len, raw_sha: String::new() };
         let e = gate_and_write(&env, &req, hold_nothing(&disk), scan, Some(copy), &mut Collect::default()).unwrap_err();
         assert_eq!((e.code.as_str(), e.text), ("too-small", Refusal::TooSmall { need }.text()));

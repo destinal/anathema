@@ -3,11 +3,13 @@
 
 use anathema_flash::disks::Disk;
 use anathema_flash::event::{Collect, Event, Failure, Sink};
+use anathema_flash::firmware::{self, List};
 use anathema_flash::flow::{self, Env, Held, WriteRequest};
 use anathema_flash::identity::{self, Identity};
 use anathema_flash::macos;
 use anathema_flash::safety::{self, Picked, Policy};
 use anathema_flash::write::{Dest, Target};
+use anathema_mediapack::firmware::Files;
 use anathema_mediapack::{gpt, At, Manifest, Pack};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -45,6 +47,10 @@ enum Serve {
     Wrong,
     /// only the next answer has one byte changed
     WrongOnce,
+    /// too many requests: this many times more, each with the seconds to wait
+    Busy(usize, u32),
+    /// every answer with this file has one byte changed
+    WrongFile(usize),
     /// after this many body bytes in all, every connection is closed
     Cut(usize),
     /// after this many body bytes in all, every connection goes quiet
@@ -122,12 +128,18 @@ fn answer(mut s: TcpStream, web: Arc<Mutex<Web>>, epoch: u32) {
         w.asked.push((file, from, to));
         let body = w.files[file][from..=to].to_vec();
         let mode = w.mode;
-        if mode == Serve::WrongOnce {
-            w.mode = Serve::Right;
+        match mode {
+            Serve::WrongOnce | Serve::Busy(0, _) => w.mode = Serve::Right,
+            Serve::Busy(n, wait) => w.mode = Serve::Busy(n - 1, wait),
+            _ => {}
         }
         (body, total, from, to, mode)
     };
-    if matches!(mode, Serve::Wrong | Serve::WrongOnce) {
+    if let Serve::Busy(1.., wait) = mode {
+        let _ = s.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: {wait}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+        return;
+    }
+    if matches!(mode, Serve::Wrong | Serve::WrongOnce) || mode == Serve::WrongFile(file) {
         let at = body.len() / 2;
         body[at] ^= 1;
     }
@@ -185,6 +197,48 @@ fn fixture() -> Fixture {
     }
     let manifest = Manifest::parse(&text).unwrap();
     Fixture { server, manifest, text, files }
+}
+
+/// Made-up firmware on a server of its own: five files the drive gets, and two it must not.
+struct Firmware {
+    server: Server,
+    text: String,
+    list: List,
+    files: Vec<Vec<u8>>,
+}
+
+const WANTED: usize = 5;
+
+/// a server nobody answers at
+const NOBODY: &str = "http://127.0.0.1:1";
+
+fn made_up_firmware(first_source: Option<&str>) -> Firmware {
+    firmware_with(first_source, 4096)
+}
+
+fn firmware_with(first_source: Option<&str>, last: usize) -> Firmware {
+    let files: Vec<Vec<u8>> = [900, 1200, 300, 9000, last, 700, 800].iter().enumerate().map(|(i, n)| noise(50 + i as u64, *n)).collect();
+    let server = Server::start(files.clone());
+    let row = |i: usize| serde_json::json!({"file": format!("file{i}"), "path": format!("f{i}"), "size": files[i].len(), "sha256": hex(&Sha256::digest(&files[i])), "licence": "L"});
+    let text = |i: usize| serde_json::json!({"name": "L", "path": format!("f{i}"), "size": files[i].len(), "sha256": hex(&Sha256::digest(&files[i]))});
+    let (mut licence, mut package) = (text(1), row(6));
+    licence["notices"] = vec![text(2)].into();
+    package["package"] = "maker.run".into();
+    let sources: Vec<String> = first_source.into_iter().chain([&server.base[..]]).map(|b| format!("{b}/%s")).collect();
+    let text = serde_json::json!({
+        "sources": sources, "whence": row(0),
+        "licences": [licence, {"name": "M", "embedded": true, "sha256": hex(&[1; 32])}],
+        "files": [row(3), row(4), row(5), package],
+        "cards": [{"files": ["file3", "file4"]}, {"files": ["file5"], "on": false}, {"files": ["file6"]}],
+    })
+    .to_string();
+    Firmware { server, list: List::parse(&text).unwrap(), text, files }
+}
+
+fn has_all(f: &Firmware, path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else { return false };
+    let room = file.metadata().unwrap().len();
+    Files::open(file, 0, room).is_ok_and(|there| f.files[..WANTED].iter().all(|d| there.read(&Sha256::digest(d).into()).is_ok_and(|r| r == *d)))
 }
 
 /// where the test image's one partition lies
@@ -306,8 +360,25 @@ impl At for Part {
 
 /// The pack on drive `d`, found and read the way the installer does it.
 fn check_pack_on(d: &Sparse, f: &Fixture) {
-    let (start, len) = gpt::find_pack(&d.get(0, gpt::FRONT)).expect("no pack partition");
+    let (_, len) = gpt::find_pack(&d.get(0, gpt::FRONT)).expect("no pack partition");
     assert_eq!(len, f.manifest.pack_len);
+    check_blocks_on(d, f);
+}
+
+/// The pack, and behind it in the same partition the firmware: what `Media::firmware` in anathema-core opens.
+fn check_both_on(d: &Sparse, f: &Fixture, w: &Firmware) {
+    check_blocks_on(d, f);
+    let (start, len) = gpt::find_pack(&d.get(0, gpt::FRONT)).unwrap();
+    let part = Part(d.get(start, len as usize));
+    let there = Files::open(part, f.manifest.pack_len, len - f.manifest.pack_len).expect("no firmware");
+    assert_eq!(there.list().count(), WANTED);
+    for data in &w.files[..WANTED] {
+        assert_eq!(there.read(&Sha256::digest(data).into()).unwrap(), *data);
+    }
+}
+
+fn check_blocks_on(d: &Sparse, f: &Fixture) {
+    let (start, len) = gpt::find_pack(&d.get(0, gpt::FRONT)).expect("no pack partition");
     let pack = Pack::open(Part(d.get(start, len as usize)), f.manifest.clone()).unwrap();
     for b in &f.manifest.blocks {
         assert_eq!(pack.read(b).unwrap(), &f.files[b.file][b.offset as usize..][..b.len as usize]);
@@ -443,7 +514,7 @@ fn a_file_gets_the_image_the_pack_and_the_table() {
     // whatever was in the file before goes
     fs::write(&to, vec![9u8; 30 << 20]).unwrap();
     let mut sink = Collect::default();
-    flow::write_file_macos(&img_path, &sha, &to, f.manifest.clone(), &pack, &mut sink).unwrap();
+    flow::write_file_macos(&img_path, &sha, &to, f.manifest.clone(), None, &pack, &mut sink).unwrap();
     let d = fs::read(&to).unwrap();
     assert_eq!(d.len() as u64, gpt::drive_len(img.len() as u64, f.manifest.pack_len));
     let drive = Sparse::of(&d);
@@ -471,13 +542,13 @@ fn a_damaged_pack_or_the_wrong_target_is_refused_before_the_file_is_touched() {
     flipped[f.manifest.blocks[3].at as usize] ^= 1;
     for bad in [flipped, good[..5000].to_vec(), vec![0; good.len()]] {
         fs::write(&pack, bad).unwrap();
-        let e = flow::write_file_macos(&img_path, &sha, &to, f.manifest.clone(), &pack, &mut Collect::default()).unwrap_err();
+        let e = flow::write_file_macos(&img_path, &sha, &to, f.manifest.clone(), None, &pack, &mut Collect::default()).unwrap_err();
         assert_eq!(e.code, "macos-pack");
         assert!(!to.exists());
     }
     fs::write(&pack, &good).unwrap();
     for to in [&pack, &img_path] {
-        assert!(flow::write_file_macos(&img_path, &sha, to, f.manifest.clone(), &pack, &mut Collect::default()).is_err());
+        assert!(flow::write_file_macos(&img_path, &sha, to, f.manifest.clone(), None, &pack, &mut Collect::default()).is_err());
     }
     assert_eq!((fs::read(&pack).unwrap(), fs::read(&img_path).unwrap()), (good, img));
 }
@@ -659,6 +730,7 @@ fn drive() -> Shared {
 
 struct Rig {
     f: Fixture,
+    w: Firmware,
     dir: tempfile::TempDir,
     img: Vec<u8>,
     sha: String,
@@ -668,9 +740,10 @@ struct Rig {
 fn rig() -> Rig {
     let f = fixture();
     let dir = tempfile::tempdir().unwrap();
-    let pack = fetch(&f, &dir.path().join("cache")).unwrap();
+    let w = made_up_firmware(None);
+    let pack = macos::fetch_all(&f.manifest, Some(&w.list), &dir.path().join("cache"), &mut Collect::default()).unwrap();
     let (_, sha, img) = image_file(dir.path());
-    Rig { f, dir, img, sha, pack }
+    Rig { f, w, dir, img, sha, pack }
 }
 
 struct Ran {
@@ -717,7 +790,7 @@ fn run(r: &Rig, mem: &Shared, size: u64, sector: u64) -> Ran {
     let log = Arc::new(Mutex::new((Vec::new(), usize::MAX, 0)));
     let mut sink = Watch(mem.clone(), log.clone());
     let req = WriteRequest { image: &r.dir.path().join("image.img"), sha256: &r.sha, picked: Picked::of(&disk), confirm: "Stick AAA1", policy: Policy::default() };
-    let result = flow::write_disk_macos(&Env { list: &list, release: &release, dest: &dest, hold: &flow::hold_nothing }, &req, r.f.manifest.clone(), &r.pack, &mut sink);
+    let result = flow::write_disk_macos(&Env { list: &list, release: &release, dest: &dest, hold: &flow::hold_nothing }, &req, r.f.manifest.clone(), Some(&r.w.list), &r.pack, &mut sink);
     let (events, image_ops, image_snapshots) = log.lock().unwrap().clone();
     let opened = *opened.lock().unwrap();
     Ran { result, ops: mem.lock().unwrap().ops, image_ops, image_snapshots, opened, released: released.get(), events }
@@ -736,7 +809,9 @@ fn a_drive_gets_everything_through_one_handle() {
     assert_eq!(steps(&ran.events), ["verify-image", "verify-image", "disks", "unmount", "write", "readback", "write-macos", "readback-macos", "table"]);
     assert_eq!(ran.events.last(), Some(&Event::Done));
     let d = &mem.lock().unwrap().data;
-    check_pack_on(d, &r.f);
+    check_both_on(d, &r.f, &r.w);
+    assert!(!ran.events.iter().any(|e| matches!(e, Event::Warn(_))));
+    assert!(ran.events.contains(&Event::Next(anathema_flash::NEXT_STEPS.iter().map(|s| s.to_string()).collect())));
     assert_eq!(d.get(gpt::FRONT as u64, r.img.len() - gpt::FRONT), &r.img[gpt::FRONT..]);
     let front = table_at(d, 1).unwrap();
     assert_eq!(table_at(d, SIZE / 512 - 1), Some(front));
@@ -762,7 +837,7 @@ fn a_failure_after_the_image_leaves_a_plain_installer() {
                 let what = format!("{fault:?} at {at}, gone {gone}");
                 match ran.result {
                     // harmless: a bit in a byte nobody needs, or a sync that was not one
-                    Ok(()) => check_pack_on(d, &r.f),
+                    Ok(()) => check_both_on(d, &r.f, &r.w),
                     // pulled: the installer's table cannot be written after the copy, and the program says so
                     Err(e) if gone => {
                         assert_eq!(e.code, "macos-table", "{what}: {}", e.text);
@@ -950,11 +1025,11 @@ fn a_swap_during_the_pack_check_or_before_the_open_writes_nothing() {
             });
             let text = safety::confirm_text(std::slice::from_ref(&disk), &disk);
             let req = WriteRequest { image: &r.dir.path().join("image.img"), sha256: &r.sha, picked: Picked::of(&disk), confirm: &text, policy: Policy::default() };
-            let result = flow::write_disk_macos(&Env { list: &list, release: &release, dest: &dest, hold: &hold }, &req, r.f.manifest.clone(), &r.pack, &mut sink);
+            let result = flow::write_disk_macos(&Env { list: &list, release: &release, dest: &dest, hold: &hold }, &req, r.f.manifest.clone(), Some(&r.w.list), &r.pack, &mut sink);
             let what = format!("serial {serial:?}, replugged {replugged}, {when:?}");
             if when == Swap::Never {
                 result.unwrap_or_else(|e| panic!("{what}: {}", e.text));
-                check_pack_on(&first.lock().unwrap().data, &r.f);
+                check_both_on(&first.lock().unwrap().data, &r.f, &r.w);
                 continue;
             }
             assert_eq!(result.unwrap_err().code, "disk-changed", "{what}");
@@ -964,6 +1039,216 @@ fn a_swap_during_the_pack_check_or_before_the_open_writes_nothing() {
             }
         }
     }
+}
+
+// ---- the firmware behind the pack ----
+
+/// `fetch_all` for a pack that is there already; (is every file there, the events).
+fn fetch_firmware(f: &Fixture, w: &Firmware, cache: &Path) -> (bool, Vec<Event>) {
+    let mut sink = Collect::default();
+    let pack = macos::fetch_all(&f.manifest, Some(&w.list), cache, &mut sink).expect("the copy of macOS is good without the firmware");
+    assert!(finished(f, &pack));
+    let ev = sink.0.lock().unwrap().clone();
+    (has_all(w, &firmware::beside(&pack)), ev)
+}
+
+fn warnings(ev: &[Event]) -> Vec<&str> {
+    ev.iter().filter_map(|e| if let Event::Warn(t) = e { Some(t.as_str()) } else { None }).collect()
+}
+
+const NOT_FETCHED: &str = "The Wi-Fi files for macOS couldn't be downloaded. The USB drive will work without them, but the PC you install on then needs an internet connection during the installation, or its Wi-Fi may not work in macOS.";
+const NOT_ON_DRIVE: &str = "This drive has no Wi-Fi files for macOS, because they couldn't be downloaded. Connect that PC to the internet in the installer, or its Wi-Fi may not work in macOS. To get them, make the drive again later.";
+
+#[test]
+fn the_firmware_is_downloaded_once_and_only_what_is_wanted() {
+    let (f, w, dir) = (fixture(), made_up_firmware(None), tempfile::tempdir().unwrap());
+    let (there, ev) = fetch_firmware(&f, &w, dir.path());
+    assert!(there);
+    assert_eq!((steps(&ev), warnings(&ev)), (vec!["macos", "firmware"], vec![]));
+    assert!(matches!(ev.last(), Some(Event::Progress { done, total, .. }) if done == total));
+    // neither the card's that is off nor the maker's package
+    assert_eq!(w.server.asked().iter().map(|a| a.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    w.server.mode(Serve::Right);
+    let (there, ev) = fetch_firmware(&f, &w, dir.path());
+    assert!(there && w.server.asked().is_empty() && !steps(&ev).contains(&"firmware"));
+
+    // one damaged, and a file cut short: only what is not there is asked for
+    let path = dir.path().join("macos-26C62.firmware");
+    let good = fs::read(&path).unwrap();
+    let mut flipped = good.clone();
+    *flipped.iter_mut().rfind(|b| **b != 0).unwrap() ^= 1;
+    for (bad, asks) in [(flipped, 1), (good[..good.len() - 4096].to_vec(), 1), (good[..70_000].to_vec(), WANTED - 1), (vec![], WANTED), (vec![3; 100_000], WANTED)] {
+        fs::write(&path, &bad).unwrap();
+        w.server.mode(Serve::Right);
+        assert!(fetch_firmware(&f, &w, dir.path()).0);
+        assert_eq!(w.server.asked().len(), asks, "{} bytes", bad.len());
+        assert_eq!(fs::read(&path).unwrap().len(), good.len());
+    }
+}
+
+#[test]
+fn a_server_that_is_away_or_wrong_leaves_the_copy_without_firmware() {
+    let f = fixture();
+    // away: the connection is refused
+    let mut w = made_up_firmware(None);
+    w.list = List::parse(&w.text.replace(&w.server.base, NOBODY)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (there, ev) = fetch_firmware(&f, &w, dir.path());
+    assert_eq!((there, warnings(&ev)), (false, vec![NOT_FETCHED]));
+
+    // wrong or broken off; what did arrive right is not asked for again
+    let w = made_up_firmware(None);
+    for mode in [Serve::Wrong, Serve::WrongFile(4), Serve::Cut(2000)] {
+        let dir = tempfile::tempdir().unwrap();
+        w.server.mode(mode);
+        let (there, ev) = fetch_firmware(&f, &w, dir.path());
+        assert_eq!((there, warnings(&ev)), (false, vec![NOT_FETCHED]));
+        let details: String = ev.iter().filter_map(|e| if let Event::Log(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert!(details.contains(&w.server.base), "{details}");
+        w.server.mode(Serve::Right);
+        let (there, ev) = fetch_firmware(&f, &w, dir.path());
+        assert!(there && warnings(&ev).is_empty());
+        if mode == Serve::WrongFile(4) {
+            assert!(w.server.asked().len() < WANTED, "{:?}", w.server.asked());
+        }
+    }
+    // one wrong answer is asked again, and a source that is away or wrong leaves it to the next one
+    w.server.mode(Serve::WrongOnce);
+    assert!(fetch_firmware(&f, &w, tempfile::tempdir().unwrap().path()).0);
+    assert!(fetch_firmware(&f, &made_up_firmware(Some(NOBODY)), tempfile::tempdir().unwrap().path()).0);
+    let wrong = made_up_firmware(None);
+    wrong.server.mode(Serve::Wrong);
+    assert!(fetch_firmware(&f, &made_up_firmware(Some(&wrong.server.base)), tempfile::tempdir().unwrap().path()).0);
+    assert!(!wrong.server.asked().is_empty());
+}
+
+/// As gitlab.com and git.kernel.org do when many files are asked for.
+#[test]
+fn a_busy_server_is_waited_for_and_left_alone_when_it_asks_for_long() {
+    let (f, w, dir) = (fixture(), made_up_firmware(None), tempfile::tempdir().unwrap());
+    macos::fetch(&f.manifest, dir.path(), &mut Collect::default()).unwrap();
+    w.server.mode(Serve::Busy(3, 1));
+    let start = std::time::Instant::now();
+    let (there, ev) = fetch_firmware(&f, &w, dir.path());
+    assert!(there && warnings(&ev).is_empty(), "{ev:?}");
+    assert!(start.elapsed().as_secs() >= 1 && w.server.asked().len() == WANTED + 3, "{:?}", w.server.asked());
+
+    // an hour: the other source has them, and this one is asked no more than once by each connection
+    let busy = made_up_firmware(None);
+    busy.server.mode(Serve::Busy(1000, 3600));
+    let w = made_up_firmware(Some(&busy.server.base));
+    assert!(fetch_firmware(&f, &w, tempfile::tempdir().unwrap().path()).0);
+    assert!((1..=2).contains(&busy.server.asked().len()), "{:?}", busy.server.asked());
+    // and nobody else has them
+    let (there, ev) = fetch_firmware(&f, &busy, tempfile::tempdir().unwrap().path());
+    assert_eq!((there, warnings(&ev)), (false, vec![NOT_FETCHED]));
+}
+
+#[test]
+fn a_drive_gets_all_of_the_firmware_or_none() {
+    let mut r = rig();
+    let path = firmware::beside(&r.pack);
+    let good = fs::read(&path).unwrap();
+    let with = run(&r, &drive(), SIZE, 512);
+    with.result.unwrap();
+
+    let mut flipped = good.clone();
+    *flipped.iter_mut().rfind(|b| **b != 0).unwrap() ^= 1;
+    for bad in [Some(flipped), Some(good[..good.len() - 4096].to_vec()), Some(vec![]), None] {
+        match &bad {
+            Some(b) => fs::write(&path, b).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        let what = bad.map(|b| b.len());
+        let mem = drive();
+        let ran = run(&r, &mem, SIZE, 512);
+        ran.result.unwrap();
+        check_pack_on(&mem.lock().unwrap().data, &r.f);
+        assert_eq!(warnings(&ran.events), [NOT_ON_DRIVE], "{what:?}");
+        // where every app shows it
+        let next = ran.events.iter().find_map(|e| if let Event::Next(s) = e { Some(s.clone()) } else { None }).unwrap();
+        assert_eq!((next.len(), next.last().unwrap().as_str()), (anathema_flash::NEXT_STEPS.len() + 1, NOT_ON_DRIVE), "{what:?}");
+    }
+
+    // files of another list are not enough for this one
+    fs::write(&path, &good).unwrap();
+    let mut list: serde_json::Value = serde_json::from_str(&r.w.text).unwrap();
+    list["whence"]["sha256"] = hex(&[9; 32]).into();
+    r.w.list = List::parse(&list.to_string()).unwrap();
+    let mem = drive();
+    let ran = run(&r, &mem, SIZE, 512);
+    ran.result.unwrap();
+    check_pack_on(&mem.lock().unwrap().data, &r.f);
+    assert_eq!(warnings(&ran.events), [NOT_ON_DRIVE]);
+}
+
+/// A drive written with firmware and then without has the same bytes as one that never had any, where anyone looks.
+#[test]
+fn a_file_with_firmware_is_longer_and_without_as_before() {
+    let r = rig();
+    let to = r.dir.path().join("drive.img");
+    let img = r.dir.path().join("image.img");
+    let write = |list: Option<&List>| {
+        let mut sink = Collect::default();
+        flow::write_file_macos(&img, &r.sha, &to, r.f.manifest.clone(), list, &r.pack, &mut sink).unwrap();
+        let ev = sink.0.lock().unwrap().clone();
+        (fs::read(&to).unwrap(), ev)
+    };
+    let (with, ev) = write(Some(&r.w.list));
+    check_both_on(&Sparse::of(&with), &r.f, &r.w);
+    assert_eq!(with.len() as u64, gpt::drive_len(r.img.len() as u64, r.f.manifest.pack_len + fs::metadata(firmware::beside(&r.pack)).unwrap().len()));
+    assert_eq!(steps(&ev), ["verify-image", "verify-image", "write", "readback", "write-macos", "readback-macos", "table"]);
+    let (without, ev) = write(None);
+    check_pack_on(&Sparse::of(&without), &r.f);
+    assert_eq!((without.len() as u64, warnings(&ev)), (gpt::drive_len(r.img.len() as u64, r.f.manifest.pack_len), vec![]));
+    let start = gpt::pack_start(r.img.len() as u64) as usize;
+    assert_eq!(without[start..][..r.f.manifest.pack_len as usize], with[start..][..r.f.manifest.pack_len as usize]);
+    // the firmware beside the pack is read, so it is no place to write to
+    let beside = firmware::beside(&r.pack);
+    assert!(flow::write_file_macos(&img, &r.sha, &beside, r.f.manifest.clone(), Some(&r.w.list), &r.pack, &mut Collect::default()).is_err());
+    assert!(has_all(&r.w, &beside));
+}
+
+/// Large enough for the copy alone, but not for the firmware: refused like any other, and nothing on it is changed.
+#[test]
+fn a_drive_too_small_for_the_firmware_is_refused_untouched() {
+    let mut r = rig();
+    // more than the whole MiB sizes are rounded to
+    r.w = firmware_with(None, 1_100_000);
+    assert!(fetch_firmware(&r.f, &r.w, r.pack.parent().unwrap()).0);
+    // an image this size makes the numbers pass the smallest drive there is
+    let copy = |list| macos::PackCopy::check(r.f.manifest.clone(), list, &r.pack, &mut Collect::default()).unwrap();
+    let image_len = 3_000_000_000;
+    let (alone, both) = (copy(None).drive_len(image_len), copy(Some(&r.w.list)).drive_len(image_len));
+    assert_eq!(alone, gpt::drive_len(image_len, r.f.manifest.pack_len));
+    assert_eq!(both, gpt::drive_len(image_len, r.f.manifest.pack_len + fs::metadata(firmware::beside(&r.pack)).unwrap().len()));
+
+    // through the whole flow, with a drive that says so only once it is open: the listing is the same, the handle is asked
+    let small = gpt::drive_len(r.img.len() as u64, r.f.manifest.pack_len);
+    let need = copy(Some(&r.w.list)).drive_len(r.img.len() as u64);
+    assert!(small < need, "{small} {need}");
+    let scan = anathema_flash::write::check_image(&r.dir.path().join("image.img"), &r.sha, &mut Collect::default()).unwrap();
+    for (size, list, fits) in [(small, None, true), (small, Some(&r.w.list), false), (need, Some(&r.w.list), true)] {
+        let mem = drive();
+        mem.lock().unwrap().data.size = size;
+        let disk = stick(size, 512);
+        let dest = Stick(mem.clone(), Arc::new(Mutex::new(0)), disk.identity());
+        let c = copy(list);
+        let open = anathema_flash::write::open_for_copy(&scan, &c, &dest).unwrap();
+        let room = anathema_flash::write::room_for_copy(open.as_ref(), &scan, &c, &dest, Some(size));
+        assert_eq!(room.as_ref().map_err(|e| e.code.as_str()), if fits { Ok(&size) } else { Err("too-small") });
+        let m = mem.lock().unwrap();
+        assert_eq!((m.ops, m.cleared), (0, 0));
+    }
+
+    // what is said before anything is downloaded counts them too
+    let Event::Macos { download, drive, .. } = macos::info(Some(&r.f.manifest), Some(&r.w.list)) else { panic!() };
+    assert_eq!(download, r.f.manifest.download_len() + r.w.list.len());
+    assert!(r.w.list.len() == fs::metadata(firmware::beside(&r.pack)).unwrap().len() && drive >= 2_000_000_000);
+    let mut big = r.f.manifest.clone();
+    big.pack_len = 10_000_000_512;
+    let bigger = macos::smallest_drive(&big, Some(&r.w.list)) - macos::smallest_drive(&big, None);
+    assert!(bigger + (1 << 20) > r.w.list.len() && bigger > 0, "{bigger}");
 }
 
 // ---- the program ----
@@ -1061,5 +1346,47 @@ fn the_program_downloads_and_writes() {
         let data = fs::read(target).unwrap();
         assert_eq!(data.len() as u64, need);
         check_pack_on(&Sparse::of(&data), &f);
+    }
+}
+
+/// The program with a list: the order of the events the apps read, the drive with the firmware, and one without.
+#[test]
+fn the_program_takes_the_firmware_along() {
+    let (f, w, dir) = (fixture(), made_up_firmware(None), tempfile::tempdir().unwrap());
+    let (manifest, list) = (dir.path().join("macos.txt"), dir.path().join("firmware.json"));
+    fs::write(&manifest, &f.text).unwrap();
+    fs::write(&list, &w.text).unwrap();
+    let rel = dir.path().join("rel");
+    let o = Command::new(env!("CARGO_BIN_EXE_anathema-flash")).args(["test-release", "--mb", "2", "--version", "0.0.1", "--out"]).arg(&rel).output().unwrap();
+    let release: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let key = PathBuf::from(release["test_key"].as_str().unwrap());
+    let fake = dir.path().join("fake-drive");
+    let env: [(&str, &Path); 4] = [("ANATHEMA_FLASH_TEST_MANIFEST", &manifest), ("ANATHEMA_FLASH_TEST_FIRMWARE", &list), ("ANATHEMA_FLASH_TEST_KEY", &key), ("ANATHEMA_FLASH_FAKE_DISK", &fake)];
+    let (_, ev) = cli(&env, &["macos-info", "--json"]);
+    assert_eq!(ev[0]["download"], f.manifest.download_len() + w.list.len());
+
+    let (img, sha, _) = image_file(dir.path());
+    let id = identity::token("TEST-FILE", "1");
+    for (mode, there) in [(Serve::Wrong, false), (Serve::Right, true)] {
+        w.server.mode(mode);
+        let cache = dir.path().join(format!("cache{there}"));
+        let (code, ev) = cli(&env, &["fetch", "--json", "--macos", "--version", "0.0.1", "--base", rel.to_str().unwrap(), "--cache", cache.to_str().unwrap()]);
+        let pack = cache.join("macos-26C62.pack");
+        assert_eq!(code, Some(0), "{ev:?}");
+        assert_eq!(ev.last().unwrap(), &serde_json::json!({"event": "macos-fetched", "path": pack.to_str().unwrap(), "bytes": f.manifest.pack_len}));
+        assert_eq!(ev.iter().any(|e| e["event"] == "warn" && e["text"] == NOT_FETCHED), !there);
+        assert!(!ev.iter().any(|e| e["event"] == "error"));
+
+        let disk = ["--disk", "testfile", "--model", "Test drive (file)", "--size", "16000000000", "--identity", &id, "--confirm", "Test drive (file) FILE"];
+        let (code, ev) = cli(&env, &[&["write", "--json", "--image", img.to_str().unwrap(), "--sha256", &sha, "--macos", pack.to_str().unwrap()][..], &disk[..]].concat());
+        assert_eq!((code, ev.last().unwrap()["event"].as_str()), (Some(0), Some("done")), "{ev:?}");
+        let d = Sparse::of(&fs::read(&fake).unwrap());
+        let next = ev.iter().find(|e| e["event"] == "next").unwrap()["steps"].as_array().unwrap().clone();
+        if there {
+            check_both_on(&d, &f, &w);
+        } else {
+            check_pack_on(&d, &f);
+        }
+        assert_eq!(next.last().unwrap() == NOT_ON_DRIVE, !there);
     }
 }

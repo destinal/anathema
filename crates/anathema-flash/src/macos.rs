@@ -7,6 +7,7 @@
 //! not find it, are written last: the table once, and until then the drive has none.
 
 use crate::event::{Event, Failure, Sink};
+use crate::firmware::{self, List};
 use crate::platform;
 use crate::texts;
 use crate::write::{write_first, Target, Throttle, CHUNK};
@@ -39,15 +40,15 @@ pub fn manifest() -> Option<Manifest> {
     Manifest::embedded()
 }
 
-/// The smallest drive the copy is offered for.
-pub fn smallest_drive(m: &Manifest) -> u64 {
-    gpt::drive_len(IMAGE_ROOM, m.pack_len).max(crate::MIN_DRIVE_BYTES)
+/// The smallest drive the copy is offered for, with the firmware that goes along.
+pub fn smallest_drive(m: &Manifest, firmware: Option<&List>) -> u64 {
+    gpt::drive_len(IMAGE_ROOM, m.pack_len + firmware.map_or(0, List::len)).max(crate::MIN_DRIVE_BYTES)
 }
 
 /// The `macos` event.
-pub fn info(m: Option<&Manifest>) -> Event {
+pub fn info(m: Option<&Manifest>, firmware: Option<&List>) -> Event {
     match m {
-        Some(m) => Event::Macos { available: true, build: m.build.clone(), download: m.download_len(), drive: smallest_drive(m) },
+        Some(m) => Event::Macos { available: true, build: m.build.clone(), download: m.download_len() + firmware.map_or(0, List::len), drive: smallest_drive(m, firmware) },
         None => Event::Macos { available: false, build: String::new(), download: 0, drive: 0 },
     }
 }
@@ -107,7 +108,7 @@ fn still_to_take(f: &File, pack_len: u64) -> io::Result<u64> {
     Ok(pack_len.saturating_sub(taken))
 }
 
-fn client() -> Result<reqwest::blocking::Client, String> {
+pub(crate) fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .user_agent("anathema-flash")
         .connect_timeout(Duration::from_secs(20))
@@ -201,6 +202,15 @@ fn download(m: &Manifest, missing: &[&Block], f: &File, mut on_bytes: impl FnMut
         }
         result
     })
+}
+
+/// `fetch`, and beside the pack the firmware for the drive. That may fail: the copy is good without it.
+pub fn fetch_all(m: &Manifest, firmware: Option<&List>, cache: &Path, out: &mut dyn Sink) -> Result<PathBuf, Failure> {
+    let pack = fetch(m, cache, out)?;
+    if let Some(l) = firmware {
+        firmware::fetch(l, &pack, out);
+    }
+    Ok(pack)
 }
 
 /// Gathers the pack of `m` into `<cache>/macos-<build>.pack`, keeping what is already there and right.
@@ -329,16 +339,25 @@ fn write_checked(d: &mut dyn Target, size: u64, off: u64, data: &[u8], what: &st
     Ok(())
 }
 
+fn changed(what: &str) -> String {
+    format!("{what} did not read back as written; it can be the stick, the USB port, or another program or Windows changing the drive")
+}
+
 /// A checked pack, ready to go on a drive.
 pub struct PackCopy {
     pack: Pack<File>,
+    /// what goes behind it in the same partition
+    firmware: Option<Vec<u8>>,
+    /// there should have been firmware
+    pub(crate) lacks_firmware: bool,
     /// the id of the new partition
     unique: [u8; 16],
 }
 
 impl PackCopy {
-    /// Opens the pack at `path` and checks every block of it. Comes before the drive is touched.
-    pub fn check(m: Manifest, path: &Path, out: &mut dyn Sink) -> Result<PackCopy, Failure> {
+    /// Opens the pack at `path` and checks every block of it, and the firmware beside it. Comes before the drive is
+    /// touched. Without all the files of `firmware` the pack goes on the drive alone.
+    pub fn check(m: Manifest, firmware: Option<&List>, path: &Path, out: &mut dyn Sink) -> Result<PackCopy, Failure> {
         let bad = |e: io::Error| texts::macos_copy_unusable().details(format!("{}: {e}", path.display()));
         out.emit(Event::Step { id: "verify-image", title: "Checking the copy of macOS".into() });
         let pack = Pack::open(File::open(path).map_err(bad)?, m).map_err(bad)?;
@@ -352,12 +371,22 @@ impl PackCopy {
             }
         }
         let unique = platform::random_guid().map_err(|e| texts::macos_copy_unusable().details(format!("the system gave no random numbers: {e}")))?;
-        Ok(PackCopy { pack, unique })
+        let files = firmware.and_then(|l| l.load(&firmware::beside(path)));
+        let lacks_firmware = firmware.is_some() && files.is_none();
+        if lacks_firmware {
+            out.emit(Event::Warn(texts::NO_FIRMWARE_ON_DRIVE.into()));
+        }
+        Ok(PackCopy { pack, firmware: files, lacks_firmware, unique })
     }
 
-    /// The smallest drive for an image of `image_len` bytes and this pack.
+    /// The length of its partition.
+    fn len(&self) -> u64 {
+        self.pack.manifest().pack_len + self.firmware.as_ref().map_or(0, |f| f.len() as u64)
+    }
+
+    /// The smallest drive for an image of `image_len` bytes and this copy.
     pub fn drive_len(&self, image_len: u64) -> u64 {
-        gpt::drive_len(image_len, self.pack.manifest().pack_len)
+        gpt::drive_len(image_len, self.len())
     }
 
     /// Puts the pack behind the image of `image_len` bytes that is on `d`, and then writes the partition table that
@@ -381,7 +410,7 @@ impl PackCopy {
 
         out.emit(Event::Step { id: "table", title: "Adding the copy to the partition table".into() });
         let table = installer.len().min(gpt::FRONT);
-        let (mut front, back) = gpt::with_pack(&installer[..table], size, start, self.pack.manifest().pack_len, self.unique)?;
+        let (mut front, back) = gpt::with_pack(&installer[..table], size, start, self.len(), self.unique)?;
         front.extend_from_slice(&installer[table..]);
         // the second copy first: the start is what makes the drive one with a table
         write_checked(d, size, size - gpt::BACK as u64, &back, "the partition table at the end of the drive")?;
@@ -390,7 +419,10 @@ impl PackCopy {
 
     fn blocks_to(&mut self, d: &mut dyn Target, size: u64, start: u64, out: &mut dyn Sink) -> Result<(), String> {
         let m = self.pack.manifest();
-        let total = m.download_len();
+        let firmware = self.firmware.as_deref().unwrap_or_default();
+        let total = m.download_len() + firmware.len() as u64;
+        // behind the pack, where a program that doesn't know of it never looks
+        let parts = || firmware.chunks(CHUNK).enumerate().map(|(i, c)| (start + m.pack_len + (i * CHUNK) as u64, c));
         let name = |b: &Block| format!("the block at {} of {}", b.offset, m.files[b.file].name);
 
         out.emit(Event::Step { id: "write-macos", title: format!("Adding macOS {} to the drive", m.build) });
@@ -406,6 +438,13 @@ impl PackCopy {
                 out.emit(Event::Progress { done, total, unit: "bytes" });
             }
         }
+        for (at, part) in parts() {
+            write_drive(d, size, at, part).map_err(|e| format!("writing the firmware: {e}"))?;
+            done += part.len() as u64;
+            if t.due() || done == total {
+                out.emit(Event::Progress { done, total, unit: "bytes" });
+            }
+        }
         d.flush().and_then(|()| d.sync()).map_err(|e| format!("flushing the drive: {e}"))?;
 
         out.emit(Event::Step { id: "readback-macos", title: "Checking the copy of macOS".into() });
@@ -414,9 +453,18 @@ impl PackCopy {
         for b in &m.blocks {
             let data = read_drive(d, size, start + b.at, b.len as usize).map_err(|e| format!("reading back {}: {e}", name(b)))?;
             if !b.is_right(&data) {
-                return Err(format!("{} did not read back as written; it can be the stick, the USB port, or another program or Windows changing the drive", name(b)));
+                return Err(changed(&name(b)));
             }
             done += b.len as u64;
+            if t.due() || done == total {
+                out.emit(Event::Progress { done, total, unit: "bytes" });
+            }
+        }
+        for (at, part) in parts() {
+            if read_drive(d, size, at, part.len()).map_err(|e| format!("reading back the firmware: {e}"))? != part {
+                return Err(changed("the firmware"));
+            }
+            done += part.len() as u64;
             if t.due() || done == total {
                 out.emit(Event::Progress { done, total, unit: "bytes" });
             }

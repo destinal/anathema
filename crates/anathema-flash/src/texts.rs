@@ -4,6 +4,11 @@
 
 use crate::event::Failure;
 
+/// While downloading. The drive is made all the same.
+pub const NO_FIRMWARE_FETCHED: &str = "The Wi-Fi files for macOS couldn't be downloaded. The USB drive will work without them, but the PC you install on then needs an internet connection during the installation, or its Wi-Fi may not work in macOS.";
+/// After writing a drive without them, below the next steps: every app shows those.
+pub const NO_FIRMWARE_ON_DRIVE: &str = "This drive has no Wi-Fi files for macOS, because they couldn't be downloaded. Connect that PC to the internet in the installer, or its Wi-Fi may not work in macOS. To get them, make the drive again later.";
+
 #[cfg(windows)]
 const WINDOWS_THAT_HOLD: &str = "File Explorer windows and disk tools";
 #[cfg(target_os = "macos")]
