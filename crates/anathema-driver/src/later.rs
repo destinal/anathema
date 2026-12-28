@@ -3,7 +3,7 @@
 //! after the password, by its own list. The companion app starts this and reads the events, one JSON object a line.
 
 use crate::firmware::List;
-use anathema_core::firmware::{Installed, Lack};
+use anathema_core::firmware::{Installed, Lack, FILE, KEPT};
 use anathema_media::http;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -146,6 +146,6 @@ pub fn run(args: &[String]) -> i32 {
     let drivers = drivers(Path::new(DRIVERS));
     let has = |k: &str| drivers.iter().any(|d| d == k);
     let cache = anathema_core::default_cache();
-    let on = Installed::new(a.pci.clone(), a.usb.clone(), &has);
+    let on = Installed::new(a.pci.clone(), a.usb.clone(), &has).from_file(Path::new(KEPT).join(FILE));
     step(&a, &on, &List::ours(), &cache, free(&cache), &mut |v| println!("{v}"))
 }

@@ -6,7 +6,7 @@ use crate::{ev, fail, fetch, Args};
 use anathema_media::blockstore::{self, Store};
 use anathema_media::kdk::{extract::MARKER, pin::KDK_27};
 use anathema_media::{http, readat::ReadAt};
-use anathema_mediapack::{firmware::Files, gpt, At, Block, Manifest, Pack};
+use anathema_mediapack::{gpt, At, Block, Manifest, Pack};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::fs::File;
@@ -71,12 +71,6 @@ impl Media {
 
     fn manifest(&self) -> &Manifest {
         self.pack.manifest()
-    }
-
-    /// The firmware files behind the pack. An older drive has none.
-    pub fn firmware(&self) -> io::Result<Files<Place>> {
-        let from = Place(self.raw.0.try_clone()?, self.raw.1);
-        Files::open(from, self.manifest().pack_len, self.room.saturating_sub(self.manifest().pack_len))
     }
 
     /// The block from the drive, or from the network when the drive's is no good.
@@ -596,26 +590,6 @@ mod tests {
         assert_eq!(media.block(&w.manifest.blocks[1]).unwrap(), &w.pkg[..PKG_CHUNK]);
         assert_eq!(w.fetch(&d, &drive, &["--accept-license"]).unwrap(), 0);
         w.assert_complete(&d);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A whole drive and a copied partition, each with and without firmware behind the pack; a table that promises more
-    /// than the drive has.
-    #[test]
-    fn firmware_is_found_behind_the_pack_and_the_pack_still_reads() {
-        use anathema_mediapack::firmware;
-        let w = world(false);
-        let file = vec![5u8; 9000];
-        let sha: [u8; 32] = Sha256::digest(&file).into();
-        let mut long = w.pack.clone();
-        long.extend(firmware::build(&[file.clone()]).unwrap());
-        let d = tmp("firmware");
-        assert_eq!(w.open(&d, &long).unwrap().firmware().unwrap().read(&sha).unwrap(), file);
-        assert_eq!(w.open(&d, &w.pack).unwrap().firmware().err().unwrap().kind(), io::ErrorKind::NotFound);
-        assert_eq!(w.fetch(&d, &long, &["--accept-license"]).unwrap(), 0);
-        w.assert_complete(&d);
-        let cut = w.open(&d, &long[..long.len() - 5000]).unwrap();
-        assert!(cut.firmware().unwrap().read(&sha).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
