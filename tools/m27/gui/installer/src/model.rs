@@ -518,10 +518,20 @@ pub fn serial_end(all: &[Disk], d: &Disk) -> String {
     end(d, n)
 }
 
+/// A disk of a VMware machine has no serial number, only a place ("0000:03:00.0 disk 0.0", made in platform/linux/disks.rs).
+/// The controller belongs to it: a second one has a disk 0.0 too.
+pub fn place(d: &Disk) -> Option<String> {
+    let (card, unit) = d.serial.split_once(" disk ")?;
+    Some(format!("{unit} at PCI {}", card.trim_start_matches("0000:")))
+}
+
 /// What a drive is called in a list or a sentence: with the end of its serial number where it could be taken for another.
 pub fn drive_name(all: &[Disk], d: &Disk) -> String {
     if alike(all, d).next().is_some() && !d.serial.trim().is_empty() {
-        format!("{} (serial ending {})", d.friendly(), serial_end(all, d))
+        match place(d) {
+            Some(place) => format!("{} (disk {place})", d.friendly()),
+            None => format!("{} (serial ending {})", d.friendly(), serial_end(all, d)),
+        }
     } else {
         d.friendly()
     }

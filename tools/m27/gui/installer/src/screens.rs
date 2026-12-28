@@ -1003,7 +1003,10 @@ impl App {
                     });
                     // on a line of its own, so that a narrow screen never cuts it off
                     if name != d.friendly() {
-                        w::text(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, format!("Serial number ending {}", serial_end(&disks, d)));
+                        w::text(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, match place(d) {
+                            Some(place) => format!("Disk {place}, no serial number"),
+                            None => format!("Serial number ending {}", serial_end(&disks, d)),
+                        });
                     }
                     if let Some(why) = d.refusal.as_ref().filter(|_| !ok) {
                         w::text(ui, Type::Small, MUTED, refusal_text(why));
@@ -1877,6 +1880,9 @@ fn suggest_user(full: &str) -> String {
 /// The line that tells this drive from the others. As much of the serial number as the text installer and the loader
 /// show, so that people can compare them.
 pub fn which_drive(d: &Disk) -> String {
+    if let Some(place) = place(d) {
+        return format!("{}  /  {}  /  disk {place}, no serial number", d.model, bus_name(d));
+    }
     let serial: Vec<char> = d.serial.trim().chars().collect();
     format!("{}  /  {}  /  serial ending {}", d.model, bus_name(d), serial[serial.len().saturating_sub(6)..].iter().collect::<String>())
 }
@@ -2196,6 +2202,7 @@ pub fn describe(i: &CheckItem) -> Row {
         ("secure-boot", Unsupported | Partial, _) => "If this PC has Windows with BitLocker, save its recovery key first: Windows can ask for it afterwards. Then turn Secure Boot off in the PC’s setup screen (BIOS), before starting macOS.",
         ("secure-boot", Unknown, _) => "We couldn’t tell whether Secure Boot is on. If macOS doesn’t start: if Windows uses BitLocker, save its recovery key first, then turn Secure Boot off in the PC’s setup screen (BIOS).",
         ("storage", Supported, _) => "Your drives can be used.",
+        ("storage", Partial, _) if i.detail.starts_with("VMware") => "New: the disk controller of this virtual machine. Please tell us whether macOS starts from it.",
         ("storage", Partial, _) if new => "New: your drives sit behind Intel VMD, and our driver for it has only run in a simulated PC. If macOS doesn’t find them, turn VMD off in the PC’s setup screen (BIOS). An installed Windows may not start afterwards, so back up first.",
         ("storage", Partial, _) => "Your drives should work. This kind hasn’t been tried on many PCs yet.",
         ("storage", Unknown, _) => "We don’t know yet whether macOS can use these drives.",
@@ -2288,6 +2295,14 @@ mod tests {
             d.serial = serial.into();
             assert!(which_drive(&d).ends_with(&format!("serial ending {shown}")), "{serial}");
         }
+        // a VMware disk has a place instead: no piece of it may be sold as a serial number
+        d.serial = "0000:03:00.0 disk 1.0".into();
+        assert!(which_drive(&d).ends_with("  /  disk 1.0 at PCI 03:00.0, no serial number"), "{}", which_drive(&d));
+        let mut twin = d.clone();
+        twin.id = "twin".into();
+        twin.serial = "0000:04:00.0 disk 1.0".into();
+        let all = [d.clone(), twin];
+        assert_eq!(drive_name(&all, &all[1]), format!("{} (disk 1.0 at PCI 04:00.0)", d.friendly()));
     }
 
     /// The words come from the core's own table: a card it calls new is called new here
@@ -2316,6 +2331,10 @@ mod tests {
             let r = row("storage", status, detail);
             assert!(!r.detail.is_empty(), "{detail}");
             assert_eq!(r.chip == Some("New"), detail.contains(": new, "), "{detail}");
+            if detail.starts_with("VMware") {
+                assert!(r.detail.contains("virtual machine") && !r.detail.contains("BIOS"), "{}", r.detail);
+                continue;
+            }
             // whoever is told to leave RAID mode is told what that can do to Windows
             if detail.starts_with("RAID mode") || detail.starts_with("NVMe drive hidden") || detail.contains(": new, ") {
                 assert!(r.detail.contains("AHCI") || r.detail.contains("VMD off"), "{}", r.detail);
