@@ -602,6 +602,8 @@ mod tests {
             (0x24fd, &["8265-36.ucode"][..]),
             (0x24f3, &["8000C-36.ucode"]),
             (0x24f4, &["8000C-36.ucode"]),
+            (0x24f5, &["8000C-36.ucode"]),
+            (0x24f6, &["8000C-36.ucode"]),
             (0x272b, &["gl-c0-fm-c0-92.ucode", "gl-c0-fm-c0.pnvm"]),
             (0xa840, &["bz-b0-fm-c0-93.ucode", "bz-b0-fm-c0.pnvm"]),
         ] {
