@@ -1,13 +1,14 @@
 {
   "about": [
-    "Firmware the Wi-Fi, Bluetooth and NVIDIA drivers read from the installed system, DIR/FILE. Never in the repository, a bundle or a download of ours:",
-    "the person's own PC fetches the files of its cards from linux-firmware after the licence was shown and accepted.",
+    "Firmware the Wi-Fi, Bluetooth and NVIDIA drivers read from the installed system, DIR/FILE. Never in the repository:",
+    "every installer drive carries these (unchanged, with their licences), except NVIDIA's, which the person's PC fetches after agreeing.",
     "The kexts are built with these sizes and hashes (tools/m27/kext/shared/fw_pins.py) and take nothing else.",
     "cards: which files a PCI id (or a range of them) may need, asked for only when one of the kexts is in the installation; the driver picks among them by the chip's revision and radio.",
     "usb: the same for USB devices, by USB id; a range of them takes Bluetooth controllers only.",
     "on: false = the driver has these cards' files listed, but nobody is asked yet; set it to true when the desktop has run on one.",
     "packages: files that only come inside a maker's driver package, which is fetched whole, checked and deleted again.",
     "An embedded licence is shown from data/, and has to be the one inside the package.",
+    "ask: false = the licence was read and asks only for its text beside the unchanged files. A licence without it is shown and agreed to before anything is taken.",
     "whence: linux-firmware's own list of where every file is from, which goes along on a USB drive with these files."
   ],
   "dir": "/private/var/db/anathema/firmware",
