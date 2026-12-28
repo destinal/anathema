@@ -290,7 +290,8 @@ fn download_part(src: &Source, part: &Path, out: &mut dyn Sink) -> Result<(), St
     }
     let url = format!("{}{}", src.base, src.image);
     let c = client()?;
-    let (mut have, mut failed) = (have, 0);
+    // counted against the most there ever was: a server that always sends from the start brings back the same bytes for ever
+    let (mut have, mut best, mut failed) = (have, have, 0);
     loop {
         let e = match attempt(&c, &url, have, part, out) {
             Ok(()) => return Ok(()),
@@ -298,7 +299,8 @@ fn download_part(src: &Source, part: &Path, out: &mut dyn Sink) -> Result<(), St
             Err(Cut::Network(e)) => e,
         };
         let now = part.metadata().map(|m| m.len()).unwrap_or(0);
-        failed = if now > have { 1 } else { failed + 1 };
+        failed = if now > best { 1 } else { failed + 1 };
+        best = best.max(now);
         have = now;
         if failed >= ATTEMPTS {
             return Err(e);
@@ -576,5 +578,33 @@ mod tests {
         r.unwrap();
         assert_eq!(got, b"abcdefghij");
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["bytes=3-", ""]);
+    }
+
+    /// Such a server sends from the start each time, and the line breaks sooner or later: that is no progress.
+    #[test]
+    fn the_same_bytes_again_are_no_progress() {
+        let (base, asked) = server((0..12).map(|i| ("200 OK\r\ncontent-length: 10".into(), b"abcdefg"[..if i % 2 == 0 { 7 } else { 3 }].to_vec(), false)).collect());
+        assert!(get(base, b"").0.is_err());
+        assert_eq!(asked.try_iter().count(), ATTEMPTS as usize);
+    }
+
+    /// Longer in all than any wait may be, but it never stands still.
+    #[test]
+    fn a_slow_line_is_left_alone() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            drop(l); // a second request finds nobody
+            let _ = s.read(&mut [0; 4096]);
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n").unwrap();
+            for b in b"abcdefghij" {
+                std::thread::sleep(SILENCE * 3 / 10);
+                s.write_all(&[*b]).unwrap();
+            }
+        });
+        let (r, got) = get(base, b"");
+        r.unwrap();
+        assert_eq!(got, b"abcdefghij");
     }
 }
