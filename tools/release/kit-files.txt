@@ -95,6 +95,8 @@ assets/AnathemaUSB2.kext/Contents/Info.plist	built tools/m27/kext/AnathemaUSB2
 assets/AnathemaUSB2.kext/Contents/MacOS/AnathemaUSB2	built tools/m27/kext/AnathemaUSB2
 assets/AnathemaVMX.kext/Contents/Info.plist	built tools/m27/kext/AnathemaVMX
 assets/AnathemaVMX.kext/Contents/MacOS/AnathemaVMX	built tools/m27/kext/AnathemaVMX
+assets/AnathemaPVSCSI.kext/Contents/Info.plist	built tools/m27/kext/AnathemaPVSCSI
+assets/AnathemaPVSCSI.kext/Contents/MacOS/AnathemaPVSCSI	built tools/m27/kext/AnathemaPVSCSI
 assets/AnathemaSD.kext/Contents/Info.plist	built tools/m27/kext/AnathemaSD
 assets/AnathemaSD.kext/Contents/MacOS/AnathemaSD	built tools/m27/kext/AnathemaSD
 assets/AnathemaPlatform.kext/Contents/Info.plist	built tools/m27/kext/AnathemaPlatform

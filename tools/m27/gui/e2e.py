@@ -294,6 +294,18 @@ def region_page(d, city):
     d.click("Next")
 
 
+def target_serial(a):
+    """How the installer names the drive that is installed to. VMware gives its SCSI disks no number: there it is the place."""
+    return "0000:00:1d.0 disk 0.0" if a.target_bus == "pvscsi" else "ANATHEMAE2E01"
+
+
+def target_device(a, more=""):
+    """That drive as the machine's device."""
+    if a.target_bus == "pvscsi":
+        return ["-device", "pvscsi,id=vmw,bus=pcie.0,addr=0x1d", "-device", "scsi-hd,bus=vmw.0,device_id=,vendor=VMware,product=VMware Virtual S,drive=target" + more]
+    return ["-device", f"nvme,serial={target_serial(a)},drive=target" + more]
+
+
 def make_bystander(path, gib):
     """A drive somebody uses: a partition table, a FAT file system with files in it, and data further in."""
     import struct, uuid, zlib
@@ -422,7 +434,7 @@ def install(a, out):
     before = digest(bystander)
     port = a.port or free_port()
     disks = ["-drive", f"if=none,id=stick,readonly=on,format=raw,file={stick}", "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
-             "-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,detect-zeroes=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target",
+             "-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,detect-zeroes=unmap,cache=none,aio=native", *target_device(a),
              # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
              "-drive", f"if=none,id=other,format=raw,file={bystander},cache=none,aio=native", "-device", "nvme,serial=BYSTANDER0001,drive=other",
              "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:7000", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
@@ -470,7 +482,7 @@ def install(a, out):
         result["firmware_pages"] = without_firmware(d, shot)
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Disk" and len(s["disks"]) > 0)
         usable = sorted(x["serial"] for x in st["disks"] if x["refusal"] is None)
-        if usable != ["ANATHEMAE2E01", "BYSTANDER0001"]:
+        if usable != sorted([target_serial(a), "BYSTANDER0001"]):
             raise SystemExit(f"expected the test drive and the bystander to be offered: {[(x['id'], x['serial'], x['refusal']) for x in st['disks']]}")
         if not any(x["refusal"] == "BootMedium" for x in st["disks"]):
             raise SystemExit("the installer's own stick is not recognised as its boot medium")
@@ -480,7 +492,7 @@ def install(a, out):
         cards = [w for w in d.widgets() if w["kind"] == "choice"]
         if len(cards) != len(order):
             raise SystemExit(f"{len(cards)} drive cards for {len(order)} drives")
-        card = cards[order.index("ANATHEMAE2E01")]
+        card = cards[order.index(target_serial(a))]
         d.click(x=card["x"] + card["w"] / 2, y=card["y"] + 20)
         time.sleep(1)
         st = d.state()
@@ -498,7 +510,7 @@ def install(a, out):
         shot("erase")
         # the question on the screen must be about the target and no other drive
         asked = d.state()["ui"].get("dialog_drive") or {}
-        if asked.get("serial") != "ANATHEMAE2E01":
+        if asked.get("serial") != target_serial(a):
             raise SystemExit(f"the erase question is not about the target: {asked}")
         d.click("Erase and install")
         region_page(d, a.zone)
@@ -592,7 +604,7 @@ def finish_install(a, out, result, proc, bystander, before):
 def boot(a, out, name="boot", card=None):
     password = (out / "password").read_text().strip()
     ssh_port = free_port()
-    disks = ["-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target,bootindex=0",
+    disks = ["-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,cache=none,aio=native", *target_device(a, ",bootindex=0"),
              "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22", "-device", "e1000e,netdev=n0"]
     bdir = out / name
     bdir.mkdir(exist_ok=True)
@@ -669,6 +681,7 @@ def main():
     ap.add_argument("--license-sha256", help="the digest of the license text you have read and accept")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--size-gib", type=int, default=200)
+    ap.add_argument("--target-bus", choices=["nvme", "pvscsi"], default=os.getenv("E2E_TARGET_BUS", "nvme"), help="the controller the target hangs on (pvscsi: VMware's)")
     ap.add_argument("--mem", type=int, default=8192)
     ap.add_argument("--smp", type=int, default=8)
     ap.add_argument("--boot-mem", type=int, default=8192)

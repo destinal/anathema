@@ -382,6 +382,12 @@ interrupt; no code was copied from it.
 `tools/m27/kext/AnathemaVMD/vmd_chip.h` and `AnathemaVMD.cpp` follow FreeBSD's `sys/dev/vmd` (BSD-2-Clause, Copyright
 (c) 2021 Alexander Motin, 2019 Cisco Systems, Inc.). The notice and its conditions are in both files.
 
+## FreeBSD pvscsi(4) (AnathemaPVSCSI, disks of VMware's virtual machines)
+
+`tools/m27/kext/AnathemaPVSCSI/src/pvscsireg.h` is FreeBSD's `sys/dev/vmware/pvscsi/pvscsi.h`, and `src/pvscsi.cpp` and
+`src/pvscsi.h` follow its `pvscsi.c`. FreeBSD offers both as BSD-2-Clause or GPL-2.0; they are taken under BSD-2-Clause,
+Copyright (c) 2018 VMware, Inc. The notice and its conditions are in the files.
+
 ## OpenBSD amdgpio (AMD GPIO controller)
 
 `tools/m27/kext/AnathemaAMDGPIO/amdgpio.cpp` and `amdgpio.h` are a port of OpenBSD's `sys/dev/acpi/amdgpio.c`

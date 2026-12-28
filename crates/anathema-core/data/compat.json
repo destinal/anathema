@@ -19,6 +19,7 @@
     {"match": {"class": 260, "vendor": [32902, 4130, 4098]}, "status": "unsupported", "detail": "RAID mode: no driver; switch from RAID to AHCI in the firmware setup (Intel VMD off; AMD boards: NVMe RAID off too)"},
     {"match": {"class": 260}, "status": "unsupported", "detail": "RAID card: no driver"},
     {"match": {"class": 257}, "status": "unsupported", "detail": "IDE mode: no driver; switch the SATA mode from IDE to AHCI in the firmware setup"},
+    {"match": {"vendor": 5549, "device": 1984}, "status": "partial", "detail": "VMware's virtual disk controller PVSCSI (AnathemaPVSCSI): new, tried on QEMU's copy of this controller, only once in VMware, please report"},
     {"match": {"class": 263}, "status": "unsupported", "detail": "SAS card: no driver"},
     {"match": {"class": 264}, "status": "partial", "detail": "NVMe driver is Apple's; not tried on real hardware"}
   ],

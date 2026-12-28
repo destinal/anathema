@@ -26,7 +26,24 @@ fn serial_of(name: &str) -> String {
 /// `base`: the drive's folder in sysfs.
 fn serial_in(base: &str) -> String {
     let serial = scsi_serial(base);
-    if on_usb(Path::new(base)) { usb_serial(&serial, Path::new(base), Path::new("/sys/block")) } else { serial }
+    if on_usb(Path::new(base)) {
+        usb_serial(&serial, Path::new(base), Path::new("/sys/block"))
+    } else if serial.is_empty() {
+        pvscsi_place(Path::new(base)).unwrap_or_default()
+    } else {
+        serial
+    }
+}
+
+/// VMware gives its virtual SCSI disks a number only if the machine's file says disk.EnableUUID, which hardly anybody
+/// sets. Such a disk can't be swapped for another behind the same place, so the place on the controller tells it apart.
+fn pvscsi_place(base: &Path) -> Option<String> {
+    let path = fs::canonicalize(base).ok()?;
+    let card = path.ancestors().find(|p| rd(p.join("vendor")) == "0x15ad" && rd(p.join("device")) == "0x07c0")?;
+    // host:channel:target:unit; the host's number is only the order the drivers came in
+    let at = path.ancestors().filter_map(|p| p.file_name()?.to_str()).find(|n| n.split(':').count() == 4 && n.split(':').all(|x| x.parse::<u32>().is_ok()))?;
+    let unit: Vec<&str> = at.split(':').skip(2).collect();
+    Some(format!("{} disk {}", card.file_name()?.to_str()?, unit.join(".")))
 }
 
 fn on_usb(base: &Path) -> bool {
@@ -816,6 +833,26 @@ mod tests {
             assert_eq!(usb_serial("", &blocks.join(b), &blocks), "");
         }
         assert_eq!(usb_serial("CARD0001", &blocks.join("sdb"), &blocks), "CARD0001");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_vmware_disk_without_a_number_is_known_by_its_place() {
+        let at = |card: &str, target: u32| format!("pci0000:00/{card}/host{}/target{0}:0:{target}/{0}:0:{target}:0", 2 + target);
+        let root = sysfs("pvscsi", &[], &[("sda", &at("0000:03:00.0", 0)), ("sdb", &at("0000:03:00.0", 1)), ("sdc", &at("0000:04:00.0", 0))]);
+        for (card, device) in [("0000:03:00.0", "0x07c0"), ("0000:04:00.0", "0x0030")] {
+            fs::write(root.join("devices/pci0000:00").join(card).join("vendor"), "0x15ad\n").unwrap();
+            fs::write(root.join("devices/pci0000:00").join(card).join("device"), format!("{device}\n")).unwrap();
+        }
+        let serial = |b: &str| serial_in(&root.join("block").join(b).display().to_string());
+        assert_eq!(serial("sda"), "0000:03:00.0 disk 0.0");
+        assert_eq!(serial("sdb"), "0000:03:00.0 disk 1.0");
+        assert_eq!(serial("sdc"), "", "another controller's disk stays without");
+        // a number of its own comes first
+        let own = root.join("devices").join(at("0000:03:00.0", 0)).join("block/sda/device");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("wwid"), "naa.6000c29\n").unwrap();
+        assert_eq!(serial("sda"), "naa.6000c29");
         fs::remove_dir_all(root).unwrap();
     }
 

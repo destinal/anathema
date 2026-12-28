@@ -51,6 +51,6 @@
     {"kext": "AnathemaPlatform", "id": "net.summyt.anathema.platform", "ship": "always", "for": "laptop battery, lid and brightness", "tested": "model"},
     {"kext": "AnathemaCPPC", "id": "net.summyt.anathema.cppc", "ship": "no", "for": "AMD processors reach their full clock sooner", "tested": "pc", "why": "it ran on one processor, a Ryzen AI 7 350; the laptop stick (M27_LAPTOP=1) has it"},
     {"kext": "AnathemaUSBConsole", "id": "net.summyt.anathema.usbconsole", "ship": "no", "for": "a console on a USB serial adapter", "tested": "model", "why": "a tool for developers"},
-    {"kext": "AnathemaPVSCSI", "id": "net.summyt.anathema.pvscsi", "ship": "no", "for": "the disk controller of VMware's virtual machines (PVSCSI)", "tested": "model", "new": true, "why": "not chosen for an installation yet"}
+    {"kext": "AnathemaPVSCSI", "id": "net.summyt.anathema.pvscsi", "ship": "always", "for": "the disk controller of VMware's virtual machines (PVSCSI)", "tested": "model", "why": "it isn't marked new: the second collection would lack the driver of the drive macOS may lie on. anx_off=pvscsi leaves it out of a start"}
   ]
 }
