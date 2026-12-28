@@ -63,11 +63,10 @@ A USB drive can carry macOS, so that the PC you install on doesn't have to downl
 2. Tick "Also put macOS on this drive". It downloads about 10.5 GB more, once. By ticking it you agree to Apple's software license.
 3. Write the drive, then start the PC you want macOS on from it. On the Network page, choose Next without connecting.
 
-The drive also carries the firmware that Wi-Fi and Bluetooth need in macOS, from their makers. The installer shows each maker's license, and copies the firmware only after you accept. If the flasher couldn't get those files, it says so and makes the drive without them. A drive made by an older flasher doesn't have them either. macOS still installs.
+The installer's drive also carries the firmware that Wi-Fi, Bluetooth and NVIDIA graphics cards need in macOS, for every card we have a driver for. The installer puts all of it into macOS, so a card you add later finds its files too. The makers' licenses are in macOS under `/Library/Anathema/Firmware/macos.firmware.txt`. A drive made with 0.1.3 or older doesn't carry the firmware. macOS still installs.
 
 What still needs a connection:
 
-- NVIDIA graphics acceleration. NVIDIA's firmware, about 550 MB, only comes from NVIDIA. You can add it later: when macOS is online, open the Anathema app and choose **Finish Setting Up**. It shows NVIDIA's license, asks, downloads the files and asks for your password. Then restart.
 - The installer's own Wi-Fi on PCs with some Broadcom cards, which needs a download first. Wi-Fi in macOS is a separate matter: see [which cards work](hardware.md#wi-fi).
 - After you first log in, macOS downloads some files of its own.
 

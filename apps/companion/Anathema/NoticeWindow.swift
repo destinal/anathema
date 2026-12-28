@@ -195,7 +195,7 @@ final class CheckProgram: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task {
             let cards = CardNotice(.standard)
-            if let parts = cards.due(await CardProgram().needs()), CardNotice.online, await show(NoticeText(cards: parts), updates: false) {
+            if let parts = cards.due(await CardProgram().needs(), online: CardNotice.online), await show(NoticeText(cards: parts), updates: false) {
                 cards.told(parts)
                 return
             }

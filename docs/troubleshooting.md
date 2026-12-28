@@ -153,7 +153,7 @@ Widgets don't show up yet on a PC without a graphics driver.
 
 ### Animations are slow
 
-Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, but it needs NVIDIA's firmware. If that wasn't downloaded during the installation, connect the PC to the internet, open the Anathema app, choose **Finish Setting Up** and follow it, then restart. Only one screen works on PCs without a graphics driver.
+Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, and the installer brings the firmware they need. If the Anathema app shows **Finish Setting Up**, choose it and follow it, then restart. Only one screen works on PCs without a graphics driver.
 
 ### You unplugged a USB keyboard or mouse
 
@@ -175,7 +175,7 @@ Choose your time zone in System Settings, under General, then Date & Time.
 
 ### There is no network
 
-1. Use an Ethernet cable if you can. Built-in Wi-Fi is new and slow; earlier builds of the drivers have joined networks on real PCs, this one has not run on one. It needs the maker's firmware: say yes when the installer offers to download it, or add it later with **Finish Setting Up** in the Anathema app (connect with a cable or your phone for that). See [which cards have a driver](hardware.md#wi-fi).
+1. Use an Ethernet cable if you can. Built-in Wi-Fi is new and slow; earlier builds of the drivers have joined networks on real PCs, this one has not run on one. The firmware it needs comes with the installer. If you added the card later, open the Anathema app and choose **Finish Setting Up**; that works without internet. See [which cards have a driver](hardware.md#wi-fi).
 2. No network with a cable either? Realtek 2.5 Gbit Ethernet (RTL8125) has a driver since 0.1.3. We have seen it work on one real PC, at 1 Gbit. If yours doesn't work, use another network adapter and tell us.
 
 ### There is no sound

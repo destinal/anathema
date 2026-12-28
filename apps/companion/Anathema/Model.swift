@@ -111,7 +111,7 @@ enum PCAction {
     case sawUpdates, automaticChanged
     case retryGraphics
     /// What the cards need from their makers: with the licences agreed to, none at first.
-    case setUpCards([String]), stopCards, restartForCards
+    case setUpCards, stopCards, restartForCards
     case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, readDriverNotice(Int)
 }
 
