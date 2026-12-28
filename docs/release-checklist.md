@@ -86,6 +86,9 @@ CARD_TEST=DIR tools/release/add-image.sh installer-vX.Y.Z IMAGE.img.zst LICENSES
       companion app changed since OLD: then OLD must be a new full bundle, and step 2 is repeated with it
 - [ ] The same check by hand, on any bundle or image folder: `anathema-core assets --assets DIR`. It names a missing kext, a
       missing or incomplete Metal layer, and a layer that is of another build than `AnathemaAccel.kext`
+- [ ] Every kext of ours was built now, from this source, not copied from an earlier round, also those without a change:
+      `python3 tools/release/check-kexts.py COLLECTION FOLDER...` on the linked collection and the folders of the kexts just built ends with
+      `all N kexts of ours in the collection are the ones just built`
 - [ ] No name or path of the builder in the parts, packages unpacked too (no output is good):
       `for f in /big/parts/assets/*.tar.gz; do d=$(mktemp -d); tar xzf "$f" -C "$d"; grep -rla "$HOME" "$d"; done; grep -rla "$HOME" /big/parts/assets`
 - [ ] In a system installed from the image: `ls -d /System/Library/Extensions/AnathemaMetal-*/Contents/Resources/Vulkan`

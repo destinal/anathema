@@ -68,17 +68,22 @@ public class ControllerFakeTests
     }
 
     [Fact]
-    public async Task Erase_needs_the_exact_name()
+    public async Task Erase_needs_the_name_and_the_serial_end()
     {
         var (c, _) = await AtConfirm();
         using (c)
         {
             Assert.Equal(Screen.Confirm, c.Screen);
             Assert.False(c.CanErase);
-            c.SetTyped("stick 0c41");
-            Assert.False(c.CanErase);
+            c.SetTyped("stick oc41");
+            Assert.True(c.CanErase);
+            Assert.Equal("", c.TypedProblem);
             c.SetTyped("Stick");
             Assert.False(c.CanErase);
+            Assert.Equal("", c.TypedProblem);
+            c.SetTyped("Stick 0C42");
+            Assert.False(c.CanErase);
+            Assert.Equal(Controller.TypedWrongText, c.TypedProblem);
             c.SetTyped("Stick 0C41");
             Assert.True(c.CanErase);
         }
@@ -94,6 +99,29 @@ public class ControllerFakeTests
             await c.EraseAsync();
             Assert.Equal(Screen.Confirm, c.Screen);
             Assert.DoesNotContain(r.Calls, x => x[0] == "write");
+        }
+    }
+
+    [Fact]
+    public async Task A_look_alike_plugged_in_meanwhile_is_not_guessed()
+    {
+        var calls = 0;
+        const string Twin = "{\"event\":\"disk\",\"id\":\"3\",\"model\":\"Stick\",\"serial\":\"SNOC41\",\"identity\":\"bb\",\"confirm\":\"Stick OC41\",\"size\":16000000000,\"ok\":true}";
+        var (c, r) = await AtConfirm(_ => ++calls == 1
+            ? new[] { FakeRunner.Disk("2", "Stick", true) }
+            : new[] { FakeRunner.Disk("2", "Stick", true), Twin });
+        using (c)
+        {
+            c.SetTyped("stick 0c41");
+            Assert.True(c.CanErase);
+            await c.EraseAsync();
+            Assert.Equal(Screen.Confirm, c.Screen);
+            Assert.False(c.CanErase);
+            Assert.Equal(Controller.TypedAlikeText, c.TypedProblem);
+            Assert.DoesNotContain(r.Calls, x => x[0] == "write");
+            c.SetTyped("Stick 0C41");
+            await c.EraseAsync();
+            Assert.Contains(r.Calls, x => x[0] == "write" && x.Contains("Stick 0C41"));
         }
     }
 

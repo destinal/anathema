@@ -193,6 +193,23 @@ interrupts to still arrive; boot.log says whether it was armed.
 
 ## Trying a new kext collection or boot args once
 
+Before trying a collection, check the installed release. The current `collection --installed-xkc` command
+needs the list of system programs from that installation's own `xkc.bin`. If it reports a missing list,
+check that you copied the stable file from the correct boot partition. A missing list alone cannot identify
+the release. Never substitute another installation's list.
+
+For 0.1.2 the list is absent by design. Use a kit for that release. Kit maintainers can verify their inputs
+offline by rebuilding the unchanged collection with the `installer-v0.1.2` tag's collection builder, matching
+KDK and original driver bundles. Compare both outputs with saved copies before adding any driver.
+
+```sh
+cmp saved/xkernel rebuilt/xkernel && cmp saved/xkc.bin rebuilt/xkc.bin
+```
+
+Stop on either mismatch. A match verifies the baseline only. The modified collection still needs its own
+driver inventory, linker diagnostics and boot test.
+
+
 Put the candidate next to the stable files as `\anathema\xkc-try.bin` and/or `\anathema\xargs-try.txt`. The next
 start renames each to `xkc-tried.bin` / `xargs-tried.txt` before the kernel runs and boots with it, so whatever
 happens, the start after that is back on `xkc.bin` and `xargs.txt`. That boot's `boot.log` is also kept as
