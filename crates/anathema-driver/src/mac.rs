@@ -3,7 +3,7 @@
 use crate::cli::SOCKET;
 use crate::engine::{private, Device, Engine, Peer, Proof, World};
 use crate::files::{Files, No};
-use crate::reached::Watch;
+use crate::reached::{self, Watch};
 use crate::{login, serve, words};
 use anathema_kc::drvcov::{catalog::Personality, inventory::{PciDev, UsbDev}, matching};
 use anathema_update::esp::{Discovering, EspOpener};
@@ -387,7 +387,7 @@ fn look() -> trial::Sight {
     let ps = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let Some(ids) = trial::login_window(&ps) else { return trial::Sight::Nothing };
     let windows = std::env::current_exe().ok().and_then(|me| trial::output_within(Command::new(me).args(["--windows", ids.split(' ').next()?]), Duration::from_secs(20)));
-    trial::sight(person_here(), windows.as_deref())
+    reached::sight(person_here(), windows.as_deref())
 }
 
 /// Until the loader knows that this start was good.

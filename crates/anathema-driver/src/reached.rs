@@ -2,7 +2,7 @@
 //! nobody closed is taken for a bad one, and the next start leaves the added drivers out. A screen that is black while
 //! macOS believes it draws can't be seen from here: whoever sits before it switches the PC off, long before `STANDS`.
 
-use anathema_update::trial::Sight;
+use anathema_update::trial::{self, Sight};
 use std::time::Duration;
 
 /// After a login at the login window: somebody saw it.
@@ -15,6 +15,15 @@ const UNSURE: Duration = Duration::from_secs(15 * 60);
 const TOO_LATE: Duration = Duration::from_secs(120);
 /// No key and no mouse for so long: the sleep that comes now was not asked for by anybody.
 const IDLE: Duration = Duration::from_secs(60);
+
+/// The updater takes a look without an answer after a login for a desktop, so as not to restart under somebody. Here it
+/// must not count as one: WindowServer that hangs as soon as the desktop is drawn answers nobody.
+pub fn sight(console: u32, windows: Option<&str>) -> Sight {
+    match windows {
+        Some(_) => trial::sight(console, windows),
+        None => Sight::Unknown,
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Watch {
@@ -91,6 +100,15 @@ mod tests {
         // WindowServer that falls over and over
         let falls: Vec<(u64, Sight)> = (1..60).map(|n| (n * 60, if n % 2 == 0 { Nothing } else { LoginWindow })).collect();
         assert_eq!(good_at(&falls), None);
+    }
+
+    #[test]
+    fn a_window_server_that_hangs_after_the_login_is_no_desktop() {
+        assert_eq!((sight(501, Some("window")), sight(0, Some("window")), sight(501, Some("nothing"))), (Desktop, LoginWindow, Unknown));
+        assert_eq!((sight(501, None), sight(0, None)), (Unknown, Unknown));
+        assert_eq!(good_at(&[(20, Nothing), (60, LoginWindow), (600, sight(501, None))]), None);
+        // a slow look between good ones only delays it
+        assert_eq!(good_at(&[(60, LoginWindow), (65, sight(501, None)), (600, Desktop)]), Some(75));
     }
 
     #[test]
