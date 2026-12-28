@@ -196,7 +196,7 @@ extension RealSource {
 
     /// A request the service wants a password for. It gets a reference that holds no right: the service asks for
     /// it itself, in macOS's window. The app never sees the password.
-    private func changing(_ request: [String: any Sendable], call: DriverCall,
+    func changing(_ request: [String: any Sendable], files: [DriverService.File] = [], call: DriverCall,
                           progress: @escaping @Sendable (String) -> Void) async throws -> Data {
         var reference: AuthorizationRef?
         var form = AuthorizationExternalForm()
@@ -205,7 +205,7 @@ extension RealSource {
         // kept until the answer is there
         defer { AuthorizationFree(reference, []) }
         let auth = withUnsafeBytes(of: &form.bytes) { Data($0).base64EncodedString() }
-        return try await drivers.ask(request.merging(["auth": auth]) { a, _ in a }, call: call, progress: progress)
+        return try await drivers.ask(request.merging(["auth": auth]) { a, _ in a }, files: files, call: call, progress: progress)
     }
 
     /// The last line of `try`, `keep`, `remove` and `cancel` carries the new state.

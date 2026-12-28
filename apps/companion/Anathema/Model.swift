@@ -110,6 +110,8 @@ enum PCAction {
     /// The offers were on the screen, and the automatic look was switched on or off.
     case sawUpdates, automaticChanged
     case retryGraphics
+    /// What the cards need from their makers: with the licences agreed to, none at first.
+    case setUpCards([String]), stopCards, restartForCards
     case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, readDriverNotice(Int)
 }
 
@@ -216,6 +218,8 @@ final class PCModel {
         get { facts.startWith ?? "" }
         set { facts.startWith = newValue }
     }
+    /// Nil when this PC's cards have all they need.
+    var cardSetup: CardSetup? { didSet { forgetGonePages() } }
     /// Why a driver file that was opened can't be added.
     var notAdded: NotAdded?
     /// The driver file somebody is looking at.
@@ -273,6 +277,7 @@ final class PCModel {
     var notices: [Notice] {
         var all: [Notice] = []
         if let broken { all.append(Notice(title: "\(broken.name) Isn't Working", page: .part(broken.name))) }
+        if let cardSetup { all.append(Notice(title: cardSetup.step == .added ? "Restart to Finish" : "Finish Setting Up", page: .cards)) }
         if let driver = driverOnTrial, driver.state == .trying { all.append(Notice(title: "Keep the New Driver?", page: .drivers)) }
         else if driversWaitForRestart { all.append(Notice(title: "Restart for a Driver", page: .drivers)) }
         if updateStep == .ready { all.append(Notice(title: "Restart to Update", page: .updates)) }
@@ -357,7 +362,7 @@ final class PCModel {
 
     /// Every page there is to go to.
     var allPages: [Page] {
-        [.yourPC] + sidebar.flatMap(\.self) + [.updates, .startup, .menuBar] + questions.map { .question($0.title) }
+        [.yourPC] + sidebar.flatMap(\.self) + (cardSetup == nil ? [] : [.cards]) + [.updates, .startup, .menuBar] + questions.map { .question($0.title) }
     }
 
     /// What search lists for these words: a page by its name, or a thing on it.
@@ -399,9 +404,15 @@ final class PCModel {
     /// A question about a system that has gone has no page any more.
     private func forgetGonePages() {
         let there = Set(questions.map(\.title))
-        func gone(_ one: Page) -> Bool { if case .question(let title) = one { !there.contains(title) } else { false } }
+        func gone(_ one: Page) -> Bool {
+            switch one {
+            case .question(let title): !there.contains(title)
+            case .cards: cardSetup == nil
+            default: false
+            }
+        }
         before.removeAll(where: gone); after.removeAll(where: gone)
-        if gone(page) { page = .help }
+        if gone(page) { page = page == .cards ? .yourPC : .help }
         while before.last == page { before.removeLast() }
         while after.last == page { after.removeLast() }
     }

@@ -122,14 +122,20 @@ public final class DriverCall: @unchecked Sendable {
     private let lock = NSLock()
     private var socket: Int32 = -1
     private var cancelled = false
+    private var stop: (() -> Void)?
 
     public init() {}
     func took(_ fd: Int32) -> Bool { lock.withLock { socket = fd; return !cancelled } }
-    func done() { lock.withLock { socket = -1 } }
+    /// A program instead of a connection. False when it was given up before.
+    func began(_ stop: @escaping () -> Void) -> Bool {
+        lock.withLock { if cancelled { stop() } else { self.stop = stop }; return !cancelled }
+    }
+    func done() { lock.withLock { socket = -1; stop = nil } }
     public func cancel() {
         lock.withLock {
             cancelled = true
             if socket >= 0 { shutdown(socket, SHUT_RDWR) }
+            stop?(); stop = nil
         }
     }
     var wasCancelled: Bool { lock.withLock { cancelled } }
