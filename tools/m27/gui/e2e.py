@@ -285,10 +285,32 @@ def qemu(args, name, out, disk_args, visible, mem, smp, cpu, card=None):
         return subprocess.Popen(cmd, stderr=err)
 
 
-def region_page(d, city):
+def patient(click, error, seconds=60):
+    """`click`, tried again while the widget is not there or not enabled yet: a busy host draws late, and answers that
+    erase something are only taken after a pause. Nothing was clicked when it raises."""
+    def press(*args, **kw):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                return click(*args, **kw)
+            except error:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.5)
+    return press
+
+
+def region_page(d, city, error):
     """The region page: the time zone is filled in only when the PC gave a sure one; else choose it by a city."""
     d.wait(test=lambda s: s["ui"]["screen"] == "Region")
-    if not d.find("Next")["enabled"]:
+    # on a busy host the state says "Region" before the page is drawn: until then the controls, "Next" too, are the last
+    # page's. The time zone's own button tells that this page is there, and by its name whether a zone is chosen
+    def zone_button():
+        try:
+            return d.find("Choose the time zone") and "Choose"
+        except error:
+            return d.find("Change the time zone") and "Change"
+    if patient(zone_button, error)() == "Choose":
         d.click("Choose the time zone"); d.wait(test=lambda s: s["ui"].get("dialog") != "None")
         d.type(city); d.key("Enter")
     d.click("Next")
@@ -501,7 +523,7 @@ def install(a, out):
         if asked.get("serial") != "ANATHEMAE2E01":
             raise SystemExit(f"the erase question is not about the target: {asked}")
         d.click("Erase and install")
-        region_page(d, a.zone)
+        region_page(d, a.zone, dbg.DebugError)
         d.wait(test=lambda s: s["ui"]["screen"] == "Account")
         d.click("Full name"); d.type("Ada Lovelace")
         d.click("Password"); d.type(password)
