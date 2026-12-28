@@ -292,8 +292,6 @@ mod tests {
         let fw: serde_json::Value = serde_json::from_str(include_str!("../data/firmware.json")).unwrap();
         let src = repo().join("AnathemaWiFi/src");
         let read = |f: &str| std::fs::read_to_string(src.join(f)).unwrap();
-        // named, but the driver refuses the chip before it asks
-        let unused: [(&str, &str, &str); 1] = [("iwlwifi-7265D-29.ucode", "iwl/gen1/IwlGen8000.inc", "is not supported yet")];
         for (file, vendor) in [
             ("iwl/fw_blob.py", 0x8086), ("dvm/DvmBackend.cpp", 0x8086), ("mt76/Mt76Backend.cpp", 0x14c3), ("qwx/QwxBackend.cpp", 0x17cb),
             ("ath10k/Ath10kBackend.cpp", 0x168c), ("rtw88/Rtw88Backend.cpp", 0x10ec), ("rtw89/fw_blob.py", 0x10ec),
@@ -316,10 +314,7 @@ mod tests {
                 .map(|n| n.rsplit('/').next().unwrap())
                 .collect();
             assert!(!named.is_empty(), "{file}: names no file any more, this test reads the wrong place");
-            let missing: Vec<_> = named
-                .difference(&listed)
-                .filter(|n| !unused.iter().any(|(f, at, why)| f == *n && read(at).contains(why)))
-                .collect();
+            let missing: Vec<_> = named.difference(&listed).collect();
             assert!(missing.is_empty(), "{file} asks for files that no matched card's row in data/firmware.json has: {missing:?}");
         }
     }
