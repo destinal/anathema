@@ -26,7 +26,7 @@ fn main() {
         // a look at the screen for the service, in a process that may hang with WindowServer
         #[cfg(target_os = "macos")]
         Some("--windows") if args.len() == 2 => {
-            println!("{}", args[1].parse().ok().and_then(anathema_update::mac::windows).unwrap_or("unknown"));
+            println!("{}", args[1].parse().ok().and_then(anathema_update::mac::picture).unwrap_or("unknown"));
             0
         }
         #[cfg(target_os = "macos")]

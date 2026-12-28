@@ -17,9 +17,12 @@ const TOO_LATE: Duration = Duration::from_secs(120);
 const IDLE: Duration = Duration::from_secs(60);
 
 /// The updater takes a look without an answer after a login for a desktop, so as not to restart under somebody. Here it
-/// must not count as one: WindowServer that hangs as soon as the desktop is drawn answers nobody.
+/// must not count as one: WindowServer that hangs as soon as the desktop is drawn answers nobody. Nor do windows without the
+/// desktop picture: the screen is black behind them.
 pub fn sight(console: u32, windows: Option<&str>) -> Sight {
-    match windows {
+    match windows.map(str::trim) {
+        Some("picture") => trial::sight(console, Some("window")),
+        Some("window" | "nothing") if console >= 501 => Sight::Nothing,
         Some(_) => trial::sight(console, windows),
         None => Sight::Unknown,
     }
@@ -60,7 +63,8 @@ impl Watch {
             // (and not after a fall: a login that is thrown out again says nothing)
             Sight::Desktop if self.window_seen && self.falls == 0 => stood >= LOGGED_IN,
             Sight::Desktop | Sight::LoginWindow | Sight::NoScreen => stood >= STANDS,
-            Sight::Unknown => stood >= UNSURE,
+            // the looks worked before, so it is WindowServer that doesn't answer any more
+            Sight::Unknown => !self.window_seen && stood >= UNSURE,
             Sight::Nothing => false,
         }
     }
@@ -68,7 +72,8 @@ impl Watch {
     /// The PC goes to sleep, and its battery may run out there. Before a login nobody can tell a sleep out of the menu
     /// from a key pressed at a black screen, so only one that no hand on the keyboard asked for is a good end.
     pub fn sleeps(&self, lid_closed: bool, idle: Option<Duration>) -> bool {
-        self.picture_seen && !self.keeps_falling() && (lid_closed || idle.is_some_and(|i| i >= IDLE))
+        let black = matches!(self.now, Some((Sight::Nothing, _)));
+        self.picture_seen && !black && !self.keeps_falling() && (lid_closed || idle.is_some_and(|i| i >= IDLE))
     }
 
     /// macOS is shut down in order. The power button can't be the cause: our ACPI driver never hands it to macOS.
@@ -123,11 +128,29 @@ mod tests {
 
     #[test]
     fn a_window_server_that_hangs_after_the_login_is_no_desktop() {
-        assert_eq!((sight(501, Some("window")), sight(0, Some("window")), sight(501, Some("nothing"))), (Desktop, LoginWindow, Unknown));
+        assert_eq!((sight(501, Some("picture\n")), sight(0, Some("window\n")), sight(0, Some("picture"))), (Desktop, LoginWindow, LoginWindow));
         assert_eq!((sight(501, None), sight(0, None)), (Unknown, Unknown));
-        assert_eq!(good_at(&[(20, Nothing), (60, LoginWindow), (600, sight(501, None))]), None);
+        assert_eq!(good_at(&[(20, Nothing), (60, LoginWindow), (7200, sight(501, None))]), None);
         // a slow look between good ones only delays it
         assert_eq!(good_at(&[(60, LoginWindow), (65, sight(501, None)), (600, Desktop)]), Some(75));
+    }
+
+    /// What WindowServer listed in a VM (s565-wins2) at 65 s, black, and at 105 s, drawn.
+    #[test]
+    fn windows_on_a_black_screen_are_no_desktop() {
+        let full = |pid, layer| ((pid, 1280.0, 800.0), layer);
+        let black = [full(1312, 20), full(1316, -2147483603), full(189, -2147483626)];
+        let drawn = [black[0], black[1], full(1309, -2147483624), black[2]];
+        assert!(!trial::desktop_picture(&black, 189) && trial::desktop_picture(&drawn, 189));
+        let dark = sight(501, Some("window\n"));
+        assert_eq!((dark, sight(501, Some("nothing"))), (Nothing, Nothing));
+        assert_eq!(good_at(&[(20, Nothing), (60, LoginWindow), (7200, dark)]), None);
+        assert_eq!(good_at(&[(60, LoginWindow), (165, dark), (600, Desktop)]), Some(175));
+        // the lid closed on it, or macOS shut down in order while the desktop was still on its way
+        let mut w = Watch::default();
+        w.look(LoginWindow, Some(189), s(20));
+        w.look(dark, Some(189), s(60));
+        assert!(!w.sleeps(true, None) && w.ends(s(200)));
     }
 
     #[test]
