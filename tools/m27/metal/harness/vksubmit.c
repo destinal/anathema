@@ -1,8 +1,9 @@
 // vksubmit.c: what a Vulkan driver may not lose between submits: pictures copied into the program's memory, and what the
 // program writes right before it hands a submit over. Written for the vmsvga driver, which brings pictures back beside its
-// queue (ANASVGA_LATE) and compares the program's memory once for all submits that wait (ANASVGA_SEEN); works with any.
+// queue (ANASVGA_LATE) and compares the program's memory once for all submits that wait (ANASVGA_SEEN) and leaves out pictures
+// nobody can see any more (ANASVGA_OVERTAKEN); works with any.
 // usage: vksubmit DRIVER.dylib [ROUNDS]     clang -O2 -I MESA/include vksubmit.c -o vksubmit
-// Red on purpose with ANASVGA_LATE=2 or 3 and with ANASVGA_SEEN=2 or 3.
+// Red on purpose with ANASVGA_LATE=2 or 3 and with ANASVGA_SEEN=2 or 3, and with ANASVGA_OVERTAKEN=2.
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +17,7 @@
 	X(vkEnumeratePhysicalDevices) X(vkCreateDevice) X(vkGetDeviceQueue) X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) \
 	X(vkBindImageMemory) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) \
 	X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdClearColorImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
-	X(vkCmdSetEvent) X(vkCreateEvent) X(vkGetEventStatus) X(vkResetEvent) X(vkCreateFence) X(vkQueueSubmit) X(vkWaitForFences) X(vkResetFences) \
+	X(vkCmdSetEvent) X(vkCmdWaitEvents) X(vkSetEvent) X(vkCreateEvent) X(vkGetEventStatus) X(vkResetEvent) X(vkCreateFence) X(vkQueueSubmit) X(vkWaitForFences) X(vkResetFences) \
 	X(vkMapMemory) X(vkGetPhysicalDeviceMemoryProperties) X(vkDestroyBuffer) X(vkFreeMemory)
 #define X(n) static PFN_##n n;
 FUNCTIONS(X)
@@ -102,8 +103,9 @@ int main(int argc, char **argv)
 	VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = K + 1};
 	vkAllocateCommandBuffers(dev, &ca, cb);
 	for (int k = 0; k <= K; k++) vkCreateFence(dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, 0, &fence[k]);
-	VkEvent event;
+	VkEvent event, go;
 	vkCreateEvent(dev, &(VkEventCreateInfo){VK_STRUCTURE_TYPE_EVENT_CREATE_INFO}, 0, &event);
+	vkCreateEvent(dev, &(VkEventCreateInfo){VK_STRUCTURE_TYPE_EVENT_CREATE_INFO}, 0, &go);
 
 	Buf pic[K], from[K], to[K]; // pic is only ever copied to and from (staging); the others could also be drawn from
 	for (int k = 0; k < K; k++) {
@@ -219,6 +221,41 @@ int main(int argc, char **argv)
 		finish(1), bad += !holds(to[1], v), finish(0), finish(K);
 	}
 	result("what the submit before wrote on the card", bad, N);
+
+	// The same place written by several submits that wait together: only the last picture counts, unless somebody looks before.
+#define PICTURE(k, v) (begin(k), clear(k, img[0], v), out(k, img[0], pic[0]))
+	bad = 0;
+	for (int i = 0; i < N; i++, v = v % 200 + 1) {
+		SLOW();
+		for (int k = 0; k < 5; k++) PICTURE(k, v + k), submit(k, fence[k]);
+		for (int k = 0; k < 5; k++) finish(k);
+		bad += !shows(pic[0], v + 4), finish(K);
+	}
+	result("5 pictures to one place, the last one stays", bad, N);
+	bad = 0;
+	for (int i = 0; i < N; i++, v = v % 200 + 1) {
+		SLOW();
+		PICTURE(0, v), submit(0, fence[0]);
+		begin(1), in(1, pic[0], img[1]), out(1, img[1], pic[1]), submit(1, fence[1]);
+		PICTURE(2, v + 1), submit(2, fence[2]);
+		begin(3), copy(3, pic[0], pic[2], W * H * 4), submit(3, fence[3]);
+		PICTURE(4, v + 2), submit(4, fence[4]);
+		for (int k = 0; k < 5; k++) finish(k);
+		bad += !(shows(pic[1], v) && shows(pic[2], v + 1) && shows(pic[0], v + 2)), finish(K);
+	}
+	result("the same, each read by the card before the next", bad, N);
+	bad = 0;
+	for (int i = 0; i < N; i++, v = v % 200 + 1) {
+		vkResetEvent(dev, event), vkResetEvent(dev, go);
+		SLOW();
+		PICTURE(0, v), vkCmdSetEvent(cb[0], event, VK_PIPELINE_STAGE_TRANSFER_BIT), submit(0, fence[0]);
+		begin(1), vkCmdWaitEvents(cb[1], 1, &go, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, 0);
+		clear(1, img[0], v + 1), out(1, img[0], pic[0]), submit(1, fence[1]);
+		while (vkGetEventStatus(dev, event) != VK_EVENT_SET) usleep(20);
+		bad += !shows(pic[0], v), vkSetEvent(dev, go);
+		finish(0), finish(1), bad += !shows(pic[0], v + 1), finish(K);
+	}
+	result("the same, read by the program before it lets the next go", bad, N);
 	printf("%s\n", failed ? "NOT GOOD" : "all good");
 	fflush(stdout);
 	_exit(failed != 0);
