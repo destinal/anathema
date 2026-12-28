@@ -230,6 +230,10 @@ What the RTL8723BE needs on PCI Express is not in Linux's files. `src/rtw88/rtw8
 its registers, descriptors and order of steps from FreeBSD's rtwn(4) (`sys/dev/rtwn`, commit d61163828ccb: `rtl8723b/pci/`, `pci/`, `rtl8192c/pci/`), BSD-2-Clause,
 Copyright (c) 2026 Mir Saheb Ali, (c) 2026 Ahmad Khalifa, (c) 2015-2016 Andriy Voskoboinyk. The code is ours. Nothing of Linux's rtlwifi was read.
 
+The card's table of linked send pages (`linux/mac.c`, marked "ANX") follows rtwn's `rtl8192c/r92c_init.c` and `r92c_llt.c`, which are under the ISC licence:
+Copyright (c) 2010 Damien Bergamini, (c) 2014 Kevin Lo, (c) 2015-2016 Andriy Voskoboinyk. Permission to use, copy, modify, and distribute this
+software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
 Realtek's firmware (`rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin`, `rtlwifi/rtl8723befw_36.bin` in linux-firmware) is not in this
 repository and not in a release either: fetched on the person's PC, under the same licence (`LICENCE.rtlwifi_firmware.txt`). A build with
 `RTW88_FW_DIR=dir` embeds it, and a kext or stick handed out that way must carry the licence.
