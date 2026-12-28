@@ -213,7 +213,9 @@ pub fn fill(a: &crate::Args) -> Result<()> {
         aot_backend: "cranelift".into(),
         aot_glue: "cranelift".into(),
         test_vm: false,
+        every_program: true,
         pci: None,
+        classes: Vec::new(),
     };
     FILLING.store(true, Ordering::Relaxed);
     crate::root::aot(&ctx, "all", None, &out.join("aot"))
