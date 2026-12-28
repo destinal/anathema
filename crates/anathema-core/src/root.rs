@@ -634,7 +634,7 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         let missing: Vec<&str> = crate::rt::FILES.into_iter().filter(|f| !rt.join(f).is_file()).collect();
         ensure!(missing.is_empty(), "the assets in {} lack the runtime objects {} (build them with `m27aot --build-rt {}`)", ctx.assets.display(), missing.join(", "), rt.display());
     }
-    let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref() };
+    let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref(), key: &key };
     let failed = translate_all(&tool, &rt, how, &queue, ctx.jobs, out, &|_| ());
     if let Some(r) = failed.iter().find(|r| required.contains(*r)) {
         bail!("m27aot could not build {r}, which the desktop needs (log in {})", out.display());
@@ -654,6 +654,16 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         }
     }
     ev::log(format!("{} recompiled, {} could not be translated", queue.len() - failed.len(), failed.len()));
+    #[cfg(all(feature = "ready-files", unix))]
+    if let Some(s) = crate::ready::store() {
+        s.report();
+    }
+    // `ready-fill`: only the translations are wanted, and its inputs hold little more than the programs
+    #[cfg(all(feature = "ready-files", unix))]
+    if crate::ready::FILLING.load(Ordering::Relaxed) {
+        ensure!(failed.is_empty(), "not translated: {failed:?}");
+        return Ok(());
+    }
     // the x86 cache the root ships lacks some of what the builds import: weaken those (importcheck)
     let inputs = ctx.out.join("inputs");
     let (caches, layers) = check_inputs(&inputs, ctx.store)?;
@@ -749,7 +759,8 @@ pub(crate) fn finished(rel: &str) -> String {
 /// is not the one Apple sealed, as in an installation (seals.rs), or the program's hash is not the one the update asks for.
 pub(crate) fn translate_part(t: &Tools, part: &[(String, Loc)], all: &HashSet<String>, jobs: usize, out: &Path, tick: &(dyn Fn(u64) + Sync), volume: &dyn Fn(&str) -> Result<Option<Vec<u8>>>) -> Result<HashSet<String>> {
     fs::create_dir_all(out)?;
-    let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None };
+    let key = aot_key(&t.m27aot, &t.rt, BACKENDS[0], "cranelift");
+    let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None, key: &key };
     let failed = translate_all(&t.m27aot, &t.rt, how, part, jobs, out, tick);
     let done = part.iter().map(|q| &q.0).filter(|r| !failed.contains(*r));
     fs::write(out.join("list.tsv"), done.map(|r| format!("{r}\t{}\n", finished(r))).collect::<String>())?;
@@ -887,6 +898,9 @@ struct How<'a> {
     backend: &'a str,
     glue: &'a str,
     clang: Option<&'a Path>,
+    /// aot_key() of these outputs
+    #[cfg_attr(not(all(feature = "ready-files", unix)), allow(dead_code))]
+    key: &'a str,
 }
 
 /// What every output was made with (this build, m27aot, its backend and glue, its runtime objects): outputs under
@@ -952,7 +966,7 @@ impl Early {
         for _ in 0..workers.max(1) {
             let (rx, wanted, taken, built, prog, abort) = (rx.clone(), wanted.clone(), taken.clone(), built.clone(), prog.clone(), abort.clone());
             let (tool, rt, clang, out, inputs) = (tool.clone(), rt.clone(), ctx.clang.clone(), out.to_path_buf(), inputs.to_path_buf());
-            let (backend, glue) = (ctx.aot_backend.clone(), ctx.aot_glue.clone());
+            let (backend, glue, key) = (ctx.aot_backend.clone(), ctx.aot_glue.clone(), key.clone());
             handles.push(std::thread::spawn(move || loop {
                 let Ok(rel) = rx.lock().unwrap().recv() else { return };
                 if abort.load(Ordering::Relaxed) {
@@ -979,7 +993,7 @@ impl Early {
                     continue;
                 }
                 // a failure is left to aot(), which tries again and reports it
-                let how = How { backend: &backend, glue: &glue, clang: clang.as_deref() };
+                let how = How { backend: &backend, glue: &glue, clang: clang.as_deref(), key: &key };
                 if one(&tool, &rt, how, &rel, &src, &out, jobs).is_ok() {
                     let n = built.fetch_add(1, Ordering::Relaxed) + 1;
                     prog.lock().unwrap().at(n as u64, listed.max(n as u64));
@@ -1059,11 +1073,33 @@ fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs:
     if let Some(c) = &copied {
         src.copy_to(c)?;
     }
-    let r = one_from(tool, rt, how, rel, copied.as_deref().unwrap_or(&src.path), out, jobs, &name, &bin);
+    let from = copied.as_deref().unwrap_or(&src.path);
+    #[cfg(all(feature = "ready-files", unix))]
+    let r = one_ready(how, rel, from, &bin, || one_from(tool, rt, how, rel, from, out, jobs, &name, &bin));
+    #[cfg(not(all(feature = "ready-files", unix)))]
+    let r = one_from(tool, rt, how, rel, from, out, jobs, &name, &bin);
     if let Some(c) = &copied {
         let _ = fs::remove_file(c);
     }
     r
+}
+
+/// Takes the build of `src` from the store of ready files, or makes it and puts it there (TEST installations only).
+/// Not with a C compiler in play: the key says nothing about which one it is.
+#[cfg(all(feature = "ready-files", unix))]
+fn one_ready(how: How, rel: &str, src: &Path, bin: &Path, make: impl FnOnce() -> Result<()>) -> Result<()> {
+    let store = crate::ready::store().filter(|_| how.backend == "cranelift" && how.glue == "cranelift");
+    let Some(store) = store else { return make() };
+    let key = crate::ready::key(how.key, rel.rsplit('/').next().unwrap_or(rel), src)?;
+    if store.take(&key, bin)? {
+        return Ok(());
+    }
+    make()?;
+    // a full store is no reason to fail: the program is there
+    if let Err(e) = store.keep(&key, bin) {
+        ev::warn(format!("{rel} could not be added to the ready files: {e:#}"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1299,7 +1335,7 @@ mod tests {
             (format!("usr/bin/{n}"), Loc::whole(p))
         }).collect();
         let heard = Mutex::new(Vec::new());
-        let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None };
+        let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None, key: "" };
         // no translator there: every program ends at once, and is tried once more without being counted again
         let failed = translate_all(&t.join("none"), &t, how, &queue, 1, &t.join("out"), &|n| heard.lock().unwrap().push(n));
         fs::remove_dir_all(&t).unwrap();
