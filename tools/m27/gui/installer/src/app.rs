@@ -151,6 +151,8 @@ pub struct Snap {
     pub hw: HwCheck,
     pub licence: Licence,
     pub firmware: Vec<FirmwareTerms>,
+    pub stick_gaps: Option<Gaps>,
+    pub gaps: Gaps,
     pub disks: Vec<Disk>,
     pub disks_loaded: bool,
     pub install: Install,
@@ -378,6 +380,9 @@ impl App {
         self.dialog = Dialog::None;
         match s {
             Screen::Network => {
+                if self.snap.media.is_some() && !self.snap.net.ready() {
+                    self.backend.send(Cmd::StickFirmware);
+                }
                 self.net_view = NetView::Main;
                 self.net_change = false;
             }
@@ -1696,7 +1701,7 @@ pub fn bullet(ui: &mut Ui, s: &str) {
 }
 
 pub fn snapshot(b: &Backend) -> Snap {
-    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone(), boot_move: s.boot_move.clone(), other: s.other.clone(), other_zone: s.other_zone.clone(), clock: s.clock, clock_synced: s.clock_synced, vendor: s.vendor.clone(), written: s.written.clone(), boot_changed: s.boot_changed, media: s.media.clone(), start_drive: s.start_drive, firmware: s.firmware.clone() })
+    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone(), boot_move: s.boot_move.clone(), other: s.other.clone(), other_zone: s.other_zone.clone(), clock: s.clock, clock_synced: s.clock_synced, vendor: s.vendor.clone(), written: s.written.clone(), boot_changed: s.boot_changed, media: s.media.clone(), start_drive: s.start_drive, firmware: s.firmware.clone(), stick_gaps: s.stick_gaps, gaps: s.gaps })
 }
 
 /// The first letter as a capital, for a phrase that starts a line.

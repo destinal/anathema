@@ -395,6 +395,28 @@ pub struct FirmwareTerms {
     pub bytes: u64,
     /// the server it comes from; empty with an older engine
     pub from: String,
+    /// text and files are on the installer's USB drive: nothing is downloaded
+    pub stick: bool,
+}
+
+/// What a card of this PC needs and the installer's USB drive doesn't have (missing, damaged, or never carried there).
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+pub struct Gaps {
+    pub wifi: bool,
+    pub bluetooth: bool,
+    pub graphics: bool,
+}
+
+impl Gaps {
+    /// Wi-Fi and Bluetooth, in words; None if neither is short.
+    pub fn radios(&self) -> Option<&'static str> {
+        match (self.wifi, self.bluetooth) {
+            (true, true) => Some("Wi-Fi and Bluetooth"),
+            (true, false) => Some("Wi-Fi"),
+            (false, true) => Some("Bluetooth"),
+            (false, false) => None,
+        }
+    }
 }
 
 // ---- disks -----------------------------------------------------------------------------------------------
@@ -1342,6 +1364,10 @@ pub struct State {
     pub licence: Licence,
     /// there before `licence` is ready, so no page appears after somebody has gone past it
     pub firmware: Vec<FirmwareTerms>,
+    /// looked at on the network page while offline, for what it says there; None until then
+    pub stick_gaps: Option<Gaps>,
+    /// what this installation goes without because it takes its firmware from the USB drive
+    pub gaps: Gaps,
     pub disks: Vec<Disk>,
     pub disks_loaded: bool,
     /// the time zone another system on this PC is set to, as that system names it
@@ -1364,7 +1390,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, clock: None, clock_synced: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, start_drive: StartDrive::Unknown, log: Log::default(), events: VecDeque::new(), next_event: 0, firmware: vec![] }
+        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, clock: None, clock_synced: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, start_drive: StartDrive::Unknown, log: Log::default(), events: VecDeque::new(), next_event: 0, firmware: vec![], stick_gaps: None, gaps: Gaps::default() }
     }
 }
 

@@ -225,6 +225,12 @@ impl App {
         }
         let n = self.snap.net.clone();
         let media = self.snap.media.is_some();
+        // what this PC's cards need and the USB drive lacks; the graphics card's can't be helped here
+        let stick_short = self.snap.stick_gaps.and_then(|g| Some((g.radios()?, match (g.wifi, g.bluetooth) {
+            (true, false) => "Wi-Fi card",
+            (false, true) => "Bluetooth adapter",
+            _ => "Wi-Fi card and Bluetooth adapter",
+        })));
         if media && !n.ready() {
             let said = w::para(ui, Type::Title, INK, OFFLINE_OK);
             w::status(ui, OFFLINE_OK, said.rect);
@@ -281,8 +287,8 @@ impl App {
                     }
                     // the copy on the drive has no Wi-Fi firmware: offline, nobody would be asked and macOS had no Wi-Fi
                     None if media => {
-                        if n.ifaces.iter().any(|i| i.kind == IfKind::Wifi) {
-                            w::notice(ui, Tone::Note, "Want Wi-Fi in macOS? Connect now.", "Many Wi-Fi cards need their maker’s firmware, which is not on this USB drive. It can be downloaded during installation, after you accept its license.", |_| {});
+                        if let Some((radios, cards)) = stick_short {
+                            w::notice(ui, Tone::Note, &format!("Want {radios} in macOS? Connect now."), &format!("The {cards} in this PC needs firmware from its maker, and this USB drive doesn’t have it. Once connected, it’s downloaded during installation, after you accept its license."), |_| {});
                         }
                     }
                     None => {
@@ -808,6 +814,9 @@ impl App {
         if let Some(t) = self.firmware_page().cloned() {
             let (card, without) = if t.graphics { ("graphics card", "Without it the desktop works, but the graphics card doesn’t help drawing it.") } else { ("Wi-Fi card", "Without it Wi-Fi won’t work. Everything else is the same.") };
             w::para(ui, Type::Title, INK, format!("The {card} in this PC needs {}’s firmware, which has a license of its own. {without}", t.maker));
+            if t.stick {
+                return self.terms_box(ui, &t.text, t.maker, "If you agree, the installation copies it from this USB drive.");
+            }
             let from = if t.from.is_empty() { "the internet" } else { &t.from };
             return self.terms_box(ui, &t.text, t.maker, &format!("If you agree, the installation downloads another {} from {from}.", human_size(t.bytes)));
         }
@@ -1619,6 +1628,13 @@ impl App {
         w::para(ui, Type::Title, INK2, format!("It took {}.{on} Your login on the new system is “{user}”.", spoken_duration(i.elapsed)));
         w::text(ui, Type::SysLabel, MUTED, self.snap.versions.plain_line());
         w::rule(ui);
+        let gaps = self.snap.gaps;
+        if let Some(radios) = gaps.radios() {
+            w::notice(ui, Tone::Note, &format!("{radios} isn’t set up in macOS."), &format!("This USB drive doesn’t have the firmware it needs. To add it, install macOS again with this PC connected to the internet.{}", if gaps.graphics { String::new() } else { format!(" {INSTALL_AGAIN_ERASES}") }), |_| {});
+        }
+        if gaps.graphics {
+            w::notice(ui, Tone::Note, "The NVIDIA graphics card doesn’t help draw the desktop yet.", &format!("Its firmware only comes from NVIDIA over the internet. To add it, install macOS again with this PC connected. {INSTALL_AGAIN_ERASES}"), |_| {});
+        }
         // above the steps: whoever restarts without scrolling down has to have seen it
         if let Some(t) = i.outcome.as_ref().and_then(|_| locked_windows(&self.snap.disks)) {
             w::notice(ui, Tone::Note, "", t, |_| {});
@@ -1667,6 +1683,8 @@ impl App {
     }
 }
 
+/// Said where firmware was not there and only another installation can bring it: the app can't add it later.
+const INSTALL_AGAIN_ERASES: &str = "Installing again starts macOS fresh, so do it before you put your files on it.";
 const RESIZE_BAR_WHERE: &str = "It is in the PC’s setup screen (BIOS), and may also be called Re-Size BAR or Smart Access Memory. If macOS still stops, turn off Above 4G Decoding too.";
 /// A drive card narrower than this (a 640 by 480 screen) keeps the model on one line.
 const WRAP_FROM: f32 = 320.0;
