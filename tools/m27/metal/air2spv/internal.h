@@ -138,7 +138,7 @@ public:
 	Id castInst(llvm::CastInst *c, Id src);
 	Id instructionRaw(llvm::Instruction *in);
 	// a device without shaderFloat16: half values are 32-bit floats holding 16-bit values, rounded after each operation
-	// (SpvBuilder::op turns the conversions into roundToHalf); their 16 bits are made only where they are seen
+	// (SpvBuilder::op turns the conversions into OpQuantizeToF16); their 16 bits are made only where they are seen
 	// 16-bit floats kept as 32-bit ones, rounded after each operation: half without shaderFloat16, bfloat always
 	static bool brain(llvm::Type *t) { return t->getScalarType()->isBFloatTy(); }
 	bool softHalf(llvm::Type *t) const { return brain(t) || (!opt.float16 && t->getScalarType()->isHalfTy()); }

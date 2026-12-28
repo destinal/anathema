@@ -116,7 +116,6 @@ Id SpvBuilder::tFloat(unsigned w)
 Id SpvBuilder::tVec(Id comp, unsigned n)
 {
 	Id id = typeKey("v" + std::to_string(comp) + "x" + std::to_string(n), {comp, n}, spv::OpTypeVector);
-	vecSize[id] = n;
 	auto it = typeInfo.find(comp);
 	if (it != typeInfo.end())
 		typeInfo[id] = {it->second.first == 'f' ? 'F' : 'I', it->second.second};
@@ -351,7 +350,7 @@ Id SpvBuilder::op(spv::Op o, Id type, const std::vector<uint32_t> &operands)
 		if (typeInfo[type].second == 64)
 			doubles.insert(next);
 		else if (!doubles.count(operands[0]))
-			return roundToHalf(type, operands[0]);
+			o = spv::OpQuantizeToF16;
 	} else if (softHalf && typeInfo.count(type) && typeInfo[type].second == 64)
 		doubles.insert(next);
 	Id id = newId();
@@ -359,28 +358,6 @@ Id SpvBuilder::op(spv::Op o, Id type, const std::vector<uint32_t> &operands)
 	ops.insert(ops.end(), operands.begin(), operands.end());
 	emit(fnBody, o, ops);
 	return id;
-}
-
-// Not OpQuantizeToF16: it may make zeros of the subnormal halves, and Mesa does so on every device. MSL wants them kept
-// by a conversion. A half's 16 bits are made by packHalf2x16 anyway when it is stored.
-Id SpvBuilder::roundToHalf(Id type, Id x)
-{
-	Id f32 = tFloat(32), v2 = tVec(f32, 2), u32 = tInt(32), ext = glsl450();
-	auto two = [&](Id v) { return op(spv::OpExtInst, v2, {ext, 62 /* UnpackHalf2x16 */, op(spv::OpExtInst, u32, {ext, 58 /* PackHalf2x16 */, v})}); };
-	auto it = vecSize.find(type);
-	const unsigned n = it == vecSize.end() ? 1 : it->second;
-	if (n == 1)
-		return op(spv::OpCompositeExtract, f32, {two(op(spv::OpCompositeConstruct, v2, {x, cFloatBits(f32, 0)})), 0});
-	if (n == 2)
-		return two(x);
-	std::vector<uint32_t> parts;
-	for (unsigned i = 0; i < n; i += 2) {
-		if (i + 1 < n)
-			parts.push_back(two(op(spv::OpVectorShuffle, v2, {x, x, i, i + 1})));
-		else
-			parts.push_back(roundToHalf(f32, op(spv::OpCompositeExtract, f32, {x, i})));
-	}
-	return op(spv::OpCompositeConstruct, type, parts);
 }
 
 size_t SpvBuilder::opDeferred(spv::Op o, Id type, Id result, size_t n)

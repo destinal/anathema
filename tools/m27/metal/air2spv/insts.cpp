@@ -717,7 +717,7 @@ Id Translator::castInst(CastInst *c, Id src)
 		if (brain(from) || brain(to)) { // a bfloat is a 32-bit float here
 			const bool half = opt.float16 && (from->getScalarType()->isHalfTy() || to->getScalarType()->isHalfTy());
 			if (brain(from))
-				return half ? b.op(spv::OpFConvert, ty, {src}) : softHalf(to) ? b.roundToHalf(ty, src) : src;
+				return half ? b.op(spv::OpFConvert, ty, {src}) : softHalf(to) ? b.op(spv::OpQuantizeToF16, ty, {src}) : src;
 			return roundBrain(to, half ? b.op(spv::OpFConvert, ty, {src}) : src);
 		}
 		if (softHalf(from) && !softHalf(to))
@@ -902,7 +902,7 @@ Id Translator::instruction(Instruction *in)
 	case Instruction::FAdd: case Instruction::FSub: case Instruction::FMul: case Instruction::FDiv: case Instruction::FRem:
 	case Instruction::UIToFP: case Instruction::SIToFP: case Instruction::Call:
 		if (brain(in->getType())) return roundBrain(in->getType(), r);
-		return b.roundToHalf(mapType(in->getType()), r);
+		return b.op(spv::OpQuantizeToF16, mapType(in->getType()), {r});
 	default:
 		return r;
 	}
