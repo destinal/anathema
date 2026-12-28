@@ -94,6 +94,7 @@ If Windows on the PC uses BitLocker, save its recovery key first: Windows can as
 The [app](../tools/m27/r273/usb/app/M27Installer.m) and [copy script](../tools/m27/r273/usb/agent/install-to-disk.sh) check for an x86_64 27.3 system, build 26C62, root volume `M27` and the installer marker. The app asks for a target identifier and a second confirmation. The minimum target size is 64 GB.
 
 * **Whole disk** erases every partition and creates a new GPT, EFI partition and APFS container.
+  macOS makes the new EFI partition 200 MiB (300 MiB on a drive with 4096-byte sectors). If the stick's is larger, the script stops before it erases.
 * **Partition** erases the selected partition and **overwrites the EFI partition immediately before it**. This can replace another system's boot files even if its data partition survives.
   It is refused when the drive holds any other partition, because erasing one partition can remove the entry of a Windows recovery partition from the partition table. Next to Windows or Linux use the graphical installer.
 
