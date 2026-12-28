@@ -80,7 +80,7 @@ Check the [device notes](docs/hardware.md#devices). A desktop can use software r
 
 ### Will iCloud, iMessage or the App Store work?
 
-That idea is parked. Apple services check the machine's identity. Anathema ships no serial numbers, and never one of a real Mac. The graphical installer has a tick, off by default, that lets your own PC generate one. It is checked against no server, we don't know whether Apple's services accept it, it goes against Apple's terms, and it can get your Apple account locked.
+Don't count on it. Apple services check the machine's identity, and Anathema ships no serial numbers, and never one of a real Mac. The graphical installer has a tick, off by default, that lets your own PC generate one. It is checked against no server, we don't know whether Apple's services accept it, it goes against Apple's terms, and it can get your Apple account locked.
 
 ### Can it install to my internal SSD?
 
