@@ -268,9 +268,10 @@ mod tests {
         }
     }
 
-    /// Intel's BE200 and BE201: the driver has their ids, but leaves them alone without anxwifi7=1 (kext/AnathemaWiFi/test/host/test_bz.cpp),
-    /// so the hardware check may not promise them.
-    const WIFI7: [u16; 4] = [0x272b, 0x4d40, 0x7740, 0xa840];
+    /// Intel cards whose ids the driver has but which it leaves alone without a boot argument, so the hardware check may not promise them:
+    /// BE200 and BE201 (anxwifi7=1, kext/AnathemaWiFi/test/host/test_bz.cpp), 7260, 3160 and 7265 (anxwifi_7000=1, test_7260.cpp),
+    /// 8260 and 8265 (anxwifi_8000=1, test_mgmt.cpp).
+    const WIFI_OFF: [u16; 13] = [0x272b, 0x4d40, 0x7740, 0xa840, 0x08b1, 0x08b2, 0x08b3, 0x08b4, 0x095a, 0x095b, 0x24f3, 0x24f4, 0x24fd];
 
     /// What the hardware check tells people about a wired card is what the installation does.
     #[test]
@@ -279,7 +280,7 @@ mod tests {
             for (vendor, device) in pci_ids(&k.name) {
                 let (status, detail) = crate::check::network(vendor, device);
                 let named = detail.contains(&format!("({})", k.name));
-                if k.ship == Ship::Always && vendor == 0x8086 && WIFI7.contains(&device) {
+                if k.ship == Ship::Always && vendor == 0x8086 && WIFI_OFF.contains(&device) {
                     assert!(named && status == "unsupported" && !detail.contains(": new, "), "{vendor:04x}:{device:04x}: {status} {detail}");
                 } else if k.ship == Ship::Always {
                     assert!(named && status != "unsupported", "{vendor:04x}:{device:04x} is {}'s, compat.json says {status}: {detail}", k.name);
