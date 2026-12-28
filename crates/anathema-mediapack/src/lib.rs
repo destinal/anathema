@@ -9,6 +9,7 @@
 //! manifest it was made for, written last, then every block at the place the manifest gives it. There is no file system,
 //! because Windows, macOS and Linux can all write bytes to a drive but share no file system that takes files this big.
 
+pub mod firmware;
 pub mod gpt;
 
 use sha2::{Digest, Sha256};
@@ -239,7 +240,7 @@ mod tests {
         hex(&Sha256::digest(b))
     }
 
-    fn sample() -> (Manifest, Vec<u8>) {
+    pub(crate) fn sample() -> (Manifest, Vec<u8>) {
         let (a, b, c) = (vec![1u8; 5000], vec![2u8; 4096], vec![3u8; 10]);
         let text = format!(
             "# test\nbuild 26C62\nproduct 001-1\nfile 20000 chunklist ab one.pkg https://x/one.pkg\nblock 0 5000 {}\nblock 9000 4096 {}\nfile 10 plain 4096 two.dmg https://x/two.dmg\nblock 0 10 {}\n",

@@ -7,7 +7,8 @@
     "usb: the same for USB devices, by USB id; a range of them takes Bluetooth controllers only.",
     "on: false = the driver has these cards' files listed, but nobody is asked yet; set it to true when the desktop has run on one.",
     "packages: files that only come inside a maker's driver package, which is fetched whole, checked and deleted again.",
-    "An embedded licence is shown from data/, and has to be the one inside the package."
+    "An embedded licence is shown from data/, and has to be the one inside the package.",
+    "whence: linux-firmware's own list of where every file is from, which goes along on a USB drive with these files."
   ],
   "dir": "/private/var/db/anathema/firmware",
   "tag": "20261124",
@@ -15,6 +16,7 @@
     "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/%s",
     "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/%s?h=20261124"
   ],
+  "whence": {"path": "WHENCE", "sha256": "783450053f1668b80783e50dc84ddc1dc17379ee80cd3e7f55e8f77d5359cfdc", "size": 542288},
   "licences": [
     {"name": "LICENCE.iwlwifi_firmware", "path": "LICENSES/LICENCE.iwlwifi_firmware", "sha256": "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5"},
     {"name": "LICENCE.ibt_firmware", "path": "LICENSES/LICENCE.ibt_firmware", "sha256": "5181b0b51efc79d5acb2c9bb92042878fdbad97a92114d4ab5e32e2b5b52fce4"},
