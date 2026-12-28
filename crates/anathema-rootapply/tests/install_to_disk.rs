@@ -38,6 +38,8 @@ fn the_copy_does_not_name_the_sticks_data_volume() {
     fs::remove_file(&f).unwrap();
     assert!(sh(&d.join("f.sh"), &[&f]) && !f.exists(), "no fstab: nothing to do");
     fs::remove_dir_all(&d).unwrap();
+    // large attributes only fit through --mac-metadata; in the headers they stop the unpacking tar
+    assert!(SCRIPT.contains("-cpf - --no-xattrs --acls --fflags --mac-metadata"));
     // after the copy, on the copy
     let copy = SCRIPT.find("/usr/bin/tar -xpf -").unwrap();
     assert!(SCRIPT[copy..].contains("  drop_data_line \"$DST/private/etc/fstab\" || fail "));
@@ -61,6 +63,11 @@ fn table(disk: &str, kinds: &[&str]) -> String {
 
 /// `erase` with the table of disk1 as given: its target is the partition called `target`, the EFI partition before it 100 GB.
 fn erase_on(disk1: &str, name: &str, target: &str, stores: Option<&[&[&str]]>, later: Option<&[&[&str]]>) -> (String, String) {
+    erase_from(100_000_000, 512, disk1, name, target, stores, later)
+}
+
+/// `erase_on` from a stick whose EFI partition has `esp` bytes (0: unreadable), to a drive with blocks of `block` bytes.
+fn erase_from(esp: u64, block: u32, disk1: &str, name: &str, target: &str, stores: Option<&[&[&str]]>, later: Option<&[&[&str]]>) -> (String, String) {
     let d = scratch(name);
     let p = d.display().to_string();
     fs::create_dir_all(d.join("private/var/tmp")).unwrap();
@@ -81,10 +88,10 @@ fn erase_on(disk1: &str, name: &str, target: &str, stores: Option<&[&[&str]]>, l
     let part = |n: &str, content: &str| format!("WholeDisk=false\nVirtualOrPhysical=Physical\nContent={content}\nTotalSize=100000000000\nParentWholeDisk={n}\n");
     for (f, t) in [
         ("info-_", "VolumeName=M27\nAPFSPhysicalStores.0.APFSPhysicalStore=disk9s2\n".to_string()),
-        ("info-disk1", "WholeDisk=true\nVirtualOrPhysical=Physical\nTotalSize=200000000000\nMediaName=Drive\n".to_string()),
+        ("info-disk1", "WholeDisk=true\nVirtualOrPhysical=Physical\nTotalSize=200000000000\nMediaName=Drive\nDeviceBlockSize=BLOCK\n".replace("BLOCK", &block.to_string())),
         ("info-disk1s1", part("disk1", "EFI")),
         ("info-disk1s2", part("disk1", "Apple_APFS")),
-        ("info-disk9s1", part("disk9", "EFI")),
+        ("info-disk9s1", part("disk9", "EFI").replace("TotalSize=100000000000", &if esp == 0 { String::new() } else { format!("TotalSize={esp}") })),
         ("info-disk9s2", part("disk9", "Apple_APFS")),
         ("list-disk1", disk1.to_string()),
         ("list-disk9", table("disk9", &["EFI", "Apple_APFS"])),
@@ -180,4 +187,16 @@ fn a_partition_beside_others_is_refused_before_anything_is_erased() {
     // and the whole drive is still the user's to give
     let (calls, out) = erase_on(&table("disk1", &["EFI", data, "Windows Recovery"]), "whole", "disk1", Some(none), Some(none));
     assert_eq!(calls, "eraseDisk APFS M27 GPT /dev/disk1\n", "{out}");
+}
+
+#[test]
+fn a_whole_drive_is_not_erased_for_a_stick_whose_efi_partition_will_not_fit() {
+    let none: &[&[&str]] = &[&["disk9s2"]];
+    let (mib, old) = (1 << 20, table("disk1", &["EFI", "Microsoft Basic Data"]));
+    // what diskutil makes: 200 MiB, 300 with blocks of 4096 bytes
+    for (esp, block, fits) in [(200 * mib, 512, true), (200 * mib + 512, 512, false), (512 * mib, 512, false), (300 * mib, 4096, true), (512 * mib, 4096, false), (0, 512, false)] {
+        let (calls, out) = erase_from(esp, block, &old, "esp", "disk1", Some(none), Some(none));
+        assert_eq!(calls, if fits { "eraseDisk APFS M27 GPT /dev/disk1\n" } else { "" }, "{esp} {block}: {out}");
+        assert!(fits || out.to_lowercase().contains("nothing was erased") && !out.contains("erasing"), "{esp} {block}: {out}");
+    }
 }

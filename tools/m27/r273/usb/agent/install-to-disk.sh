@@ -275,6 +275,14 @@ if [ "$MODE" = partition ]; then
   log "mode: PARTITION. erasing only $TARGET ($SIZE bytes) on $PARENT; ESP $ESP_PART is overwritten too; the rest of $PARENT is kept"
   log "target ok: $TARGET; running root is on: $ROOTS"
 else
+  # diskutil makes the new EFI partition itself: 200 MiB, 300 on a drive with 4096 byte blocks. The stick's is copied onto
+  # it whole, so one that is larger has to be refused here, while the drive still holds what it held
+  STICK_SZ=$(pget TotalSize "$STICK_ESP"); NEW_SZ=209715200
+  [ "$(pget DeviceBlockSize "$TARGET")" != 4096 ] || NEW_SZ=314572800
+  if [ -n "$STICK_SZ" ]; then
+    [ "$STICK_SZ" -le "$NEW_SZ" ] || fail "the EFI partition of this stick ($STICK_SZ bytes) is larger than the one macOS makes on an erased drive" \
+      "($NEW_SZ bytes), so it can't be copied there. Nothing was erased. Make the stick with an EFI partition of 200 MiB, as make_stick.sh --add-esp does."
+  elif [ "$DRY" = 0 ]; then fail "cannot read the size of the stick's EFI partition $STICK_ESP; nothing was erased"; fi
   log "mode: WHOLE DISK. erasing all of $TARGET"
 fi
 
@@ -366,7 +374,7 @@ run /usr/sbin/diskutil enableOwnership "$DST"
 log "copy size: $(/bin/df -k / | /usr/bin/awk 'NR==2{printf "%d", $3/1024}') MiB (approximate, for the progress bar)"
 log "copying / to $DST (tar, this takes a while)"
 if [ "$DRY" = 1 ]; then
-  echo "m27inst: + cd / && /usr/bin/tar --one-file-system -cpf - --xattrs --acls --fflags --mac-metadata --numeric-owner --exclude ./private/var/vm ... . | (cd $DST && /usr/bin/tar -xpf - --xattrs --acls --fflags --mac-metadata --numeric-owner)"
+  echo "m27inst: + cd / && /usr/bin/tar --one-file-system -cpf - --no-xattrs --acls --fflags --mac-metadata --numeric-owner --exclude ./private/var/vm ... . | (cd $DST && /usr/bin/tar -xpf - --xattrs --acls --fflags --mac-metadata --numeric-owner)"
 else
   T=$(/usr/bin/mktemp -d /private/var/tmp/m27cp.XXXXXX) || fail "mktemp"
   /usr/bin/mkfifo "$T/cnt" || fail "mkfifo"
@@ -375,8 +383,10 @@ else
   ( while :; do /bin/sleep 30; echo "m27inst: ... copying, $(/bin/df -k "$DST" | /usr/bin/awk 'NR==2{printf "%d MiB used on target", $3/1024}')"; done ) &
   HBPID=$!
   CP0=$(/bin/date +%s)
+  # --no-xattrs drops nothing: --mac-metadata carries all attributes. Without it they go into the headers twice more, and the
+  # unpacking tar stops ("Special header too large") at the 1 MB attributes in ~/Library/Containers, with the drive long erased
   {
-    cd / && /usr/bin/tar --one-file-system -cpf - --xattrs --acls --fflags --mac-metadata --numeric-owner \
+    cd / && /usr/bin/tar --one-file-system -cpf - --no-xattrs --acls --fflags --mac-metadata --numeric-owner \
       --exclude ./private/var/vm --exclude ./private/var/run --exclude ./private/tmp \
       --exclude ./private/var/folders --exclude ./Volumes --exclude ./dev \
       --exclude ./.fseventsd --exclude ./.Spotlight-V100 \
