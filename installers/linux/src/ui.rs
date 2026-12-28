@@ -213,7 +213,7 @@ fn open_link(win: &gtk::ApplicationWindow, url: &str) {
     }
 }
 
-fn high_contrast_wanted() -> bool {
+pub fn high_contrast_wanted() -> bool {
     let mut theme = gtk::Settings::default().and_then(|s| s.gtk_theme_name()).map(|t| t.to_string()).unwrap_or_default();
     theme.push_str(&std::env::var("GTK_THEME").unwrap_or_default());
     if theme.to_lowercase().contains("highcontrast") || theme.to_lowercase().contains("-hc") {
@@ -344,8 +344,9 @@ impl Ui {
         self.desk.set_margin_start(30);
         self.desk.set_margin_end(29);
         self.desk.set_margin_bottom(23);
-        // 760 x 560 with the margins above, which a size request does not include
-        self.desk.set_size_request(760 - 59, 560 - 26);
+        // 760 wide with the margins above, which a size request does not include. No least height: in a small window
+        // the page scrolls between the title bar and the buttons
+        self.desk.set_size_request(760 - 59, -1);
         self.desk.append(&self.sidebar);
         self.desk.append(&right);
 
@@ -354,7 +355,9 @@ impl Ui {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&self.desk));
         overlay.add_overlay(&self.scrim);
-        self.win.set_child(Some(&overlay));
+        // and in one that is smaller than what does not scroll, the whole window does: the buttons are always reachable
+        let all = gtk::ScrolledWindow::builder().child(&overlay).overlay_scrolling(false).build();
+        self.win.set_child(Some(&all));
 
         // the toolkit's own title bar, close and minimise only
         let hb = gtk::HeaderBar::new();

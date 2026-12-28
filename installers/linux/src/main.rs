@@ -43,10 +43,10 @@ fn main() -> glib::ExitCode {
     code
 }
 
-/// Light only (DESIGN.md 9.5): the light variant is asked for whatever the desktop's colour scheme is, unless the desktop
-/// asks for high contrast, which overrides the brand.
+/// Light only (DESIGN.md 9.5): GTK's own theme in its light variant, whatever the desktop's theme and colour scheme
+/// or GTK_THEME say, unless the desktop asks for high contrast, which overrides the brand.
 fn force_light() {
-    if std::env::var_os("GTK_THEME").is_some() {
+    if std::env::var("GTK_THEME").is_ok_and(|t| t.to_lowercase().contains("highcontrast")) {
         return;
     }
     let hc = gtk::gio::SettingsSchemaSource::default()
@@ -68,11 +68,15 @@ fn load_css() {
         s.set_gtk_xft_rgba(Some("none"));
         s.set_gtk_hint_font_metrics(false);
         s.set_gtk_application_prefer_dark_theme(false);
+        if !ui::high_contrast_wanted() {
+            s.set_gtk_theme_name(Some("Adwaita"));
+        }
     }
     gtk::Window::set_default_icon_name("net.summyt.anathema.installer");
     let p = gtk::CssProvider::new();
     p.load_from_data(CSS);
     if let Some(d) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(&d, &p, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        // above ~/.config/gtk-4.0/gtk.css: a theme put there would otherwise repaint parts of the window
+        gtk::style_context_add_provider_for_display(&d, &p, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
     }
 }

@@ -1,11 +1,26 @@
-/* Anathema installer, DESIGN.md tokens. Light only: every widget is painted here, so nothing depends on the desktop
-   theme. Hard edges, no blur, and one gradient: the overflow fade. Text faces and sizes of labels are set in code (widgets.rs); this file does
+/* Anathema installer, DESIGN.md tokens. Light only: every widget is painted here, and this sheet is loaded above the
+   person's own gtk.css, so no colour depends on the desktop theme. Hard edges, no blur, and one gradient: the overflow fade. Text faces and sizes of labels are set in code (widgets.rs); this file does
    the boxes, the states and the focus ring.
 
    desk #D1D1D2  paper #FFFFFF  ink #111111  ink2 #3A3A3C  muted #55555A  line #BDBDBF  pale #EFEFF0
    red #D7191F  red-dark #AB1016  on-red #FFF6F3  works #C6F04E/#141A04  no #4C070B/#FFDAD6 */
 
-window.anathema { background-color: #D1D1D2; color: #111111; }
+/* whatever a theme paints by element name: text takes the colour of the surface it is on, and a container has no
+   surface of its own. Everything below has a class and wins over these. */
+label { color: inherit; text-shadow: none; background-color: transparent; background-image: none; }
+box, overlay, viewport, scrolledwindow, windowhandle { color: inherit; background-color: transparent; background-image: none; text-shadow: none; }
+image { color: inherit; }
+scrollbar range, scrollbar trough { background-color: transparent; background-image: none; border: none; }
+
+/* the toolkit's title bar, as the default theme draws it */
+headerbar { color: #2E3436; background-color: #DFDCD8; background-image: linear-gradient(to top, #DAD6D2, #E1DEDB); border-color: #BFB8B1; box-shadow: none; text-shadow: none; }
+headerbar:backdrop { background-color: #F6F5F4; background-image: none; border-color: #D5D0CC; }
+windowcontrols button, windowcontrols button:hover, windowcontrols button:active { color: #2E3436; background-color: transparent; background-image: none; border: none; box-shadow: none; }
+windowcontrols button > image { background-color: transparent; background-image: none; box-shadow: none; }
+windowcontrols button:hover > image { background-color: #D1CCC7; }
+windowcontrols button:active > image { background-color: #BAB3AB; }
+
+window.anathema { background-color: #D1D1D2; background-image: none; color: #111111; }
 window.anathema selection, window.dialogwin selection { background-color: #111111; color: #FFFFFF; }
 
 /* the panel and its title bar */
@@ -81,7 +96,7 @@ entry.pfield selection { background-color: #111111; color: #FFFFFF; }
 
 
 /* tick (5.4): 22 square, 12 to the label */
-checkbutton.tick { border-spacing: 12px; padding: 0; outline: none; }
+checkbutton.tick { border-spacing: 12px; padding: 0; outline: none; color: #111111; background-color: transparent; }
 checkbutton.tick check {
   min-width: 18px; min-height: 18px; margin: 0; padding: 0;
   background-color: #FFFFFF; background-image: none; color: #111111;
@@ -129,7 +144,7 @@ textview.notices text selection { background-color: #111111; color: #FFFFFF; }
 
 /* dialogs (5.13): the desk behind is dimmed by ink at 40 percent, the only translucency */
 .scrim { background-color: rgba(17, 17, 17, 0.4); }
-window.dialogwin { background-color: transparent; color: #111111; }
+window.dialogwin { background-color: transparent; background-image: none; color: #111111; }
 .dlgouter { margin: 0 4px 4px 0; }
 .dlg { background-color: #FFFFFF; border: 2px solid #111111; box-shadow: 4px 4px 0 #111111; padding: 24px; }
 
@@ -144,7 +159,7 @@ scrolledwindow { border: none; }
 
 /* context menus and popovers stay light */
 popover > contents, popover.background > contents { background-color: #FFFFFF; color: #111111; border: 1px solid #111111; border-radius: 0; box-shadow: none; }
-popover modelbutton { color: #111111; }
+popover modelbutton { color: #111111; background-image: none; }
 popover modelbutton:hover { background-color: #EFEFF0; }
 
 /* high contrast: line becomes ink */
