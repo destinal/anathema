@@ -193,6 +193,16 @@ class Started(unittest.TestCase):
         for d in ((fresh, started), (started, fresh), (started, started, fresh)): self.assertIn("never been started", s.never_started(d))
 
 
+class Caches(unittest.TestCase):
+    """0.2.0 changes eight numbers in the cache of the drivers outside the kernel too: "no way to make" stopped the kit from 0.1.3."""
+    def test_every_cache_the_installer_changes_is_brought_as_bytes(self):
+        text = open(os.path.join(s.HERE, "../../crates/anathema-core/src/payload.rs"), encoding="utf-8").read()
+        for rel in re.findall(r'"(System/[^"]*/dyld_shared_cache_x86_64)"', text): self.assertTrue(("/" + rel).startswith(s.CACHES), rel)
+
+    def test_nothing_else_is(self):
+        for q in ("/System/Library/dyld/aot_shared_cache", "/System/DriverKit/System/Library/Frameworks/x", "/usr/lib/dyld"): self.assertFalse(q.startswith(s.CACHES), q)
+
+
 class Loader(unittest.TestCase):
     """An installation beside another system has the start menu at EFI/BOOT and the loader at EFI/Anathema."""
     OURS, MENU = b"MZ anathema-xboot: " + "\\anathema\\xkernel".encode("utf-16-le"), b"MZ anathema-start-menu 1"
