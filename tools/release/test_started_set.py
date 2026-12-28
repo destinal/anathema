@@ -136,6 +136,14 @@ class LoginPicture(unittest.TestCase):
                           (s.LOGIN_PICTURE, [apple], file), (s.LOGIN_PICTURE, [self.link("/x")], ours), (s.LOGIN_PICTURE + "2", [apple], ours)):
             self.assertFalse(s.by_helper(q, was, n), (q, was, n))
 
+    def test_a_links_own_mode_is_no_change(self):
+        """Apple's link has 644, the one an installation on Linux makes has 755: the first kit from 0.1.3 stopped there."""
+        apple, ours = ("l", 0o644, 0, s.LOGIN_HEIC), self.link(s.LOGIN_JPEG)
+        self.assertFalse(s.another_kind(apple, ours))
+        self.assertTrue(s.another_kind(("f", 0o644, 4, "aa"), ("f", 0o755, 4, "aa")))
+        self.assertTrue(s.another_kind(apple, ("f", 0o644, 4, "aa")))
+        self.assertFalse(s.another_kind(("d", 0o755, 0, ""), ("d", 0o755, 0, "")))
+
     def test_the_names_are_the_installers(self):
         with open(os.path.join(s.REPO, "crates/anathema-rootapply/src/lib.rs"), encoding="utf-8") as f: rust = f.read()
         for name in ("LOGIN_PICTURE", "LOGIN_HEIC", "LOGIN_JPEG"):

@@ -75,6 +75,11 @@ def by_helper(q, was, n):
     return q == LOGIN_PICTURE and all(x and x[0] == "l" for x in (n, *was)) and n[3] == LOGIN_JPEG and all(x[3] in (LOGIN_HEIC, LOGIN_JPEG) for x in was)
 
 
+def another_kind(was, n):
+    """Another kind of file or another mode. A link's own mode means nothing to macOS, and it is 755 or 644 by who made it."""
+    return was[0] != n[0] or (n[0] != "l" and was[1] != n[1])
+
+
 def listed(kc):
     """The list of system programs in a kext collection: where its slot is, how big, and the list."""
     at = [m.start() for m in re.finditer(b"AnathemaTCSlot1\0", kc)]
@@ -291,7 +296,7 @@ def main():
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
-    unlike = [q for d in before_all for q in d.files if q in new.files and d.files[q][:2] != new.files[q][:2]]
+    unlike = [q for d in before_all for q in d.files if q in new.files and another_kind(d.files[q], new.files[q])]
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
     homeless = [q for d in before_all for q in new.files if q not in d.files and q not in PARTS and os.path.dirname(q) not in d.folders]  # the update makes the parts' folders
     if homeless: no("the version before has no folder for " + ", ".join(homeless[:20]))
