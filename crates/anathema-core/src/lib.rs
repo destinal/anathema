@@ -88,7 +88,7 @@ pub fn fail<T>(code: &'static str, text: impl Into<String>, hint: impl Into<Stri
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 20] = ["no-metal", "accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "all", "with-parts", "discard", "need-every-program"];
+const FLAGS: [&str; 21] = ["no-metal", "accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "all", "with-parts", "discard", "need-every-program", "list-wrong"];
 
 pub struct Args {
     opts: HashMap<String, String>,
