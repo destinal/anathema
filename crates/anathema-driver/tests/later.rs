@@ -3,7 +3,7 @@
 
 use anathema_core::firmware::Installed;
 use anathema_driver::firmware::List;
-use anathema_driver::later::{ask, step, Ask};
+use anathema_driver::later::{ask, drivers, step, Ask};
 use anathema_media::hash::sha256;
 use serde_json::{json, Value};
 use std::fs;
@@ -155,6 +155,21 @@ fn the_cards_are_arguments() {
 }
 
 /// Only a card that lacks something, and only with its driver in this macOS; nothing of this asks a server.
+#[test]
+fn the_driver_list_outlives_a_boot_partition_that_cant_be_read() {
+    let d = std::env::temp_dir().join(format!("anathema-later-list-{}", std::process::id()));
+    fs::create_dir_all(&d).unwrap();
+    assert_eq!(drivers(&d), [""; 0]);
+    fs::write(d.join("builtin.json"), r#"[{"id":"a","name":"AnxWiFi80211","version":"1"}]"#).unwrap();
+    assert_eq!(drivers(&d), ["AnxWiFi80211"]);
+    fs::write(d.join("state.json"), r#"{"builtin":[],"why_not":"boot-partition-open"}"#).unwrap();
+    assert_eq!(drivers(&d), ["AnxWiFi80211"]);
+    // what the service says now goes before the list it wrote earlier
+    fs::write(d.join("state.json"), r#"{"builtin":[{"id":"b","name":"NVClean"}]}"#).unwrap();
+    assert_eq!(drivers(&d), ["NVClean"]);
+    fs::remove_dir_all(&d).unwrap();
+}
+
 #[test]
 fn says_what_is_missing_without_a_network() {
     let n = net();

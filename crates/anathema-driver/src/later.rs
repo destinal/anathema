@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-const STATE: &str = "/Library/Anathema/Drivers/state.json";
+const DRIVERS: &str = "/Library/Anathema/Drivers";
 /// Left free beside the files themselves: a full disk stops more than a download.
 const SPARE: u64 = 100 << 20;
 
@@ -123,6 +123,15 @@ fn had(d: &Path) -> u64 {
     std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
 }
 
+/// The names of the drivers that came with Anathema, as the service wrote them down. Its state has none while it can't
+/// read the boot partition (somebody has it open, or an update has just changed it): its last list still holds then.
+pub fn drivers(dir: &Path) -> Vec<String> {
+    let read = |f: &str| -> Value { std::fs::read(dir.join(f)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
+    let names = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|b| Some(b["name"].as_str()?.to_owned())).collect() };
+    let now = names(&read("state.json")["builtin"]);
+    if now.is_empty() { names(&read("builtin.json")) } else { now }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some(a) = ask(args) else {
         eprintln!("{HELP}");
@@ -134,8 +143,8 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("Run this without sudo.");
         return 2;
     }
-    let state: Value = std::fs::read(STATE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let has = |k: &str| state["builtin"].as_array().into_iter().flatten().any(|b| b["name"] == k);
+    let drivers = drivers(Path::new(DRIVERS));
+    let has = |k: &str| drivers.iter().any(|d| d == k);
     let cache = anathema_core::default_cache();
     let on = Installed::new(a.pci.clone(), a.usb.clone(), &has);
     step(&a, &on, &List::ours(), &cache, free(&cache), &mut |v| println!("{v}"))
