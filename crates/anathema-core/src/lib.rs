@@ -25,6 +25,8 @@ mod package;
 mod payload;
 #[cfg(unix)]
 mod prepare;
+#[cfg(all(feature = "ready-files", unix))]
+mod ready;
 mod report;
 mod root;
 mod rt;
@@ -163,6 +165,8 @@ fn run(argv: &[String]) -> Result<i32> {
         }
         "report" => report::run(&a)?,
         "collection" => kc::try_once(&a)?,
+        #[cfg(all(feature = "ready-files", unix))]
+        "ready-fill" => ready::fill(&a)?,
         // before an image is packed (pack-from-bundle.sh): the kernel step for every driver on trial
         "drivers-check" => kc::drivers_check(&a)?,
         // maintainers: writes crates/anathema-mediapack/data/macos.txt

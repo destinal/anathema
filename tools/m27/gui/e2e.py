@@ -266,6 +266,27 @@ def card_drew(trace):
     return f
 
 
+def pause_while(flag, sock, step=5):
+    """While the file `flag` is there the VM stands still and takes no processor time: another run needs the machine. Returns the seconds it stood."""
+    if not flag.exists():
+        return 0
+    q, t = Qmp(sock), time.monotonic()
+    try:
+        r = q.cmd("stop")
+        if "error" in r:
+            raise SystemExit(f"the VM did not stop: {r}")
+        print(f"PAUSED {time.strftime('%T')}", flush=True)
+        while flag.exists():
+            time.sleep(step)
+        r = q.cmd("cont")
+        if "error" in r:
+            raise SystemExit(f"the VM did not go on: {r}")
+    finally:
+        q.s.close()
+    print(f"GOES ON {time.strftime('%T')} after {time.monotonic() - t:.0f} s", flush=True)
+    return time.monotonic() - t
+
+
 def qemu(args, name, out, disk_args, visible, mem, smp, cpu, card=None):
     code, vars_ = args.ovmf_code, args.ovmf_vars
     nvram = out / f"{name}-vars.fd"
@@ -285,10 +306,17 @@ def qemu(args, name, out, disk_args, visible, mem, smp, cpu, card=None):
         return subprocess.Popen(cmd, stderr=err)
 
 
-def region_page(d, city):
+def region_page(d, city, error):
     """The region page: the time zone is filled in only when the PC gave a sure one; else choose it by a city."""
     d.wait(test=lambda s: s["ui"]["screen"] == "Region")
-    if not d.find("Next")["enabled"]:
+    # on a busy host the state says "Region" before the page is drawn: until then the controls, "Next" too, are the last
+    # page's. The time zone's own button tells that this page is there, and by its name whether a zone is chosen
+    def zone_button():
+        try:
+            return d.find("Choose the time zone") and "Choose"
+        except error:
+            return d.find("Change the time zone") and "Change"
+    if patient(zone_button, error)() == "Choose":
         d.click("Choose the time zone"); d.wait(test=lambda s: s["ui"].get("dialog") != "None")
         d.type(city); d.key("Enter")
     d.click("Next")
@@ -362,17 +390,27 @@ def digest(path):
     return h.hexdigest()
 
 
-def without_firmware(d, shot):
+def without_firmware(d, shot, owner=0):
     """The makers' firmware licences that come after Apple's when the PC has such a card. A test accepts none of them:
-    "Go on without". -> the words of each page"""
+    "Go on without". With `owner` minutes it answers nothing at all: a person sits at the window and decides, or the test ends.
+    -> the words of each page"""
     pages, end = [], time.monotonic() + 60
     while d.state()["ui"]["screen"] == "Licence" and time.monotonic() < end:
         words = [w["label"] for w in d.widgets()]
         if "Go on without" in words:
-            shot("firmware")
-            pages.append(words)
-            d.click("Go on without")
+            if owner and words in pages:
+                pass  # still the same page: the person hasn't answered yet
+            else:
+                shot("firmware")
+                pages.append(words)
+                if owner:
+                    end = time.monotonic() + owner * 60
+                    print(f"WAITING FOR A PERSON at the VM's window: the firmware licence, for {owner} min at most", flush=True)
+                else:
+                    d.click("Go on without")
         time.sleep(1.5)
+    if owner and d.state()["ui"]["screen"] == "Licence":
+        raise SystemExit("nobody answered the firmware licence: nothing was accepted, nothing was installed")
     return pages
 
 
@@ -383,9 +421,10 @@ def identity_tick(d, shot):
     labels = lambda: [w["label"] for w in d.widgets()]
     d.click(tick); time.sleep(1)
     shot("identity-warning")
-    words = " ".join(labels())
-    if confirm not in words or "lock the account" not in words or "break Apple" not in words or "real Mac" not in words:
-        raise SystemExit(f"the identity warning is not as expected: {words[:400]}")
+    # the debug port names the window and its buttons, not its paragraphs: those are for the picture
+    window = d.state()["ui"]["dialog"]
+    if window != "Identity" or confirm not in labels():
+        raise SystemExit(f"the identity warning is not open: window {window}, {' '.join(labels())[:400]}")
     d.click("Cancel", kind="button"); time.sleep(1)
     if confirm in labels():
         raise SystemExit("Cancel did not close the identity warning")
@@ -399,6 +438,62 @@ def identity_tick(d, shot):
     if confirm in labels():
         raise SystemExit("the identity warning did not close on confirm")
     shot("identity-on")
+
+
+READY_MAGIC = b"ANATHEMA-TEST ready files 1\n"  # crates/anathema-core/src/ready.rs
+
+
+def ready_drive(store, fill):
+    """The drive with ready files for a TEST image (image/ready-image.py): read-only, or writable while it is filled.
+    QEMU's own lock keeps a run that fills it apart from every other one."""
+    if store is None:
+        return []
+    if fill and not store.exists():
+        with open(store, "xb") as f:
+            f.write(READY_MAGIC.ljust(512, b"\0"))
+            f.truncate(READY_SIZE)
+    with open(store, "rb") as f:
+        if f.read(len(READY_MAGIC)) != READY_MAGIC:
+            raise SystemExit(f"{store} is not a store of ready files")
+    mode = "cache=writeback" if fill else "readonly=on"
+    return ["-drive", f"if=none,id=ready,format=raw,file={store},{mode}", "-device", "virtio-blk-pci,serial=ANATHEMA-TEST,drive=ready"]
+
+
+def pack_drive(pack):
+    """The copy of macOS (crates/anathema-mediapack) as a drive of its own, for a TEST image: nothing is downloaded."""
+    if pack is None:
+        return []
+    with open(pack, "rb") as f:
+        if f.read(16) != b"ANATHEMA-PACK-1\n":
+            raise SystemExit(f"{pack} is not a finished copy of macOS")
+    return ["-drive", f"if=none,id=pack,format=raw,file={pack},readonly=on", "-device", "virtio-blk-pci,serial=ANATHEMA-PACK,drive=pack"]
+
+
+# room for the programs of a few versions of m27aot; the file is sparse. Too small to be offered as an installation target
+READY_SIZE = 20 << 30
+
+
+def seconds_line(result, log):
+    """What an installation took, step by step, and whether it used ready files: one line for a table of runs."""
+    steps = ", ".join(f"{s['id']} {s['secs']:.0f}" for s in result.get("stages", []) if s.get("secs") is not None)
+    ready = [l.split("ready files: ", 1)[1] for l in log.splitlines() if "ready files: " in l and " taken from the store" in l]
+    how = "READY FILES (" + ready[-1].strip() + ")" if ready else "no ready files"
+    return f"SECONDS {result.get('seconds')}: {steps}; {result.get('smp')} processors, {how}"
+
+
+def patient(click, error, seconds=60):
+    """`click`, tried again while the widget is not there or not enabled yet: a busy host draws late, and answers that
+    erase something are only taken after a pause. Nothing was clicked when it raises."""
+    def press(*args, **kw):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                return click(*args, **kw)
+            except error:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.5)
+    return press
 
 
 def install(a, out):
@@ -426,6 +521,7 @@ def install(a, out):
              # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
              "-drive", f"if=none,id=other,format=raw,file={bystander},cache=none,aio=native", "-device", "nvme,serial=BYSTANDER0001,drive=other",
              "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:7000", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
+    disks += ready_drive(a.ready, a.ready_fill) + pack_drive(a.pack)
     shots = out / "shots"
     shots.mkdir(exist_ok=True)
     t_power = time.monotonic()
@@ -446,6 +542,7 @@ def install(a, out):
         if d is None:
             raise SystemExit("the installer's debug port did not answer within 3 minutes")
         result["seconds to the installer"] = round(time.monotonic() - t_power, 1)
+        d.click = patient(d.click, dbg.DebugError)
         n = [0]
 
         def shot(name):
@@ -467,7 +564,7 @@ def install(a, out):
         if st["licence"]["sha256"] != a.license_sha256.lower():
             raise SystemExit(f"the license on the screen has sha256 {st['licence']['sha256']}, not the one given: read it, and pass its digest only if you accept it")
         d.click("Agree")
-        result["firmware_pages"] = without_firmware(d, shot)
+        result["firmware_pages"] = without_firmware(d, shot, a.owner_decides)
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Disk" and len(s["disks"]) > 0)
         usable = sorted(x["serial"] for x in st["disks"] if x["refusal"] is None)
         if usable != ["ANATHEMAE2E01", "BYSTANDER0001"]:
@@ -477,7 +574,12 @@ def install(a, out):
         # the drives are two cards with the same name (same size, same maker): the target is found by where its
         # card is, through the serial the state gives for each drive in the order they are drawn
         order = [x["serial"] for x in st["disks"]]
-        cards = [w for w in d.widgets() if w["kind"] == "choice"]
+        for _ in range(30):
+            # the state is ahead of the picture on a busy host
+            cards = [w for w in d.widgets() if w["kind"] == "choice"]
+            if len(cards) == len(order):
+                break
+            time.sleep(1)
         if len(cards) != len(order):
             raise SystemExit(f"{len(cards)} drive cards for {len(order)} drives")
         card = cards[order.index("ANATHEMAE2E01")]
@@ -501,7 +603,7 @@ def install(a, out):
         if asked.get("serial") != "ANATHEMAE2E01":
             raise SystemExit(f"the erase question is not about the target: {asked}")
         d.click("Erase and install")
-        region_page(d, a.zone)
+        region_page(d, a.zone, dbg.DebugError)
         d.wait(test=lambda s: s["ui"]["screen"] == "Account")
         d.click("Full name"); d.type("Ada Lovelace")
         d.click("Password"); d.type(password)
@@ -534,6 +636,7 @@ def install(a, out):
             return finish_install(a, out, result, proc, bystander, before)
         last = 0
         while True:
+            pause_while(out / "PAUSE", out / "install-qmp.sock")
             st = d.state()
             i = st["install"]
             if st["ui"]["screen"] == "Done" or i["phase"] in ("Done", "Failed", "Stopped") or i["failure"]:
@@ -553,7 +656,8 @@ def install(a, out):
         result["translator"] = st["translator"]
         result.update({"ok": i["phase"] == "Done", "phase": i["phase"], "failure": i["failure"], "seconds": round(i["elapsed"], 1), "peak_ram_mib": i["peak_ram_mib"],
                        "peak_build_area_mib": i["peak_scratch_mib"], "stages": [{k: s[k] for k in ("id", "title", "state", "secs", "done", "total", "unit")} for s in i["stages"]],
-                       "user": i["user"]})
+                       "user": i["user"], "smp": a.smp})
+        print(seconds_line(result, (out / "install.log").read_text()), flush=True)
         if result["ok"]:
             time.sleep(1.5)  # a click in the first second of the page is not taken
             try:
@@ -671,11 +775,15 @@ def main():
     ap.add_argument("--size-gib", type=int, default=200)
     ap.add_argument("--mem", type=int, default=8192)
     ap.add_argument("--smp", type=int, default=8)
+    ap.add_argument("--ready", type=Path, metavar="STORE", help="TEST images only: a drive with ready files, used instead of translating")
+    ap.add_argument("--pack", type=Path, metavar="FILE", help="TEST images only: a drive with the copy of macOS, used instead of the download")
+    ap.add_argument("--ready-fill", action="store_true", help="the run may add to STORE (made when it is not there)")
     ap.add_argument("--boot-mem", type=int, default=8192)
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900, help="how long the first start may take")
     ap.add_argument("--port", type=int, help="local port forwarded to the installer's debug port (default: a free one)")
     ap.add_argument("--user", default="ada", help="the installed account's short name, for asking the started system over ssh")
+    ap.add_argument("--owner-decides", type=int, default=0, metavar="MIN", help="with --visible: a card maker's firmware licence is left to the person at the window, who has MIN minutes")
     ap.add_argument("--visible", action="store_true", help="show the guest in a window (it takes no keyboard or mouse unless clicked)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--zone", default="New York", help="city to pick when the installer has no sure time zone")
