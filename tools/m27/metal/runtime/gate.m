@@ -262,7 +262,7 @@ static BOOL vulkanHardware(const char **why)
 		for (int k = 0; k < drivers; k++) {
 			if (!anaDriverFits(paths[k]))
 				continue;
-			PFN_vkGetInstanceProcAddr gipa = anaOpenDriver(paths[k]);
+			PFN_vkGetInstanceProcAddr gipa = anaOpenDriver(paths[k], NULL);
 			PFN_vkCreateInstance create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
 			VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
 			app.pApplicationName = "Anathema Metal gate";

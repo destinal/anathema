@@ -4,6 +4,7 @@
 #include "vk.h"
 #include "drivers.h"
 #include "fits.h"
+#include "formats.h"
 #include "onprocessor.h"
 #include "shared.h"
 #import <Foundation/Foundation.h>
@@ -140,7 +141,8 @@ bool AnaVk::init(std::string &why)
 			break; // there is a GPU: the processor's driver (LLVM, 67 MB) stays on the disk
 		if (!anaDriverFits(paths[k]))
 			continue;
-		PFN_vkGetInstanceProcAddr g = anaOpenDriver(paths[k]);
+		uint32_t (*drops)(void) = nullptr;
+		PFN_vkGetInstanceProcAddr g = anaOpenDriver(paths[k], &drops);
 		step(strrchr(paths[k], '/') + 1);
 		auto create = g ? (PFN_vkCreateInstance)g(nullptr, "vkCreateInstance") : nullptr;
 		VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -173,7 +175,7 @@ bool AnaVk::init(std::string &why)
 			if (score > bestScore) {
 				if (!taken && instance)
 					((PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance"))(instance, nullptr);
-				bestScore = score, phys = pds[i], instance = inst, gipa = g, taken = true, chosen = k;
+				bestScore = score, phys = pds[i], instance = inst, gipa = g, dropped = drops, taken = true, chosen = k;
 			}
 		}
 		if (!taken)
@@ -190,6 +192,18 @@ bool AnaVk::init(std::string &why)
 #undef ANA_LOAD_I
 	vkGetPhysicalDeviceProperties(phys, &props);
 	vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
+	const auto stencil = [&](VkFormat f) {
+		VkFormatProperties p{};
+		vkGetPhysicalDeviceFormatProperties(phys, f, &p);
+		return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+	};
+	if (!stencil(VK_FORMAT_S8_UINT)) // the smaller one first
+		for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT})
+			if (stencil(f)) {
+				anaStencil8In(f);
+				anaLog("this card has no stencil without depth: Stencil8 is kept in format %d", (int)f);
+				break;
+			}
 
 	VkPhysicalDeviceSubgroupSizeControlProperties ssc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
 	VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, &ssc};

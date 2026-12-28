@@ -1548,6 +1548,9 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		for (auto &s : _segs) // waiters on its events must not hang (R4.14.2)
 			for (auto &sig : s.signalsAfter)
 				[sig.first raiseTo:sig.second];
+	} else if (uint32_t n = _vk->dropped ? _vk->dropped() : 0; n && _vk->droppedSeen.exchange(n) != n) {
+		// the card was full and part of the work is missing: the program must not take the result for a good one
+		_error = anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorOutOfMemory, @"the graphics card's memory is full");
 	}
 	for (AnaBuffer *b in _noCopyOut)
 		[b copyOut];

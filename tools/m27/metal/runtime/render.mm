@@ -954,6 +954,11 @@ static MTLRenderPassColorAttachmentDescriptor *colorAttachment(MTLRenderPassColo
 		_hasDepth = YES;
 		_passKey.depth = (int)dt.format->vk;
 	}
+	if (dt && stt && dt != stt && stt.pixelFormat == MTLPixelFormatStencil8 && anaHasUnusedDepth(stt.format)) {
+		// such a card binds one image for both; its driver asserts it
+		anaLog("render pass: a Stencil8 texture beside a depth texture of its own is not supported on this card: drawn without stencil");
+		stt = nil;
+	}
 	if (stt && stt.format->stencil) {
 		MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
 		[cb keepObject:stt];

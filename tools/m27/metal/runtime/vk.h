@@ -197,6 +197,8 @@ public:
 	void testStall(double seconds);
 	std::mutex submitLock;
 	std::atomic<bool> lost{false};
+	uint32_t (*dropped)(void) = nullptr; // how many commands our VMware driver left out for want of the card's memory
+	std::atomic<uint32_t> droppedSeen{0};
 	uint64_t watchdogNs = 0; // a command buffer segment not done by then ends with Timeout (R4.14.3)
 
 	// command buffers come from pools that are recycled whole after their work completed
