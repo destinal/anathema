@@ -28,13 +28,25 @@ pub fn sight(console: u32, windows: Option<&str>) -> Sight {
 #[derive(Debug, Default)]
 pub struct Watch {
     now: Option<(Sight, Duration)>,
+    /// WindowServer's process, and how often another one had taken its place.
+    server: Option<u32>,
+    falls: u32,
     window_seen: bool,
     picture_seen: bool,
 }
 
 impl Watch {
-    /// What is seen `at` this time since the service began. True: the start is good.
-    pub fn look(&mut self, sight: Sight, at: Duration) -> bool {
+    /// What is seen `at` this time since the service began, and the process id of WindowServer. True: the start is good.
+    pub fn look(&mut self, sight: Sight, server: Option<u32>, at: Duration) -> bool {
+        // a graphics driver that makes WindowServer crash again and again: launchd has the next one up between two looks,
+        // and all of them saw a login window
+        if server.is_some() && server != self.server {
+            if self.server.is_some() {
+                self.falls += 1;
+                self.now = None;
+            }
+            self.server = server;
+        }
         let since = match self.now {
             Some((s, since)) if s == sight => since,
             _ => at,
@@ -45,7 +57,8 @@ impl Watch {
         let stood = at.saturating_sub(since);
         match sight {
             // without the window before it the desktop came by itself (automatic login)
-            Sight::Desktop if self.window_seen => stood >= LOGGED_IN,
+            // (and not after a fall: a login that is thrown out again says nothing)
+            Sight::Desktop if self.window_seen && self.falls == 0 => stood >= LOGGED_IN,
             Sight::Desktop | Sight::LoginWindow | Sight::NoScreen => stood >= STANDS,
             Sight::Unknown => stood >= UNSURE,
             Sight::Nothing => false,
@@ -55,12 +68,18 @@ impl Watch {
     /// The PC goes to sleep, and its battery may run out there. Before a login nobody can tell a sleep out of the menu
     /// from a key pressed at a black screen, so only one that no hand on the keyboard asked for is a good end.
     pub fn sleeps(&self, lid_closed: bool, idle: Option<Duration>) -> bool {
-        self.picture_seen && (lid_closed || idle.is_some_and(|i| i >= IDLE))
+        self.picture_seen && !self.keeps_falling() && (lid_closed || idle.is_some_and(|i| i >= IDLE))
     }
 
     /// macOS is shut down in order. The power button can't be the cause: our ACPI driver never hands it to macOS.
     pub fn ends(&self, at: Duration) -> bool {
-        self.picture_seen || at < TOO_LATE
+        (self.picture_seen && !self.keeps_falling()) || at < TOO_LATE
+    }
+
+    /// Once may be a mishap in a start that is fine. The clock starts anew with each, so a server that stands closes the
+    /// start and nobody asks here any more.
+    fn keeps_falling(&self) -> bool {
+        self.falls >= 2
     }
 }
 
@@ -79,7 +98,7 @@ mod tests {
         let mut t = 0;
         for (until, sight) in sights {
             while t < *until {
-                if w.look(*sight, s(t)) {
+                if w.look(*sight, Some(150), s(t)) {
                     return Some(t);
                 }
                 t += 5;
@@ -112,14 +131,35 @@ mod tests {
     }
 
     #[test]
+    fn a_window_server_that_crashes_between_two_looks_never_makes_a_good_start() {
+        // a new one every 10 s, and every look finds a picture
+        for sight in [LoginWindow, Desktop, NoScreen, Unknown] {
+            let mut w = Watch::default();
+            assert!(!(0..1440).any(|n| w.look(sight, Some(200 + n / 2), s(n as u64 * 5))), "{sight:?}");
+            assert!(!w.ends(s(7200)) && !w.sleeps(true, None));
+        }
+        // somebody logs in in between, the first session falls at once and the later ones stand for 20 s
+        let mut w = Watch::default();
+        assert!(!(0..1440u32).any(|n| w.look(if n % 8 < 4 { LoginWindow } else { Desktop }, Some(200 + (n + 2) / 8), s(n as u64 * 5))));
+    }
+
+    #[test]
+    fn one_fall_only_costs_time() {
+        let mut w = Watch::default();
+        assert!(!w.look(LoginWindow, Some(150), s(20)) && !w.look(Nothing, None, s(25)) && !w.look(LoginWindow, Some(300), s(30)));
+        assert!(w.ends(s(200)) && w.sleeps(true, None));
+        assert!(!w.look(Desktop, Some(300), s(60)) && !w.look(Desktop, Some(300), s(359)) && w.look(Desktop, Some(300), s(360)));
+    }
+
+    #[test]
     fn sleep_and_shutdown_before_a_login() {
         let mut w = Watch::default();
-        w.look(Nothing, s(0));
-        w.look(Unknown, s(20));
+        w.look(Nothing, None, s(0));
+        w.look(Unknown, Some(150), s(20));
         // nothing drawn yet: a restart of the first minute belongs to an update or an installation
         assert!(w.ends(s(30)) && !w.ends(s(130)));
         assert!(!w.sleeps(true, Some(s(900))));
-        w.look(LoginWindow, s(140));
+        w.look(LoginWindow, Some(150), s(140));
         assert!(w.ends(s(150)) && w.sleeps(true, Some(s(1))) && w.sleeps(false, Some(s(90))));
         // a key at a black screen
         assert!(!w.sleeps(false, Some(s(2))) && !w.sleeps(false, Some(s(59))) && !w.sleeps(false, None));

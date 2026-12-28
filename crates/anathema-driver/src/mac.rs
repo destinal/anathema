@@ -382,12 +382,13 @@ impl Reached {
     }
 }
 
-/// What a person sees now, as the updater finds it out.
-fn look() -> trial::Sight {
+/// What a person sees now, as the updater finds it out, and the WindowServer that shows it.
+fn look() -> (trial::Sight, Option<u32>) {
     let ps = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    let Some(ids) = trial::login_window(&ps) else { return trial::Sight::Nothing };
-    let windows = std::env::current_exe().ok().and_then(|me| trial::output_within(Command::new(me).args(["--windows", ids.split(' ').next()?]), Duration::from_secs(20)));
-    reached::sight(person_here(), windows.as_deref())
+    let Some(ids) = trial::login_window(&ps) else { return (trial::Sight::Nothing, None) };
+    let server = ids.split(' ').next();
+    let windows = std::env::current_exe().ok().and_then(|me| trial::output_within(Command::new(me).args(["--windows", server?]), Duration::from_secs(20)));
+    (reached::sight(person_here(), windows.as_deref()), server.and_then(|s| s.parse().ok()))
 }
 
 /// Until the loader knows that this start was good.
@@ -397,8 +398,8 @@ fn watch_the_start(e: &Engine<Pc>, reached: &Reached, began: Instant) {
         reached.closed.store(true, Ordering::SeqCst);
     }
     while !reached.closed.load(Ordering::SeqCst) {
-        let sight = look();
-        if reached.is(|w| w.look(sight, began.elapsed())) {
+        let (sight, server) = look();
+        if reached.is(|w| w.look(sight, server, began.elapsed())) {
             reached.close(e, false);
         }
         std::thread::sleep(Duration::from_secs(5));
