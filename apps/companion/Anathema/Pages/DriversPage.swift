@@ -51,6 +51,7 @@ struct DriversPage: View {
     // MARK: What happened while nobody was looking
 
     @ViewBuilder private var news: some View {
+        if let out = model.facts.driversLeftOut { LeftOutNote(out: out) }
         if let notice = model.facts.driverNotice, let sentence = notice.sentence {
             Section {
                 Row(title: sentence, symbol: "info.circle.fill") { Button("OK") { withAnimation { model.readDriverNotice() } } }
@@ -419,3 +420,19 @@ extension LookingAt {
 #if DEBUG
 #Preview { DriversPage().environment(PCModel.preview).formStyle(.grouped) }
 #endif
+
+/// Drivers this start does without, why, and the way back. Also on Your PC, which everybody has.
+struct LeftOutNote: View {
+    let out: DriversLeftOut
+    @Environment(PCModel.self) private var model
+
+    var body: some View {
+        Section {
+            Row(title: out.title, about: out.about, symbol: "exclamationmark.triangle.fill", color: .orange) {
+                if out.stay, !out.back, model.facts.administrator {
+                    Button("Turn On") { withAnimation { model.useAllDrivers() } }
+                }
+            }
+        }
+    }
+}
