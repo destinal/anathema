@@ -5,6 +5,7 @@
 // mode and depth clip select a cached pipeline variant. Metal's y-up clip space is flipped with a negative-height
 // viewport (§15 of 03), which also keeps Metal's winding names.
 #import "recorder.h"
+#include <unistd.h>
 #include "shared.h"
 #import "texture.h"
 #include <sys/stat.h>
@@ -396,6 +397,18 @@ static uint64_t airOf(const std::vector<uint8_t> &air, const std::string &name, 
 			return nil;
 		}
 		anaDumpShader(_fsName, air, spv);
+		// CoreAnimation makes one program that can draw everything (18000 of the card's instructions) on a queue of its own and
+		// draws with it as soon as it is there, until the small ones are. VMware's renderer compiles it for 12 to 30 s with the
+		// whole card standing still, at every start of WindowServer; two of them are more than the 60 s after which the card
+		// counts as lost. An error would end WindowServer. While this one isn't ready CoreAnimation makes the small ones where it
+		// needs them, 10 to 400 ms each: so on this card it never gets ready.
+		if (spv.size() > 80000 && [self.label hasPrefix:@"com.apple.coreanimation."] && vk->driverPath.find("libvulkan_svga3d") != std::string::npos &&
+		    !strcmp(dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) ?: "", "com.apple.coreanimation.pipelines")) {
+			anaLog("render pipeline: %s, %zu words, is too large for this card: CoreAnimation goes on without it", self.label.UTF8String, spv.size());
+			spv = {}, air = {};
+			for (;;)
+				pause();
+		}
 		if (opt.barycentricVarying && air2spv::readsBarycentricVarying(spv))
 			for (unsigned corners = 1; corners <= 3; corners++) {
 				std::vector<uint32_t> gs;

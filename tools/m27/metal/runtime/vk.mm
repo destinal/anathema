@@ -187,6 +187,7 @@ bool AnaVk::init(std::string &why)
 		return false;
 	}
 	driverPath = paths[chosen];
+	wantsStaging = driverPath.find("libvulkan_svga3d") != std::string::npos;
 	anaDriverId(paths[chosen], (const void *)gipa, driverId);
 	ANA_VK_INSTANCE_FUNCS(ANA_LOAD_I)
 #undef ANA_LOAD_I
@@ -1169,14 +1170,15 @@ static const VkBufferUsageFlags kBufferUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BI
 	VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
 	VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | // any MTLBuffer may feed vertex input
 	VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT; // or back a texture buffer
-bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
+bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why, bool staging)
 {
 	out = AnaAlloc();
 	out.size = size ? size : 16;
 	out.host = host;
 	VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 	bi.size = (out.size + 15) & ~15ull;
-	bi.usage = kBufferUsage;
+	bi.usage = staging ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT : kBufferUsage;
+	out.staging = staging;
 	bool created;
 	{
 		ANA_STEP("alloc: vkCreateBuffer");
@@ -1808,7 +1810,7 @@ bool AnaVk::takeUpload(AnaAlloc &out)
 	return alloc(kUploadBlock, true, out);
 }
 
-bool AnaVk::takeRecycled(uint64_t n, AnaAlloc &out)
+bool AnaVk::takeRecycled(uint64_t n, AnaAlloc &out, bool staging)
 {
 	if (n <= kSubMax) // sub-allocated: cheap already
 		return alloc(n, true, out);
@@ -1817,7 +1819,7 @@ bool AnaVk::takeRecycled(uint64_t n, AnaAlloc &out)
 		// the smallest one that holds n, not more than twice n (one that shrank does not pin a big one)
 		size_t best = SIZE_MAX;
 		for (size_t i = 0; i < recPool.size(); i++)
-			if (recPool[i].size >= n && recPool[i].size <= 2 * n + kRecycleStep && (best == SIZE_MAX || recPool[i].size < recPool[best].size))
+			if (recPool[i].staging == staging && recPool[i].size >= n && recPool[i].size <= 2 * n + kRecycleStep && (best == SIZE_MAX || recPool[i].size < recPool[best].size))
 				best = i;
 		if (best != SIZE_MAX) {
 			out = recPool[best];
@@ -1833,7 +1835,7 @@ bool AnaVk::takeRecycled(uint64_t n, AnaAlloc &out)
 	if ((k & (k - 1)) == 0) // 1, 2, 4, ...: a pool that does not fit the client shows here
 		anaLog("buffers over client memory: %u allocations made, %u used again (%llu KiB kept)", k, recReused.load(),
 		       (unsigned long long)(recPooled >> 10));
-	return alloc((n + kRecycleStep - 1) & ~(kRecycleStep - 1), true, out);
+	return alloc((n + kRecycleStep - 1) & ~(kRecycleStep - 1), true, out, nullptr, staging);
 }
 
 void AnaVk::giveRecycled(AnaAlloc &a)

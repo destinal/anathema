@@ -952,6 +952,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	[self prologueCb];
 	__unsafe_unretained AnaCommandBuffer *me = self;
 	[t uploadSurfaceIn:_prologue staging:^uint8_t *(size_t n, VkBuffer *vb, uint64_t *off) {
+		if (me->_vk->wantsStaging && n > AnaVk::kSubMax) {
+			AnaAlloc a;
+			if (!me->_vk->takeRecycled(n, a, true)) return nullptr;
+			me->_uploads.insert(me->_uploads.begin(), a); // not at the end: nothing else may go into it
+			if (me->_uploads.size() == 1) me->_uploadUsed = a.size; // full
+			*vb = a.buf, *off = 0;
+			return (uint8_t *)a.map;
+		}
 		uint64_t a = [me upload:nullptr length:n buffer:vb offset:off];
 		return a ? (uint8_t *)[me uploadPointerFor:a] : nullptr;
 	}];

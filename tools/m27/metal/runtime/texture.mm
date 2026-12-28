@@ -182,7 +182,7 @@ static void untwin(AnaImage *im, const char *why)
 	uint32_t w = im->extent.width, h = im->extent.height;
 	size_t row = (size_t)w * im->fmt->bytes;
 	if (!im->twinSet) return;
-	if (im->readback.buf || vk->alloc(row * h, true, im->readback)) {
+	if (im->readback.buf || vk->alloc(row * h, true, im->readback, nullptr, vk->wantsStaging)) {
 		vk->immediate([&](VkCommandBuffer cb) {
 			VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
 			vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -919,7 +919,7 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 	if (!tight)
 		return YES;
 	AnaAlloc st;
-	if (!vk->takeRecycled(tight, st)) {
+	if (!vk->takeRecycled(tight, st, vk->wantsStaging)) {
 		anaLog("texture copy: no staging memory");
 		return NO;
 	}
@@ -1148,7 +1148,7 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 				keep->lastSeed = IOSurfaceGetSeed(keep->surface);
 			};
 		}
-		if (!im->readback.buf && !vk->alloc(row * h, true, im->readback)) {
+		if (!im->readback.buf && !vk->alloc(row * h, true, im->readback, nullptr, vk->wantsStaging)) {
 			anaLog("IOSurface texture: no readback memory");
 			return nil;
 		}
