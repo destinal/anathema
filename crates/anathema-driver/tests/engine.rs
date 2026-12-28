@@ -825,3 +825,136 @@ fn short_starts_are_no_sudden_ends() {
         assert_eq!(s.states(), ["1.0 kept true"]);
     }
 }
+
+mod firmware {
+    use super::*;
+    use anathema_driver::firmware::{add, List};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    const DIR: &str = "/private/var/db/anathema/firmware";
+
+    fn sha(b: &[u8]) -> String {
+        anathema_media::hash::sha256(b)
+    }
+
+    fn list() -> List {
+        List::of(&json!({
+            "dir": DIR,
+            "licences": [{"name": "LICENCE.a", "sha256": sha(b"terms a"), "notices": [{"path": "a/b/Notice.txt", "sha256": sha(b"notice")}]},
+                         {"name": "LICENCE.n", "sha256": sha(b"terms n"), "dir": "/private/var/db/nvclean"}],
+            "files": [{"file": "a.bin", "sha256": sha(b"aaa"), "licence": "LICENCE.a"}, {"file": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"}],
+            "cards": [{"kexts": ["AnathemaWiFi"], "files": ["a.bin"]}, {"kexts": ["NVClean"], "files": ["n.bin"]}],
+        }))
+    }
+
+    fn me() -> (u32, u32) {
+        // SAFETY: no arguments, no failure
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    /// The volume of `s`, and what `add` says to these files under the names the caller gives them.
+    fn put(s: &Sys, admin: bool, files: &[(&str, &[u8])]) -> Value {
+        let root = s.d.join("volume");
+        fs::create_dir_all(root.join("private/var/db")).unwrap();
+        let mut sent = Files::default();
+        files.iter().for_each(|(n, b)| sent.add(n, b.to_vec()).unwrap());
+        let peer = Peer { uid: me().0, admin, sandboxed: false };
+        line(add(&s.e, &list(), &root, me(), &peer, &sent, &pw(), &mut |_| {}))
+    }
+
+    fn there(s: &Sys, dir: &str) -> Vec<String> {
+        let mut n: Vec<String> = fs::read_dir(s.d.join("volume").join(&dir[1..])).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn names_and_folders_come_from_the_list() {
+        let s = system("fw-names");
+        let a = put(&s, true, &[("private/etc/sudoers", b"aaa"), ("evil.kext", b"terms a"), ("n", b"notice"), ("1", b"nnn"), ("2", b"terms n")]);
+        assert_eq!((a["ok"].as_bool(), a["files"].as_u64()), (Some(true), Some(5)), "{a}");
+        assert_eq!(there(&s, DIR), ["LICENCE.a", "a-b-Notice.txt", "a.bin"]);
+        assert_eq!(there(&s, "/private/var/db/nvclean"), ["LICENCE.n", "n.bin"]);
+        let f = fs::metadata(s.d.join("volume/private/var/db/anathema/firmware/a.bin")).unwrap();
+        assert_eq!((f.mode() & 0o7777, f.uid()), (0o644, me().0));
+        // the same again changes nothing and is no error
+        assert_eq!(put(&s, true, &[("a", b"aaa"), ("b", b"terms a")])["ok"], true);
+    }
+
+    #[test]
+    fn nothing_is_written_for_a_file_out_of_the_list() {
+        let s = system("fw-other");
+        for (files, why) in [
+            (&[("a.bin", &b"aab"[..]), ("LICENCE.a", b"terms a")][..], "list"),
+            (&[("a.bin", b"aaa"), ("LICENCE.a", b"terms a"), ("more", b"#!/bin/sh")], "list"),
+            (&[("a.bin", b"aaa")], "licence"),
+            (&[("a.bin", b"aaa"), ("LICENCE.n", b"terms n")], "licence"),
+            (&[("LICENCE.a", b"terms a")], "no firmware"),
+            (&[], "no firmware"),
+        ] {
+            let a = put(&s, true, files);
+            assert!(a["code"] == "not-firmware" && a["detail"].as_str().unwrap().contains(why), "{a}");
+        }
+        assert_eq!(s.e.world.asked.load(SeqCst), 0, "nobody types a password for that");
+        assert!(there(&s, "/private/var/db").is_empty());
+    }
+
+    #[test]
+    fn only_an_administrator_with_the_password() {
+        let s = system("fw-password");
+        let good: &[(&str, &[u8])] = &[("a", b"aaa"), ("b", b"terms a")];
+        assert_eq!(put(&s, false, good)["code"], "not-admin");
+        s.e.world.accepts.store(false, SeqCst);
+        assert_eq!(put(&s, true, good)["code"], "password");
+        assert!(there(&s, "/private/var/db").is_empty());
+    }
+
+    #[test]
+    fn links_and_open_folders_lead_nowhere() {
+        let good: &[(&str, &[u8])] = &[("a", b"aaa"), ("b", b"terms a")];
+        // a folder on the way is a link
+        let s = system("fw-link");
+        let (db, out) = (s.d.join("volume/private/var/db"), s.d.join("out"));
+        fs::create_dir_all(&db).unwrap();
+        fs::create_dir_all(out.join("firmware")).unwrap();
+        symlink(&out, db.join("anathema")).unwrap();
+        assert_eq!(put(&s, true, good)["code"], "internal");
+        assert_eq!(fs::read_dir(out.join("firmware")).unwrap().count(), 0);
+        // the file and its working name are links: replaced, and what they point at stays
+        let s = system("fw-link2");
+        let to = s.d.join("volume").join(&DIR[1..]);
+        fs::create_dir_all(&to).unwrap();
+        let victim = s.d.join("victim");
+        fs::write(&victim, "mine").unwrap();
+        symlink(&victim, to.join("a.bin")).unwrap();
+        symlink(&victim, to.join(".a.bin.new")).unwrap();
+        assert_eq!(put(&s, true, good)["ok"], true);
+        assert_eq!(fs::read(&victim).unwrap(), b"mine");
+        assert!(fs::symlink_metadata(to.join("a.bin")).unwrap().is_file());
+        // others could change the files afterwards
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(put(&s, true, good)["code"], "internal");
+    }
+
+    /// A folder has the name of the last file: what was written before it goes again.
+    #[test]
+    fn a_failure_leaves_no_half_files() {
+        let s = system("fw-half");
+        fs::create_dir_all(s.d.join("volume/private/var/db/anathema/firmware/.a.bin.new")).unwrap();
+        assert_eq!(put(&s, true, &[("1", b"terms a"), ("2", b"aaa")])["code"], "internal");
+        assert_eq!(there(&s, DIR), [".a.bin.new"]);
+    }
+
+    #[test]
+    fn the_real_list_stays_in_its_two_folders() {
+        let l: Value = serde_json::from_str(include_str!("../../anathema-core/data/firmware.json")).unwrap();
+        let dirs: Vec<&str> = l["licences"].as_array().unwrap().iter().filter_map(|x| x["dir"].as_str()).chain(l["dir"].as_str()).collect();
+        assert_eq!(dirs, ["/private/var/db/nvclean", DIR]);
+        let mut names: Vec<String> = l["files"].as_array().unwrap().iter().chain(l["licences"].as_array().unwrap()).map(|f| f["file"].as_str().or(f["name"].as_str()).unwrap().to_string()).collect();
+        assert!(names.iter().all(|n| !n.contains('/') && !n.starts_with('.')));
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), n);
+    }
+}
