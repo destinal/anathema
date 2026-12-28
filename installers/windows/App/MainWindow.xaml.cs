@@ -593,7 +593,9 @@ public sealed partial class MainWindow : Window
         {
             ConfirmVolumes.Text = "On it now: nothing we can read.";
         }
-        ConfirmPrompt.Text = "Type " + d.Confirm + " to confirm you want to erase this " + Format.Bytes(d.Size) + " drive.";
+        ConfirmPrompt.Text = "Type the line below to confirm you want to erase this " + Format.Bytes(d.Size) + " drive.";
+        ConfirmText.Text = d.Confirm;
+        TypedProblem.Text = _c.TypedProblem;
         if (TypedBox.Text != _c.Typed)
         {
             _syncing = true;
