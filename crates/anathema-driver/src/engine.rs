@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+/// Next to builtin.json: which parts it was made from.
+const LIST_OF: &str = "builtin.of";
 /// The loader puts the collection below its log.
 const MOST_COLLECTION: usize = (0x600_0000 - 0x200_0000) as usize;
 /// How long checked bytes wait for their `try`.
@@ -283,6 +285,16 @@ impl<W: World> Engine<W> {
         all
     }
 
+    /// The record of the parts the app's list was made from: an update brings others, with other drivers in them.
+    fn list_is_current(&self) -> bool {
+        let made_from = fs::read(self.dir.join(LIST_OF)).ok();
+        self.dir.join("builtin.json").exists() && made_from.is_some() && made_from == self.parts_mark()
+    }
+
+    fn parts_mark(&self) -> Option<Vec<u8>> {
+        fs::read(self.dir.join("parts/parts.json")).ok().map(|r| sha256(&r).into_bytes())
+    }
+
     /// The same for the app's list: written once per collection.
     fn list_builtin(&self, unpacked: &Path) {
         let mut all: Vec<Value> = Self::ours(unpacked).iter().map(|(k, _)| json!({"id": k.id, "name": k.name, "version": k.version})).collect();
@@ -290,7 +302,11 @@ impl<W: World> Engine<W> {
             return;
         }
         all.sort_by_key(|a| a["name"].as_str().unwrap_or("").to_lowercase());
-        let _ = write_atomic(&self.dir.join("builtin.json"), &serde_json::to_vec(&all).unwrap_or_default(), 0o644);
+        if write_atomic(&self.dir.join("builtin.json"), &serde_json::to_vec(&all).unwrap_or_default(), 0o644).is_ok() {
+            if let Some(m) = self.parts_mark() {
+                let _ = write_atomic(&self.dir.join(LIST_OF), &m, 0o644);
+            }
+        }
     }
 
     /// The folder with the .kext of a kept or tried driver.
@@ -688,7 +704,7 @@ impl<W: World> Engine<W> {
             trial: boot.record(TRIAL).map_err(no_esp)?, kept: boot.record(KEPT).map_err(no_esp)?,
         });
         // all that takes long comes before the changes. Joining unpacks the parts too, which writes this list.
-        if !self.dir.join("builtin.json").exists() && !todo.join_again {
+        if !self.list_is_current() && !todo.join_again {
             let _ = self.unpacked();
         }
         let mut changes = None;

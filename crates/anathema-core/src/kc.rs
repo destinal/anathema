@@ -903,6 +903,33 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The installed app asks for a card's firmware only when the card's driver is in the collection (the driver manager's
+    /// builtin.json): a PC with a card firmware.json has files for gets a driver that this list names for it.
+    #[test]
+    fn a_card_that_needs_firmware_gets_its_driver() {
+        let list: serde_json::Value = serde_json::from_str(include_str!("../data/firmware.json")).unwrap();
+        let d = std::env::temp_dir().join(format!("anathema-kc-fw-{}", std::process::id()));
+        for k in kexts::all().iter().filter(|k| k.name != "AnathemaWiFi") {
+            fs::create_dir_all(d.join(k.folder()).join("Contents")).unwrap();
+            fs::write(d.join(k.folder()).join("Contents/Info.plist"), "<plist version=\"1.0\"><dict/></plist>").unwrap();
+        }
+        let mut seen = 0;
+        for c in list["cards"].as_array().unwrap().iter().filter(|c| c["on"] != false) {
+            let kexts: Vec<&str> = c["kexts"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+            // a Bluetooth controller is on USB, its driver doesn't depend on the PC's cards
+            for rule in c["pci"].as_array().map_or(vec!["8086:15bc"], |p| p.iter().map(|r| r.as_str().unwrap()).collect()) {
+                let hex = |t: &str| u16::from_str_radix(t, 16).unwrap();
+                let (v, i) = rule.split_once(':').unwrap();
+                let card = [(0x8086, 0x15bc), (hex(v), hex(i.split('-').next().unwrap()))];
+                let have = drivers(&d, crate::firmware::wifi_driver(Some(&card)).0);
+                assert!(have.iter().any(|k| kexts.contains(&k.name.as_str())), "{rule}: none of {kexts:?} in the collection");
+                seen += 1;
+            }
+        }
+        assert!(seen > 25, "only {seen} cards");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// The drives behind Intel's VMD can be members of a RAID: its driver goes in only with the guard that keeps macOS off those
     #[test]
     fn the_vmd_and_raid_drivers_need_the_drive_guard() {
