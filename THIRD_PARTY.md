@@ -164,6 +164,11 @@ Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged
 (tag 20261124, folder `intel/iwlwifi`), Copyright (c) 2006-2021 Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged. They aren't in this
 repository. The driver takes these cards with the boot argument `anxwifi_7000=1` only; the 7265D is not supported.
 
+**Firmware of the 8000 family** (Wireless-AC 8260, 8265) **and of Wi-Fi 7** (BE200, BE201): `iwlwifi-8265-36.ucode`, `iwlwifi-8000C-36.ucode`,
+`iwlwifi-gl-c0-fm-c0-92.ucode`, `iwlwifi-bz-b0-fm-c0-93.ucode` and the PNVM files `iwlwifi-{gl-c0,bz-b0}-fm-c0.pnvm` from linux-firmware (tag 20261124, folder
+`intel/iwlwifi`), Copyright (C) Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged. They aren't in this repository. The driver takes
+these cards with the boot argument `anxwifi_8000=1` or `anxwifi7=1` only.
+
 ## Linux mt76 (Wi-Fi drivers, MediaTek MT7921 and MT7922)
 
 `tools/m27/kext/AnathemaWiFi/src/mt76/` drives MediaTek's connac2 PCIe chips. It was ported from **Linux v6.18.67**
