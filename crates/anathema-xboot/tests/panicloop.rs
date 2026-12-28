@@ -270,6 +270,63 @@ fn drivers_left_out_by_hand_stay_out() {
     assert!(out.on_screen().contains("Marvell Ethernet"));
 }
 
+/// Sound and Ethernet: whoever the panic names stays out alone, and the PC starts without a network driver too.
+#[test]
+fn sound_or_ethernet_that_always_panics_is_left_out_alone() {
+    for (name, screen) in [
+        ("hda", "sound"),
+        ("re", "Realtek Ethernet"),
+        ("rge", "Realtek 2.5 gigabit Ethernet"),
+        ("em", "Intel gigabit Ethernet"),
+        ("igc", "Intel 2.5 gigabit Ethernet"),
+        ("gbe", "older Intel Ethernet"),
+    ] {
+        let run = |args: &str, n: u32| {
+            let off = args.split(' ').filter_map(|a| a.strip_prefix("anx_off=")).any(|l| l.split(',').any(|x| x == name));
+            (!off).then(|| panic(n, name, 9))
+        };
+        let mut pc = Pc::default();
+        for _ in 0..3 {
+            assert_eq!(pc.start(run).0, ARGS);
+        }
+        let (args, log) = pc.start(run);
+        assert_eq!(args, format!("{ARGS} anx_off={name}"), "only {name}");
+        assert!(log.contains(&format!("THIS START IS WITHOUT {name}.")), "{log}");
+        assert!(DRIVERS.contains(&(name, screen, false)));
+        assert!(pc.panic.is_none(), "{name}: this start gets through");
+        // a restart tries it again, one more panic is enough then
+        assert_eq!(pc.without(4, run), "-X-X", "{name}");
+    }
+}
+
+/// Several of ours in one panic: those, and none of the others.
+#[test]
+fn several_are_left_out_only_when_the_panic_names_them() {
+    let both = |n| panic(n, "re", 9).replace("      Kernel Extensions in backtrace:\n", "      Kernel Extensions in backtrace:\n         net.summyt.anathema.hda(1.2.18)[6114079C-AED7-333B-9393-EFECA7362068]@0xffffff8002430000->0xffffff800245ffff\n");
+    let mut pc = Pc::default();
+    for _ in 0..3 {
+        pc.start(|_, n| Some(both(n)));
+    }
+    assert_eq!(pc.start(|_, _| None).0, format!("{ARGS} anx_off=hda,re"));
+    // one after the other: the second joins the first only once a panic names it
+    let mut pc = Pc::default();
+    let run = |args: &str, n: u32| {
+        let off: BTreeSet<&str> = args.split(' ').filter_map(|a| a.strip_prefix("anx_off=")).flat_map(|l| l.split(',')).collect();
+        ["igc", "hda"].into_iter().find(|d| !off.contains(d)).map(|d| panic(n, d, 9))
+    };
+    let seen: Vec<String> = (0..5).map(|_| pc.start(run).0[ARGS.len()..].to_string()).collect();
+    assert_eq!(seen, ["", "", "", " anx_off=igc", " anx_off=hda,igc"]);
+    assert!(pc.panic.is_none());
+}
+
+/// The drivers read `anx_off=` into 128 bytes; a longer list would lose its last names.
+#[test]
+fn every_driver_at_once_fits() {
+    let all: Vec<&str> = DRIVERS.iter().map(|d| d.0).filter(|d| !OWN_SWITCH.iter().any(|o| o.0 == *d)).collect();
+    assert!(all.join(",").len() < 128, "{}", all.join(",").len());
+    assert_eq!(DRIVERS.iter().map(|d| d.0).collect::<BTreeSet<_>>().len(), DRIVERS.len(), "a name twice");
+}
+
 /// The names are the ones the drivers ask for, and no security or platform driver is among them.
 #[test]
 fn the_pinned_drivers_know_these_switches() {
