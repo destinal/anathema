@@ -11,10 +11,13 @@ bin/anathema-core	built crates/anathema-core
 bin/m27aot	built tools/m27/aot
 rt/aot.h	repo tools/m27/aot/rt/aot.h
 rt/aot_abi.c.o	built tools/m27/aot/rt
+rt/aot_addm.c.o	built tools/m27/aot/rt
 rt/aot_cxx.cpp.o	built tools/m27/aot/rt
 rt/aot_eh.c.o	built tools/m27/aot/rt
 rt/aot_rt.c.o	built tools/m27/aot/rt
 rt/aot_spatial.s.o	built tools/m27/aot/rt
+rt/aot_swhook.c.o	built tools/m27/aot/rt
+rt/aot_swlayout.c.o	built tools/m27/aot/rt
 rt/aot_x86.s.o	built tools/m27/aot/rt
 rt/rt.manifest	built tools/m27/aot/rt
 rt/rt.stamp	built tools/m27/aot/rt
