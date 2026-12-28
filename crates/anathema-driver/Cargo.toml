@@ -38,4 +38,5 @@ libc = "0.2"
 core-foundation = "0.10"
 
 [dev-dependencies]
+anathema-mediapack = { path = "../anathema-mediapack" }
 tempfile = "3"

@@ -409,6 +409,8 @@ pub struct Lack {
     /// what is downloaded, and the room it needs: the package, its files taken out, and the same files in their folder
     pub bytes: u64,
     pub room: u64,
+    /// a person agrees to this licence first
+    pub ask: bool,
 }
 
 impl<'a> Installed<'a> {
@@ -453,15 +455,17 @@ impl<'a> Installed<'a> {
             let fetched = |f: &&&Value| f["package"].is_null() && !anathema_mediapack::unhex(s(f, "sha256")).is_some_and(|h| here.contains(&h));
             let single: u64 = w.files.iter().filter(fetched).map(|f| size(f)).sum();
             let files_of = w.files.iter().map(|f| s(f, "sha256").to_string()).collect();
-            Lack { licence: s(w.licence, "sha256").into(), files: files_of, bytes: packages + single, room: packages + 2 * files }
+            Lack { licence: s(w.licence, "sha256").into(), files: files_of, bytes: packages + single, room: packages + 2 * files, ask: asked(w.licence) }
         };
         self.want().into_iter().map(of).collect()
     }
 
-    /// The licence events and downloads of `firmware`, for what is missing only. The files to add, with the licence and
-    /// notices of each accepted maker, or none while a licence is still to be read.
-    pub fn fetch(&self, cache: &Path, accepted: &[&str]) -> Result<Vec<PathBuf>> {
-        let (d, want) = (dir(cache), self.want());
+    /// The licence events and downloads of `firmware`, for what is missing under the licences `of` (their SHA-256) only. The
+    /// files to add, with the licence and notices of each maker, or none while a licence is still to be read. `offline`: no
+    /// server is asked.
+    pub fn fetch(&self, cache: &Path, of: &[&str], accepted: &[&str], offline: bool) -> Result<Vec<PathBuf>> {
+        let (d, mut want) = (dir(cache), self.want());
+        want.retain(|w| of.contains(&s(w.licence, "sha256")));
         if want.is_empty() {
             return Ok(Vec::new());
         }
@@ -470,7 +474,8 @@ impl<'a> Installed<'a> {
             let f = file.as_ref().context("no file")?.as_ref().map_err(|e| anyhow!("{e}"))?;
             Ok(f.read(&anathema_mediapack::unhex(sha).context("a bad SHA-256 in the list")?)?)
         };
-        let stick = file.is_some().then_some(Stick { read: &read, offline: false });
+        let stick = file.is_some().then_some(Stick { read: &read, offline });
+        ensure!(stick.is_some() || !offline, "no firmware file to take them from");
         take(&self.list, &d, &want, accepted, stick)?;
         let mut out = Vec::new();
         for w in want.iter().filter(|w| !asked(w.licence) || accepted.contains(&s(w.licence, "sha256"))) {

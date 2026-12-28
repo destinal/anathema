@@ -16,7 +16,7 @@ const DRIVERS: &str = "/Library/Anathema/Drivers";
 /// Left free beside the files themselves: a full disk stops more than a download.
 const SPARE: u64 = 100 << 20;
 
-const HELP: &str = "usage: anathema-driver firmware [--needed] [--pci VVVV:DDDD,...] [--usb VVVV:DDDD[:bt],...] [--accept-licence SHA256,...]";
+const HELP: &str = "usage: anathema-driver firmware [--needed] [--pci VVVV:DDDD,...] [--usb VVVV:DDDD[:bt],...] [--accept-licence SHA256,...] [--unasked] [--offline]";
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Ask {
@@ -25,6 +25,10 @@ pub struct Ask {
     pub accepted: Vec<String>,
     /// only say what is missing: no network
     pub needed: bool,
+    /// go on without what a licence has to be agreed to for
+    pub unasked: bool,
+    /// add only what this PC already has: no network
+    pub offline: bool,
 }
 
 pub fn ask(args: &[String]) -> Option<Ask> {
@@ -35,8 +39,14 @@ pub fn ask(args: &[String]) -> Option<Ask> {
     let mut a = Ask::default();
     let mut args = args.iter();
     while let Some(k) = args.next() {
-        if k == "--needed" {
-            a.needed = true;
+        let flag = match k.as_str() {
+            "--needed" => Some(&mut a.needed),
+            "--unasked" => Some(&mut a.unasked),
+            "--offline" => Some(&mut a.offline),
+            _ => None,
+        };
+        if let Some(flag) = flag {
+            *flag = true;
             continue;
         }
         let v = args.next()?.split(',').filter(|t| !t.is_empty());
@@ -72,7 +82,7 @@ fn free(at: &Path) -> Option<u64> {
 pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64>, say: &mut dyn FnMut(Value)) -> i32 {
     let lacks = on.lacks();
     let parts = |l: &Lack| l.files.iter().filter_map(|f| list.part(f)).collect::<BTreeSet<&str>>();
-    let makers: Vec<Value> = lacks.iter().map(|l| json!({"licence": l.licence, "parts": parts(l), "bytes": l.bytes})).collect();
+    let makers: Vec<Value> = lacks.iter().map(|l| json!({"licence": l.licence, "parts": parts(l), "bytes": l.bytes, "ask": l.ask})).collect();
     say(json!({"event": "firmware-needed", "makers": makers}));
     if lacks.is_empty() {
         // what was downloaded has been added
@@ -84,7 +94,16 @@ pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64
     }
     let accepted: Vec<&str> = a.accepted.iter().map(String::as_str).collect();
     let full = |needed: u64| json!({"event": "error", "code": "disk-full", "needed_mb": needed >> 20, "free_mb": room.unwrap_or(0) >> 20});
-    let bytes: u64 = lacks.iter().filter(|l| accepted.contains(&l.licence.as_str())).map(|l| l.room).sum();
+    let offline = |text: &str| json!({"event": "error", "code": "offline", "text": text});
+    let mut take: Vec<&Lack> = lacks.iter().filter(|l| !a.offline || l.bytes == 0).collect();
+    if take.is_empty() {
+        say(offline("all of it has to be downloaded"));
+        return 1;
+    }
+    // nobody was asked yet: the licences come first, alone, or "ready" for one card would hide the question about another
+    let asks = take.iter().any(|l| l.ask) && accepted.is_empty() && !a.unasked;
+    take.retain(|l| if asks { l.ask } else { !l.ask || accepted.contains(&l.licence.as_str()) });
+    let bytes: u64 = if asks { 0 } else { take.iter().map(|l| l.room).sum() };
     // what an earlier try left is not needed again
     let had = had(&anathema_core::firmware::dir(cache));
     let needed = (bytes + SPARE).saturating_sub(had);
@@ -92,7 +111,8 @@ pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64
         say(full(needed));
         return 1;
     }
-    let files = on.fetch(cache, &accepted).and_then(|f| {
+    let of: Vec<&str> = take.iter().map(|l| l.licence.as_str()).collect();
+    let files = on.fetch(cache, &of, &accepted, a.offline).and_then(|f| {
         let size = |p: &Path| p.metadata().map(|m| m.len()).with_context(|| p.display().to_string());
         f.iter().map(|p| Ok(json!({"path": p, "size": size(p)?}))).collect::<Result<Vec<Value>>>()
     });
@@ -110,7 +130,8 @@ pub fn step(a: &Ask, on: &Installed, list: &List, cache: &Path, room: Option<u64
                     say(full(needed));
                     return 1;
                 }
-                () if http::is_network(&e) || text.contains("download failed") => "offline",
+                // the kept file is damaged: only a download helps
+                () if a.offline || http::is_network(&e) || text.contains("download failed") => "offline",
                 () => "wrong-file",
             };
             say(json!({"event": "error", "code": code, "text": text}));
