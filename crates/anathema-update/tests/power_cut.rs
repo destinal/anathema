@@ -429,3 +429,32 @@ fn the_new_collection_is_there_before_what_needs_it() {
     assert_eq!(updater(&env, &op, "two").rollback(), Outcome::Done);
     look("way back", &before);
 }
+
+/// A graphics driver left out after one bad start is put back for a second one: a cut leaves one of the two collections, and
+/// in the end the driver has had that start.
+#[test]
+fn no_cut_loses_a_driver_that_is_tried_once_more() {
+    let (env, before) = (Env::new(), standard_image());
+    let kc = "anathema/xkc.bin";
+    let all = snapshot(&before)[kc].clone();
+    let without = b"without the new drivers".to_vec();
+    let mut esp = Image(before.clone());
+    assert!(esp.write("anathema/xkc.bin.prev", &without));
+    assert!(esp.write(PENDING, b"version=0.1.0\nprevious=0.1.0\ntries=2\ntarget=anathema/xkc.bin\nnew-drivers=AnathemaRadeon\nend\n"));
+    assert_eq!((start(&mut esp), start(&mut esp)), (Loader::Counted(3), Loader::RolledBack));
+    let op = Opener::new(before.deep_clone());
+    assert_eq!(updater(&env, &op, "without").process_queue(), [Outcome::Done]);
+    assert_eq!(snapshot(&op.mem)[kc], all);
+    cuts(&before, &op, &mut |at, m, _| {
+        let (mut esp, op) = (Image(m.clone()), Opener::new(m.clone()));
+        start(&mut esp);
+        let now = snapshot(m)[kc].clone();
+        assert!(now == all || now == without, "{at}");
+        updater(&env, &op, "after the cut").process_queue();
+        if now == without {
+            assert_eq!(start(&mut esp), Loader::Counted(3), "{at}");
+            updater(&env, &op, "with").process_queue();
+        }
+        assert_eq!((start(&mut esp), &snapshot(m)[kc]), (Loader::Nothing, &all), "{at}");
+    });
+}

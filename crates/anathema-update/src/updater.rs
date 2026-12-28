@@ -154,6 +154,30 @@ pub fn remove_if(root: &Root, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// At the end of the `new-drivers=` line, which every loader copies into its marker.
+const SECOND_TRY: &str = " (second try)";
+/// Those of the new drivers that draw the screen (`screen` in anathema-core's kexts.json).
+pub const GRAPHICS: [&str; 3] = ["NVClean", "AnathemaRadeon", "AnathemaHSW"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriverTrial {
+    With,
+    Without,
+}
+
+/// What the user reads after a start in which the loader left the new drivers (`names`) out.
+fn without_new_drivers(names: &str, again: bool) -> String {
+    let names = names.trim_end_matches(SECOND_TRY);
+    let (graphics, others): (Vec<&str>, Vec<&str>) = names.split(',').partition(|n| GRAPHICS.contains(n));
+    let screen = if graphics.is_empty() { "" } else { " Until then the screen is drawn without the graphics card, which is slower." };
+    let network = if others.is_empty() { "" } else { " The network port may not work." };
+    match again {
+        true => format!("The last start with this PC's new drivers didn't work, so Anathema left them out this time. It tries them once more at the next restart.{screen}{network}"),
+        false if graphics.is_empty() => format!("This PC didn't start with a new driver, so Anathema went on without its new drivers.{network}"),
+        false => format!("This PC didn't start with its graphics driver, so Anathema went on without it. The screen is drawn without the graphics card, which is slower.{network}"),
+    }
+}
+
 /// Removes [`UNDO`] when `targets` are replaced or put back, but for the installer's spare copy, which stays unless they
 /// include the collection or the kernel. True: it stayed.
 fn drop_record<'a>(root: &Root, targets: impl Iterator<Item = &'a str>) -> Result<bool, String> {
@@ -997,6 +1021,7 @@ impl<'a> Updater<'a> {
         }
         // the installer's file, not an update's: a collection with drivers that no real PC has run yet
         let new_drivers = std::cell::Cell::new(false);
+        let (names, again) = (std::cell::RefCell::new(String::new()), std::cell::Cell::new(false));
         let r = (|| -> Result<Option<(String, bool, bool, bool)>, String> {
             let fs = open_fs(self.esp)?;
             let root = fs.root_dir();
@@ -1015,6 +1040,7 @@ impl<'a> Updater<'a> {
             // the installer's spare copy (anathema-core kc.rs) replaces one file and undoes no update
             let spare = damaged && v == field("previous=");
             new_drivers.set(!field(NEW_DRIVERS).is_empty());
+            names.replace(field(NEW_DRIVERS));
             if rolled_back && !spare && !new_drivers.get() {
                 // the record first: if this is cut short, the marker is still there next boot
                 let install = read_install(&self.paths)?;
@@ -1040,7 +1066,20 @@ impl<'a> Updater<'a> {
             drop(root);
             fs.unmount().map_err(fe)?;
             if rolled_back {
-                self.end_of_the_way_back(&anathema_fat::swaps(&text))?;
+                let swaps = anathema_fat::swaps(&text);
+                if new_drivers.get() && !damaged {
+                    again.set(match self.drivers_once_more(&v, &names.borrow(), &swaps) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            self.log(&format!("the new drivers stay out: {e}"));
+                            remove_if(&open_fs(self.esp)?.root_dir(), PENDING)?;
+                            false
+                        }
+                    });
+                }
+                if !again.get() {
+                    self.end_of_the_way_back(&swaps)?;
+                }
             }
             Ok(Some((v, rolled_back, damaged, spare)))
         })();
@@ -1059,7 +1098,7 @@ impl<'a> Updater<'a> {
                 let old = read_install(&self.paths).ok().and_then(|i| i["system"].as_str().map(String::from)).unwrap_or_default();
                 let msg = match damaged {
                     true if new_drivers.get() => "A startup file was damaged, so Anathema put its spare copy back. It has no new drivers, so the network port may not work.".to_string(),
-                    false if new_drivers.get() => "This PC didn't start with a new driver, so Anathema went on without its new drivers. The network port may not work.".to_string(),
+                    false if new_drivers.get() => without_new_drivers(&names.borrow(), again.get()),
                     true if spare => "A startup file was damaged, so Anathema put its spare copy back.".to_string(),
                     true => format!("The startup files of {v} were damaged, so Anathema went back to {old}."),
                     false => format!("Update {v} did not start, so Anathema went back to {old}."),
@@ -1123,8 +1162,10 @@ impl<'a> Updater<'a> {
             // one digit in its place: a power cut leaves the old count or the new one
             let find = |k: &str| text.find(k).map(|i| (i + k.len(), text[i + k.len()..].lines().next().unwrap_or("")));
             let mut edits = Vec::new();
-            if let Some((at, _)) = find("\ntries=").filter(|(_, n)| n.len() == 1 && *n != "0") {
-                edits.push((at, "0"));
+            // a graphics driver has one start, not three: that one is given back, not more
+            let anew = if find(&format!("\n{NEW_DRIVERS}")).is_some() && find("\ntries=").is_some_and(|(_, n)| n == "2" || n == "3") { "2" } else { "0" };
+            if let Some((at, _)) = find("\ntries=").filter(|(_, n)| n.len() == 1 && *n != anew) {
+                edits.push((at, anew));
             }
             // cut in between it names no start at all, which is an earlier one
             if let Some((at, _)) = find("\nsession=").filter(|(_, s)| this_one && s.len() == self.session.len() && *s != self.session) {
@@ -1147,6 +1188,54 @@ impl<'a> Updater<'a> {
             Ok(true) => self.log(&format!("system update: {why}, this start does not count")),
             Ok(false) => {}
             Err(e) => self.log(&format!("system update: this start still counts: {e}")),
+        }
+    }
+
+    /// One bad start says little about a driver: the power can have gone. After a good start without the new drivers the
+    /// collection with them is used once more, at the next restart. False: they had that chance.
+    /// Cut short before the pending file is whole, the loader's marker is still there: the loader ends its undo again.
+    fn drivers_once_more(&self, version: &str, names: &str, swaps: &[anathema_fat::Swap]) -> Result<bool, String> {
+        let [s] = swaps else { return Ok(false) };
+        if names.ends_with(SECOND_TRY) || s.path != KEXT_COLLECTION {
+            return Ok(false);
+        }
+        let mut fat = anathema_fat::Fat::open(self.esp.open()?)?;
+        fat.finish(s, &mut || self.esp.settle())?;
+        fat.take_over(&s.path, &s.from, &mut || self.esp.settle())?;
+        drop(fat);
+        self.esp.settle()?;
+        let fs = open_fs(self.esp)?;
+        let root = fs.root_dir();
+        let mut f = root.create_file(PENDING).map_err(fe)?;
+        f.truncate().map_err(fe)?;
+        // one try: the loader goes back at the third
+        f.write_all(format!("version={version}\nprevious={version}\ntries=2\nsession={}\ntarget={KEXT_COLLECTION}\n{NEW_DRIVERS}{names}{SECOND_TRY}\nend\n", self.session).as_bytes()).map_err(fe)?;
+        f.flush().map_err(fe)?;
+        drop((f, root));
+        fs.unmount().map_err(fe)?;
+        self.esp.settle()?;
+        self.log(&format!("the new drivers ({names}) are tried once more at the next restart"));
+        Ok(true)
+    }
+
+    /// The installer's new graphics driver has had a start, or this is the first one without it: like new system files it
+    /// is good only once somebody got in. With a driver that leaves the screen dark macOS runs on, and so does this helper.
+    pub(crate) fn drivers_on_trial(&self) -> Option<DriverTrial> {
+        let fs = open_fs(self.esp).ok()?;
+        let root = fs.root_dir();
+        let read = |p: &str| {
+            let mut text = String::new();
+            root.open_file(p).ok()?.read_to_string(&mut text).ok()?;
+            text.lines().find(|l| *l == "end")?;
+            let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("");
+            let graphics = field(NEW_DRIVERS).trim_end_matches(SECOND_TRY).split(',').any(|n| GRAPHICS.contains(&n));
+            let here = !self.session.is_empty() && field("session=") == self.session;
+            Some((graphics && field("reason=") != "damaged", here))
+        };
+        match (read(PENDING), read(ROLLED_BACK)) {
+            (Some((true, false)), _) => Some(DriverTrial::With),
+            (None, Some((true, _))) => Some(DriverTrial::Without),
+            _ => None,
         }
     }
 
@@ -1211,8 +1300,10 @@ impl<'a> Updater<'a> {
         if !text.ends_with("end\n") {
             // cut short while it was written, which comes before the first change
             remove_if(&root, PENDING)?;
+            // `drivers_once_more` writes it beside the loader's marker, and that one still counts
+            let marked = exists(&root, ROLLED_BACK)?;
             drop(root);
-            return fs.unmount().map_err(fe).map(|_| Some(Outcome::Nothing));
+            return fs.unmount().map_err(fe).map(|_| (!marked).then_some(Outcome::Nothing));
         }
         let v = all("version=").concat();
         // with `loader=` lines the `target=` line of the loader does not say where it went
@@ -1355,10 +1446,17 @@ impl<'a> Updater<'a> {
                 out.push(Outcome::Failed);
                 return false;
             }
-            if self.system_on_trial() {
+            let drivers = self.drivers_on_trial();
+            if self.system_on_trial() || drivers.is_some() {
                 match (self.trial)(&|| self.start_does_not_count("ready for half an hour and nobody came")) {
                     Trial::Passed => {}
                     Trial::Asked => return true,
+                    // nothing the loader could still take back, and the drivers were not at fault
+                    Trial::Stuck if drivers == Some(DriverTrial::Without) && !self.system_on_trial() => {
+                        self.log("no login window without the new drivers either");
+                        out.push(Outcome::Failed);
+                        return false;
+                    }
                     Trial::Stuck => {
                         // the loader counts, and goes back when this happens at every start
                         self.log("system update: no login window in this start, not confirmed: restarting");
@@ -1425,7 +1523,7 @@ impl<'a> Updater<'a> {
             };
             out.push(o);
         }
-        self.system_on_trial()
+        self.system_on_trial() || self.drivers_on_trial().is_some()
     }
 
     /// Removes the drivers' notes, nothing else: the drivers look at them at the next start.
