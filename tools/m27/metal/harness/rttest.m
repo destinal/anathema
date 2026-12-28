@@ -1037,14 +1037,14 @@ int main(int argc, char **argv)
 			       WIFEXITED(st) ? "exited" : "killed/signalled", exitSecs, started, [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "],
 			       (unsigned long)before, (unsigned long)after, WIFEXITED(st2) && !WEXITSTATUS(st2) ? "works" : "FAILS");
 		}
-		if (want(only, 63)) { // pointers to functions as values: from a table and to the library's own, chosen and handed on
+		if (want(only, 63)) { // pointers to functions as values: from a table and to the library's own, chosen, stored and handed on
 			NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nusing fn_t = float(float, float); using fp_t = fn_t *;\n"
 				"[[visible]] float add2(float a, float b) { return a + 2 * b; }\n[[visible]] float mul3(float a, float b) { return a * b * 3; }\n[[visible]] float sub(float a, float b) { return a - b; }\n"
 				"struct Ops { fp_t f, g; int n; };\n"
 				"static float fold(Ops o, float x) { for (int i = 0; i < o.n; i++) x = i & 1 ? o.g(x, i) : o.f(x, i); return x; }\n"
 				"kernel void fnp(device float4 *o [[buffer(0)]], visible_function_table<fn_t> t [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
-				"  fp_t a = t[i % 3], own = i % 5 < 2 ? &sub : &add2; fp_t last = t[1], pick = i % 3 == 0 ? a : i % 3 == 1 ? own : last; Ops s = {a, own, int(i % 4)};\n"
-				"  o[i] = float4(fold(s, i), pick(i, 2), a == nullptr ? 100 : 200, (i & 1 ? a : own)(1, i)); }\n";
+				"  fp_t a = t[i % 3], own = i % 5 < 2 ? &sub : &add2; fp_t all[3] = {a, own, t[1]}; Ops s = {a, own, int(i % 4)};\n"
+				"  o[i] = float4(fold(s, i), all[i % 3](i, 2), a == nullptr ? 100 : 200, (i & 1 ? a : own)(1, i)); }\n";
 			NSError *e = nil;
 			id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e];
 			MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];

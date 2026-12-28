@@ -47,7 +47,7 @@ void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options:
 		c->eraseFromParent();
 	}
 	// Functions as values: a pointer to one is its position in the pipeline's list plus one, or, for a function of the module
-	// itself whose address is taken, a number behind those. So pointers can be chosen and handed on like any number,
+	// itself whose address is taken, a number behind those. So pointers can be stored, chosen and handed on like any number,
 	// and wherever one is called there is a switch
 	auto indirect = [](CallInst *c) { return !c->isInlineAsm() && !isa<Function>(c->getCalledOperand()->stripPointerCasts()); };
 	bool any = !gets.empty();

@@ -60,6 +60,13 @@ Id Translator::wordPtr(unsigned as, Id idx)
 	return b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassFunction, tU32), {privVar, idx});
 }
 
+// a pointer to threadgroup or thread memory is a 32-bit offset here, but takes the 8 bytes in memory that AIR gives a pointer
+// (llama.cpp's matrix kernels keep an array of them)
+bool Translator::narrowPointer(Type *t)
+{
+	return t->isPointerTy() && !wide(t->getPointerAddressSpace());
+}
+
 // a scalar or vector of the stored width, from the word array at a byte offset (spec 03 §2.4)
 Id Translator::loadWords(Type *t, unsigned as, Id off)
 {
@@ -86,6 +93,8 @@ Id Translator::loadWords(Type *t, unsigned as, Id off)
 			parts.push_back(loadWords(at->getElementType(), as, b.op(spv::OpIAdd, tU32, {off, b.cU32((uint32_t)(i * es))})));
 		return b.op(spv::OpCompositeConstruct, mapType(t), parts);
 	}
+	if (narrowPointer(t))
+		return b.op(spv::OpUConvert, tU32, {loadWords(Type::getInt64Ty(t->getContext()), as, off)});
 	unsigned bits = (unsigned)DL.getTypeStoreSizeInBits(t);
 	Id idx = b.op(spv::OpShiftRightLogical, tU32, {off, b.cU32(2)});
 	Id w = b.op(spv::OpLoad, tU32, {wordPtr(as, idx)});
@@ -129,6 +138,10 @@ void Translator::storeWords(Type *t, unsigned as, Id off, Id v)
 		for (uint64_t i = 0; i < at->getNumElements(); i++)
 			storeWords(at->getElementType(), as, b.op(spv::OpIAdd, tU32, {off, b.cU32((uint32_t)(i * es))}),
 			           b.op(spv::OpCompositeExtract, mapType(at->getElementType()), {v, (uint32_t)i}));
+		return;
+	}
+	if (narrowPointer(t)) {
+		storeWords(Type::getInt64Ty(t->getContext()), as, off, b.op(spv::OpUConvert, tU64, {v}));
 		return;
 	}
 	unsigned bits = (unsigned)DL.getTypeStoreSizeInBits(t);
@@ -255,6 +268,8 @@ Id Translator::load(Type *t, unsigned as, Id addr, uint64_t align)
 {
 	if (!wide(as))
 		return loadWords(t, as, addr);
+	if (narrowPointer(t))
+		return b.op(spv::OpUConvert, tU32, {load(Type::getInt64Ty(t->getContext()), as, addr, align)});
 	if (auto *st = dyn_cast<StructType>(t)) {
 		const StructLayout *sl = DL.getStructLayout(st);
 		std::vector<uint32_t> parts;
@@ -320,6 +335,10 @@ void Translator::store(Type *t, unsigned as, Id addr, Id v, uint64_t align)
 		throw Unsupported("a store to constant memory");
 	if (!wide(as)) {
 		storeWords(t, as, addr, v);
+		return;
+	}
+	if (narrowPointer(t)) {
+		store(Type::getInt64Ty(t->getContext()), as, addr, b.op(spv::OpUConvert, tU64, {v}), align);
 		return;
 	}
 	if (auto *st = dyn_cast<StructType>(t)) {

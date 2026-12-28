@@ -50,6 +50,7 @@ public:
 	// translate.cpp
 	Id mapType(llvm::Type *t);
 	static bool wide(unsigned addressSpace); // 64-bit pointer representation
+	static bool narrowPointer(llvm::Type *t);
 	Id constant(llvm::Constant *c);
 	Id value(llvm::Value *v);
 	void setupModule();
