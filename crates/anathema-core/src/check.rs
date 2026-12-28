@@ -421,6 +421,7 @@ mod tests {
             (0x020000, 0x10ec, 0x8168, Some("AnathemaRE")),
             (0x020000, 0x10ec, 0x8125, Some("AnathemaRGE")),
             (0x028000, 0x8086, 0x2723, Some("AnxWiFi80211")),
+            (0x028000, 0x8086, 0x0887, Some("AnxWiFi80211")),
             (0x028000, 0x10ec, 0xc822, Some("AnxWiFi80211")),
             (0x028000, 0x10ec, 0x8852, Some("AnxWiFi80211")),
             (0x028000, 0x14c3, 0x7922, Some("AnxWiFi80211")),
