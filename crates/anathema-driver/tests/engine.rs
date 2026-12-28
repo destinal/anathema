@@ -23,8 +23,20 @@ const KPI: &str = "com.apple.kpi.iokit";
 const USUAL: &str = "anathema/xkc.bin";
 
 thread_local! {
-    /// Set: the drive fails to read a record that names a collection (not the folders around it).
-    static BAD_SECTOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The drive fails to read a record that names a collection (not the folders around it).
+    static BAD_SECTOR: std::cell::Cell<Sector> = const { std::cell::Cell::new(Sector::Good) };
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sector {
+    Good,
+    Bad,
+    /// bad as soon as a record is written
+    BadOnceWritten,
+}
+
+fn names_a_collection(b: &[u8]) -> bool {
+    b.chunks(512).any(|s| s.starts_with(b"base="))
 }
 
 /// A disk whose power goes after so many writes: what comes later is not on it.
@@ -32,7 +44,7 @@ struct Disk(fs::File, Arc<AtomicI64>);
 impl Read for Disk {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = self.0.read(b)?;
-        if BAD_SECTOR.get() && b[..n].chunks(512).any(|s| s.starts_with(b"base=")) {
+        if BAD_SECTOR.get() == Sector::Bad && names_a_collection(&b[..n]) {
             return Err(std::io::Error::from_raw_os_error(5));
         }
         Ok(n)
@@ -49,6 +61,9 @@ impl Write for Disk {
             return Err(std::io::Error::other("no power"));
         }
         self.0.write_all(b)?;
+        if BAD_SECTOR.get() == Sector::BadOnceWritten && names_a_collection(b) {
+            BAD_SECTOR.set(Sector::Bad);
+        }
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -541,9 +556,12 @@ fn a_removal_that_fails_can_be_asked_for_again() {
     assert_eq!((r["code"].clone(), s.states()), (json!("update-waiting"), kept.map(String::from).to_vec()));
     put_file(s.img(), USUAL, &usual);
     // the boot partition takes no writes
+    let noted = || serde_json::from_slice::<Value>(&fs::read(s.d.join("Drivers/store.json")).unwrap()).unwrap()["drivers"].clone();
+    let before = noted();
     let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { s.power.store(0, SeqCst) }));
     s.power.store(i64::MAX, SeqCst);
     assert_eq!((r["ok"].clone(), s.states()), (json!(false), kept.map(String::from).to_vec()), "{r}");
+    assert_eq!(noted(), before);
     let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |_| {}));
     assert_eq!((r["ok"].clone(), s.states()), (json!(true), vec!["1.0 kept true".to_string(), "1.0 removing true".to_string()]), "{r}");
 }
@@ -575,15 +593,40 @@ fn a_record_the_drive_fails_to_read_is_not_an_empty_one() {
     let boot = Boot(&s.e.world.esp);
     let file = boot.record(added::KEPT).unwrap().unwrap().file;
     let is = boot.read(&file).unwrap().unwrap();
-    BAD_SECTOR.set(true);
+    BAD_SECTOR.set(Sector::Bad);
     let (tidied, wrote) = (boot.tidy(), boot.put(added::KEPT, b"another", "base", "Another"));
-    BAD_SECTOR.set(false);
+    BAD_SECTOR.set(Sector::Good);
     assert!(tidied.is_err() && wrote.is_err(), "{tidied:?} {wrote:?}");
     assert!(boot.read(&file).unwrap() == Some(is));
     assert_eq!(s.restart(false), Some(added::Kind::Kept));
     // a record that can be read and says nothing is no reason to stop
     put_file(s.img(), added::KEPT, b"half a rec");
     assert_eq!((boot.record(added::KEPT), boot.tidy()), (Ok(None), Ok(())));
+}
+
+/// Nobody can say which record is there after a removal that failed: the next start looks, and goes by it.
+#[test]
+fn after_a_removal_that_nobody_can_read_back_the_next_start_decides() {
+    for (sector, then) in [(Sector::Bad, vec!["1.0 kept true", "1.0 kept true"]), (Sector::BadOnceWritten, vec!["1.0 kept false"])] {
+        let s = system(if sector == Sector::Bad { "unread-old" } else { "unread-new" });
+        let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+        for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+            s.try_it(&k);
+            s.restart(false);
+            s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+        }
+        s.restart(false);
+        let r = s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { BAD_SECTOR.set(sector) });
+        BAD_SECTOR.set(Sector::Good);
+        assert!(r.is_err());
+        assert_eq!(s.states(), ["1.0 kept true", "1.0 removing true"]);
+        assert_eq!(s.restart(false), Some(added::Kind::Kept));
+        assert_eq!(s.states(), then);
+        s.e.good_start().unwrap();
+        // it joined the ones that stay anew, not knowing the collection that is there
+        assert_eq!(s.restart(false), Some(added::Kind::Kept));
+        assert_eq!(s.states(), then.iter().map(|_| "1.0 kept true").collect::<Vec<_>>());
+    }
 }
 
 /// The new record is written, only the tidying after it fails: what is noted has to be what is there.
@@ -601,7 +644,7 @@ fn a_removal_whose_tidying_fails_is_still_noted() {
     let (old, before) = (on_disk(), fs::read(s.img()).unwrap());
     let store = s.d.join("Drivers/store.json");
     let noted = fs::read(&store).unwrap();
-    let mut remove_with = |writes: i64| {
+    let remove_with = |writes: i64| {
         let r = s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { s.power.store(writes, SeqCst) });
         let used = writes - s.power.swap(i64::MAX, SeqCst);
         let kept: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
