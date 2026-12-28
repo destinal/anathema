@@ -1,0 +1,69 @@
+From 58b8018cbf6fcdf2b2de5f222fd94a266d038600 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:48:24 -0700
+Subject: [PATCH 13/13] svga: signed division from unsigned division, instead
+ of vmware's own instruction
+
+---
+ src/gallium/drivers/svga/svga_shader_nir.c | 38 ++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/src/gallium/drivers/svga/svga_shader_nir.c b/src/gallium/drivers/svga/svga_shader_nir.c
+index 558fbda..8ad020b 100644
+--- a/src/gallium/drivers/svga/svga_shader_nir.c
++++ b/src/gallium/drivers/svga/svga_shader_nir.c
+@@ -512,6 +512,38 @@ type_size(const struct glsl_type *type, bool bindless)
+ 
+ 
+ 
++/* Quotient and remainder of the amounts, then the signs: idiv rounds to zero,
++ * irem has the dividend's sign, imod the divisor's.
++ */
++static bool
++svga_lower_signed_division(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   if ((alu->op != nir_op_idiv && alu->op != nir_op_irem &&
++        alu->op != nir_op_imod) || alu->def.bit_size > 32)
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *n = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def *d = nir_ssa_for_alu_src(b, alu, 1);
++   nir_def *an = nir_iabs(b, n), *ad = nir_iabs(b, d), *res;
++
++   if (alu->op == nir_op_idiv) {
++      nir_def *sign = nir_ishr_imm(b, nir_ixor(b, n, d), n->bit_size - 1);
++      res = nir_isub(b, nir_ixor(b, nir_udiv(b, an, ad), sign), sign);
++   } else {
++      nir_def *sign = nir_ishr_imm(b, n, n->bit_size - 1);
++      res = nir_isub(b, nir_ixor(b, nir_umod(b, an, ad), sign), sign);
++      if (alu->op == nir_op_imod) {
++         nir_def *other = nir_iand(b, nir_ine_imm(b, res, 0),
++                                   nir_ilt_imm(b, nir_ixor(b, res, d), 0));
++         res = nir_bcsel(b, other, nir_iadd(b, res, d), res);
++      }
++   }
++   nir_def_replace(&alu->def, res);
++   return true;
++}
++
++
+ /**
+  * Compile a NIR shader: lower it into the flat, non-SSA register form
+  * VGPU10 (like TGSI) needs, then hand it to svga_nir_to_dxbc(). The
+@@ -780,6 +812,12 @@ svga_nir_compile_shader(struct svga_context *svga,
+     */
+    NIR_PASS(_, nir, nir_lower_alu);
+ 
++   /* The same for signed division: Direct3D has none, the device's IDIV is
++    * VMware's own instruction, and it becomes this on the host anyway.
++    */
++   NIR_PASS(_, nir, nir_shader_alu_pass, svga_lower_signed_division,
++            nir_metadata_control_flow, NULL);
++
+    NIR_PASS(_, nir, svga_nir_lower_64bit_to_vec2);
+ 
+    if (!screen->caps.load_constbuf)
+-- 
+2.98.0
+

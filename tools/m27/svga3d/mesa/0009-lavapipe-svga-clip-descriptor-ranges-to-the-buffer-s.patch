@@ -1,0 +1,73 @@
+From 6d8c7a28855e6831a6753a2f41d49d30238f4ca0 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:31:01 -0700
+Subject: [PATCH 09/13] lavapipe/svga: clip descriptor ranges to the buffer,
+ say why check_end, exact_half and index_from_draw are off
+
+---
+ src/gallium/frontends/lavapipe/lvp_descriptor_set.c | 8 ++++----
+ src/gallium/frontends/lavapipe/lvp_pipeline.c       | 8 ++++++++
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_descriptor_set.c b/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
+index e86f706..4ceef0a 100644
+--- a/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
++++ b/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
+@@ -603,7 +603,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
+                   .buffer_size = write->pBufferInfo[j].range,
+                };
+ 
+-               if (write->pBufferInfo[j].range == VK_WHOLE_SIZE)
++               if (write->pBufferInfo[j].range > buffer->vk.size - write->pBufferInfo[j].offset) /* VK_WHOLE_SIZE too; the shader trusts this size */
+                   ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe_const(&desc->jit, &ubo, device->pscreen);
+@@ -626,7 +626,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
+                   .buffer_size = write->pBufferInfo[j].range,
+                };
+ 
+-               if (write->pBufferInfo[j].range == VK_WHOLE_SIZE)
++               if (write->pBufferInfo[j].range > buffer->vk.size - write->pBufferInfo[j].offset) /* VK_WHOLE_SIZE too; the shader trusts this size */
+                   ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe(&desc->jit, &ubo);
+@@ -914,7 +914,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
+                   .buffer_size = info->range,
+                };
+ 
+-               if (info->range == VK_WHOLE_SIZE)
++               if (info->range > buffer->vk.size - info->offset) /* VK_WHOLE_SIZE too; the shader trusts this size */
+                   ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe_const(&buffer_desc->jit, &ubo, device->pscreen);
+@@ -936,7 +936,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
+                   .buffer_size = info->range,
+                };
+ 
+-               if (info->range == VK_WHOLE_SIZE)
++               if (info->range > buffer->vk.size - info->offset) /* VK_WHOLE_SIZE too; the shader trusts this size */
+                   ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe(&buffer_desc->jit, &ubo);
+diff --git a/src/gallium/frontends/lavapipe/lvp_pipeline.c b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+index 9a05365..6608c60 100644
+--- a/src/gallium/frontends/lavapipe/lvp_pipeline.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+@@ -672,6 +672,14 @@ asv_shader_lower(struct lvp_device *device, nir_shader *nir, struct lvp_shader *
+       .va_base = ASV_VA_BASE,
+       .heap_bytes = (uint32_t)device->heap.size,
+       .push_bytes = shader->push_constant_size,
++      /* false: the heap's view ends where the heap ends, and Direct3D 11 answers reads behind a raw view with zeros and drops
++       * writes there. The sizes in constant buffer 0 are clipped to the heap as well (asv_bind_constants). */
++      .check_end = false,
++      /* false: 16-bit floats are calculated with 32 bits, smaller and faster; to be tried first if a picture looks wrong */
++      .exact_half = false,
++      /* false: such a shader is refused. The front would have to find the picture's number at the draw, which it cannot do;
++       * with true it would silently use a wrong picture. Descriptor indexing is not announced, so no program may rely on it. */
++      .index_from_draw = false,
+    };
+    if (asv_lower(nir, &layout, &shader->used))
+       return true;
+-- 
+2.98.0
+

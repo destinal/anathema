@@ -1,0 +1,31 @@
+From 2783f1fb24744d667e0f117172b465a233ddf773 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:42:06 -0700
+Subject: [PATCH 12/13] svga: don't unbind constant buffer places that were
+ never bound (the last one is beyond direct3d's 14)
+
+---
+ src/gallium/drivers/svga/svga_state_constants.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/gallium/drivers/svga/svga_state_constants.c b/src/gallium/drivers/svga/svga_state_constants.c
+index 70f4cc6..f32c4e8 100644
+--- a/src/gallium/drivers/svga/svga_state_constants.c
++++ b/src/gallium/drivers/svga/svga_state_constants.c
+@@ -1079,6 +1079,13 @@ emit_constbuf_vgpu10(struct svga_context *svga, mesa_shader_stage shader)
+       struct svga_buffer *buffer =
+          svga_buffer(svga->curr.constbufs[shader][index].buffer);
+ 
++      /* The front unbinds every place after each piece of work: nothing to
++       * tell the device about places it has never been given anything for.
++       */
++      if (!buffer && !((enabled_constbufs |
++                        svga->state.hw_draw.enabled_rawbufs[shader]) & (1u << index)))
++         continue;
++
+       if (buffer) {
+          enabled_constbufs |= 1 << index;
+       } else {
+-- 
+2.98.0
+
