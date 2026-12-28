@@ -20,6 +20,8 @@ const LIST: &str = include_str!("../data/firmware.json");
 /// Where an installation keeps the drive's firmware file, and the file's name there and on the drive.
 pub const KEPT: &str = "/Library/Anathema/Firmware";
 pub const FILE: &str = "macos.firmware";
+/// Beside [`FILE`]: the licences and notices of everything in it, as one text for a person to read.
+pub const TEXTS: &str = "macos.firmware.txt";
 
 fn open_file(path: &Path) -> std::io::Result<anathema_mediapack::firmware::Files<fs::File>> {
     let f = fs::File::open(path)?;
@@ -295,6 +297,12 @@ fn keep(d: &Path, from: &Path, good: bool) {
         true => fs::copy(from, to.with_extension("part")).and_then(|_| fs::rename(to.with_extension("part"), &to)),
         false => Ok(()),
     });
+    let texts = from.with_file_name(TEXTS);
+    if good && texts.is_file() {
+        if let Err(e) = fs::copy(&texts, d.join(TEXTS)) {
+            ev::warn(format!("the licences of the firmware file are not kept: {e}"));
+        }
+    }
     match r {
         Ok(()) if good => ev::log(format!("the firmware file is kept for the installed system, in {KEPT}")),
         Ok(()) => ev::warn(format!("{}: no firmware files can be read here", from.display())),
@@ -325,7 +333,13 @@ fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, acc
     take(l, d, &want, accepted, stick)
 }
 
-/// Asks about each licence of `want` and fetches the files of the accepted ones into `d`.
+/// Whether a person has to agree before files under this licence are fetched.
+fn asked(licence: &Value) -> bool {
+    // only a licence that was read and found to ask for nothing but its text beside the unchanged files says false
+    licence["ask"] != false
+}
+
+/// Fetches the files of `want` into `d`, those under a licence that is asked only when it was accepted.
 fn take(l: &List, d: &Path, want: &[Want], accepted: &[&str], stick: Option<Stick>) -> Result<i32> {
     fs::create_dir_all(d)?;
     let mut left = 0;
@@ -338,16 +352,20 @@ fn take(l: &List, d: &Path, want: &[Want], accepted: &[&str], stick: Option<Stic
         } else {
             get(l, s(w.licence, "path"), &file, sha, stick).with_context(|| format!("the licence {name}"))?;
         }
-        // what comes over the network: a package counts whole
+        // NVIDIA's licence is agreed to by the person. The others only ask that their text goes along with the unchanged
+        // files, so those are copied without a question.
         let packages: Vec<&Value> = l.rows("packages").filter(|p| w.files.iter().any(|f| f["package"] == p["name"])).collect();
-        let sizes = |v: &[&Value]| v.iter().filter_map(|f| f["size"].as_u64()).sum::<u64>();
-        let bytes: u64 = sizes(&packages) + w.files.iter().filter(|f| f["package"].is_null()).filter_map(|f| f["size"].as_u64()).sum::<u64>();
-        let names: Vec<&str> = w.files.iter().map(|f| s(f, "file")).collect();
-        ev::emit(json!({"event": "firmware-licence", "name": name, "sha256": sha, "text": fs::read_to_string(&file)?, "files": names, "bytes": bytes, "from": official(l, &packages), "cards": w.cards}));
-        if !accepted.contains(&sha) {
-            left += 1;
-            continue;
+        if asked(w.licence) {
+            let sizes = |v: &[&Value]| v.iter().filter_map(|f| f["size"].as_u64()).sum::<u64>();
+            let bytes: u64 = sizes(&packages) + w.files.iter().filter(|f| f["package"].is_null()).filter_map(|f| f["size"].as_u64()).sum::<u64>();
+            let names: Vec<&str> = w.files.iter().map(|f| s(f, "file")).collect();
+            ev::emit(json!({"event": "firmware-licence", "name": name, "sha256": sha, "text": fs::read_to_string(&file)?, "files": names, "bytes": bytes, "from": official(l, &packages), "cards": w.cards}));
+            if !accepted.contains(&sha) {
+                left += 1;
+                continue;
+            }
         }
+        let bytes: u64 = w.files.iter().filter(|f| f["package"].is_null()).filter_map(|f| f["size"].as_u64()).sum();
         fs::write(accepted_mark(d, w.licence), format!("sha256 {sha}\n"))?;
         for n in notices(w) {
             get(l, s(n, "path"), &d.join(s(n, "path").replace('/', "-")), s(n, "sha256"), stick)?;
@@ -455,7 +473,7 @@ impl<'a> Installed<'a> {
         let stick = file.is_some().then_some(Stick { read: &read, offline: false });
         take(&self.list, &d, &want, accepted, stick)?;
         let mut out = Vec::new();
-        for w in want.iter().filter(|w| accepted.contains(&s(w.licence, "sha256"))) {
+        for w in want.iter().filter(|w| !asked(w.licence) || accepted.contains(&s(w.licence, "sha256"))) {
             out.push(d.join(s(w.licence, "name")));
             out.extend(notices(w).map(|n| d.join(s(n, "path").replace('/', "-"))));
             out.extend(w.files.iter().map(|f| d.join(s(f, "file"))));
@@ -500,7 +518,8 @@ pub fn payload(pay: &Path, cache: &Path) -> Result<()> {
 fn all(cache: &Path) -> Vec<(String, Vec<PathBuf>)> {
     let d = dir(cache);
     let mut out = ready(&List::ours(), &d);
-    out.extend(Some(d.join(FILE)).filter(|f| f.is_file()).map(|f| (KEPT.to_string(), vec![f])));
+    let kept: Vec<PathBuf> = [FILE, TEXTS].iter().map(|n| d.join(n)).filter(|f| f.is_file()).collect();
+    out.extend(Some(kept).filter(|f| !f.is_empty()).map(|f| (KEPT.to_string(), f)));
     out
 }
 
@@ -749,6 +768,28 @@ mod tests {
         assert_eq!(ready(&l, &d)[0].1.len(), 4);
         assert!(fetch(&l, &d, Some(&pci(&[(0x17cb, 3)])), &|_| true, &[&sha("b.txt")], None).is_err(), "the wrong bytes");
         assert!(!d.join("bad.bin").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A licence that only wants its text beside the unchanged files: copied without a question, the text along.
+    #[test]
+    fn only_nvidias_licence_is_asked() {
+        for x in List::ours().rows("licences") {
+            assert_eq!(asked(x), x["embedded"] == true, "{}", s(x, "name"));
+        }
+        let sha = |p: &str| hash::sha256(p.as_bytes());
+        let l = List(json!({
+            "dir": "/private/var/x", "sources": [],
+            "licences": [{"name": "A", "path": "a", "sha256": sha("words"), "ask": false}],
+            "files": [{"file": "one.bin", "path": "one.bin", "size": 5, "sha256": sha("bytes"), "licence": "A"}],
+            "cards": [{"kexts": ["K"], "pci": ["8086:0001"], "files": ["one.bin"]}]
+        }));
+        let d = std::env::temp_dir().join(format!("anathema-fwfree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let read = |want: &str| ["words", "bytes"].iter().find(|p| sha(p) == want).map(|p| p.as_bytes().to_vec()).context("not here");
+        let pc = pci(&[(0x8086, 1)]);
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[], Some(Stick { read: &read, offline: true })).unwrap(), 0);
+        assert_eq!(ready(&l, &d), [("/private/var/x".to_string(), vec![d.join("one.bin"), d.join("A")])]);
         fs::remove_dir_all(&d).unwrap();
     }
 
