@@ -2002,6 +2002,35 @@ mod tests {
         assert_eq!(image.mode_of("").unwrap(), 0o711);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn staging_modes_do_not_leak_into_the_apfs_root() {
+        use crate::{apfs, apfs_write};
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Tmp::new("guest-root-image");
+        let params = apfs_write::Params {
+            blocks: 4096, name: "M27".into(), vol_uuid: [7; 16], cont_uuid: [9; 16],
+            time_ns: 1_700_000_000_000_000_000, sparse: true, preboot: None,
+        };
+        for mode in [0o700, 0o775] {
+            let root = tmp.0.join(format!("root-{mode:o}"));
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            let mut staged = Tree::new(&root);
+            system_fixes(&mut staged, false).unwrap();
+            let mut tree = apfs_write::DirTree::new(&root, Some((0, 0)));
+            tree.load_overrides(&staged.meta_json()).unwrap();
+            let path = tmp.0.join(format!("guest-{mode:o}.img"));
+            let file = fs::File::create(&path).unwrap();
+            file.set_len(params.blocks * 4096).unwrap();
+            apfs_write::mkfs(file, &params, &mut tree).unwrap();
+            let container = apfs::open_image(&path).unwrap();
+            let inode = container.open_volume(0).unwrap().lookup("/", true).unwrap();
+            assert_eq!((inode.uid, inode.gid, inode.mode), (0, 0, 0o40755));
+            assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o7777, mode);
+        }
+    }
+
     #[test]
     fn system_fixes_twice() {
         let tmp = Tmp::new("sysfix");

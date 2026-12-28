@@ -178,3 +178,11 @@ fn unreadable_handoff_never_becomes_a_reset_command() {
             &|_, _| panic!("invalid capability length"), &|_| ()), Stopped::Gone);
     }
 }
+
+#[test]
+fn halt_and_reset_include_the_last_poll_but_never_wait_beyond_it() {
+    assert_eq!(stopped(Some(33), Some(1), 1), (Stopped::Running, true, 32));
+    // Reset has a mandatory quiet millisecond before the 1000 ms polling budget.
+    assert_eq!(stopped(Some(32), Some(1001), 1), (Stopped::Reset, false, 1033));
+    assert_eq!(stopped(Some(32), Some(1002), 1), (Stopped::ResetPending, true, 1033));
+}
