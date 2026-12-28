@@ -102,7 +102,7 @@ Other drives can be encrypted: use APFS (Encrypted) in Disk Utility, or Encrypt 
 
 ### Is it legal?
 
-Anathema contains no Apple code, firmware or images. Apple's license for macOS says it may be used on Apple-branded hardware. Anathema is research into how the platform works. What you do with it is your responsibility. This is not legal advice.
+Anathema contains no Apple code or images, and this repository contains no firmware. The installer contains the unmodified firmware files of Wi-Fi, Bluetooth and NVIDIA graphics makers, with their license texts. Apple's license for macOS says it may be used on Apple-branded hardware. Anathema is research into how the platform works. What you do with it is your responsibility. This is not legal advice.
 
 ### What is the license?
 

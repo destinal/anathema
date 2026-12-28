@@ -68,6 +68,7 @@ These were in the status table before. They have been tried in QEMU and on the m
 | Wi-Fi (Qualcomm WCN6855, QCA6390) | 🟡 emulated cards | ➖ | untested | untested |
 | Wi-Fi (MediaTek MT7921, MT7922) | 🟡 emulated cards; on a real PC an earlier build joined with an MT7921 | ➖ | untested | untested |
 | Wi-Fi (Realtek RTL8852CE) | 🟡 an emulated card; on a real PC an earlier build joined | ➖ | untested | untested |
+| Wi-Fi (Realtek RTL8821CE, 8822CE, 8723BE) | 🟡 emulated cards, WPA3 on the first two | ➖ | untested | untested |
 | A laptop's own keyboard and touchpad (PS/2, HID over I2C, AMD GPIO) | 🟡 emulated Vivobook and HP models | ➖ | ➖ | ➖ |
 | Same hardware UUID on every boot | ❌ | ❌ | ❌ | untested |
 | Zero Tahoe (macOS 26) kexts | ✅ | ✅ | ❌ | untested |

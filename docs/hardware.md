@@ -6,7 +6,7 @@ For the installer of 0.2.0. Problems and what to try are in [troubleshooting](tr
 
 - **Processor:** Intel from the 4th to the 10th generation works best. AMD Ryzen is experimental. 11th to 14th generation Intel chips have new start code in 0.1.3, tried only with simulated processors in virtual machines, not on a real PC. Low-power Pentium, Celeron and Atom chips most likely stop while macOS starts.
 - **BIOS:** if Windows on the PC uses BitLocker, save its recovery key first (Windows can ask for it afterwards). Then: UEFI, Secure Boot off, Resize BAR off.
-- **Graphics:** not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a new driver (NVClean). The firmware they need comes with the installer.
+- **Graphics:** not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a new driver (NVClean), and so does the built-in Radeon of AMD's Ryzen 5000 laptop processors (AnathemaRadeon). NVIDIA's firmware comes with the installer.
 - **Network:** a cable is the safe choice. Realtek 2.5 and 5 Gbit ports (RTL8125, RTL8126) have a driver now, and five more kinds of wired cards. Built-in Wi-Fi is new, slow and for [some cards](#wi-fi) only; earlier builds of the drivers have joined networks on real PCs, this one has not run on one.
 - **Laptops:** built-in keyboards and touchpads have drivers now. Keep a USB keyboard and mouse at hand.
 - **Drivers marked "New"** in the installer have not run on a real PC yet. If three starts in a row fail, the PC starts without them and says so.
@@ -42,7 +42,7 @@ This list is checked by a test against `crates/anathema-core/data/kexts.json`, t
 
 ### Wi-Fi
 
-Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware these cards need comes with the installer, so Wi-Fi needs no other connection first. A hidden network does not come back by itself after its access point was away for about a minute; opening the Wi-Fi settings brings it back.
+Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware these cards need comes with the installer, so Wi-Fi needs no other connection first; the makers' licenses are in macOS under `/Library/Anathema/Firmware`. WPA3 and protected management frames have joined simulated access points only. A hidden network does not come back by itself after its access point was away for about a minute; opening the Wi-Fi settings brings it back.
 
 | Cards | Driver | State | What we know |
 | --- | --- | --- | --- |
@@ -52,8 +52,8 @@ Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware these cards ne
 | Realtek RTL8852AE, RTL8852CE | AnxWiFi80211 | Tried on a model only | An earlier version joined a network on a real PC with an RTL8852CE. |
 | Realtek RTL8821CE, 8822BE, 8822CE, 8723DE, 8723BE | AnxWiFi80211 | Tried on a model only | In macOS only with simulated RTL8821CE, 8822CE (WPA2 and WPA3) and 8723BE (WPA2). The 8822BE and 8723DE have not been tried in macOS at all. |
 | Atheros AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565 | AnxWiFi80211 | Tried on a model only | The driver loads in macOS and was tested on a made-up card; it has not joined a network yet. No firmware needed. |
-| Bluetooth controllers on USB of Intel (8087:*), Realtek, MediaTek (MT7921, MT7922, MT7925) and Qualcomm Atheros (AR3012) | AnathemaBTFirmware | Tried on a model only | Only loads their firmware, no Bluetooth driver. |
-| Other Intel cards older than the AC 9260, Realtek RTL8851BE, 8852BE, 8922AE | none | Not supported | The hardware check says so. |
+| Bluetooth controllers on USB of Intel (8087:*), Realtek, MediaTek (MT7921, MT7922, MT7925) and Qualcomm Atheros (AR3012) | AnathemaBTFirmware | Tried on a model only | Only loads their firmware. Bluetooth is switched off in installations: no Bluetooth devices work. |
+| Other Intel cards older than the AC 9260, Realtek RTL8851BE, 8852BE, 8922AE | none | Not supported | The hardware check says so. A driver for Intel 7260, 3160, 7265, 8260 and 8265 is there but switched off: it has only met simulated cards. |
 
 AnxWiFi80211 also has a driver for Qualcomm Atheros QCA6174, QCA6164 and QCA9377. It is not in the table because it has not been tried on a real card, nor on an emulated one; only its code was tested.
 
@@ -67,7 +67,7 @@ It also has one for Intel's Centrino Wireless-N 105 and 2230 and Advanced-N 6235
 
 ### Laptop keyboards and touchpads
 
-Keep a USB keyboard and mouse at hand. There are no gestures; two-finger scrolling depends on the touchpad.
+Keep a USB keyboard and mouse at hand. Gestures have been seen on a simulated touchpad only and may not work on a real one; two-finger scrolling depends on the touchpad.
 
 | Parts | Driver | State | What we know |
 | --- | --- | --- | --- |
