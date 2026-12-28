@@ -1037,6 +1037,51 @@ int main(int argc, char **argv)
 			       WIFEXITED(st) ? "exited" : "killed/signalled", exitSecs, started, [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "],
 			       (unsigned long)before, (unsigned long)after, WIFEXITED(st2) && !WEXITSTATUS(st2) ? "works" : "FAILS");
 		}
+		if (want(only, 63)) { // pointers to functions as values: from a table and to the library's own, chosen and handed on
+			NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nusing fn_t = float(float, float); using fp_t = fn_t *;\n"
+				"[[visible]] float add2(float a, float b) { return a + 2 * b; }\n[[visible]] float mul3(float a, float b) { return a * b * 3; }\n[[visible]] float sub(float a, float b) { return a - b; }\n"
+				"struct Ops { fp_t f, g; int n; };\n"
+				"static float fold(Ops o, float x) { for (int i = 0; i < o.n; i++) x = i & 1 ? o.g(x, i) : o.f(x, i); return x; }\n"
+				"kernel void fnp(device float4 *o [[buffer(0)]], visible_function_table<fn_t> t [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+				"  fp_t a = t[i % 3], own = i % 5 < 2 ? &sub : &add2; fp_t last = t[1], pick = i % 3 == 0 ? a : i % 3 == 1 ? own : last; Ops s = {a, own, int(i % 4)};\n"
+				"  o[i] = float4(fold(s, i), pick(i, 2), a == nullptr ? 100 : 200, (i & 1 ? a : own)(1, i)); }\n";
+			NSError *e = nil;
+			id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e];
+			MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+			cd.computeFunction = [l newFunctionWithName:@"fnp"];
+			MTLLinkedFunctions *lf = [MTLLinkedFunctions new];
+			id<MTLFunction> f1 = [l newFunctionWithName:@"add2"], f2 = [l newFunctionWithName:@"mul3"];
+			if (l) lf.functions = @[ f1, f2, [l newFunctionWithName:@"sub"] ]; // (a pointer to a visible function needs it linked, too)
+			cd.linkedFunctions = lf;
+			id<MTLComputePipelineState> p = l ? [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&e] : nil;
+			int bad = 0;
+			if (p) {
+				MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new];
+				td.functionCount = 3;
+				id<MTLVisibleFunctionTable> t = [p newVisibleFunctionTableWithDescriptor:td];
+				[t setFunction:[p functionHandleWithFunction:f1] atIndex:0];
+				[t setFunction:[p functionHandleWithFunction:f2] atIndex:1];
+				[t setFunction:[p functionHandleWithFunction:f2] atIndex:2];
+				id<MTLBuffer> o = buf(64 * 16);
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+				[en setComputePipelineState:p];
+				[en setBuffer:o offset:0 atIndex:0];
+				[en setVisibleFunctionTable:t atBufferIndex:1];
+				[en dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+				[en endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+				float (^call)(int, float, float) = ^(int k, float a, float b) { return k == 0 ? a + 2 * b : k == 1 ? a * b * 3 : a - b; };
+				for (int i = 0; i < 64; i++) {
+					const int a = i % 3 ? 1 : 0, own = i % 5 < 2 ? 2 : 0, all[3] = {a, own, 1};
+					float x = i, *g = (float *)o.contents + 4 * i;
+					for (int k = 0; k < i % 4; k++) x = call(k & 1 ? own : a, x, k);
+					bad += g[0] != x || g[1] != call(all[i % 3], i, 2) || g[2] != 200 || g[3] != call(i & 1 ? a : own, 1, i);
+				}
+			}
+			result(63, p && !bad, @"%d of 64 wrong%@", bad, p ? @"" : [@", no pipeline: " stringByAppendingString:e.localizedDescription]);
+		}
 		if (want(only, 56)) { // T-AIR-56: reflection from the AIR metadata, air.arg_unused -> isUsed NO
 			MTLComputePipelineReflection *r = nil;
 			NSError *e = nil;

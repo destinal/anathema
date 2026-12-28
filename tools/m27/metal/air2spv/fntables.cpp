@@ -36,7 +36,15 @@ void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options:
 		c->replaceAllUsesWith(c->getType()->isIntegerTy(1) ? ib.CreateICmpEQ(n, ib.getInt32(0)) : ib.CreateZExtOrTrunc(n, c->getType()));
 		c->eraseFromParent();
 	}
-	if (gets.empty()) return;
+	// Functions as values: a pointer to one is its position in the pipeline's list plus one, or, for a function of the module
+	// itself whose address is taken, a number behind those. So pointers can be chosen and handed on like any number,
+	// and wherever one is called there is a switch
+	auto indirect = [](CallInst *c) { return !c->isInlineAsm() && !isa<Function>(c->getCalledOperand()->stripPointerCasts()); };
+	bool any = !gets.empty();
+	for (Function &f : m)
+		for (Instruction &in : instructions(f))
+			if (auto *c = dyn_cast<CallInst>(&in)) any |= indirect(c);
+	if (!any) return;
 
 	std::vector<Function *> cands;
 	for (size_t i = 0; i < linked.size(); i++) {
@@ -51,43 +59,50 @@ void lowerFunctionTables(LLVMContext &ctx, Module &m, const std::vector<Options:
 		if (Linker::linkModules(m, std::move(lm))) throw Unsupported("linking the visible function '" + linked[i].name + "' failed");
 		cands.push_back(m.getFunction(name));
 	}
+	std::vector<Function *> taken;
+	for (Function &f : m)
+		if (!f.isDeclaration() && f.hasAddressTaken()) taken.push_back(&f);
+	for (Function *f : taken) {
+		cands.push_back(f);
+		std::vector<CallInst *> direct;
+		for (User *u : f->users())
+			if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == f) direct.push_back(c);
+		f->replaceNonMetadataUsesWith(ConstantExpr::getIntToPtr(ConstantInt::get(i64, cands.size()), f->getType()));
+		for (CallInst *c : direct) c->setCalledFunction(f);
+	}
+	for (Function &f : m) // those that came with the linked functions, too
+		for (Instruction &in : instructions(f))
+			if (auto *c = dyn_cast<CallInst>(&in))
+				if (Function *g = c->getCalledFunction(); g && g->getName().starts_with("air.get_function_pointer_visible_function_table") && !is_contained(gets, c)) gets.push_back(c);
 	for (CallInst *g : gets) {
 		IRBuilder<> ib(g);
 		Value *at = ib.CreateAdd(ib.CreateMul(ib.CreateZExtOrTrunc(g->getArgOperand(1), i64), ib.getInt64(8)), ib.getInt64(ANA_FNTABLE_ENTRIES));
 		Value *id = ib.CreateAlignedLoad(i32, ib.CreateGEP(i8, g->getArgOperand(0), at), Align(4));
-		while (!g->use_empty()) {
-			User *u = *g->user_begin();
-			if (auto *cmp = dyn_cast<ICmpInst>(u); cmp && isa<ConstantPointerNull>(cmp->getOperand(1))) {
-				cmp->replaceAllUsesWith(IRBuilder<>(cmp).CreateICmp(cmp->getPredicate(), id, ConstantInt::get(i32, 0)));
-				cmp->eraseFromParent();
-				continue;
-			}
-			if (auto *bc = dyn_cast<BitCastInst>(u)) { // (of ptr to ptr)
-				bc->replaceAllUsesWith(g);
-				bc->eraseFromParent();
-				continue;
-			}
-			auto *call = dyn_cast<CallInst>(u);
-			if (!call || call->getCalledOperand() != g || is_contained(call->args(), g))
-				throw Unsupported("a function pointer that is not called directly");
-			Type *rt = call->getType();
-			BasicBlock *before = call->getParent(), *after = SplitBlock(before, call);
-			before->getTerminator()->eraseFromParent();
-			SwitchInst *sw = SwitchInst::Create(id, after, (unsigned)cands.size(), before);
-			PHINode *phi = rt->isVoidTy() ? nullptr : PHINode::Create(rt, (unsigned)cands.size() + 1, "", after->begin());
-			if (phi) phi->addIncoming(Constant::getNullValue(rt), before);
-			for (size_t i = 0; i < cands.size(); i++) {
-				if (cands[i]->getFunctionType() != call->getFunctionType()) continue;
-				BasicBlock *bb = BasicBlock::Create(ctx, "", before->getParent(), after);
-				CallInst *d = CallInst::Create(cands[i], SmallVector<Value *, 8>(call->args()), "", bb);
-				BranchInst::Create(after, bb);
-				sw->addCase(ConstantInt::get(Type::getInt32Ty(ctx), i + 1), bb);
-				if (phi) phi->addIncoming(d, bb);
-			}
-			if (phi) call->replaceAllUsesWith(phi);
-			call->eraseFromParent();
-		}
+		g->replaceAllUsesWith(ib.CreateIntToPtr(ib.CreateZExt(id, i64), g->getType()));
 		g->eraseFromParent();
+	}
+	std::vector<CallInst *> calls;
+	for (Function &f : m)
+		for (Instruction &in : instructions(f))
+			if (auto *c = dyn_cast<CallInst>(&in); c && indirect(c)) calls.push_back(c);
+	for (CallInst *call : calls) {
+		Value *id = IRBuilder<>(call).CreatePtrToInt(call->getCalledOperand(), i32);
+		Type *rt = call->getType();
+		BasicBlock *before = call->getParent(), *after = SplitBlock(before, call);
+		before->getTerminator()->eraseFromParent();
+		SwitchInst *sw = SwitchInst::Create(id, after, (unsigned)cands.size(), before);
+		PHINode *phi = rt->isVoidTy() ? nullptr : PHINode::Create(rt, (unsigned)cands.size() + 1, "", after->begin());
+		if (phi) phi->addIncoming(Constant::getNullValue(rt), before);
+		for (size_t i = 0; i < cands.size(); i++) {
+			if (cands[i]->getFunctionType() != call->getFunctionType()) continue;
+			BasicBlock *bb = BasicBlock::Create(ctx, "", before->getParent(), after);
+			CallInst *d = CallInst::Create(cands[i], SmallVector<Value *, 8>(call->args()), "", bb);
+			BranchInst::Create(after, bb);
+			sw->addCase(ConstantInt::get(Type::getInt32Ty(ctx), i + 1), bb);
+			if (phi) phi->addIncoming(d, bb);
+		}
+		if (phi) call->replaceAllUsesWith(phi);
+		call->eraseFromParent();
 	}
 }
 
