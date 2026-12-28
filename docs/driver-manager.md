@@ -80,6 +80,12 @@ Password only for `kept` and `on-trial`. For `trial-over`, `trial-failed`, `off-
 `{"v":1,"do":"state"}` -> `{"ok":true,"state":{...}}`: the same as state.json, freshly made.
 `{"v":1,"do":"report"}` -> `{"ok":true,"text":"..."}`, administrators only: plain text to show before saving. No serial numbers, user or host names, addresses, home paths.
 
+### firmware (password)
+`{"v":1,"do":"firmware","auth":"...","files":[{"path":"any name","size":1234}, ...]}` + the bytes of all files, like `check`. Puts a card's firmware, its licence and notices onto the system. The names sent mean nothing:
+the service knows each file by its SHA-256 in the list built into it (`crates/anathema-core/data/firmware.json`), and takes name and folder from there. Files are root's and nobody else can change them.
+Answer `{"ok":true,"files":3}`; the driver reads them at the next start. `not-firmware` (+ `detail`): a file that isn't in the list, no firmware, or firmware without its licence; nothing is written then, and no password is asked for.
+Otherwise the codes below. A service from before 0.2.0 answers `bad-request`.
+
 ### Error codes of the actions
 | code | meaning | Terminal text |
 |---|---|---|
@@ -193,3 +199,4 @@ While something is on trial, or a notice is from this start, the service keeps `
   2. Every driver in `state.drivers` gets `"instead_of":["<id>", ...]` and `"device_has": null|{"id","name"}`: who runs the device in this start, the driver itself or one of `instead_of`. With `in_use:false` and `device_has` another one,
      say so: the added driver is loaded, but it didn't take its device, so nothing was tried.
   3. A driver that hangs: one press of the power button (hold it until the PC is off). The PC doesn't restart by itself then, as it does after a panic.
+- 12-27, 10 (addition): `firmware`.
