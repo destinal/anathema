@@ -1527,3 +1527,37 @@ fn the_drive_fills_while_a_driver_is_removed() {
     assert_eq!(s.restart(false), None);
     assert!(s.states().is_empty());
 }
+
+/// What `tools/release/drivers-update.sh` really makes, signed by it with the tests' key, so that the script and the
+/// service can't drift apart.
+#[cfg(unix)]
+#[test]
+fn a_release_made_by_the_script_is_taken() {
+    use std::process::Command;
+    // LibreSSL, macOS' own, can't sign with Ed25519
+    let version = Command::new("openssl").arg("version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if !version.strip_prefix("OpenSSL ").and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major >= 3) {
+        eprintln!("skipped: needs OpenSSL 3 or newer");
+        return;
+    }
+    let s = system("script");
+    let k = s.released();
+    // the key's bytes behind the fixed start of an Ed25519 key in PKCS#8
+    let der: Vec<u8> = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20].into_iter().chain(release_key().to_bytes()).collect();
+    let (key, spec, out) = (s.d.join("key.pem"), s.d.join("spec.json"), s.d.join("release"));
+    fs::write(&key, format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", base64::engine::general_purpose::STANDARD.encode(der))).unwrap();
+    fs::write(&spec, serde_json::to_vec(&json!([{"kext": k, "match": {"pci": [{"vendor": "10ec", "device": "8125"}]},
+        "level": "approved", "title": "My Network", "version": "1.0", "about": "Wired.", "macos": ["26C62"]}])).unwrap()).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/drivers-update.sh");
+    let made = Command::new("bash").arg(script).arg("1.0.0").arg(&out).arg(&key).arg(&spec).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let list = br#"{"format":1,"kind":"revoked","serial":1,"revoked":{"system":[],"app":[],"drivers":[]}}"#.to_vec();
+    let mut files: Vec<(String, Vec<u8>)> = ["manifest.json", "manifest.json.sig", "Mine.kext.tar"].map(|n| (n.into(), fs::read(out.join(n)).unwrap())).into();
+    files.push(("revoked.json.sig".into(), signed(&list, &release_key())));
+    files.push(("revoked.json".into(), list));
+    let c = s.listed(&files);
+    assert!(c["ok"] == true && c["refused"].is_null() && c["maker"]["anathema"] == true, "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert_eq!(t["state"]["drivers"][0]["maker"]["anathema"], true, "{t}");
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+}
