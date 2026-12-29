@@ -145,6 +145,9 @@ fn an_update_or_undo_keeps_macos_first_and_refuses_the_app() {
     assert_eq!(env.status()["state"], "rolled-back", "{}", env.status());
     let during = startcfg::read(&settings(&disk.mem)).unwrap();
     assert_eq!((during.macos_first, during.ask, during.once, during.want), (true, false, None, None));
+    // the note as a helper from before reads it, which an undo can bring back: the session and the file's hash
+    let note = std::fs::read_to_string(env.root().join("Library/Anathema/Updates/other-first")).unwrap();
+    assert_eq!(note, format!("s1\n{}\n", sha_hex(settings(&disk.mem).as_bytes())));
 
     let said = ask(&env, &disk, Some(choose("other")));
     assert_eq!(said["answer"]["message"], "An update is being installed. Try again when it has finished.");

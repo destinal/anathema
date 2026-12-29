@@ -8,6 +8,7 @@ use crate::updater::{open_fs, sha_hex, whole, Fs, Updater, PENDING, ROLLED_BACK}
 use anathema_startcfg::{self as startcfg, Cfg, LEN};
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::io::{Seek, SeekFrom, Write};
 
 const OTHER: &str = "default=other";
@@ -16,10 +17,24 @@ const MACOS: &str = "default=macos";
 const DEFAULT: &str = "default";
 const ASK: &str = "ask";
 
+/// The note keeps the form an older helper reads (the session, and the hash of the file), as an undo can bring that
+/// helper back. What only this one needs is beside it.
 struct Note {
     session: String,
     sha: String,
+    /// the hash without the menu's own lines
+    settled: String,
     what: BTreeSet<String>,
+}
+
+impl Note {
+    fn fits(&self, text: &[u8]) -> bool {
+        sha_hex(text) == self.sha || settled(text) == self.settled
+    }
+}
+
+fn beside(note: &Path) -> PathBuf {
+    note.with_extension("more")
 }
 
 /// Settings that are one sector long and wholly understood.
@@ -59,7 +74,7 @@ impl Updater<'_> {
         let Some(text) = whole(&fs.root_dir(), SETTINGS) else { return Ok(()) };
         let sector = one_sector(&text);
         // an earlier change of the update that still stands
-        let earlier = self.noted().filter(|n| n.sha == settled(&text));
+        let earlier = self.noted().filter(|n| n.fits(&text));
         let noted = earlier.is_some();
         let mut set = earlier.map(|n| n.what).unwrap_or_default();
         let (new, write) = match &sector {
@@ -97,7 +112,8 @@ impl Updater<'_> {
         // the note first: cut short in between, it fits no settings and is dropped
         (self.before_write)();
         let what: String = set.iter().map(|w| format!("{w}\n")).collect();
-        write_atomic(&note, format!("{}\n{}\n{what}", self.session, settled(&new)).as_bytes(), 0o600).map_err(|e| e.to_string())?;
+        write_atomic(&beside(&note), format!("{}\n{what}", settled(&new)).as_bytes(), 0o600).map_err(|e| e.to_string())?;
+        write_atomic(&note, format!("{}\n{}\n", self.session, sha_hex(&new)).as_bytes(), 0o600).map_err(|e| e.to_string())?;
         if write {
             match &sector {
                 Some(_) => self.write_sector(fs, std::str::from_utf8(&new).map_err(|e| e.to_string())?)?,
@@ -112,15 +128,18 @@ impl Updater<'_> {
 
     /// The session that changed the settings, what they were changed to and what of them was changed.
     fn noted(&self) -> Option<Note> {
-        let t = fs::read_to_string(self.paths.other_first()).ok()?;
-        let mut lines = t.lines();
-        let (session, sha) = (lines.next()?.into(), lines.next()?.into());
+        let note = self.paths.other_first();
+        let t = fs::read_to_string(&note).ok()?;
+        let (session, sha) = t.split_once('\n')?;
+        let more = fs::read_to_string(beside(&note)).unwrap_or_default();
+        let mut lines = more.lines();
+        let settled = lines.next().unwrap_or_default().into();
         let mut what: BTreeSet<String> = lines.map(String::from).collect();
         // a note of an older helper: the choice alone
         if what.is_empty() {
             what.insert(DEFAULT.into());
         }
-        Some(Note { session, sha, what })
+        Some(Note { session: session.into(), sha: sha.trim_end().into(), settled, what })
     }
 
     /// The other system first again, once no restart of an update is left. `now`: nothing was installed after all.
@@ -148,7 +167,7 @@ impl Updater<'_> {
             return Ok(());
         }
         // settings somebody wrote since then stay
-        if let Some((t, n)) = text.zip(noted).filter(|(t, n)| settled(t) == n.sha) {
+        if let Some((t, n)) = text.zip(noted).filter(|(t, n)| n.fits(t)) {
             let done = match one_sector(&t) {
                 Some((t, _)) => {
                     let mut lines = vec![];
@@ -170,6 +189,7 @@ impl Updater<'_> {
         }
         fs.unmount().map_err(|e| e.to_string())?;
         (self.before_write)();
+        let _ = fs::remove_file(beside(&note));
         fs::remove_file(note).map_err(|e| e.to_string())
     }
 
