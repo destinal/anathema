@@ -298,6 +298,7 @@ dependencies = [
  "anathema-fat",
  "anathema-media",
  "crc32fast",
+ "sha2 0.10.9",
  "uefi",
 ]
 
