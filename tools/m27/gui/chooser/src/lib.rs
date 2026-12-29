@@ -4,6 +4,7 @@
 extern crate alloc;
 
 use alloc::string::String;
+pub use anathema_startcfg::{entry_active, entry_starts, find_entry, id};
 
 /// The installer finds this in the built program to know the file is ours.
 pub const MARKER: &str = "anathema-start-menu 1";
@@ -133,18 +134,6 @@ pub fn meant(seen: bool, sizes: &[u64], old: bool, part: bool, drives: &[(u64, b
 /// because that drive has gone bad.
 pub fn only_macos(meant: Meant, chosen: bool) -> bool {
     meant == Meant::Gone || meant == Meant::Unreadable && !chosen
-}
-
-/// A partition's id as the settings write it: 32 hex digits.
-fn id(value: &str) -> Option<[u8; 16]> {
-    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut id = [0u8; 16];
-    for (i, b) in id.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(id)
 }
 
 pub fn parse_unread(text: &str) -> Option<Unread> {
@@ -284,39 +273,6 @@ pub fn counts_down(readable: bool, macos: bool, other_ready: bool, alone: bool, 
     readable && !stopped && (macos || other_ready || alone)
 }
 
-/// Whether a boot entry is switched on (the first bit of its attributes).
-pub fn entry_active(value: &[u8]) -> bool {
-    value.first().is_some_and(|a| a & 1 != 0)
-}
-
-/// Whether a boot entry (`value`: the variable without its attributes' four bytes, preceded by them) starts exactly
-/// this file on this partition. Paths compare without case and without the first backslash.
-pub fn entry_starts(value: &[u8], partition: &[u8; 16], path: &str) -> bool {
-    let Some(len) = value.get(4..6).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) else { return false };
-    let mut at = 6;
-    while value.get(at..at + 2).is_some_and(|u| u != [0, 0]) {
-        at += 2;
-    }
-    let Some(mut list) = value.get(at + 2..at + 2 + len) else { return false };
-    let (mut same_partition, mut same_file) = (false, false);
-    while list.len() >= 4 {
-        let n = u16::from_le_bytes([list[2], list[3]]) as usize;
-        if n < 4 || n > list.len() || list[0] == 0x7f {
-            break;
-        }
-        let data = &list[4..n];
-        if list[0] == 4 && list[1] == 1 {
-            same_partition = data.get(20..36) == Some(&partition[..]);
-        }
-        if list[0] == 4 && list[1] == 4 {
-            let p: alloc::vec::Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|u| *u != 0).collect();
-            same_file = String::from_utf16_lossy(&p).trim_start_matches('\\').eq_ignore_ascii_case(path.trim_start_matches('\\'));
-        }
-        list = &list[n..];
-    }
-    same_partition && same_file
-}
-
 /// What a boot entry hands to the program it starts: the bytes behind its path. Empty where there are none, or where
 /// the value is not an entry.
 pub fn entry_options(value: &[u8]) -> &[u8] {
@@ -330,12 +286,6 @@ pub fn entry_options(value: &[u8]) -> &[u8] {
         }
     }
     value.get(at + 2 + len..).unwrap_or(&[])
-}
-
-/// The entry to use for the other system: one for exactly its file, in the order first, then among those the order does
-/// not list. Only when there is none is one made, so they never pile up.
-pub fn find_entry(order: &[u16], all: &[u16], matches: impl Fn(u16) -> bool) -> Option<u16> {
-    order.iter().chain(all.iter()).copied().find(|n| matches(*n))
 }
 
 /// What the installer writes.
@@ -507,7 +457,8 @@ pub fn parse_size(text: &str) -> Option<(usize, usize)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
-/// The menu is back sooner than this after it started macOS with a size not yet proven: macOS did not get far.
+/// The menu is back sooner than this after it started macOS with a size not yet proven, and macOS never said that it
+/// was up: it did not get far.
 pub const SIZE_FAILED_WITHIN: u64 = 300;
 
 /// A size somebody chose, until a start of macOS has lasted with it.
@@ -536,9 +487,11 @@ impl Trial {
     pub fn read(b: &[u8]) -> Option<Trial> {
         Some(Trial { started: u64::from_le_bytes(b.get(..8)?.try_into().ok()?), before: b[8..].to_vec() })
     }
-    pub fn judge(&self, now: Option<u64>) -> Verdict {
+    /// `up`: macOS came up after that start, so a restart soon after it is somebody's own.
+    pub fn judge(&self, now: Option<u64>, up: bool) -> Verdict {
         match now {
             _ if self.started == 0 => Verdict::NotStartedYet,
+            _ if up => Verdict::Good,
             Some(now) if now >= self.started && now - self.started < SIZE_FAILED_WITHIN => Verdict::Failed,
             _ => Verdict::Good,
         }
@@ -574,12 +527,15 @@ mod size_tests {
     #[test]
     fn a_size_goes_back_only_after_a_start_that_did_not_get_far() {
         let t = |started| Trial { started, before: b"1024x768".to_vec() };
-        assert_eq!(t(0).judge(Some(1000)), Verdict::NotStartedYet);
-        assert_eq!(t(1000).judge(Some(1100)), Verdict::Failed);
-        assert_eq!(t(1000).judge(Some(1000 + SIZE_FAILED_WITHIN)), Verdict::Good);
+        assert_eq!(t(0).judge(Some(1000), false), Verdict::NotStartedYet);
+        assert_eq!(t(1000).judge(Some(1100), false), Verdict::Failed);
+        // macOS was up: somebody restarted it, and the size stays
+        assert_eq!(t(1000).judge(Some(1100), true), Verdict::Good);
+        assert_eq!(t(0).judge(Some(1100), true), Verdict::NotStartedYet);
+        assert_eq!(t(1000).judge(Some(1000 + SIZE_FAILED_WITHIN), false), Verdict::Good);
         // no clock, or one that went back: nothing is taken away
-        assert_eq!(t(1000).judge(None), Verdict::Good);
-        assert_eq!(t(1000).judge(Some(5)), Verdict::Good);
+        assert_eq!(t(1000).judge(None, false), Verdict::Good);
+        assert_eq!(t(1000).judge(Some(5), false), Verdict::Good);
         assert_eq!(Trial::read(&t(7).bytes()), Some(t(7)));
         assert_eq!(Trial::read(&[1, 2]), None);
         assert_eq!(parse_size(" 1440X900\n"), Some((1440, 900)));
