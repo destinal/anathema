@@ -34,6 +34,7 @@
     {"kext": "AnathemaMSK", "id": "net.summyt.anathema.msk", "ship": "always", "net": true, "for": "Marvell Yukon 2 gigabit Ethernet", "tested": "model", "new": true},
     {"kext": "AnathemaVMX", "id": "net.summyt.anathema.vmx", "ship": "always", "net": true, "for": "the network card of VMware's virtual machines (vmxnet3)", "tested": "model", "new": true},
     {"kext": "AnathemaAXEN", "id": "net.summyt.anathema.axen", "ship": "no", "net": true, "for": "USB Ethernet adapters with an ASIX AX88178A or AX88179", "tested": "model", "why": "waits for the loader's reset of the USB controllers to be seen with a real keyboard: without it QEMU's controller wrote into the kernel's memory, a panic in 15 of 15 VMs with this driver (2026-12-23); simulated only"},
+    {"kext": "AnathemaRNDIS", "id": "net.summyt.anathema.rndis", "ship": "always", "net": true, "for": "internet from a phone on the USB cable, for phones that use RNDIS (Android before 14)", "tested": "model", "new": true},
     {"kext": "AnathemaHDA", "id": "net.summyt.anathema.hda", "ship": "always", "for": "sound on the mainboard (HD Audio)", "tested": "pc"},
     {"kext": "AnathemaSD", "id": "net.summyt.anathema.sd", "ship": "always", "for": "SD card readers: Realtek PCI Express readers and standard ones (SDHCI)", "tested": "model", "new": true},
     {"kext": "AnathemaFB", "id": "net.summyt.anathema.fb", "ship": "always", "for": "displays of virtual machines", "tested": "model"},
@@ -41,8 +42,8 @@
     {"kext": "AnathemaI2CHID", "id": "net.summyt.anathema.i2chid", "ship": "always", "for": "laptop touchpads on I2C", "tested": "pc"},
     {"kext": "AnathemaAMDGPIO", "id": "net.summyt.anathema.amdgpio", "ship": "always", "for": "interrupts of AMD laptops' touchpads", "tested": "model"},
     {"kext": "AnathemaGbE", "id": "net.summyt.anathema.gbe", "ship": "carried", "net": true, "for": "Intel gigabit Ethernet, the older driver", "tested": "model", "why": "AnathemaEM drives the same cards"},
-    {"kext": "AnathemaWiFi", "id": "net.summyt.anathema.wifi", "ship": "carried", "net": true, "for": "Wi-Fi as an Ethernet interface: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE", "tested": "model", "why": "for trying a card; AnxWiFi80211 is the one with Wi-Fi in System Settings, and both match the same cards"},
-    {"kext": "AnxWiFi80211", "id": "net.summyt.anathema.io80211", "ship": "always", "net": true, "for": "Wi-Fi: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE; the firmware is fetched on the person's PC", "tested": "card", "new": true},
+    {"kext": "AnathemaWiFi", "id": "net.summyt.anathema.wifi", "ship": "carried", "net": true, "for": "Wi-Fi as an Ethernet interface: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE, 8723BE", "tested": "model", "why": "for trying a card; AnxWiFi80211 is the one with Wi-Fi in System Settings, and both match the same cards"},
+    {"kext": "AnxWiFi80211", "id": "net.summyt.anathema.io80211", "ship": "always", "net": true, "for": "Wi-Fi: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE, 8723BE; the firmware is fetched on the person's PC", "tested": "card", "new": true},
     {"kext": "AnathemaBTFirmware", "id": "net.summyt.anathema.btfirmware", "ship": "carried", "for": "gives Intel's, Realtek's, MediaTek's and Qualcomm Atheros's (AR3012) USB Bluetooth controllers their firmware, which is fetched on the person's PC", "tested": "model", "new": true, "why": "no real controller has had its firmware from it yet"},
     {"kext": "NVClean", "id": "net.summyt.anathema.nvclean", "ship": "always", "for": "NVIDIA graphics: RTX 30 (GA104, GA107) and RTX 50; the firmware is fetched on the person's PC", "tested": "card", "screen": true},
     {"kext": "AnathemaMetalNub", "id": "net.summyt.anathema.metalnub", "ship": "no", "for": "test route from programs to an NVIDIA card", "tested": "pc", "why": "NVClean needs no second route in an installation"},
@@ -51,6 +52,6 @@
     {"kext": "AnathemaPlatform", "id": "net.summyt.anathema.platform", "ship": "always", "for": "laptop battery, lid and brightness", "tested": "model"},
     {"kext": "AnathemaCPPC", "id": "net.summyt.anathema.cppc", "ship": "no", "for": "AMD processors reach their full clock sooner", "tested": "pc", "why": "it ran on one processor, a Ryzen AI 7 350; the laptop stick (M27_LAPTOP=1) has it"},
     {"kext": "AnathemaUSBConsole", "id": "net.summyt.anathema.usbconsole", "ship": "no", "for": "a console on a USB serial adapter", "tested": "model", "why": "a tool for developers"},
-    {"kext": "AnathemaPVSCSI", "id": "net.summyt.anathema.pvscsi", "ship": "no", "for": "the disk controller of VMware's virtual machines (PVSCSI)", "tested": "model", "new": true, "why": "not chosen for an installation yet"}
+    {"kext": "AnathemaPVSCSI", "id": "net.summyt.anathema.pvscsi", "ship": "always", "for": "the disk controller of VMware's virtual machines (PVSCSI)", "tested": "model", "why": "it isn't marked new: the second collection would lack the driver of the drive macOS may lie on. anx_off=pvscsi leaves it out of a start"}
   ]
 }

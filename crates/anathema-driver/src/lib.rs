@@ -11,9 +11,14 @@ pub mod boot;
 pub mod cli;
 pub mod engine;
 pub mod files;
+#[cfg(unix)]
+pub mod firmware;
+#[cfg(unix)]
+pub mod later;
 pub mod login;
 #[cfg(target_os = "macos")]
 pub mod mac;
+pub mod reached;
 #[cfg(unix)]
 pub mod serve;
 pub mod store;

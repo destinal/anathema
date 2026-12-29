@@ -133,6 +133,14 @@ pub fn usable(windows: &[(i64, f64, f64)], window_server: i64) -> bool {
     windows.iter().any(|(pid, w, h)| *pid != window_server && *w >= 600.0 && *h >= 400.0)
 }
 
+/// Is the desktop picture there, a window below the Finder's icons? While the screen is still black after a login, the Dock
+/// and the Finder already have windows as big as the screen, with nothing in them (seen in 27.3, for up to 100 s).
+/// Each window as for `usable`, and its layer.
+pub fn desktop_picture(windows: &[((i64, f64, f64), i64)], window_server: i64) -> bool {
+    const ICONS: i64 = -2147483603;
+    windows.iter().any(|(w, layer)| *layer < ICONS && usable(&[*w], window_server))
+}
+
 /// The output of a command that may hang when WindowServer does.
 pub fn output_within(command: &mut std::process::Command, limit: Duration) -> Option<String> {
     use std::process::Stdio;

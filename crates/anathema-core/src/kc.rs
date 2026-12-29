@@ -316,8 +316,8 @@ fn kext_version(kext: &Path) -> Option<[u32; 3]> {
 
 /// The optional drivers there are in the assets. Without a drive guard that locks them, no driver that makes RAID members
 /// visible as single drives.
-fn drivers(assets: &Path, wifi: bool) -> Vec<&'static kexts::Kext> {
-    let mut have: Vec<_> = kexts::linkable().filter(|k| (wifi || k.name != IO80211_DRIVER) && kexts::has(assets, &k.name)).collect();
+fn drivers(assets: &Path) -> Vec<&'static kexts::Kext> {
+    let mut have: Vec<_> = kexts::linkable().filter(|k| kexts::has(assets, &k.name)).collect();
     let guard = kext_version(&assets.join(format!("{DRIVE_GUARD}.kext")));
     for (driver, needs) in NEED_GUARD {
         if guard < Some(needs) && have.iter().any(|k| k.name == driver) {
@@ -638,10 +638,9 @@ pub fn parts(ctx: &Ctx, out: &Path) -> Result<()> {
     }
     realtek_notice(&ctx.assets)?;
     // each one found is linked with its bundle id as a root; all of them start only for their own hardware
-    let (wifi, line) = crate::firmware::wifi_driver(ctx.pci.as_deref());
-    let have = drivers(&ctx.assets, wifi);
+    let have = drivers(&ctx.assets);
     if ctx.assets.join(format!("{IO80211_DRIVER}.kext/Contents/Info.plist")).is_file() {
-        ev::log(line);
+        ev::log(crate::firmware::wifi_cards(ctx.pci.as_deref()));
     }
     kexts::no_rivals(&have.iter().map(|k| k.name.as_str()).collect())?;
     for l in kexts::left_out(kexts::all(), &ctx.assets)? {
@@ -910,6 +909,27 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The installed app asks for a card's firmware only when a driver for it came with macOS (the driver manager's
+    /// builtin.json). A card can be put in later, so the drivers of all of them are there whatever this PC has.
+    #[test]
+    fn every_driver_that_needs_firmware_goes_in_without_its_card() {
+        let list: serde_json::Value = serde_json::from_str(include_str!("../data/firmware.json")).unwrap();
+        let d = std::env::temp_dir().join(format!("anathema-kc-fw-{}", std::process::id()));
+        for k in kexts::all().iter().filter(|k| k.name != "AnathemaWiFi") {
+            fs::create_dir_all(d.join(k.folder()).join("Contents")).unwrap();
+            fs::write(d.join(k.folder()).join("Contents/Info.plist"), "<plist version=\"1.0\"><dict/></plist>").unwrap();
+        }
+        let have: Vec<&str> = drivers(&d).iter().map(|k| k.name.as_str()).collect();
+        for c in list["cards"].as_array().unwrap().iter().filter(|c| c["on"] != false) {
+            let kexts = c["kexts"].as_array().unwrap();
+            assert!(kexts.iter().any(|k| have.contains(&k.as_str().unwrap())), "none of {kexts:?} in the collection: {have:?}");
+        }
+        for k in [IO80211_DRIVER, "NVClean", "AnathemaBTFirmware"] {
+            assert!(have.contains(&k), "{k}: {have:?}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// The drives behind Intel's VMD can be members of a RAID: its driver goes in only with the guard that keeps macOS off those
     #[test]
     fn the_vmd_and_raid_drivers_need_the_drive_guard() {
@@ -919,7 +939,7 @@ mod tests {
             let x = format!("<plist version=\"1.0\"><dict><key>CFBundleVersion</key><string>{version}</string></dict></plist>");
             fs::write(d.join(k).join("Contents/Info.plist"), x).unwrap();
         };
-        let ids = || drivers(&d, true).iter().map(|k| k.name.as_str()).collect::<Vec<_>>();
+        let ids = || drivers(&d).iter().map(|k| k.name.as_str()).collect::<Vec<_>>();
         put("AnathemaVMD.kext", "1.0.3");
         put("AnathemaIGC.kext", "1.0.0");
         assert_eq!(ids(), ["AnathemaIGC"]);

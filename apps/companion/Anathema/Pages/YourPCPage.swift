@@ -8,6 +8,22 @@ struct YourPCPage: View {
     var body: some View {
         Form {
             if let graphics = model.facts.graphics { GraphicsNote(record: graphics) }
+            if let out = model.facts.driversLeftOut {
+                LeftOutNote(out: out)
+                if let problem = model.facts.driverProblem {
+                    Section { Row(title: problem, symbol: "exclamationmark.triangle.fill", color: .orange) { Button("OK") { model.facts.driverProblem = nil } } }
+                }
+            }
+            if let setup = model.cardSetup {
+                Section {
+                    Row(title: setup.step == .added ? "Restart to finish setting up" : "Finish setting up your \(setup.parts)",
+                        about: setup.step == .added ? setup.left.isEmpty ? "Everything is in place." : "The files for your \(setup.parts) are in place."
+                            : setup.downloads ? "Files from the maker are missing. You can add them now." : "The files are already on this PC. You can add them now.",
+                        symbol: "arrow.down.circle.fill", color: .blue) {
+                        Button(setup.step == .added ? "Restart…" : "Continue…") { model.go(.cards) }.buttonStyle(.borderedProminent)
+                    }
+                }
+            }
             Section {
                 if let broken = model.broken {
                     Row(title: model.headline, about: broken.problem, symbol: "exclamationmark.triangle.fill", color: .orange) {

@@ -2,6 +2,7 @@
 
 use crate::engine::{line, Answer, Bad, Engine, Peer, Proof, World};
 use crate::files::{Files, No};
+use crate::firmware;
 use crate::unpack;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -95,10 +96,19 @@ fn ask<W: World>(e: &Engine<W>, peer: &Peer, head: &Value, input: &mut dyn Read,
             tell("checking");
             e.check(peer, &name, sent)
         }
+        "firmware" => {
+            // before 75 MB are taken from somebody who may not add them
+            e.admin(peer)?;
+            tell("receiving");
+            let (_, sent) = Files::receive(head, input).map_err(|n| Bad(if n.code == "too-big" { "too-big" } else { "bad-request" }, json!({"detail": n.names.join(" ")})))?;
+            tell("checking");
+            firmware::add(e, &firmware::List::ours(), Path::new("/"), (0, 0), peer, &sent, &proof(head)?, tell)
+        }
         "try" => e.try_it(peer, word(head, "sha256")?, &proof(head)?, tell),
         "keep" => e.keep(peer, word(head, "id")?, &proof(head)?, tell),
         "remove" => e.remove(peer, word(head, "id")?, &proof(head)?, tell),
         "cancel" => e.cancel(peer),
+        "use-all" => e.use_all(peer),
         "state" | "list" => e.state(),
         "report" => e.report(peer),
         other => Err(Bad("bad-request", json!({"detail": format!("unknown request {}", other.chars().take(20).collect::<String>())}))),

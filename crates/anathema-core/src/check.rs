@@ -124,6 +124,7 @@ fn judged<'a>(rules: &Value, pci: &'a [Pci], laptop: bool) -> Vec<(&'static str,
         .filter_map(|p| {
             let kind = match p.class >> 8 {
                 0x0101 | 0x0104 | 0x0106 | 0x0107 | 0x0108 => "storage",
+                0x0100 if p.vendor == 0x15ad && p.device == 0x07c0 => "storage", // PVSCSI is a SAS card in VMware, a plain SCSI one in QEMU
                 0x0200 | 0x0280 => "network",
                 0x0300 | 0x0302 | 0x0380 => "gpu",
                 0x0401 | 0x0403 => "audio",
@@ -361,9 +362,9 @@ mod tests {
         assert_eq!(bcm.0, if kexts::linkable().any(|k| k.name == "AnathemaBGE") { "partial" } else { "unsupported" });
         let other = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x14e4, "device": 0x1657}));
         assert_eq!(other.0, "unsupported");
-        // Realtek Wi-Fi: the RTL8852AE, the RTL8852CE and four older chips have a driver; the sisters of the first two are named as not there yet
+        // Realtek Wi-Fi: the RTL8852AE, the RTL8852CE and five older chips have a driver; the sisters of the first two are named as not there yet
         let wifi = |d: u32| judge(&rules, "network", &json!({"class": 0x280, "vendor": 0x10ec, "device": d}));
-        for ours in [0x8852, 0xa85a, 0xc852, 0xb821, 0xc821, 0xb822, 0xc822, 0xc82f, 0xd723] {
+        for ours in [0x8852, 0xa85a, 0xc852, 0xb821, 0xc821, 0xb822, 0xc822, 0xc82f, 0xd723, 0xb723] {
             assert_eq!(wifi(ours).0, "partial", "{ours:x}");
         }
         for sister in [0xb852, 0xb851, 0x8922] {
@@ -412,6 +413,8 @@ mod tests {
             (0x010400, 0x1022, 0x7917, None),
             (0x010185, 0x8086, 0x1c00, None),
             (0x010700, 0x1000, 0x0072, None),
+            (0x010700, 0x15ad, 0x07c0, Some("AnathemaPVSCSI")),
+            (0x010000, 0x15ad, 0x07c0, Some("AnathemaPVSCSI")),
             (0x0c0330, 0x8086, 0xa36d, Some("Apple")),
             (0x0c0320, 0x8086, 0x1c26, Some("AnathemaUSB2")),
             (0x0c0310, 0x1002, 0x4397, Some("AnathemaUSB1")),
@@ -421,6 +424,7 @@ mod tests {
             (0x020000, 0x10ec, 0x8168, Some("AnathemaRE")),
             (0x020000, 0x10ec, 0x8125, Some("AnathemaRGE")),
             (0x028000, 0x8086, 0x2723, Some("AnxWiFi80211")),
+            (0x028000, 0x8086, 0x0887, Some("AnxWiFi80211")),
             (0x028000, 0x10ec, 0xc822, Some("AnxWiFi80211")),
             (0x028000, 0x10ec, 0x8852, Some("AnxWiFi80211")),
             (0x028000, 0x14c3, 0x7922, Some("AnxWiFi80211")),
@@ -504,5 +508,15 @@ mod tests {
         let of = |pci: &[Pci]| judged(&without, pci, false).into_iter().map(|(_, p, s, _)| (p.class, s)).collect::<Vec<_>>();
         assert_eq!(of(&[usb(0x0c0300, 0x2934), usb(0x0c0330, 0xa36d)])[0].1, "partial");
         assert_eq!(of(&[usb(0x0c0300, 0x2934), usb(0x0c0320, 0x293a)])[0].1, "unsupported");
+    }
+
+    /// The Mac apps carry a processor table of their own. macOS starts every processor, so it must not say otherwise
+    #[test]
+    fn the_apps_table_does_not_call_a_processor_single_core() {
+        let apps: Value = serde_json::from_str(include_str!("../../../installers/macos/Sources/AnathemaKit/Resources/compat.json")).unwrap();
+        for rule in apps["cpu"].as_array().unwrap() {
+            let says = format!("{} {}", rule["note"], rule["detail"]).to_lowercase();
+            assert!(!["one core", "single cpu", "smp is not working"].iter().any(|w| says.contains(w)), "{says}");
+        }
     }
 }

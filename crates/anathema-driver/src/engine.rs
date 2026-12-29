@@ -9,12 +9,15 @@ use anathema_media::{hash::sha256, plist::Value as Plist, trustcache};
 use anathema_update::esp::EspOpener;
 use anathema_update::state::{now_rfc3339, write_atomic};
 use anathema_xboot::added::{self, KEPT, TRIAL};
+use anathema_xboot::panicloop::{Record as Starts, Safe};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+/// Next to builtin.json: which parts it was made from.
+const LIST_OF: &str = "builtin.of";
 /// The loader puts the collection below its log.
 const MOST_COLLECTION: usize = (0x600_0000 - 0x200_0000) as usize;
 /// How long checked bytes wait for their `try`.
@@ -41,6 +44,10 @@ pub trait World: Send + Sync {
     fn esp(&self) -> &dyn EspOpener;
     /// Nobody else writes to the boot partition while the answer lives. None: somebody does.
     fn hold_boot(&self) -> Option<Box<dyn std::any::Any>>;
+    /// The same for a PC that is going down: it asks for a moment only.
+    fn hold_boot_briefly(&self) -> Option<Box<dyn std::any::Any>> {
+        self.hold_boot()
+    }
     fn session(&self) -> String;
     fn boot_args(&self) -> String;
     fn unpack(&self, uid: u32, name: &str, sent: Files) -> Result<(String, Files), No>;
@@ -72,7 +79,7 @@ fn bad<T>(code: &'static str) -> Result<T, Bad> {
     Err(Bad(code, json!({})))
 }
 
-fn internal(e: impl std::fmt::Display) -> Bad {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Bad {
     let e = e.to_string();
     // ENOSPC, however deep it comes from: a full drive is nothing that "went wrong"
     if e.contains("(os error 28)") {
@@ -164,8 +171,23 @@ impl<W: World> Engine<W> {
     fn publish(&self, s: &Store) -> Result<(), Bad> {
         let state = self.state_of(s);
         write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(internal)?, 0o644).map_err(internal)?;
-        let news = s.notice.is_some() && s.notice_session == s.session;
+        let news = s.notice.is_some() && s.notice_session == s.session || s.left_out.as_ref().is_some_and(|l| l.new);
         self.world.login_window(news || s.drivers.iter().any(|d| [store::WAITING, store::ON_TRIAL].contains(&d.state.as_str())));
+        Ok(())
+    }
+
+    /// The news of this start before the installed collection and the devices are looked at: about these it says what was
+    /// known last.
+    fn publish_early(&self, s: &Store) -> Result<(), Bad> {
+        let last: Value = fs::read(self.dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut state = self.state_with(s, &Err("starting"), None);
+        for k in ["ready", "why_not", "builtin"] {
+            if !last[k].is_null() || k == "why_not" && last["ready"] == true {
+                state[k] = last[k].clone();
+            }
+        }
+        write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(internal)?, 0o644).map_err(internal)?;
+        self.world.login_window(true);
         Ok(())
     }
 
@@ -205,9 +227,11 @@ impl<W: World> Engine<W> {
     }
 
     pub fn state_of(&self, s: &Store) -> Value {
-        let left_out = self.left_out();
+        self.state_with(s, &self.left_out(), self.world.in_use())
+    }
+
+    fn state_with(&self, s: &Store, left_out: &Result<Vec<String>, &'static str>, used: Option<Vec<String>>) -> Value {
         let why = left_out.as_ref().err();
-        let used = self.world.in_use();
         // in the collection is not at work: with two drivers for a device macOS takes one of them
         let in_use = |d: &Driver| used.as_ref().map(|u| d.running && u.contains(&d.id));
         // who has the device: the added driver, or one of ours it was to stand in for
@@ -231,11 +255,11 @@ impl<W: World> Engine<W> {
             store::KEPT => !d.running,
             store::OFF_BAD => d.running,
             _ => false,
-        });
+        }) || s.left_out.as_ref().is_some_and(|l| l.back);
         json!({
             "v": 1, "written": now_rfc3339(), "ready": why.is_none(), "why_not": why, "restart_needed": restart,
             "this_start": if trial { "trial" } else { "normal" }, "drivers": drivers,
-            "notice": s.notice, "notice_new": s.notice.is_some() && s.notice_session == s.session, "session": s.session,
+            "notice": s.notice, "notice_new": s.notice.is_some() && s.notice_session == s.session, "session": s.session, "left_out": s.left_out,
             "builtin": left_out.as_ref().map(|l| self.builtin(s, l)).unwrap_or_default(),
         })
     }
@@ -283,6 +307,16 @@ impl<W: World> Engine<W> {
         all
     }
 
+    /// The record of the parts the app's list was made from: an update brings others, with other drivers in them.
+    fn list_is_current(&self) -> bool {
+        let made_from = fs::read(self.dir.join(LIST_OF)).ok();
+        self.dir.join("builtin.json").exists() && made_from.is_some() && made_from == self.parts_mark()
+    }
+
+    fn parts_mark(&self) -> Option<Vec<u8>> {
+        fs::read(self.dir.join("parts/parts.json")).ok().map(|r| sha256(&r).into_bytes())
+    }
+
     /// The same for the app's list: written once per collection.
     fn list_builtin(&self, unpacked: &Path) {
         let mut all: Vec<Value> = Self::ours(unpacked).iter().map(|(k, _)| json!({"id": k.id, "name": k.name, "version": k.version})).collect();
@@ -290,7 +324,11 @@ impl<W: World> Engine<W> {
             return;
         }
         all.sort_by_key(|a| a["name"].as_str().unwrap_or("").to_lowercase());
-        let _ = write_atomic(&self.dir.join("builtin.json"), &serde_json::to_vec(&all).unwrap_or_default(), 0o644);
+        if write_atomic(&self.dir.join("builtin.json"), &serde_json::to_vec(&all).unwrap_or_default(), 0o644).is_ok() {
+            if let Some(m) = self.parts_mark() {
+                let _ = write_atomic(&self.dir.join(LIST_OF), &m, 0o644);
+            }
+        }
     }
 
     /// The folder with the .kext of a kept or tried driver.
@@ -409,7 +447,7 @@ impl<W: World> Engine<W> {
         }
     }
 
-    fn admin(&self, peer: &Peer) -> Result<(), Bad> {
+    pub(crate) fn admin(&self, peer: &Peer) -> Result<(), Bad> {
         if peer.uid == 0 || peer.admin { Ok(()) } else { bad("not-admin") }
     }
 
@@ -686,9 +724,14 @@ impl<W: World> Engine<W> {
         let todo = s.new_start(&Start {
             session: &session, now: &now, with, base: &base, ended_well: self.ended_well(&s.session.clone()),
             trial: boot.record(TRIAL).map_err(no_esp)?, kept: boot.record(KEPT).map_err(no_esp)?,
+            left_out: boot.starts().map_err(no_esp)?.and_then(|r| Some((why_out(&r)?, r.left_out().into_iter().map(Into::into).collect()))),
         });
+        // it can take a minute after a login until all is read, and the PC can be off again by then
+        if s.left_out.as_ref().is_some_and(|l| l.new) {
+            self.publish_early(&s)?;
+        }
         // all that takes long comes before the changes. Joining unpacks the parts too, which writes this list.
-        if !self.dir.join("builtin.json").exists() && !todo.join_again {
+        if !self.list_is_current() && !todo.join_again {
             let _ = self.unpacked();
         }
         let mut changes = None;
@@ -816,7 +859,7 @@ impl<W: World> Engine<W> {
         }
     }
 
-    fn changing(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn changing(&self) -> MutexGuard<'_, ()> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -828,6 +871,48 @@ impl<W: World> Engine<W> {
             self.end(true);
         }
         self.changing()
+    }
+
+    /// The loader knows that this start is good.
+    pub fn boot_is_closed(&self) -> Result<bool, Bad> {
+        Ok(self.boot().starts().map_err(no_esp)?.is_some_and(|r| !r.is_open()))
+    }
+
+    /// Somebody could use this start: the loader need not leave anything out of the next one. `going_down`: there is no
+    /// time to wait for others.
+    pub fn close_start(&self, going_down: bool) -> Result<bool, Bad> {
+        // most often there is nothing to write, and then nobody has to be kept waiting
+        if self.boot_is_closed()? {
+            return Ok(false);
+        }
+        let busy = || Bad("busy", json!({}));
+        if going_down {
+            // what is being changed ends first, and may still want the partition
+            let _changes = self.changing();
+            let _held = self.world.hold_boot_briefly().ok_or_else(busy)?;
+            return self.boot().close_start().map_err(no_esp);
+        }
+        let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = self.world.hold_boot().ok_or_else(busy)?;
+        let _changes = self.changing();
+        self.boot().close_start().map_err(no_esp)
+    }
+
+    /// The next start uses all drivers again, also those that stay out after two bad starts.
+    pub fn use_all(&self, peer: &Peer) -> Answer {
+        self.admin(peer)?;
+        self.new_start()?;
+        let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.load();
+        let Some(l) = s.left_out.as_mut().filter(|l| l.why != "was") else { return bad("all-in-use") };
+        (l.back, l.new) = (true, false);
+        let _held = self.world.hold_boot().ok_or(Bad("busy", json!({})))?;
+        let changes = self.changing();
+        self.boot().use_all().map_err(no_esp)?;
+        self.remember(&s)?;
+        drop(changes);
+        self.publish(&s)?;
+        self.answer(&s)
     }
 
     /// macOS is up and stays up.
@@ -851,6 +936,17 @@ impl<W: World> Engine<W> {
                 let _ = fs::remove_dir_all(e.path());
             }
         }
+    }
+}
+
+/// Why this start is without some drivers, None when it has all. "was": the last one was without them.
+fn why_out(r: &Starts) -> Option<&'static str> {
+    match r.safe() {
+        Safe::Trial => Some("was"),
+        _ if r.left_out().is_empty() => None,
+        Safe::Once => Some("once"),
+        Safe::Stay => Some("stay"),
+        _ => Some("panics"),
     }
 }
 

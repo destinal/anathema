@@ -11,9 +11,10 @@ enum Start {
             Handover.confirmLaunch(version: RealSource.appVersion)
             exit(0)
         }
-        // launchd runs this at login and every two hours. Mostly there is nothing to do, and then it ends before the screen knows of it
+        // launchd runs this at login and every two hours. Mostly there is nothing to do, and then it ends before the screen knows of it.
+        // A card's missing files are looked for every time, without the network and whatever is set for updates
         if CommandLine.arguments.contains(DailyCheck.argument) {
-            guard UpdateNotes(.standard).wantsLook(at: .now) else { exit(0) }
+            guard DriverService().isThere || UpdateNotes(.standard).wantsLook(at: .now) else { exit(0) }
             CheckProgram.run()
         }
         AnathemaApp.main()

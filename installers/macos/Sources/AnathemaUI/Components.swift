@@ -386,11 +386,13 @@ public struct FieldBox: View {
     var secure = false
     var maxLength: Int?
     var onBlur: (() -> Void)?
+    var mono = false
     @Environment(\.isSnapshot) private var snapshot
     @FocusState private var focused: Bool
 
     public init(label: String, placeholder: String = "", text: Binding<String>, secure: Bool = false, maxLength: Int? = nil,
-                onBlur: (() -> Void)? = nil) {
+                onBlur: (() -> Void)? = nil, mono: Bool = false) {
+        self.mono = mono
         self.label = label; self.placeholder = placeholder; self._text = text; self.secure = secure
         self.maxLength = maxLength; self.onBlur = onBlur
     }
@@ -404,7 +406,8 @@ public struct FieldBox: View {
                         if text.isEmpty {
                             Text(placeholder).sys(.body, color: Theme.muted)
                         } else {
-                            Text(secure ? String(repeating: "\u{2022}", count: text.count) : text).sys(.body)
+                            Text(secure ? String(repeating: "\u{2022}", count: text.count) : text)
+                                .font(mono ? AppFonts.mono(16) : AppFonts.sys(SysStyle.body.size)).foregroundColor(Theme.ink)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -412,7 +415,8 @@ public struct FieldBox: View {
                     SecureField("", text: $text, prompt: prompt).textFieldStyle(.plain).font(AppFonts.sys(SysStyle.body.size))
                         .foregroundColor(Theme.ink).focused($focused)
                 } else {
-                    TextField("", text: $text, prompt: prompt).textFieldStyle(.plain).font(AppFonts.sys(SysStyle.body.size))
+                    TextField("", text: $text, prompt: prompt).textFieldStyle(.plain)
+                        .font(mono ? AppFonts.mono(16) : AppFonts.sys(SysStyle.body.size))
                         .foregroundColor(Theme.ink).autocorrectionDisabled().focused($focused)
                 }
             }

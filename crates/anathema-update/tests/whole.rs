@@ -68,7 +68,7 @@ fn layer(mark: &str) -> Vec<(String, Vec<u8>, u32)> {
 }
 /// the installed boot files that are not among the standard ones
 fn boot_files() -> Vec<(&'static str, Vec<u8>)> {
-    vec![("anathema/xcp3.bin", vec![33; 900]), ("anathema/xcp.bin", vec![35; 300]), ("anathema/xcp2.bin", vec![36; 300]), ("anathema/xmark.bin", vec![37; 300])]
+    vec![(MENU_FILE, MENU.into()), ("anathema/xcp3.bin", vec![33; 900]), ("anathema/xcp.bin", vec![35; 300]), ("anathema/xcp2.bin", vec![36; 300]), ("anathema/xmark.bin", vec![37; 300])]
 }
 /// the ones the new system was started with: loader and xcp3.bin come with the update
 fn boot_json(step: usize) -> serde_json::Value {
@@ -93,6 +93,10 @@ fn put_layer(root: &std::path::Path, mark: &str, links: bool) {
         }
     }
 }
+
+/// Windows is first in this PC's start menu, as its installer wrote it.
+const MENU: &str = "default=other\nname=Windows on a drive\npart=0102030405060708090a0b0c0d0e0f10\npath=\\EFI\\Microsoft\\Boot\\bootmgfw.efi\n";
+const MENU_FILE: &str = "anathema/start.cfg";
 
 struct Pc {
     env: Env,
@@ -232,8 +236,21 @@ impl Pc {
         let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| (), pmset: &|_| None, apps: anathema_update::system::NO_BOXES };
         s.stage().unwrap().map(|x| x.1)
     }
+    fn menu_changed(&self) -> bool {
+        self.env.root().join("Library/Anathema/Updates/other-first").exists()
+    }
+    /// A start with an update or an undo half done must not end in the other system.
+    fn menu(&self) {
+        let on = snapshot(&self.mem);
+        let under_way = ["anathema/update-pending", "anathema/update-rolled-back"].iter().any(|f| on.contains_key(*f));
+        let says = String::from_utf8(on[MENU_FILE].clone()).unwrap();
+        if under_way || matches!(self.stage_now(), Some(Stage::Exchanging | Stage::GoingBack | Stage::New)) {
+            assert_eq!(says, MENU.replace("default=other", "default=macos"), "{:?}: the PC starts the other system", self.stage_now());
+        }
+    }
     /// The loader, with what it is about to start looked at. False: it went back and resets.
     fn loader(&self) -> bool {
+        self.menu();
         let mut esp = Image(self.mem.clone());
         let loader = esp.read("EFI/BOOT/BOOTX64.EFI").unwrap() == fake_loader(11 + self.step.get() as u8, 4000);
         if start(&mut esp) == Loader::RolledBack {
@@ -312,6 +329,10 @@ impl Pc {
         panic!("restarts for ever");
     }
     fn is(&self, new: bool, at: &str) {
+        // an undo gone on with after a power cut counts the start it ends in: the menu is as before one start later
+        if self.menu_changed() {
+            assert_eq!(self.starts(), 0, "{at}: not at an end");
+        }
         let s = self.step.get();
         let b = s as u8;
         let all: Vec<bool> = (0..N).map(|i| fs::read(self.at(i)).unwrap() == p(i, b + 1)).collect();
@@ -321,6 +342,7 @@ impl Pc {
         assert_eq!(boot, [new; 3], "{at}: boot files");
         assert_eq!(self.env.install()["system"], VERSIONS[s + new as usize], "{at}: record");
         assert!(!on.contains_key("anathema/update-pending"), "{at}: still pending");
+        assert_eq!(String::from_utf8(on[MENU_FILE].clone()).unwrap(), MENU, "{at}: the start menu's settings");
         if self.stage_now().is_some_and(|s| s != Stage::Ready) {
             let now = self.stage_now().unwrap();
             // given up before it began: the journal is still the one of the update before
@@ -495,12 +517,17 @@ fn an_update_without_a_cut_takes_two_restarts() {
     assert_eq!(pc.helper("two", ALL, |u| u.process_queue()).1, 1);
     assert_ne!(pc.env.status()["state"], "confirmed");
     assert_eq!(pc.starts(), 0);
+    assert!(!pc.menu_changed());
     pc.is(true, "updated");
     assert_eq!(pc.keychain(), "kc old");
     // what the app's question before an undo goes by
     assert_eq!(pc.env.install()["previous"]["keychain"], true);
     assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
     assert!(pc.env.install()["previous"].is_null());
+    assert!(pc.menu_changed());
+    pc.starts();
+    assert!(!pc.menu_changed());
+    pc.is(false, "undone");
 }
 
 #[test]
@@ -1290,5 +1317,38 @@ fn collection_and_metal_layer_belong_together() {
         let m = pc.env.status()["message"].as_str().unwrap().to_string();
         assert!(m.contains(says) && m.contains("Nothing was changed"), "{what}: {m}");
         assert_eq!(pc.marks_here(), [OLD].map(String::from).into(), "{what}");
+    }
+}
+
+/// Settings somebody wrote while the update went in (the installer's stick) stay, and so do those with macOS first.
+#[test]
+fn the_start_menu_keeps_what_others_wrote() {
+    let write = |pc: &Pc, text: &str| {
+        let mut disk = pc.mem.clone();
+        let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new()).unwrap();
+        let mut f = fs.root_dir().create_file(MENU_FILE).unwrap();
+        f.truncate().unwrap();
+        std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+    };
+    let says = |pc: &Pc| String::from_utf8(snapshot(&pc.mem)[MENU_FILE].clone()).unwrap();
+    let theirs = MENU.replace("default=other", "default=macos").replace("Windows on a drive", "Windows 11");
+    for (at_first, later) in [(MENU, Some(theirs.as_str())), (&theirs, None), ("unread=a drive\nwhy=read\ndefault=ask\n", None)] {
+        let pc = Pc::new();
+        write(&pc, at_first);
+        assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+        if let Some(l) = later {
+            write(&pc, l);
+        }
+        let want = says(&pc);
+        assert_eq!(want, later.unwrap_or(at_first));
+        // straight to the loader: what the settings must say meanwhile is for the other tests
+        for i in 0..3 {
+            assert_ne!(start(&mut Image(pc.mem.clone())), Loader::RolledBack);
+            pc.runs.replace(snapshot(&pc.mem)["anathema/xkc.bin"].clone());
+            pc.helper(&format!("start {i}"), ALL, |u| u.process_queue());
+        }
+        assert_eq!(pc.env.status()["state"], "confirmed");
+        assert_eq!(says(&pc), want);
+        assert!(!pc.menu_changed());
     }
 }

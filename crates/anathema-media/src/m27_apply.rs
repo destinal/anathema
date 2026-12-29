@@ -870,12 +870,6 @@ pub const VM_MACAUDIO: &str = "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver
 /// window keep Apple's behaviour. The crash reporter jobs are simply no longer turned off. No login keychain is
 /// shipped: loginwindow makes one with the account's password at the first login.
 pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
-    // SPDX-License-Identifier: MIT
-    // A private staging directory can be 0700. The APFS writer otherwise
-    // inherits that mode for /, blocking service accounts from traversing it.
-    if t.meta.get("").and_then(|root| root.get("mode")).is_none() {
-        t.set("", None, None, Some(0o755));
-    }
     if t.exists(VM_MACAUDIO) {
         t.say("== MacAudio.driver aside (coreaudiod dies with it)");
         t.rename(VM_MACAUDIO, &format!("{VM_MACAUDIO}.disabled-by-anathema"))?;
@@ -901,6 +895,9 @@ pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
     t.say("== Wi-Fi joins again when a card comes back");
     t.put("Library/Anathema/anathema-wifi-return", anathema_rootapply::WIFI_RETURN, 0o755)?;
     t.put(&format!("{LD}/net.summyt.anathema.wifi-return.plist"), anathema_rootapply::WIFI_RETURN_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
+    t.say("== a laptop keeps its brightness over a restart");
+    t.put("Library/Anathema/anathema-brightness", anathema_rootapply::BRIGHTNESS, 0o755)?;
+    t.put(&format!("{LD}/net.summyt.anathema.brightness.plist"), anathema_rootapply::BRIGHTNESS_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.say("== a quiet login window: audiomxd spins while nobody is logged in");
     t.put("Library/Anathema/anathema-login-audio", LOGIN_AUDIO_PL.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist", LOGIN_AUDIO_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
@@ -1978,56 +1975,6 @@ mod tests {
         }
     }
 
-    // SPDX-License-Identifier: MIT
-    #[cfg(unix)]
-    #[test]
-    fn private_staging_directory_keeps_its_mode_while_guest_root_is_traversable() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = Tmp::new("guest-root");
-        let root = tmp.0.join("root");
-        fs::create_dir_all(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut t = Tree::new(&root);
-        system_fixes(&mut t, false).unwrap();
-        let mut image = Tree::new(&root);
-        image.load_meta(&t.meta_json()).unwrap();
-        assert_eq!(image.mode_of("").unwrap(), 0o755);
-        assert_eq!(host_mode(&root).unwrap() & 0o777, 0o700);
-
-        image.set("", None, None, Some(0o711));
-        system_fixes(&mut image, false).unwrap();
-        assert_eq!(image.mode_of("").unwrap(), 0o711);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn staging_modes_do_not_leak_into_the_apfs_root() {
-        use crate::{apfs, apfs_write};
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = Tmp::new("guest-root-image");
-        let params = apfs_write::Params {
-            blocks: 4096, name: "M27".into(), vol_uuid: [7; 16], cont_uuid: [9; 16],
-            time_ns: 1_700_000_000_000_000_000, sparse: true, preboot: None,
-        };
-        for mode in [0o700, 0o775] {
-            let root = tmp.0.join(format!("root-{mode:o}"));
-            fs::create_dir(&root).unwrap();
-            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
-            let mut staged = Tree::new(&root);
-            system_fixes(&mut staged, false).unwrap();
-            let mut tree = apfs_write::DirTree::new(&root, Some((0, 0)));
-            tree.load_overrides(&staged.meta_json()).unwrap();
-            let path = tmp.0.join(format!("guest-{mode:o}.img"));
-            let file = fs::File::create(&path).unwrap();
-            file.set_len(params.blocks * 4096).unwrap();
-            apfs_write::mkfs(file, &params, &mut tree).unwrap();
-            let container = apfs::open_image(&path).unwrap();
-            let inode = container.open_volume(0).unwrap().lookup("/", true).unwrap();
-            assert_eq!((inode.uid, inode.gid, inode.mode), (0, 0, 0o40755));
-            assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o7777, mode);
-        }
-    }
-
     #[test]
     fn system_fixes_twice() {
         let tmp = Tmp::new("sysfix");
@@ -2074,6 +2021,16 @@ mod tests {
         assert!(text.contains("<string>/Library/Anathema/anathema-wifi-return</string>"));
         assert_eq!(fs::read(r.join("Library/Anathema/anathema-wifi-return")).unwrap(), anathema_rootapply::WIFI_RETURN);
         assert_eq!(t.mode_of("Library/Anathema/anathema-wifi-return").unwrap(), 0o755);
+        assert_eq!(t.mode_of(f).unwrap(), 0o644);
+        // the kept brightness: started by our panel driver alone, so never on a PC without one
+        let f = "System/Library/LaunchDaemons/net.summyt.anathema.brightness.plist";
+        let b = pl(f);
+        assert!(b.get("RunAtLoad").is_none() && b.get("StartInterval").is_none() && b.get("KeepAlive").is_none());
+        let text = fs::read_to_string(r.join(f)).unwrap();
+        assert!(text.contains("com.apple.iokit.matching") && text.contains("<string>AnathemaBacklight</string>"));
+        assert!(text.contains("<string>/Library/Anathema/anathema-brightness</string>"));
+        assert_eq!(fs::read(r.join("Library/Anathema/anathema-brightness")).unwrap(), anathema_rootapply::BRIGHTNESS);
+        assert_eq!(t.mode_of("Library/Anathema/anathema-brightness").unwrap(), 0o755);
         assert_eq!(t.mode_of(f).unwrap(), 0o644);
         let l = pl("System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist");
         assert!(l.get("RunAtLoad").is_some() && l.get("KeepAlive").is_some() && l.get("AbandonProcessGroup").is_some());

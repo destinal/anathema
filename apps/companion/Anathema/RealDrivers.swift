@@ -31,8 +31,11 @@ extension RealSource {
     /// What is added and what comes with Anathema, as the service left it in its state file. A file that can't be
     /// read changes nothing.
     func readDrivers(_ model: PCModel) {
-        guard driversOffered else { return }
         model.facts.administrator = Self.isAdministrator
+        guard driversOffered else {
+            if let state = drivers.state() { apply(state, to: &model.facts) }
+            return
+        }
         model.facts.driverList = list
         model.facts.driverListFailed = listFailed
         model.facts.noDriverService = !drivers.isThere
@@ -40,6 +43,12 @@ extension RealSource {
     }
 
     func apply(_ state: DriverState, to facts: inout PCFacts) {
+        // said on every PC, also while adding drivers isn't offered
+        facts.driversLeftOut = state.leftOut.map {
+            DriversLeftOut(why: $0.why, drivers: $0.drivers, added: $0.added ?? [], back: $0.back == true)
+        }
+        leftOutIsNew = state.leftOut?.new == true
+        guard driversOffered else { return }
         facts.driversNotReady = state.ready ? nil : DriverTrouble.sentence(state.whyNot ?? "")
         facts.driverRestartNeeded = state.restartNeeded
         let dates = ISO8601DateFormatter()
@@ -81,7 +90,7 @@ extension RealSource {
     func openDriversIfAsked(_ model: PCModel) {
         guard driversOffered, drivers.isThere, !askedAboutDrivers else { return }
         askedAboutDrivers = true
-        if model.facts.driverNotice != nil || model.driverOnTrial?.state == .trying { model.go(.drivers) }
+        if model.facts.driverNotice != nil || leftOutIsNew || model.driverOnTrial?.state == .trying { model.go(.drivers) }
     }
 
     func inspect(_ url: URL) async -> DriverFile {
@@ -91,8 +100,7 @@ extension RealSource {
         self.call = call
         do {
             let files = try await Task.detached { try DriverService.files(of: url) }.value
-            let sent = files.map { ["path": $0.path, "size": $0.size] as [String: any Sendable] }
-            let answer = try await drivers.ask(["do": "check", "name": url.lastPathComponent, "files": sent], files: files, call: call)
+            let answer = try await drivers.ask(["do": "check", "name": url.lastPathComponent], files: files, call: call)
             guard let check = DriverCheck.parse(answer) else { return file }
             return Self.file(from: check, fileName: url.lastPathComponent)
         } catch let fault as DriverFault {
@@ -157,6 +165,8 @@ extension RealSource {
             else { change(["do": "remove", "id": driver.id], password: !driver.state.isOff, model) }
         case .readDriverNotice(let n):
             defaults.set(n, forKey: "driverNoticeRead")
+        case .useAllDrivers:
+            change(["do": "use-all"], password: false, model)
         case .restartForDrivers:
             restart(model)
         default:
@@ -198,7 +208,7 @@ extension RealSource {
 
     /// A request the service wants a password for. It gets a reference that holds no right: the service asks for
     /// it itself, in macOS's window. The app never sees the password.
-    private func changing(_ request: [String: any Sendable], call: DriverCall,
+    func changing(_ request: [String: any Sendable], files: [DriverService.File] = [], call: DriverCall,
                           progress: @escaping @Sendable (String) -> Void) async throws -> Data {
         var reference: AuthorizationRef?
         var form = AuthorizationExternalForm()
@@ -207,7 +217,7 @@ extension RealSource {
         // kept until the answer is there
         defer { AuthorizationFree(reference, []) }
         let auth = withUnsafeBytes(of: &form.bytes) { Data($0).base64EncodedString() }
-        return try await drivers.ask(request.merging(["auth": auth]) { a, _ in a }, call: call, progress: progress)
+        return try await drivers.ask(request.merging(["auth": auth]) { a, _ in a }, files: files, call: call, progress: progress)
     }
 
     /// The last line of `try`, `keep`, `remove` and `cancel` carries the new state.

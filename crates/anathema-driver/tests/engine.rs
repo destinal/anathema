@@ -5,12 +5,12 @@ mod support;
 
 use anathema_driver::engine::{line, Device, Engine, Peer, Proof, World};
 use anathema_driver::files::{from_folder, Files, No};
-use anathema_driver::{boot::Boot, unpack};
+use anathema_driver::{boot::Boot, unpack, words};
 use anathema_kc::{parts, Config};
 use anathema_media::trustcache as tc;
 use anathema_update::blockdev::{Aligned, Dev};
 use anathema_update::esp::EspOpener;
-use anathema_xboot::added;
+use anathema_xboot::{added, panicloop};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -155,9 +155,10 @@ fn make_parts(d: &Path, version: &str) -> Vec<u8> {
 }
 
 const NEW: &str = "net.summyt.anathema.new";
+const NEW_KEXT: (&str, &str) = ("AnathemaNew", NEW);
 
-/// The same with these drivers of ours that nobody has run yet (named by id), and the second collection, without them.
-fn collections(d: &Path, version: &str, new: &[String]) -> (Vec<u8>, Vec<u8>) {
+/// The same with these drivers of ours that nobody has run yet (name and id), and the second collection, without them.
+fn collections(d: &Path, version: &str, new: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>) {
     let s = d.join(format!("in-{version}"));
     fs::create_dir_all(&s).unwrap();
     let kernel = s.join("kernel");
@@ -169,17 +170,18 @@ fn collections(d: &Path, version: &str, new: &[String]) -> (Vec<u8>, Vec<u8>) {
     kext(&s, "AnathemaAMFI", "net.summyt.anathema.amfi", "1.0", "", slot, "_kernel_fn");
     kext(&s, "AnathemaRE", "net.summyt.anathema.re", version, "__ZN4Ours10gMetaClassE", vec![0; 0x200], "_kernel_fn");
     let mut roots: Vec<String> = vec!["net.summyt.anathema.re".into(), "net.summyt.anathema.amfi".into()];
-    for id in new {
-        kext(&s, "AnathemaNew", id, "1.0", "__ZN3New10gMetaClassE", vec![4; 0x200], "_kernel_fn");
-        roots.push(id.clone());
+    for (n, (name, id)) in new.iter().enumerate() {
+        kext(&s, name, id, "1.0", if n == 0 { "__ZN3New10gMetaClassE" } else { "" }, vec![4; 0x200], "_kernel_fn");
+        roots.push(id.to_string());
     }
+    let new: Vec<String> = new.iter().map(|k| k.1.to_string()).collect();
     let cfg = Config { kernel, ext: vec![s], base: 0xffff_ff80_0200_0000, roots, ..Default::default() };
     let to = d.join("Drivers/parts");
-    let (_, linked) = parts::pack_with_new(&cfg, new, &to).unwrap();
+    let (_, linked) = parts::pack_with_new(&cfg, &new, &to).unwrap();
     let list = tc::encode(&[7; 16], &[tc::Entry { cdhash: [9; 20], hash_type: tc::HASH_SHA256, flags: tc::FLAG_M27AOT }]).unwrap();
     let second = d.join("second");
     parts::unpack(&to, &second).unwrap();
-    parts::leave_out(&second, new).unwrap();
+    parts::leave_out(&second, &new).unwrap();
     let less = anathema_kc::link(&parts::config(&second).unwrap()).unwrap();
     fs::remove_dir_all(&second).unwrap();
     (parts::complete(linked, &list).unwrap(), parts::complete(less, &list).unwrap())
@@ -579,12 +581,44 @@ fn an_update_joins_them_again_or_says_so() {
     assert_eq!((s.check(&s.mine("2.0"))["code"].clone(), s.state()["why_not"].clone()), (json!("no-parts"), json!("no-parts")));
 }
 
+/// The app asks for a card's firmware only when the card's driver is in builtin.json, by its name. So every driver of ours
+/// that firmware.json has files for and that an installation can have is in there, also when an update brought it and
+/// nobody has added a driver.
+#[test]
+fn drivers_that_need_firmware_are_in_the_list_after_an_update_too() {
+    let data = |f: &str| -> Value { serde_json::from_slice(&fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../anathema-core/data").join(f)).unwrap()).unwrap() };
+    let (firmware, kexts) = (data("firmware.json"), data("kexts.json"));
+    let wanted: std::collections::BTreeSet<&str> = firmware["cards"].as_array().unwrap().iter()
+        .filter(|c| c["files"].as_array().is_some_and(|f| !f.is_empty())).flat_map(|c| c["kexts"].as_array().unwrap()).map(|k| k.as_str().unwrap()).collect();
+    let shipped: Vec<(&str, &str)> = wanted.iter()
+        .map(|w| kexts["kexts"].as_array().unwrap().iter().find(|k| k["kext"] == **w).unwrap_or_else(|| panic!("{w} is not in kexts.json")))
+        .filter(|k| k["ship"] != "no").map(|k| (k["kext"].as_str().unwrap(), k["id"].as_str().unwrap())).collect();
+    for name in ["AnxWiFi80211", "NVClean", "AnathemaBTFirmware"] {
+        assert!(shipped.iter().any(|k| k.0 == name), "{name} is shipped and needs firmware: {shipped:?}");
+    }
+    let s = system("firmware-names");
+    let list = || -> Vec<Value> { serde_json::from_slice(&fs::read(s.d.join("Drivers/builtin.json")).unwrap()).unwrap() };
+    assert!(!list().iter().any(|b| b["name"] == "AnxWiFi80211"), "the older system has no such driver");
+    put_file(s.img(), USUAL, &collections(&s.d, "1.3", &shipped).0);
+    s.restart(false);
+    let (file, state) = (list(), s.state()["builtin"].clone());
+    for (name, id) in &shipped {
+        assert!(file.iter().any(|b| b["name"] == *name && b["id"] == *id), "{name} is missing in builtin.json: {file:?}");
+        assert!(state.as_array().unwrap().iter().any(|b| b["name"] == *name), "{name} is missing in the state: {state}");
+    }
+    assert!(file.iter().any(|b| b["name"] == "AnathemaRE" && b["version"] == "1.3"), "{file:?}");
+    // the parts are unpacked once for it, not at every start
+    fs::write(s.d.join("Drivers/builtin.json"), "[]").unwrap();
+    s.restart(false);
+    assert!(list().is_empty(), "made again without a reason");
+}
+
 /// The loader went back to the collection without the new drivers: a kept driver is joined to that one, and the driver
 /// that stopped the start doesn't come back with it.
 #[test]
 fn after_the_loader_took_the_new_drivers_out() {
     let s = system("rolled-back");
-    let (all, less) = collections(&s.d, "1.2", &[NEW.into()]);
+    let (all, less) = collections(&s.d, "1.2", &[NEW_KEXT]);
     assert!(all != less);
     let has_new = |x: &[u8]| x.windows(NEW.len()).any(|w| w == NEW.as_bytes());
     assert!(has_new(&all) && !has_new(&less));
@@ -973,10 +1007,327 @@ fn a_notice_names_every_driver_set_aside() {
     s.restart(false);
     assert!(s.e.keep(&ADMIN, NEW, &pw(), &mut |_| {}).is_ok());
     s.restart(false);
-    put_file(s.img(), USUAL, &collections(&s.d, "1.2", &[NEW.into()]).0);
+    put_file(s.img(), USUAL, &collections(&s.d, "1.2", &[NEW_KEXT]).0);
     s.restart(false);
     let st = s.state();
     assert_eq!(s.states(), ["1.1 set-aside false", "1.0 set-aside false"]);
     assert_eq!((st["notice"]["name"].clone(), st["notice"]["more"].clone()), (json!("AnathemaRE"), json!(["AnathemaNew"])));
     assert_eq!(anathema_driver::words::window(&st).unwrap().0, "Drivers AnathemaRE and AnathemaNew");
+}
+
+mod firmware {
+    use super::*;
+    use anathema_driver::firmware::{add, List};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    const DIR: &str = "/private/var/db/anathema/firmware";
+
+    fn sha(b: &[u8]) -> String {
+        anathema_media::hash::sha256(b)
+    }
+
+    fn list() -> List {
+        List::of(&json!({
+            "dir": DIR,
+            "licences": [{"name": "LICENCE.a", "sha256": sha(b"terms a"), "notices": [{"path": "a/b/Notice.txt", "sha256": sha(b"notice")}]},
+                         {"name": "LICENCE.n", "sha256": sha(b"terms n"), "dir": "/private/var/db/nvclean"}],
+            "files": [{"file": "a.bin", "sha256": sha(b"aaa"), "licence": "LICENCE.a"}, {"file": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"}],
+            "cards": [{"kexts": ["AnathemaWiFi"], "files": ["a.bin"]}, {"kexts": ["NVClean"], "files": ["n.bin"]}],
+        }))
+    }
+
+    fn me() -> (u32, u32) {
+        // SAFETY: no arguments, no failure
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    /// The volume of `s`, and what `add` says to these files under the names the caller gives them.
+    fn put(s: &Sys, admin: bool, files: &[(&str, &[u8])]) -> Value {
+        let root = s.d.join("volume");
+        fs::create_dir_all(root.join("private/var/db")).unwrap();
+        let mut sent = Files::default();
+        files.iter().for_each(|(n, b)| sent.add(n, b.to_vec()).unwrap());
+        let peer = Peer { uid: me().0, admin, sandboxed: false };
+        line(add(&s.e, &list(), &root, me(), &peer, &sent, &pw(), &mut |_| {}))
+    }
+
+    fn there(s: &Sys, dir: &str) -> Vec<String> {
+        let mut n: Vec<String> = fs::read_dir(s.d.join("volume").join(&dir[1..])).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn names_and_folders_come_from_the_list() {
+        let s = system("fw-names");
+        let a = put(&s, true, &[("private/etc/sudoers", b"aaa"), ("evil.kext", b"terms a"), ("n", b"notice"), ("1", b"nnn"), ("2", b"terms n")]);
+        assert_eq!((a["ok"].as_bool(), a["files"].as_u64()), (Some(true), Some(5)), "{a}");
+        assert_eq!(there(&s, DIR), ["LICENCE.a", "a-b-Notice.txt", "a.bin"]);
+        assert_eq!(there(&s, "/private/var/db/nvclean"), ["LICENCE.n", "n.bin"]);
+        let f = fs::metadata(s.d.join("volume/private/var/db/anathema/firmware/a.bin")).unwrap();
+        assert_eq!((f.mode() & 0o7777, f.uid()), (0o644, me().0));
+        // the same again changes nothing and is no error
+        assert_eq!(put(&s, true, &[("a", b"aaa"), ("b", b"terms a")])["ok"], true);
+    }
+
+    #[test]
+    fn nothing_is_written_for_a_file_out_of_the_list() {
+        let s = system("fw-other");
+        for (files, why) in [
+            (&[("a.bin", &b"aab"[..]), ("LICENCE.a", b"terms a")][..], "list"),
+            (&[("a.bin", b"aaa"), ("LICENCE.a", b"terms a"), ("more", b"#!/bin/sh")], "list"),
+            (&[("a.bin", b"aaa")], "licence"),
+            (&[("a.bin", b"aaa"), ("LICENCE.n", b"terms n")], "licence"),
+            (&[("LICENCE.a", b"terms a")], "no firmware"),
+            (&[], "no firmware"),
+        ] {
+            let a = put(&s, true, files);
+            assert!(a["code"] == "not-firmware" && a["detail"].as_str().unwrap().contains(why), "{a}");
+        }
+        assert_eq!(s.e.world.asked.load(SeqCst), 0, "nobody types a password for that");
+        assert!(there(&s, "/private/var/db").is_empty());
+    }
+
+    #[test]
+    fn only_an_administrator_with_the_password() {
+        let s = system("fw-password");
+        let good: &[(&str, &[u8])] = &[("a", b"aaa"), ("b", b"terms a")];
+        assert_eq!(put(&s, false, good)["code"], "not-admin");
+        s.e.world.accepts.store(false, SeqCst);
+        assert_eq!(put(&s, true, good)["code"], "password");
+        assert!(there(&s, "/private/var/db").is_empty());
+    }
+
+    #[test]
+    fn links_and_open_folders_lead_nowhere() {
+        let good: &[(&str, &[u8])] = &[("a", b"aaa"), ("b", b"terms a")];
+        // a folder on the way is a link
+        let s = system("fw-link");
+        let (db, out) = (s.d.join("volume/private/var/db"), s.d.join("out"));
+        fs::create_dir_all(&db).unwrap();
+        fs::create_dir_all(out.join("firmware")).unwrap();
+        symlink(&out, db.join("anathema")).unwrap();
+        assert_eq!(put(&s, true, good)["code"], "internal");
+        assert_eq!(fs::read_dir(out.join("firmware")).unwrap().count(), 0);
+        // the file and its working name are links: replaced, and what they point at stays
+        let s = system("fw-link2");
+        let to = s.d.join("volume").join(&DIR[1..]);
+        fs::create_dir_all(&to).unwrap();
+        let victim = s.d.join("victim");
+        fs::write(&victim, "mine").unwrap();
+        symlink(&victim, to.join("a.bin")).unwrap();
+        symlink(&victim, to.join(".a.bin.new")).unwrap();
+        assert_eq!(put(&s, true, good)["ok"], true);
+        assert_eq!(fs::read(&victim).unwrap(), b"mine");
+        assert!(fs::symlink_metadata(to.join("a.bin")).unwrap().is_file());
+        // others could change the files afterwards
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(put(&s, true, good)["code"], "internal");
+    }
+
+    /// A folder has the name of the last file: what was written before it goes again.
+    #[test]
+    fn a_failure_leaves_no_half_files() {
+        let s = system("fw-half");
+        fs::create_dir_all(s.d.join("volume/private/var/db/anathema/firmware/.a.bin.new")).unwrap();
+        assert_eq!(put(&s, true, &[("1", b"terms a"), ("2", b"aaa")])["code"], "internal");
+        assert_eq!(there(&s, DIR), [".a.bin.new"]);
+    }
+
+    #[test]
+    fn the_real_list_stays_in_its_two_folders() {
+        let l: Value = serde_json::from_str(include_str!("../../anathema-core/data/firmware.json")).unwrap();
+        let dirs: Vec<&str> = l["licences"].as_array().unwrap().iter().filter_map(|x| x["dir"].as_str()).chain(l["dir"].as_str()).collect();
+        assert_eq!(dirs, ["/private/var/db/nvclean", DIR]);
+        let mut names: Vec<String> = l["files"].as_array().unwrap().iter().chain(l["licences"].as_array().unwrap()).map(|f| f["file"].as_str().or(f["name"].as_str()).unwrap().to_string()).collect();
+        assert!(names.iter().all(|n| !n.contains('/') && !n.starts_with('.')));
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), n);
+    }
+}
+
+// ---------------------------------------------------- a start that never got to a desktop
+
+#[derive(Clone, Copy, PartialEq)]
+enum Went {
+    /// somebody logged in, or it was shut down in order
+    Good,
+    /// it hung after the service had begun, and the power button ended it
+    Black,
+    /// it hung in the kernel
+    Hung,
+    /// shut down in order before the service had looked at it
+    Untold,
+}
+
+/// A start as main.rs of the loader makes it, and what the service does in it. What was left out, for people.
+fn start(s: &Sys, went: Went) -> Vec<&'static str> {
+    s.power.store(i64::MAX, SeqCst);
+    let (mut esp, mut log) = (LoaderEsp(s.img()), String::new());
+    let how = if added::trial_waits(&mut esp) { panicloop::Start::Counted } else { panicloop::Start::Usual };
+    let out = panicloop::check(&mut esp, None, how, &mut log);
+    let a = if out.without_added() { None } else { added::choose(&mut esp, |x| matches!(tc::embedded(x), Ok(Some(_))), &mut log) };
+    s.e.world.session.fetch_add(1, SeqCst);
+    *s.e.world.args.lock().unwrap() = added::with_arg("-v", a.as_ref());
+    let names = Boot(&s.e.world.esp).starts().unwrap().map_or(vec![], |r| r.left_out());
+    if went == Went::Untold {
+        s.e.close_start(false).unwrap();
+    } else if went != Went::Hung {
+        s.e.new_start().unwrap();
+        s.e.end(false);
+    }
+    if went == Went::Good {
+        s.e.close_start(false).unwrap();
+        s.e.good_start().unwrap();
+        drop(s.e.stop());
+    }
+    names
+}
+
+fn with_a_kept_driver(tag: &str) -> Sys {
+    let s = system(tag);
+    assert_eq!(s.try_it(&s.mine("1.0"))["ok"], true);
+    s.restart(false);
+    assert_eq!(line(s.e.keep(&ADMIN, "my driver", &pw(), &mut |_| {}))["ok"], true);
+    s
+}
+
+#[test]
+fn one_bad_start_is_one_without_the_drivers_and_a_second_one_ends_it() {
+    for bad in [Went::Hung, Went::Black] {
+        let s = with_a_kept_driver(if bad == Went::Hung { "safe-hung" } else { "safe-black" });
+        // the first start of this version: nobody has ever closed one, so an open one means nothing
+        assert!(start(&s, bad).is_empty() && start(&s, Went::Good).is_empty() && start(&s, Went::Good).is_empty());
+        assert_eq!((s.states(), s.state()["left_out"].clone()), (vec!["1.0 kept true".to_string()], Value::Null));
+
+        assert!(start(&s, bad).is_empty());
+        assert!(!start(&s, Went::Good).is_empty());
+        let st = s.state();
+        let l = &st["left_out"];
+        assert!(l["why"] == "once" && l["added"] == json!(["My Driver"]) && l["new"] == true, "{l}");
+        // only sat out: not joined again, not switched off, and nobody has to do anything
+        assert_eq!(s.states(), ["1.0 kept false"]);
+        assert!(s.e.world.window.load(SeqCst));
+        let (_, text, _) = words::window(&st).unwrap();
+        assert!(text.contains("My Driver") && text.contains("the next restart uses them again"), "{text}");
+
+        // they come back, and the second bad start with them is the last one
+        assert!(start(&s, bad).is_empty());
+        for n in 0..4 {
+            assert!(!start(&s, Went::Good).is_empty());
+            let l = s.state()["left_out"].clone();
+            assert!(l["why"] == "stay" && l["new"] == (n == 0), "{n}: {l}");
+            // said once at the login, and always there to be read
+            assert_eq!(words::window(&s.state()).is_some_and(|w| w.0 == "Some drivers are off"), n == 0);
+        }
+        assert_eq!(line(s.e.use_all(&Peer { uid: 502, admin: false, sandboxed: false }))["code"], "not-admin");
+        let r = line(s.e.use_all(&ADMIN));
+        assert!(r["state"]["left_out"]["back"] == true && r["state"]["restart_needed"] == true, "{r}");
+        for _ in 0..2 {
+            assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+        }
+        assert_eq!(line(s.e.use_all(&ADMIN))["code"], "all-in-use");
+    }
+}
+
+/// The devices and the installed collection take long to read right after a login. The PC may be off again by then.
+#[test]
+fn what_was_left_out_is_said_before_the_long_look() {
+    let s = with_a_kept_driver("safe-early");
+    for w in [Went::Good, Went::Good, Went::Hung] {
+        start(&s, w);
+    }
+    let ready = s.state()["ready"].clone();
+    s.e.world.window.store(false, SeqCst);
+    s.e.world.stuck.store(true, SeqCst);
+    std::thread::scope(|t| {
+        let going = t.spawn(|| start(&s, Went::Good));
+        while !s.e.world.asking.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // the file, as the companion app reads it: the engine itself would ask which drivers run and get no answer either
+        let (st, window) = (fs::read(s.d.join("Drivers/state.json")), s.e.world.window.load(SeqCst));
+        s.e.world.stuck.store(false, SeqCst);
+        let st: Value = serde_json::from_slice(&st.unwrap()).unwrap();
+        assert!(!going.join().unwrap().is_empty());
+        assert!(st["left_out"]["why"] == "once" && st["left_out"]["added"] == json!(["My Driver"]) && window, "{st}");
+        assert_eq!((&st["session"], &st["ready"]), (&s.state()["session"], &ready));
+    });
+}
+
+/// A start without the drivers that ended before the service had looked at it: the next one says it, once.
+#[test]
+fn a_start_without_drivers_that_told_nobody_is_said_afterwards() {
+    let s = with_a_kept_driver("safe-untold");
+    for w in [Went::Good, Went::Good, Went::Hung] {
+        start(&s, w);
+    }
+    assert!(!start(&s, Went::Untold).is_empty());
+    assert!(start(&s, Went::Good).is_empty());
+    let (head, text, wrong) = words::window(&s.state()).unwrap();
+    assert!(head == "All drivers are in use again" && text.contains("lost its power") && !wrong, "{head} {text}");
+    assert_eq!((line(s.e.use_all(&ADMIN))["code"].clone(), s.state()["restart_needed"].clone()), (json!("all-in-use"), json!(false)));
+    assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+    // told in time: not a second time
+    start(&s, Went::Hung);
+    assert!(!start(&s, Went::Good).is_empty() && s.state()["left_out"]["why"] == "once");
+    assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+}
+
+#[test]
+fn a_start_that_is_closed_writes_nothing_more() {
+    let s = system("safe-quiet");
+    start(&s, Went::Good);
+    assert_eq!(s.e.boot_is_closed().unwrap(), true);
+    let before = fs::read(s.img()).unwrap();
+    s.power.store(0, SeqCst);
+    assert_eq!(s.e.close_start(true).unwrap(), false);
+    assert!(fs::read(s.img()).unwrap() == before);
+}
+
+/// The power goes after any write of the service. The next start may only be a usual one or one without the drivers, the
+/// one after a good one has them all, and the service can still write.
+#[test]
+fn a_power_cut_while_a_start_is_closed_or_the_drivers_are_turned_on() {
+    let s = with_a_kept_driver("safe-cut");
+    let img = s.img().to_path_buf();
+    let save = |name: &str| fs::copy(&img, s.d.join(name)).unwrap();
+    let mut cuts = 0;
+    let first = |s: &Sys| { s.e.new_start().unwrap(); };
+    for (what, bad) in [("the first close", 0), ("a close", 1), ("use-all", 3)] {
+        first(&s);
+        if bad > 0 {
+            start(&s, Went::Good);
+            start(&s, Went::Hung);
+        }
+        if bad == 3 {
+            start(&s, Went::Good);
+            start(&s, Went::Hung);
+            assert!(!start(&s, Went::Good).is_empty() && s.state()["left_out"]["why"] == "stay");
+        }
+        save("esp.saved");
+        let step = |s: &Sys| if bad == 3 { s.e.use_all(&ADMIN).is_ok() } else { s.e.close_start(true).is_ok() };
+        s.power.store(i64::MAX, SeqCst);
+        assert!(step(&s), "{what}");
+        let all = i64::MAX - s.power.load(SeqCst);
+        assert!(all > 0, "{what} wrote nothing");
+        for n in 0..all {
+            fs::copy(s.d.join("esp.saved"), &img).unwrap();
+            s.power.store(n, SeqCst);
+            let _ = step(&s);
+            s.power.store(i64::MAX, SeqCst);
+            assert!(matches!(tc::embedded(&Boot(&s.e.world.esp).read(USUAL).unwrap().unwrap()), Ok(Some(_))), "{what}, {n}");
+            let at_once = start(&s, Went::Good);
+            assert!(bad != 0 || at_once.is_empty(), "{what}, cut after {n} of {all}: {at_once:?}");
+            assert!(s.e.boot_is_closed().unwrap(), "{what}, cut after {n} of {all}");
+            if bad != 3 {
+                assert!(start(&s, Went::Good).is_empty(), "{what}, cut after {n} of {all}");
+            }
+            cuts += 1;
+        }
+        fs::copy(s.d.join("esp.saved"), &img).unwrap();
+    }
+    assert!(cuts >= 3, "{cuts}");
 }

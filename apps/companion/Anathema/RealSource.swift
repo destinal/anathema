@@ -29,6 +29,12 @@ final class RealSource: PCSource {
     /// The driver service's own request that is under way.
     var call: DriverCall?
     var askedAboutDrivers = false
+    /// The drivers this start does without were not said yet when the app opened.
+    var leftOutIsNew = false
+    /// The tests put their own in place of these.
+    var cardProgram: () -> CardProgram = { CardProgram() }
+    var online: () -> Bool = { CardProgram.online }
+    var mayAdd: () -> Bool = { RealSource.isAdministrator }
 
     let defaults: UserDefaults
     private let ask: @Sendable (_ app: String, _ system: String?) async -> UpdateAnswer
@@ -68,6 +74,7 @@ final class RealSource: PCSource {
     /// Looks once when the app opens, then once a day while it stays open. Turned off, nothing is asked by itself.
     func loaded(_ model: PCModel) {
         readDrivers(model)
+        lookForCardFiles(model)
         openDriversIfAsked(model)
         system = model.facts.system
         showWhatHappened(model)
@@ -275,6 +282,7 @@ final class RealSource: PCSource {
         case .retryGraphics: retryGraphics(on: model)
         case .sawUpdates: notes.tell(answer?.names ?? [])
         case .automaticChanged: lookDaily()
+        case .setUpCards, .stopCards, .restartForCards: performCards(action, on: model)
         // what changes drivers goes to the driver service, which asks for the password
         default: performDrivers(action, on: model)
         }

@@ -1,0 +1,569 @@
+{
+ "note": "What the Mac and Windows installers take as the typed confirmation (DESIGN.md 6.7). Both run every case. result: accepted, incomplete (no line), wrong or alike (a line under the field).",
+ "cases": [
+  {
+   "name": "exact",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick M5WQ",
+   "result": "accepted"
+  },
+  {
+   "name": "letter S for digit 5",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick MSWQ",
+   "result": "accepted"
+  },
+  {
+   "name": "letter O for digit 0",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "SN0C41",
+     "confirm": "Stick 0C41"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick OC41",
+   "result": "accepted"
+  },
+  {
+   "name": "digit 0 for letter O",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "SNOC41",
+     "confirm": "Stick OC41"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick 0C41",
+   "result": "accepted"
+  },
+  {
+   "name": "1, I and l",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "SN1I1L",
+     "confirm": "Stick 1I1L"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick IlIL",
+   "result": "accepted"
+  },
+  {
+   "name": "8 and B",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "SN8B8B",
+     "confirm": "Stick 8B8B"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick B8B8",
+   "result": "accepted"
+  },
+  {
+   "name": "2 and Z",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "SN2Z2Z",
+     "confirm": "Stick 2Z2Z"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick Z2Z2",
+   "result": "accepted"
+  },
+  {
+   "name": "capitals",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "sTICK m5wq",
+   "result": "accepted"
+  },
+  {
+   "name": "spaces at the ends",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "  Stick M5WQ \n\t\u00a0",
+   "result": "accepted"
+  },
+  {
+   "name": "two spaces inside",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick  M5WQ",
+   "result": "wrong"
+  },
+  {
+   "name": "another character",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick M5WR",
+   "result": "wrong"
+  },
+  {
+   "name": "too long",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick M5WQQ",
+   "result": "wrong"
+  },
+  {
+   "name": "not finished",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick M5W",
+   "result": "incomplete"
+  },
+  {
+   "name": "the name alone",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick",
+   "result": "incomplete"
+  },
+  {
+   "name": "nothing typed",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "",
+   "result": "incomplete"
+  },
+  {
+   "name": "only spaces",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "           ",
+   "result": "incomplete"
+  },
+  {
+   "name": "the helper asks for nothing",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "",
+     "confirm": ""
+    }
+   ],
+   "selected": 0,
+   "typed": "",
+   "result": "incomplete"
+  },
+  {
+   "name": "the helper asks for nothing, something typed",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "",
+     "confirm": ""
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick",
+   "result": "incomplete"
+  },
+  {
+   "name": "two drives alike: exact",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "5",
+     "model": "Stick",
+     "serial": "BB22MSWQ",
+     "confirm": "Stick MSWQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick M5WQ",
+   "result": "accepted"
+  },
+  {
+   "name": "two drives alike: exact, the other one picked",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "5",
+     "model": "Stick",
+     "serial": "BB22MSWQ",
+     "confirm": "Stick MSWQ"
+    }
+   ],
+   "selected": 1,
+   "typed": "Stick MSWQ",
+   "result": "accepted"
+  },
+  {
+   "name": "two drives alike: the other one's text",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "5",
+     "model": "Stick",
+     "serial": "BB22MSWQ",
+     "confirm": "Stick MSWQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick MSWQ",
+   "result": "alike"
+  },
+  {
+   "name": "two drives alike: capitals are not enough",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "5",
+     "model": "Stick",
+     "serial": "BB22MSWQ",
+     "confirm": "Stick MSWQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "stick m5wq",
+   "result": "alike"
+  },
+  {
+   "name": "two drives alike: spaces at the ends still fine",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "5",
+     "model": "Stick",
+     "serial": "BB22MSWQ",
+     "confirm": "Stick MSWQ"
+    }
+   ],
+   "selected": 0,
+   "typed": " Stick M5WQ ",
+   "result": "accepted"
+  },
+  {
+   "name": "a drive that looks different changes nothing",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "6",
+     "model": "Stick",
+     "serial": "CC339999",
+     "confirm": "Stick 9999"
+    }
+   ],
+   "selected": 0,
+   "typed": "stick mswq",
+   "result": "accepted"
+  },
+  {
+   "name": "another drive's serial ends the same but it is asked for more of it",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "5",
+     "model": "Stick",
+     "serial": "BB1MSWQ",
+     "confirm": "Stick 1MSWQ"
+    },
+    {
+     "id": "6",
+     "model": "Stick",
+     "serial": "CC2MSWQ",
+     "confirm": "Stick 2MSWQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick MSWQ",
+   "result": "alike"
+  },
+  {
+   "name": "another model with the same end",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Stick",
+     "serial": "AA11M5WQ",
+     "confirm": "Stick M5WQ"
+    },
+    {
+     "id": "5",
+     "model": "Other",
+     "serial": "BB22MSWQ",
+     "confirm": "Other MSWQ"
+    }
+   ],
+   "selected": 0,
+   "typed": "Stick MSWQ",
+   "result": "accepted"
+  },
+  {
+   "name": "no serial: the name",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Kingston DataTraveler",
+     "serial": "",
+     "confirm": "Kingston DataTraveler"
+    }
+   ],
+   "selected": 0,
+   "typed": "Kingston DataTraveler",
+   "result": "accepted"
+  },
+  {
+   "name": "no serial: capitals and digit 1 for l",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Kingston DataTraveler",
+     "serial": "",
+     "confirm": "Kingston DataTraveler"
+    }
+   ],
+   "selected": 0,
+   "typed": "kingston datatrave1er",
+   "result": "accepted"
+  },
+  {
+   "name": "no serial: wrong name",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Kingston DataTraveler",
+     "serial": "",
+     "confirm": "Kingston DataTraveler"
+    }
+   ],
+   "selected": 0,
+   "typed": "Kingston DataTraveller",
+   "result": "wrong"
+  },
+  {
+   "name": "no serial: two drives with names that look alike",
+   "drives": [
+    {
+     "id": "4",
+     "model": "USB 2.0",
+     "serial": "",
+     "confirm": "USB 2.0"
+    },
+    {
+     "id": "5",
+     "model": "USB Z.O",
+     "serial": "",
+     "confirm": "USB Z.O"
+    }
+   ],
+   "selected": 0,
+   "typed": "usb 2.0",
+   "result": "alike"
+  },
+  {
+   "name": "empty model goes by the id",
+   "drives": [
+    {
+     "id": "4",
+     "model": "",
+     "serial": "SN0C41",
+     "confirm": "4 0C41"
+    }
+   ],
+   "selected": 0,
+   "typed": "4 oc41",
+   "result": "accepted"
+  },
+  {
+   "name": "non-ASCII: exact",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Cl\u00e9 Stra\u00dfe",
+     "serial": "SN5A0B",
+     "confirm": "Cl\u00e9 Stra\u00dfe 5A0B"
+    }
+   ],
+   "selected": 0,
+   "typed": "Cl\u00e9 Stra\u00dfe 5A0B",
+   "result": "accepted"
+  },
+  {
+   "name": "non-ASCII: capitals and look-alikes",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Cl\u00e9 Stra\u00dfe",
+     "serial": "SN5A0B",
+     "confirm": "Cl\u00e9 Stra\u00dfe 5A0B"
+    }
+   ],
+   "selected": 0,
+   "typed": "CL\u00c9 STRA\u00dfE saob",
+   "result": "accepted"
+  },
+  {
+   "name": "non-ASCII: accent typed as two characters",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Cl\u00e9 Stra\u00dfe",
+     "serial": "SN5A0B",
+     "confirm": "Cl\u00e9 Stra\u00dfe 5A0B"
+    }
+   ],
+   "selected": 0,
+   "typed": "Cle\u0301 Stra\u00dfe 5A0B",
+   "result": "accepted"
+  },
+  {
+   "name": "non-ASCII: accent left out",
+   "drives": [
+    {
+     "id": "4",
+     "model": "Cl\u00e9 Stra\u00dfe",
+     "serial": "SN5A0B",
+     "confirm": "Cl\u00e9 Stra\u00dfe 5A0B"
+    }
+   ],
+   "selected": 0,
+   "typed": "Cle Stra\u00dfe 5A0B",
+   "result": "wrong"
+  },
+  {
+   "name": "non-ASCII: Cyrillic capitals",
+   "drives": [
+    {
+     "id": "4",
+     "model": "\u0424\u043b\u0435\u0448\u043a\u0430",
+     "serial": "SN0C41",
+     "confirm": "\u0424\u043b\u0435\u0448\u043a\u0430 0C41"
+    }
+   ],
+   "selected": 0,
+   "typed": "\u0424\u041b\u0415\u0428\u041a\u0410 0c41",
+   "result": "accepted"
+  }
+ ]
+}
