@@ -54,6 +54,7 @@ mod lift;
 mod link;
 mod macho;
 mod objc;
+mod perl;
 mod progfix;
 mod rtsyms;
 mod variadic_db;
@@ -1172,6 +1173,11 @@ fn real_main() -> Result<(), String> {
         Ok(0) => {}
         Ok(n) => eprintln!("m27aot: {name}: {n} change(s) to its code (progfix.rs)"),
         Err(e) => eprintln!("m27aot: warning: {e} (progfix.rs)"),
+    }
+    match perl::apply(as_shipped.ident.as_deref(), &mut m) {
+        Ok(None) => {}
+        Ok(Some(n)) => eprintln!("m27aot: {name}: a module of the system's perl, {n} handshake key(s) fitted to the x86_64 one (perl.rs)"),
+        Err(e) => eprintln!("m27aot: warning: {name}: {e} (perl.rs)"),
     }
     tm.mark("parse");
     eprintln!(
