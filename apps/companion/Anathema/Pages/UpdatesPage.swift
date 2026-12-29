@@ -60,7 +60,7 @@ struct UpdatesPage: View {
 
             if let earlier = model.facts.earlier {
                 Section("Something Broke?") {
-                    Row(title: "Go back to before the last update", about: "Your files stay. This PC restarts to finish.") {
+                    Row(title: "Go back to before the last update", about: "Your files stay. This PC restarts by itself to finish.") {
                         AskButton(title: "Go Back…", question: "Go back to before the last update?", about: Self.goingBack(to: earlier, model.facts), yes: "Go Back") { model.undoUpdate() }
                             .disabled(!model.canGoBack)
                     }
