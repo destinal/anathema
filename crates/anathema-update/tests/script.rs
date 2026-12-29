@@ -659,8 +659,19 @@ fn drivers_release_script_output_verifies() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     manifest::parse(&std::fs::read(p("every/manifest.json")).unwrap()).unwrap();
 
+    // what people are told goes along
+    let out = run("1.0.0", "told", serde_json::json!([{"kext":"src/Net.kext","match":ok,"level":"approved","title":"My Network","version":"1.2","about":"Wired.","macos":["26C62"]}]));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let told = manifest::parse(&std::fs::read(p("told/manifest.json")).unwrap()).unwrap();
+    let f = &told.files[0];
+    assert_eq!((f.level.as_deref(), f.title.as_deref(), f.version.as_deref(), f.about.as_deref(), f.macos.clone()),
+        (Some("approved"), Some("My Network"), Some("1.2"), Some("Wired."), Some(vec!["26C62".to_string()])));
+
     for (i, spec) in [
         serde_json::json!([{"kext":"src/Bad.kext","match":ok}]),
+        serde_json::json!([{"kext":"src/Net.kext","match":ok,"level":"new"}]),
+        serde_json::json!([{"kext":"src/Net.kext","match":ok,"about":""}]),
+        serde_json::json!([{"kext":"src/Net.kext","match":ok,"macos":["27.3"]}]),
         serde_json::json!([{"kext":"src/Outer.kext","match":ok}]),
         serde_json::json!([{"kext":"src/Net.kext","match":{}}]),
         serde_json::json!([{"kext":"src/Net.kext"}]),
