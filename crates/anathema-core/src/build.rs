@@ -135,7 +135,6 @@ fn kernel_params(assets: &Path, test_vm: bool, pci: Option<&[(u16, u16)]>, class
         + &crate::kexts::linkable().map(|k| fingerprint(&assets.join(k.folder()))).collect::<String>()
         // a PC with the card of a new driver gets a second collection, and the parts know it
         + &format!(" {:?} ", crate::kexts::untried(assets, pci, classes))
-        + if crate::firmware::wifi_driver(pci).0 { "" } else { "no-wifi " }
 }
 
 /// What the boot partition is made from. It holds a copy of the kernel collection, and the kernel step has its own
@@ -523,8 +522,10 @@ pub fn run(a: &Args) -> Result<()> {
     // the JPEG; 22: airportd starts anew when a Wi-Fi card comes back, Installer Progress stays as a service and the start script ends a transfer;
     // 23: Sleep greyed out where the display cannot come back from it, audiomxd held back at an empty login window;
     // 24: without Metal, windows are minimised with the Scale effect into the application's icon;
-    // 25: WebKit draws into bitmaps also where only the processor's Metal layer for programs is there
-    const ROOT_REV: u32 = 25;
+    // 25: WebKit draws into bitmaps also where only the processor's Metal layer for programs is there;
+    // 26: a laptop's brightness is kept over a restart; 27: the wallpaper thumbnails, FSKit's extensions leave at SIGTERM (cache patch);
+    // 28: Apple's Bluetooth service starts through our launcher when an adapter is there
+    const ROOT_REV: u32 = 28;
     let installer_stamp = if installed {
         "installed".to_string()
     } else {
@@ -966,14 +967,14 @@ mod tests {
         assert!(first == second, "two default writes differ");
     }
 
-    /// An installation carried on after a Wi-Fi card was added or removed links the collection again.
+    /// The Wi-Fi driver is in every collection, so a card that comes later finds it there.
     #[test]
-    fn a_wifi_card_added_changes_the_kernel_step() {
+    fn a_wifi_card_does_not_change_the_kernel_step() {
         let d = std::env::temp_dir();
         let (without, with) = ([(0x8086, 0x15bc)], [(0x8086, 0x15bc), (0x8086, 0x2723)]);
         let of = |pci: &[(u16, u16)]| kernel_params(&d, false, Some(pci), &[]);
-        assert_ne!(of(&without), of(&with));
-        assert_eq!(of(&with), kernel_params(&d, false, None, &[]), "a PC nobody could ask keeps the driver");
+        assert_eq!(of(&without), of(&with));
+        assert_eq!(of(&with), kernel_params(&d, false, None, &[]), "a PC nobody could ask");
     }
 
     /// The kernel collection is copied onto the boot partition: a changed kext has to lay that out again.

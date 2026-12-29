@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 05:11:26 -0700
+Subject: [PATCH] merge the front worker's branch anathema-svga (gaps, no
+ waiting at barriers)
+
+---
+ src/gallium/drivers/svga/svga_pipe_sampler.c |  5 +--
+ src/gallium/frontends/lavapipe/lvp_execute.c | 34 +++++++++++++++++---
+ 2 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_sampler.c b/src/gallium/drivers/svga/svga_pipe_sampler.c
+index c46567d..ebe4a58 100644
+--- a/src/gallium/drivers/svga/svga_pipe_sampler.c
++++ b/src/gallium/drivers/svga/svga_pipe_sampler.c
+@@ -142,8 +142,9 @@ define_sampler_state_object(struct svga_context *svga,
+                             struct svga_sampler_state *ss,
+                             const struct pipe_sampler_state *ps)
+ {
+-   /* Direct3D takes 1 to 16; svga_create_sampler_state() makes it at least 1. */
+-   uint8_t max_aniso = (uint8_t) MIN2(ss->aniso_level, 16);
++   /* the device wants 1 to 16 with an anisotropic filter, and it is the
++    * program's to choose (255 was sent before: a strict device refuses it) */
++   uint8_t max_aniso = (uint8_t) CLAMP(ss->aniso_level, 1, 16);
+    bool anisotropic;
+    uint8 compare_func;
+    SVGA3dFilter filter;
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index 64ef865..64d1860 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -178,6 +178,7 @@ struct rendering_state {
+    size_t vb_sizes[PIPE_MAX_ATTRIBS]; //UINT32_MAX for unset
+    uint8_t vertex_buffer_index[PIPE_MAX_ATTRIBS]; /* temp storage to sort for start_vb */
+    struct cso_velems_state velem;
++   uint32_t velem_valid;   /* the locations that have an attribute */
+ 
+    bool disable_multisample;
+    enum gs_output gs_output_lines : 2;
+@@ -563,7 +564,23 @@ update_min_samples(struct rendering_state *state)
+ static void update_vertex_elements_buffer_index(struct rendering_state *state)
+ {
+    for (int i = 0; i < state->velem.count; i++)
+-      state->velem.velems[i].vertex_buffer_index = state->vertex_buffer_index[i] - state->start_vb;
++      state->velem.velems[i].vertex_buffer_index = state->vertex_buffer_index[i];   /* all of vb[] is bound, from 0 */
++}
++
++/* A location no attribute uses gets the first attribute's element, which every
++ * driver and u_vbuf take, not what an earlier pipeline (or nobody) left there.
++ */
++static void set_vertex_elements(struct rendering_state *state)
++{
++   uint32_t gaps = ~state->velem_valid & BITFIELD_MASK(state->velem.count);
++   if (!gaps || !state->velem_valid) {
++      cso_set_vertex_elements(state->cso, &state->velem);
++      return;
++   }
++   struct cso_velems_state filled = state->velem;
++   u_foreach_bit(i, gaps)
++      filled.velems[i] = state->velem.velems[ffs(state->velem_valid) - 1];
++   cso_set_vertex_elements(state->cso, &filled);
+ }
+ 
+ static void
+@@ -768,7 +785,7 @@ static void emit_state(struct rendering_state *state)
+    }
+ 
+    if (state->ve_dirty) {
+-      cso_set_vertex_elements(state->cso, &state->velem);
++      set_vertex_elements(state);
+       state->ve_dirty = false;
+    }
+ 
+@@ -1297,6 +1314,7 @@ static void handle_graphics_pipeline(struct lvp_pipeline *pipeline,
+       }
+ 
+       state->velem.count = util_last_bit(ps->vi->attributes_valid);
++      state->velem_valid = ps->vi->attributes_valid;
+       state->vb_dirty = true;
+       state->ve_dirty = true;
+    }
+@@ -3428,7 +3446,11 @@ static void handle_wait_events2(struct vk_cmd_queue_entry *cmd,
+ static void handle_pipeline_barrier(struct vk_cmd_queue_entry *cmd,
+                                     struct rendering_state *state)
+ {
+-   finish_fence(state);
++   /* The card runs the commands of a context in their order, and the program looks only
++    * after its fence: nothing to wait for (each wait is a round trip to the host).
++    */
++   if (!state->heap)
++      finish_fence(state);
+    state->asv_dirty |= asv_bind_barrier(&state->binder);
+ 
+    /* Handle emulated compressed images transitioning from ZERO_INITIALIZED.
+@@ -4175,6 +4197,7 @@ static void handle_set_vertex_input(struct vk_cmd_queue_entry *cmd,
+    const struct VkVertexInputBindingDescription2EXT *bindings = vertex_input->vertex_binding_descriptions;
+    const struct VkVertexInputAttributeDescription2EXT *attrs = vertex_input->vertex_attribute_descriptions;
+    int max_location = -1;
++   state->velem_valid = 0;
+    for (unsigned i = 0; i < vertex_input->vertex_attribute_description_count; i++) {
+       const struct VkVertexInputBindingDescription2EXT *binding = NULL;
+       unsigned location = attrs[i].location;
+@@ -4204,6 +4227,7 @@ static void handle_set_vertex_input(struct vk_cmd_queue_entry *cmd,
+          break;
+       }
+ 
++      state->velem_valid |= BITFIELD_BIT(location);
+       if ((int)location > max_location)
+          max_location = location;
+    }
+@@ -6272,7 +6296,9 @@ VkResult lvp_execute_cmds(struct lvp_device *device,
+       }
+    }
+ 
+-   finish_fence(state);
++   /* the submit's own fence is what the program waits for (lvp_device.c) */
++   if (!state->heap)
++      finish_fence(state);
+ 
+    util_dynarray_foreach (&state->push_desc_sets, struct lvp_descriptor_set *, set)
+       lvp_descriptor_set_destroy(device, *set);

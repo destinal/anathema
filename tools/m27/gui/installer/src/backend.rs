@@ -28,9 +28,11 @@ pub enum Cmd {
     /// write the hardware report to the installer's USB drive
     SaveReport,
     LicenceFetch,
+    /// offline with a copy of macOS on the USB drive: is the firmware this PC needs there too?
+    StickFirmware,
     Disks,
     /// The user confirmed erasing this disk, having agreed to the licence with this digest.
-    InstallStart { disk: Disk, licence_sha256: String, firmware: Vec<String>, macos: Option<u64>, place: Place },
+    InstallStart { disk: Disk, licence_sha256: String, macos: Option<u64>, place: Place },
     /// The user confirmed erasing a drive that holds only an unfinished installation of ours.
     EraseUnfinished(Disk),
     /// look at what "Put my other system first" would do, do it (or undo it)
@@ -66,7 +68,7 @@ pub struct Shared {
     target: Mutex<Option<Target>>,
     licence_sha: Mutex<String>,
     /// the firmware licences that were agreed to
-    firmware_sha: Mutex<Vec<String>>,
+    stick_looked: AtomicBool,
     macos_size: Mutex<Option<u64>>,
     busy_net: AtomicBool,
     /// the newest network command that arrived while another one was under way; it runs when that one ends
@@ -172,7 +174,7 @@ impl Backend {
             firmware_core: Running::default(),
             target: Mutex::new(None),
             licence_sha: Mutex::new(String::new()),
-            firmware_sha: Mutex::new(vec![]),
+            stick_looked: AtomicBool::new(false),
             macos_size: Mutex::new(None),
             busy_net: AtomicBool::new(false),
             net_next: Mutex::new(None),
@@ -194,6 +196,9 @@ impl Backend {
         sh.set(|s| s.vendor = vendor);
         let pack = sh.platform.wifi_pack();
         sh.log("info", format!("{}; kexts, loader and companion app from bundle {}; engine {} holds {}; installer {} ({}, {}); image {}", versions.line(), versions.bundle, versions.engine_commit, versions.engine_contains, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
+        if versions.ready_files {
+            sh.log("warn", "TEST: uses ready files (this image is for tests only, not for anyone's PC)");
+        }
         if versions.safe_mode {
             sh.log("warn", "started in safe mode (kernel arguments for PCs that do not come up with the usual ones)");
         }
@@ -201,8 +206,10 @@ impl Backend {
         if let Some(m) = &media {
             sh.log("info", format!("the USB drive this PC was started from has a copy of macOS ({}): no connection is needed", m.display()));
         }
+        let texts = sh.platform.firmware_texts();
         sh.set(|s| {
             s.media = media;
+            s.firmware_texts = texts.map(Into::into);
             s.hw.ram_mib = ram;
             s.hw.cpus = cpus;
             s.hw.on_battery = battery;
@@ -300,6 +307,7 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
         Cmd::HwCheck => guarded(&sh.busy_hw, || hw_check(sh)),
         Cmd::SaveReport => save_report(sh),
         Cmd::LicenceFetch => guarded(&sh.busy_licence, || licence_fetch(sh)),
+        Cmd::StickFirmware => stick_look(sh),
         Cmd::Disks => {
             let d = sh.platform.disks();
             // asked before the lists are shown: once a drive is chosen it may be erased, and the answer with it
@@ -321,8 +329,7 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
                 s.disks_loaded = true;
             });
         }
-        Cmd::InstallStart { disk, licence_sha256, firmware, macos, place } => guarded(&sh.busy_install, || {
-            *sh.firmware_sha.lock().unwrap() = firmware;
+        Cmd::InstallStart { disk, licence_sha256, macos, place } => guarded(&sh.busy_install, || {
             *sh.licence_sha.lock().unwrap() = licence_sha256;
             *sh.macos_size.lock().unwrap() = macos;
             sh.set(|s| s.install.place = place);
@@ -511,6 +518,10 @@ fn online(sh: &Arc<Shared>, iface: &str, ip: Ipv4, manual: bool) {
         s.net.manual = manual;
         s.net.problem = None;
     });
+    if sh.state.lock().unwrap().gaps != Gaps::default() {
+        let sh = sh.clone();
+        std::thread::spawn(move || firmware_again_online(&sh));
+    }
     check_apple(sh);
 }
 
@@ -1003,7 +1014,8 @@ fn licence_fetch(sh: &Arc<Shared>) {
         CoreEvent::Log { text, .. } | CoreEvent::Text(text) => sh.core_log("info", text),
         _ => {}
     });
-    let firmware = if matches!(r, Ok(3)) { firmware_terms(sh, &cache) } else { vec![] };
+    // with a connection the core downloads what the drive lacks
+    let gaps = if matches!(r, Ok(3)) && no_network(sh) { stick_lacks(sh, &cache) } else { Gaps::default() };
     let _ = std::fs::remove_dir_all(&cache);
     let lic = match (r, got) {
         // exit 3 is the core saying "here is the licence, nothing was downloaded"
@@ -1024,46 +1036,82 @@ fn licence_fetch(sh: &Arc<Shared>) {
     }
     sh.set(|s| {
         s.licence = lic;
-        s.firmware = firmware;
+        s.gaps = gaps;
     });
 }
 
-fn firmware_args(cmd: &core::CoreCmd, cache: String) -> Vec<String> {
+fn no_network(sh: &Shared) -> bool {
+    sh.state.lock().unwrap().net.phase != NetPhase::Online
+}
+
+/// For the network page: says there, while connecting can still help, that the drive lacks this PC's firmware.
+fn stick_look(sh: &Arc<Shared>) {
+    // an installation without a connection needs the copy of macOS on the drive
+    if sh.state.lock().unwrap().media.is_none() || !no_network(sh) {
+        return;
+    }
+    if sh.stick_looked.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let cache = sh.platform.temp_dir().join("stick-look");
+    let _ = std::fs::remove_dir_all(&cache);
+    let gaps = stick_lacks(sh, &cache);
+    let _ = std::fs::remove_dir_all(&cache);
+    sh.set(|s| s.stick_gaps = Some(gaps));
+}
+
+/// A connection came after the licence was read from a drive that lacked something: the installation downloads it now.
+fn firmware_again_online(sh: &Arc<Shared>) {
+    sh.set(|s| {
+        if s.install.phase == Phase::Idle {
+            s.gaps = Gaps::default();
+        }
+    });
+}
+
+/// `file`: the firmware on the USB drive. Offline, nothing else is asked, and what is not there is said.
+fn firmware_args(cmd: &core::CoreCmd, cache: String, file: Option<&std::path::Path>, offline: bool) -> Vec<String> {
     let mut a = vec!["firmware".to_string(), "--cache".into(), cache];
+    if file.is_some() || offline {
+        let file = file.unwrap_or(std::path::Path::new("/run/anathema/macos.firmware"));
+        a.extend(["--from".to_string(), file.display().to_string()]);
+    }
+    if offline {
+        a.push("--offline".into());
+    }
     if let Some(d) = &cmd.assets {
         a.extend(["--assets".to_string(), d.display().to_string()]);
     }
     a
 }
 
-/// The licences of the firmware this PC's cards need. Whatever goes wrong here is no reason to stop: then nobody is
-/// asked, and the card stays without its firmware.
-fn firmware_terms(sh: &Arc<Shared>, cache: &std::path::Path) -> Vec<FirmwareTerms> {
+/// Notes whose card goes without its firmware. `package`: a graphics card's, which its maker offers as one big package.
+fn gap(gaps: &mut Gaps, name: &str, package: bool) {
+    if package {
+        gaps.graphics = true;
+    } else if name.contains("ibt") || name.contains("ar3k") {
+        gaps.bluetooth = true;
+    } else {
+        gaps.wifi = true;
+    }
+}
+
+/// What this PC's cards need and the USB drive lacks. Whatever goes wrong here is no reason to stop.
+fn stick_lacks(sh: &Arc<Shared>, cache: &std::path::Path) -> Gaps {
     let cmd = sh.platform.core();
-    let mut terms = vec![];
-    let r = core::run(&cmd, &firmware_args(&cmd, cache.display().to_string()), None, &Running::default(), &|l| sh.raw_event(l), &mut |e| match e {
-        CoreEvent::FirmwareLicence { sha256, text, card, bytes, from } => {
-            let digest: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-            let maker = match card.split(':').next() {
-                Some("8086") => "Intel",
-                Some("14c3") => "MediaTek",
-                Some("17cb") => "Qualcomm",
-                Some("10ec") => "Realtek",
-                Some("10de") => "NVIDIA",
-                _ => "The maker",
-            };
-            if digest == sha256 && !text.trim().is_empty() {
-                terms.push(FirmwareTerms { maker, graphics: maker == "NVIDIA", text: text.into(), sha256, bytes, from });
-            } else {
-                sh.log("warn", format!("firmware: {maker}'s licence does not match its checksum"));
-            }
+    let file = sh.platform.firmware_file();
+    let mut gaps = Gaps::default();
+    let r = core::run(&cmd, &firmware_args(&cmd, cache.display().to_string(), file.as_deref(), true), None, &Running::default(), &|l| sh.raw_event(l), &mut |e| match e {
+        CoreEvent::FirmwareMissing { name, package } => {
+            sh.log("warn", format!("firmware: {name} is not on the USB drive"));
+            gap(&mut gaps, &name, package);
         }
-        CoreEvent::Error { code, text, .. } if code != "licence" => sh.core_log("warn", text),
+        CoreEvent::Error { text, .. } => sh.core_log("warn", text),
         CoreEvent::Log { text, .. } | CoreEvent::Text(text) => sh.core_log("info", text),
         _ => {}
     });
-    sh.log("info", format!("firmware: {} licences to ask about ({})", terms.len(), match r { Ok(c) => format!("exit {c}"), Err(e) => e }));
-    terms
+    sh.log("info", format!("firmware: looked at the USB drive ({})", match r { Ok(c) => format!("exit {c}"), Err(e) => e }));
+    gaps
 }
 
 /// `fetch --media` when the installer's USB drive has a copy of macOS.
@@ -1464,21 +1512,26 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     let out = target.work.join("out");
 
     // the cards' firmware comes beside macOS. It never fails the installation: a card without it is said in the log
-    let accepted = sh.firmware_sha.lock().unwrap().clone();
-    let beside = (!accepted.is_empty()).then(|| {
+    let (file, offline) = (sh.platform.firmware_file(), no_network(sh));
+    // also when no card here needs any: the drive's file is kept on the installed system for a card put in later
+    let beside = (file.is_some() || !offline).then(|| {
         let (sh, cache) = (sh.clone(), cache.clone());
         std::thread::spawn(move || {
             let cmd = sh.platform.core();
-            let mut args = firmware_args(&cmd, cache);
-            args.extend(["--accept-licence".to_string(), accepted.join(",")]);
+            let args = firmware_args(&cmd, cache, file.as_deref(), offline);
             let r = core::run(&cmd, &args, None, &sh.firmware_core, &|l| sh.raw_event(l), &mut |e| match e {
                 CoreEvent::Error { text, .. } => sh.core_log("warn", text),
+                // also what was fine at the look and isn't now: the card goes without, and the last page says it
+                CoreEvent::FirmwareMissing { name, package } => {
+                    sh.log("warn", format!("firmware: {name} could not be read from the USB drive"));
+                    sh.set(|s| gap(&mut s.gaps, &name, package));
+                }
                 CoreEvent::Log { text, .. } | CoreEvent::Text(text) => sh.core_log("info", text),
                 _ => {}
             });
             match r {
-                Ok(0) | Ok(3) => sh.log("info", "firmware: downloaded"),
-                Ok(c) => sh.log("warn", format!("firmware: not downloaded (exit {c}); that card stays without it")),
+                Ok(0) => sh.log("info", "firmware: in place"),
+                Ok(c) => sh.log("warn", format!("firmware: not fetched (exit {c}); that card stays without it")),
                 Err(e) => sh.log("warn", format!("firmware: {e}")),
             }
         })

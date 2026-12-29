@@ -69,6 +69,12 @@ if grep -q 'anathema\.boot=fs' /proc/cmdline; then
 	else
 		say "no firmware pack on the boot medium (waited $n quarter seconds)"
 	fi
+	# what Wi-Fi cards need under macOS, for the installation: the stick is let go of here. Its files are checked
+	# one by one when they are taken
+	if mountpoint -q $media && [ -f $media/anathema/macos.firmware ]; then
+		cp $media/anathema/macos.firmware $media/anathema/macos.firmware.txt /run/anathema/ ||
+			say "the macOS firmware could not be read off the stick: it is downloaded instead"
+	fi
 	mountpoint -q $media && umount $media
 fi
 

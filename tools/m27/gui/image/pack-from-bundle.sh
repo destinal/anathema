@@ -14,6 +14,8 @@
 # --stick-licenses  a folder of licence texts (plain files: the GPL and LGPL texts of the base system, our
 #           notices) to put on the stick under LICENSES beside the firmware licences. The initramfs, and with it
 #           the image id, is the same with or without them.
+# ANATHEMA_FIRMWARE_HAVE  an earlier macos.firmware: firmware-file.py takes what still counts instead of downloading it
+# ANATHEMA_NVIDIA_PACKAGE  a copy of NVIDIA's driver package that firmware.json pins (550 MB), instead of downloading it
 # ANATHEMA_FWEXTRA  a folder that already has the files of board/firmware-extra.txt, instead of downloading them
 #
 # The release files and the licence archive of the finished image are made by licence-archive.py, beside this script.
@@ -28,7 +30,7 @@
 #   - the companion app in the bundle has the version of the system this release installs
 #   - the bundle's core can bind a download to the licence that was read, its m27aot has the Cranelift backend and its
 #     runtime objects are new enough for that m27aot
-#   - no test-runtime marker (the bundle's runtime must have its manifest)
+#   - no test-runtime marker (the bundle's runtime must have its manifest), nothing that uses ready files
 #   - the kernel step of an installation works with the bundle's drivers, for a PC with the card of every new one
 #   - the bundle has AnathemaDriveGuard.kext: without it macOS changes the drives of a firmware RAID
 #   - the debug port: its code is in the installer and stays closed unless a boot parameter (anathema.debug)
@@ -93,6 +95,7 @@ head_commit=$(git -C "$src" rev-parse HEAD)
 # still belong to this source, and the installer is the newer one (a fix to the installer after the bundle was cut).
 git -C "$src" merge-base --is-ancestor "$cut_from" "$head_commit" || { echo "pack-from-bundle.sh: the bundle was cut from $cut_from, which the checkout ($head_commit) does not contain" >&2; exit 1; }
 [ -z "$(git -C "$src" diff --name-only "$cut_from" "$head_commit" | grep -v -e '^tools/m27/gui/' -e '^tools/release/' -e '^tools/notices/' -e '^tools/m27/online/' -e '^docs/' -e '^crates/anathema-update/tests/' -e '^.github/workflows/' -e '^crates/anathema-flash/' -e '^installers/')" ] || { echo "pack-from-bundle.sh: the checkout differs from the bundle's commit $cut_from in something the engine is built from" >&2; exit 1; }
+"$here/no-ready-files.sh" "$b"
 [ -f "$b/assets/rt/rt.manifest" ] || { echo "pack-from-bundle.sh: the bundle's runtime has no manifest (a test runtime)" >&2; exit 1; }
 # each of these would only show on the user's PC: at the download, at the first program, or as a panic at launchd
 for k in AnathemaAMFI AnathemaSandbox; do [ -f "$b/assets/$k.kext/Contents/MacOS/$k" ] || { echo "pack-from-bundle.sh: the bundle has no $k.kext; macOS does not start without it" >&2; exit 1; }; done
@@ -220,8 +223,10 @@ python3 "$img/mkefi.py" --stub "$work/target-stub/x86_64-unknown-uefi/release/an
 	--initrd "$dist/initramfs.img" --cmdline "quiet loglevel=3 vt.global_cursor_default=0 console=tty0 " --out "$dist/anathema-installer.efi"
 python3 "$img/mkefi.py" --in "$dist/anathema-installer.efi" --out "$dist/anathema-installer-safe.efi" \
 	--add-cmdline "i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0 anathema.safe"
+say "the firmware macOS needs for Wi-Fi, Bluetooth and NVIDIA cards, for every drive"
+python3 "$img/firmware-file.py" "$dist/macos.firmware" ${ANATHEMA_FIRMWARE_HAVE:+--have "$ANATHEMA_FIRMWARE_HAVE"} ${ANATHEMA_NVIDIA_PACKAGE:+--package "$ANATHEMA_NVIDIA_PACKAGE"} --texts "$dist/macos-firmware-licences"
 mkdir "$work/stick-licenses"
-cp "$stage/pack/lib/firmware/LICENSES"/* "$img"/licenses/*.txt "$work/stick-licenses/"
+cp "$stage/pack/lib/firmware/LICENSES"/* "$img"/licenses/*.txt "$dist"/macos-firmware-licences/* "$work/stick-licenses/"
 if [ -n "$extra" ]; then
 	for f in "$extra"/*; do
 		[ -f "$f" ] || { echo "pack-from-bundle.sh: --stick-licenses: $(basename "$f") is not a plain file" >&2; exit 1; }
@@ -230,7 +235,7 @@ if [ -n "$extra" ]; then
 	done
 fi
 python3 "$img/mkimage.py" --efi "$dist/anathema-installer.efi" --pack "$dist/wifi.sqfs" --id "$id" \
-	--licenses "$work/stick-licenses" --out "$dist/anathema-installer.img"
+	--licenses "$work/stick-licenses" --macos-firmware "$dist/macos.firmware" --out "$dist/anathema-installer.img"
 
 say "checks on the finished files"
 # every archive of the initramfs, unpacked by a reader that needs no root (device nodes are skipped)
@@ -256,6 +261,7 @@ while True:
 (cd "$work/verify/opt/anathema" && find anathema-core assets -type f | sort) | diff - "$work/bundle-files.txt" > /dev/null || { echo "pack-from-bundle.sh: the image's engine folder does not hold exactly the bundle's files" >&2; exit 1; }
 (cd "$work/verify/opt/anathema" && sha256sum $(cut -c67- "$work/build-info.sha256")) > "$dist/engine-sha256.txt"
 echo "engine files identical to the bundle: $(grep -c ': OK$' "$dist/engine-check.txt") of $(wc -l < "$work/build-info.sha256") (dist/engine-sha256.txt)"
+"$here/no-ready-files.sh" "$work/verify"
 [ ! -e "$work/verify/etc/anathema/dev-rt" ] || { echo "pack-from-bundle.sh: a test-runtime marker is in the image" >&2; exit 1; }
 for f in anathema-installer.efi anathema-installer-safe.efi; do
 	python3 "$img/mkefi.py" --in "$dist/$f" --show > "$dist/$f.show.txt"

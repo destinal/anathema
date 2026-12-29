@@ -1,0 +1,223 @@
+From 5a91c99777f9ba60819b0497f145dc4916a8f364 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 01:48:34 -0700
+Subject: [PATCH 18/29] svga: images whose views store, not their own format;
+ bgra8 is stored through r32_uint
+
+---
+ src/gallium/drivers/svga/svga_format.h        | 13 +++++
+ src/gallium/drivers/svga/svga_image_view.c    |  4 ++
+ src/gallium/drivers/svga/svga_nir_passes.c    | 52 +++++++++++++++++++
+ src/gallium/drivers/svga/svga_nir_passes.h    |  6 +++
+ src/gallium/drivers/svga/svga_nir_to_dxbc.c   |  3 +-
+ .../drivers/svga/svga_resource_texture.c      | 15 ++++++
+ src/gallium/drivers/svga/svga_shader.c        |  3 ++
+ src/gallium/drivers/svga/svga_shader.h        |  1 +
+ src/gallium/drivers/svga/svga_shader_nir.c    |  6 +++
+ 9 files changed, 102 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/svga/svga_format.h b/src/gallium/drivers/svga/svga_format.h
+index 9006fc1..d062c6f 100644
+--- a/src/gallium/drivers/svga/svga_format.h
++++ b/src/gallium/drivers/svga/svga_format.h
+@@ -131,4 +131,17 @@ svga_is_dx_format_supported(struct pipe_screen *screen,
+                             unsigned storage_sample_count,
+                             unsigned bindings);
+ 
++/* A surface in BGRA order has no typed view a shader may write but R32_UINT
++ * (D3D11's rule); the shader packs an RGBA8 view's colors itself then.
++ */
++static inline bool
++svga_image_is_packed(enum pipe_format resource, enum pipe_format view)
++{
++   return view == PIPE_FORMAT_R8G8B8A8_UNORM &&
++          (resource == PIPE_FORMAT_B8G8R8A8_UNORM ||
++           resource == PIPE_FORMAT_B8G8R8A8_SRGB ||
++           resource == PIPE_FORMAT_B8G8R8X8_UNORM ||
++           resource == PIPE_FORMAT_B8G8R8X8_SRGB);
++}
++
+ #endif /* SVGA_FORMAT_H_ */
+diff --git a/src/gallium/drivers/svga/svga_image_view.c b/src/gallium/drivers/svga/svga_image_view.c
+index ffa3dfc..cd27bde 100644
+--- a/src/gallium/drivers/svga/svga_image_view.c
++++ b/src/gallium/drivers/svga/svga_image_view.c
+@@ -43,6 +43,10 @@ svga_create_uav_image(struct svga_context *svga,
+       return SVGA3D_INVALID_ID;
+ 
+    struct pipe_resource *res = image->resource;
++   if (res->target != PIPE_BUFFER &&
++       svga_image_is_packed(res->format, image->format))
++      svga_format = SVGA3D_R32_UINT;
++
+    struct svga_winsys_surface *surf;
+    unsigned resourceDim;
+ 
+diff --git a/src/gallium/drivers/svga/svga_nir_passes.c b/src/gallium/drivers/svga/svga_nir_passes.c
+index 413ae5d..6d57459 100644
+--- a/src/gallium/drivers/svga/svga_nir_passes.c
++++ b/src/gallium/drivers/svga/svga_nir_passes.c
+@@ -3058,3 +3058,55 @@ svga_nir_lower_load_output(nir_shader *nir)
+    }
+    return progress;
+ }
++
++
++static bool
++lower_packed_image(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const uint32_t mask = *(const uint32_t *)data;
++   const bool load = intr->intrinsic == nir_intrinsic_image_load;
++
++   if ((!load && intr->intrinsic != nir_intrinsic_image_store) ||
++       !nir_src_is_const(intr->src[0]))
++      return false;
++
++   const unsigned unit =
++      nir_intrinsic_range_base(intr) + nir_src_as_uint(intr->src[0]);
++   if (unit >= 32 || !(mask & (1u << unit)))
++      return false;
++
++   nir_intrinsic_set_format(intr, PIPE_FORMAT_R32_UINT);
++   if (load) {
++      nir_def *color[4];
++
++      b->cursor = nir_after_instr(&intr->instr);
++      nir_intrinsic_set_dest_type(intr, nir_type_uint32);
++      nir_def *word = nir_channel(b, &intr->def, 0);
++      for (unsigned c = 0; c < 4; c++) {
++         nir_def *byte = nir_iand_imm(b, nir_ushr_imm(b, word, 8 * c), 0xff);
++         color[c] = nir_fmul_imm(b, nir_u2f32(b, byte), 1.0 / 255.0);
++      }
++      nir_def *res = nir_vec(b, color, intr->def.num_components);
++      nir_def_rewrite_uses_after(&intr->def, res);
++   } else {
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def *word = nir_imm_int(b, 0);
++      for (unsigned c = 0; c < intr->src[3].ssa->num_components; c++) {
++         nir_def *v = nir_fsat(b, nir_channel(b, intr->src[3].ssa, c));
++         v = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, v, 255.0), 0.5));
++         word = nir_ior(b, word, nir_ishl_imm(b, v, 8 * c));
++      }
++      nir_intrinsic_set_src_type(intr, nir_type_uint32);
++      nir_src_rewrite(&intr->src[3], nir_replicate(b, word, 4));
++      intr->num_components = 4;
++   }
++   return true;
++}
++
++
++bool
++svga_nir_lower_packed_images(nir_shader *nir, uint32_t mask)
++{
++   return nir_shader_intrinsics_pass(nir, lower_packed_image,
++                                     nir_metadata_control_flow, &mask);
++}
+diff --git a/src/gallium/drivers/svga/svga_nir_passes.h b/src/gallium/drivers/svga/svga_nir_passes.h
+index 8daff29..7ec5a9a 100644
+--- a/src/gallium/drivers/svga/svga_nir_passes.h
++++ b/src/gallium/drivers/svga/svga_nir_passes.h
+@@ -239,4 +239,10 @@ svga_nir_lower_tcs_phase(nir_shader *nir, bool control_point_phase);
+ bool
+ svga_nir_lower_load_output(nir_shader *nir);
+ 
++/* Loads and stores of the images in the mask, RGBA8 to the shader, go
++ * through an R32_UINT view.
++ */
++bool
++svga_nir_lower_packed_images(nir_shader *nir, uint32_t mask);
++
+ #endif /* SVGA_NIR_PASSES_H */
+diff --git a/src/gallium/drivers/svga/svga_nir_to_dxbc.c b/src/gallium/drivers/svga/svga_nir_to_dxbc.c
+index 4ae5186..0cffedb 100644
+--- a/src/gallium/drivers/svga/svga_nir_to_dxbc.c
++++ b/src/gallium/drivers/svga/svga_nir_to_dxbc.c
+@@ -1604,7 +1604,8 @@ emit_image_declarations(struct svga_ntd_emitter *emit)
+             res_dim = VGPU10_RESOURCE_DIMENSION_TEXTURE3D;
+ 
+          svga_dxbc_emit_uav_typed_declaration(
+-            emit->module, uav_index, res_dim, ret_type,
++            emit->module, uav_index, res_dim,
++            emit->key.images[unit].packed ? VGPU10_RETURN_TYPE_UINT : ret_type,
+             emit->nir->info.uses_memory_barrier);
+ 
+          emit->uav_declared |= 1u << uav_index;
+diff --git a/src/gallium/drivers/svga/svga_resource_texture.c b/src/gallium/drivers/svga/svga_resource_texture.c
+index ab2e4f1..e644d46 100644
+--- a/src/gallium/drivers/svga/svga_resource_texture.c
++++ b/src/gallium/drivers/svga/svga_resource_texture.c
+@@ -1019,6 +1019,18 @@ svga_texture_create(struct pipe_screen *screen,
+ 
+    tex->key.numMipLevels = template->last_level + 1;
+ 
++   /* A format without storage of its own may still get it by its views
++    * (Vulkan's extended usage): the surface is made as for sampling, and
++    * gets the flag below.
++    */
++   const bool storage_by_views =
++      svgascreen->sws->have_gl43 && template->nr_samples < 2 &&
++      (bindings & PIPE_BIND_SHADER_IMAGE) &&
++      svga_translate_format(svgascreen, template->format, bindings) ==
++         SVGA3D_FORMAT_INVALID;
++   if (storage_by_views)
++      bindings &= ~PIPE_BIND_SHADER_IMAGE;
++
+    tex->key.format = svga_translate_format(svgascreen, template->format,
+                                            bindings);
+    if (tex->key.format == SVGA3D_FORMAT_INVALID) {
+@@ -1076,6 +1088,9 @@ svga_texture_create(struct pipe_screen *screen,
+           tex->key.flags |= SVGA3D_SURFACE_BIND_UAVIEW;
+        }
+    }
++   if (storage_by_views && !util_format_is_depth_or_stencil(template->format) &&
++       !util_format_is_compressed(template->format))
++      tex->key.flags |= SVGA3D_SURFACE_BIND_UAVIEW;
+ 
+    SVGA_DBG(DEBUG_DMA, "surface_create for texture\n");
+    bool invalidated;
+diff --git a/src/gallium/drivers/svga/svga_shader.c b/src/gallium/drivers/svga/svga_shader.c
+index bfb76e4..8a10370 100644
+--- a/src/gallium/drivers/svga/svga_shader.c
++++ b/src/gallium/drivers/svga/svga_shader.c
+@@ -507,6 +507,9 @@ svga_init_shader_key_common(const struct svga_context *svga,
+                   vgpu10_return_type(cur_image_view->desc.format);
+ 
+                key->images[i].is_array = resource->array_size > 1;
++               key->images[i].packed =
++                  svga_image_is_packed(resource->format,
++                                       cur_image_view->desc.format);
+ 
+                /* Save the image resource target in the shader key because
+                 * for single layer image view, the resource target in the
+diff --git a/src/gallium/drivers/svga/svga_shader.h b/src/gallium/drivers/svga/svga_shader.h
+index 0614202..c2be6a2 100644
+--- a/src/gallium/drivers/svga/svga_shader.h
++++ b/src/gallium/drivers/svga/svga_shader.h
+@@ -169,6 +169,7 @@ struct svga_compile_key
+       enum pipe_texture_target resource_target;
+       unsigned is_array:1;
+       unsigned is_single_layer:1;
++      unsigned packed:1;             /* RGBA8 kept in an R32_UINT view */
+       unsigned uav_index;
+    } images[PIPE_MAX_SHADER_IMAGES];
+ 
+diff --git a/src/gallium/drivers/svga/svga_shader_nir.c b/src/gallium/drivers/svga/svga_shader_nir.c
+index 8ad020b..fa08882 100644
+--- a/src/gallium/drivers/svga/svga_shader_nir.c
++++ b/src/gallium/drivers/svga/svga_shader_nir.c
+@@ -747,6 +747,12 @@ svga_nir_compile_shader(struct svga_context *svga,
+       NIR_PASS(_, nir, svga_nir_lower_vertex_id, bias_index);
+    }
+ 
++   uint32_t packed_images = 0;
++   for (unsigned i = 0; i < ARRAY_SIZE(key->images); i++)
++      packed_images |= key->images[i].packed ? 1u << i : 0;
++   if (packed_images)
++      NIR_PASS(_, nir, svga_nir_lower_packed_images, packed_images);
++
+    NIR_PASS(_, nir, svga_nir_lower_txp);
+ 
+    /* svga_nir_lower_tex() unnormalizes with the texture size, which
+-- 
+2.98.0
+

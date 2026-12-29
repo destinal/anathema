@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 04:13:08 -0700
+Subject: [PATCH] svga: the sampler's own anisotropy instead of 255; exact
+ maths is marked at each instruction, the shader's flag alone isn't enough for
+ vmware workstation
+
+---
+ src/gallium/drivers/svga/svga_dxbc_emit.c    | 13 +++++++++++--
+ src/gallium/drivers/svga/svga_dxbc_emit.h    |  5 +++--
+ src/gallium/drivers/svga/svga_nir_to_dxbc.c  |  8 ++++----
+ src/gallium/drivers/svga/svga_pipe_sampler.c |  3 ++-
+ 4 files changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_dxbc_emit.c b/src/gallium/drivers/svga/svga_dxbc_emit.c
+index 4642069..bc53e2d 100644
+--- a/src/gallium/drivers/svga/svga_dxbc_emit.c
++++ b/src/gallium/drivers/svga/svga_dxbc_emit.c
+@@ -54,6 +54,7 @@ struct svga_dxbc_emitter
+ 
+    bool debug_dxbc;              /* dump tokens/signatures when set */
+    bool uses_precise_qualifier;  /* disables the refactoringAllowed flag */
++   bool as_written;              /* instructions emitted now are "precise" */
+ 
+    /* shader limits, copied from the screen at init time */
+    unsigned max_vs_inputs;
+@@ -217,6 +218,13 @@ svga_dxbc_emit_instruction_opn(struct svga_dxbc_emitter *emit,
+    for (unsigned i = 0; i < num_dsts; i++)
+       token.saturate |= dsts[i].Saturate;
+ 
++   /* The shader's own flag (refactoringAllowed) isn't enough for VMware
++    * Workstation: it still made 0 of inf - inf. The mark per instruction
++    * names the components it is for.
++    */
++   if (emit->as_written && emit->version >= 50 && num_dsts)
++      token.preciseValues = dsts[0].WriteMask;
++
+    begin_emit_instruction(emit);
+    if (!emit_dword(emit, token.value)) {
+       emit->inst_start_token = 0;
+@@ -2006,9 +2014,10 @@ svga_dxbc_dump_dx10_shader_tokens(struct svga_dxbc_emitter *emit,
+ 
+ 
+ void
+-svga_dxbc_calculate_as_written(struct svga_dxbc_emitter *emit)
++svga_dxbc_calculate_as_written(struct svga_dxbc_emitter *emit, bool on)
+ {
+-   emit->uses_precise_qualifier = true;
++   emit->as_written = on;
++   emit->uses_precise_qualifier |= on;
+ }
+ 
+ /**
+diff --git a/src/gallium/drivers/svga/svga_dxbc_emit.h b/src/gallium/drivers/svga/svga_dxbc_emit.h
+index 5b3d6ec..dfcdcca 100644
+--- a/src/gallium/drivers/svga/svga_dxbc_emit.h
++++ b/src/gallium/drivers/svga/svga_dxbc_emit.h
+@@ -25,9 +25,10 @@ struct svga_compile_key;
+ struct svga_dxbc_emitter;
+ 
+ 
+-/* The host must calculate as written: x - x is no 0 for an infinite x. */
++/* The host must calculate the instructions from here on as written (until
++ * off): x - x is no 0 for an infinite x. */
+ void
+-svga_dxbc_calculate_as_written(struct svga_dxbc_emitter *emit);
++svga_dxbc_calculate_as_written(struct svga_dxbc_emitter *emit, bool on);
+ 
+ /* Module lifetime and output: svga_dxbc_module_init() emits the header,
+  * svga_dxbc_module_complete() the final RET and the shader length.
+diff --git a/src/gallium/drivers/svga/svga_nir_to_dxbc.c b/src/gallium/drivers/svga/svga_nir_to_dxbc.c
+index b13c80f..cbb2a3a 100644
+--- a/src/gallium/drivers/svga/svga_nir_to_dxbc.c
++++ b/src/gallium/drivers/svga/svga_nir_to_dxbc.c
+@@ -4372,9 +4372,6 @@ emit_alu(struct svga_ntd_emitter *emit, nir_alu_instr *instr)
+    struct svga_ureg_dst dst[2];
+    unsigned num_dsts = 1;
+ 
+-   if (instr->fp_math_ctrl)
+-      svga_dxbc_calculate_as_written(emit->module);
+-
+    /* Almost everything here is 32-bit only, and the check after the
+     * switch rejects the rest. The few ops that take or produce a double
+     * set this to opt out of it.
+@@ -7901,7 +7898,10 @@ emit_block(struct svga_ntd_emitter *emit, struct nir_block *block)
+          if (alu->op == nir_op_fsat && nir_legacy_fsat_folds(alu))
+             break;
+ 
+-         if (!emit_alu(emit, alu))
++         svga_dxbc_calculate_as_written(emit->module, alu->fp_math_ctrl != 0);
++         bool alu_ok = emit_alu(emit, alu);
++         svga_dxbc_calculate_as_written(emit->module, false);
++         if (!alu_ok)
+             return false;
+          break;
+       }
+diff --git a/src/gallium/drivers/svga/svga_pipe_sampler.c b/src/gallium/drivers/svga/svga_pipe_sampler.c
+index caebdcc..c46567d 100644
+--- a/src/gallium/drivers/svga/svga_pipe_sampler.c
++++ b/src/gallium/drivers/svga/svga_pipe_sampler.c
+@@ -142,7 +142,8 @@ define_sampler_state_object(struct svga_context *svga,
+                             struct svga_sampler_state *ss,
+                             const struct pipe_sampler_state *ps)
+ {
+-   uint8_t max_aniso = (uint8_t) 255; /* XXX fix me */
++   /* Direct3D takes 1 to 16; svga_create_sampler_state() makes it at least 1. */
++   uint8_t max_aniso = (uint8_t) MIN2(ss->aniso_level, 16);
+    bool anisotropic;
+    uint8 compare_func;
+    SVGA3dFilter filter;

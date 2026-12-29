@@ -26,7 +26,24 @@ fn serial_of(name: &str) -> String {
 /// `base`: the drive's folder in sysfs.
 fn serial_in(base: &str) -> String {
     let serial = scsi_serial(base);
-    if on_usb(Path::new(base)) { usb_serial(&serial, Path::new(base), Path::new("/sys/block")) } else { serial }
+    if on_usb(Path::new(base)) {
+        usb_serial(&serial, Path::new(base), Path::new("/sys/block"))
+    } else if serial.is_empty() {
+        pvscsi_place(Path::new(base)).unwrap_or_default()
+    } else {
+        serial
+    }
+}
+
+/// VMware gives its virtual SCSI disks a number only if the machine's file says disk.EnableUUID, which hardly anybody
+/// sets. Such a disk can't be swapped for another behind the same place, so the place on the controller tells it apart.
+fn pvscsi_place(base: &Path) -> Option<String> {
+    let path = fs::canonicalize(base).ok()?;
+    let card = path.ancestors().find(|p| rd(p.join("vendor")) == "0x15ad" && rd(p.join("device")) == "0x07c0")?;
+    // host:channel:target:unit; the host's number is only the order the drivers came in
+    let at = path.ancestors().filter_map(|p| p.file_name()?.to_str()).find(|n| n.split(':').count() == 4 && n.split(':').all(|x| x.parse::<u32>().is_ok()))?;
+    let unit: Vec<&str> = at.split(':').skip(2).collect();
+    Some(format!("{} disk {}", card.file_name()?.to_str()?, unit.join(".")))
 }
 
 fn on_usb(base: &Path) -> bool {
@@ -674,6 +691,30 @@ fn refuse_other_halves(drives: &mut [Disk]) {
 }
 
 /// Every drive, usable or not, each with the reason when it is not.
+/// The drive with ready files of a TEST image (crates/anathema-core/src/ready.rs). It is not one of the PC's drives:
+/// shown as one, its contents count as another system nobody could read, and the installation puts the start menu in.
+fn ready_files(marker: &Path, drive: &Path) -> bool {
+    let mut b = [0u8; 28];
+    marker.exists() && File::open(drive).and_then(|f| f.read_exact_at(&mut b, 0)).is_ok() && &b == b"ANATHEMA-TEST ready files 1\n"
+}
+
+const TEST_MARKER: &str = "/etc/anathema/ready-files";
+
+/// A drive that is nothing but a copy of macOS (crates/anathema-mediapack): the test harness attaches one.
+fn bare_pack(marker: &Path, drive: &Path) -> bool {
+    marker.exists() && anathema_mediapack::Manifest::embedded().is_some_and(|m| {
+        let mut b = vec![0u8; anathema_mediapack::HEAD];
+        File::open(drive).and_then(|f| f.read_exact_at(&mut b, 0)).is_ok() && b == m.head()
+    })
+}
+
+/// Where a TEST image finds the copy of macOS; never anything in a real image.
+pub fn test_pack() -> Option<PathBuf> {
+    let mut drives: Vec<PathBuf> = fs::read_dir("/sys/block").ok()?.flatten().map(|e| Path::new("/dev").join(e.file_name())).collect();
+    drives.sort();
+    drives.into_iter().find(|d| bare_pack(Path::new(TEST_MARKER), d))
+}
+
 pub fn list() -> Vec<Disk> {
     let boot = rd("/run/anathema/boot-disk");
     let mut names: Vec<String> = fs::read_dir("/sys/block").map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
@@ -681,6 +722,10 @@ pub fn list() -> Vec<Disk> {
     names.sort();
     let (mut out, mut halves) = (vec![], false);
     for name in names {
+        let dev = PathBuf::from(format!("/dev/{name}"));
+        if ready_files(Path::new(TEST_MARKER), &dev) || bare_pack(Path::new(TEST_MARKER), &dev) {
+            continue;
+        }
         let base = format!("/sys/block/{name}");
         let size = rd_u64(format!("{base}/size")) * 512;
         if size == 0 {
@@ -816,6 +861,26 @@ mod tests {
             assert_eq!(usb_serial("", &blocks.join(b), &blocks), "");
         }
         assert_eq!(usb_serial("CARD0001", &blocks.join("sdb"), &blocks), "CARD0001");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_vmware_disk_without_a_number_is_known_by_its_place() {
+        let at = |card: &str, target: u32| format!("pci0000:00/{card}/host{}/target{0}:0:{target}/{0}:0:{target}:0", 2 + target);
+        let root = sysfs("pvscsi", &[], &[("sda", &at("0000:03:00.0", 0)), ("sdb", &at("0000:03:00.0", 1)), ("sdc", &at("0000:04:00.0", 0))]);
+        for (card, device) in [("0000:03:00.0", "0x07c0"), ("0000:04:00.0", "0x0030")] {
+            fs::write(root.join("devices/pci0000:00").join(card).join("vendor"), "0x15ad\n").unwrap();
+            fs::write(root.join("devices/pci0000:00").join(card).join("device"), format!("{device}\n")).unwrap();
+        }
+        let serial = |b: &str| serial_in(&root.join("block").join(b).display().to_string());
+        assert_eq!(serial("sda"), "0000:03:00.0 disk 0.0");
+        assert_eq!(serial("sdb"), "0000:03:00.0 disk 1.0");
+        assert_eq!(serial("sdc"), "", "another controller's disk stays without");
+        // a number of its own comes first
+        let own = root.join("devices").join(at("0000:03:00.0", 0)).join("block/sda/device");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("wwid"), "naa.6000c29\n").unwrap();
+        assert_eq!(serial("sda"), "naa.6000c29");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1021,6 +1086,22 @@ mod tests {
         let (f, p) = image(|b| b[440..444].copy_from_slice(&[1, 2, 3, 4]));
         assert_eq!((table_guid(&f, "GPT"), table_guid(&f, "MBR")), (String::new(), "mbr-04030201".into()));
         fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn the_drive_of_a_test_image_is_no_drive_of_the_pc() {
+        let dir = std::env::temp_dir().join(format!("anathema-ready-drive-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (marker, drive, other) = (dir.join("marker"), dir.join("drive"), dir.join("other"));
+        fs::write(&drive, b"ANATHEMA-TEST ready files 1\n and more").unwrap();
+        fs::write(&other, [0u8; 512]).unwrap();
+        assert!(!ready_files(&marker, &drive), "a real image shows every drive");
+        fs::write(&marker, b"").unwrap();
+        assert!(ready_files(&marker, &drive) && !ready_files(&marker, &other));
+        let pack = dir.join("pack");
+        fs::write(&pack, anathema_mediapack::Manifest::embedded().unwrap().head()).unwrap();
+        assert!(bare_pack(&marker, &pack) && !bare_pack(&marker, &drive) && !bare_pack(&dir.join("no marker"), &pack));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

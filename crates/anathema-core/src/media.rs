@@ -24,7 +24,7 @@ pub(crate) fn KDK_NAME() -> &'static str {
 }
 
 /// Where a pack starts in a file or on a drive.
-struct Place(File, u64);
+pub(crate) struct Place(File, u64);
 
 impl At for Place {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -37,6 +37,8 @@ pub(crate) struct Media {
     /// the same bytes, to read without checking: reading and hashing then run side by side
     raw: Place,
     from_network: AtomicU64,
+    /// the bytes there are behind the pack's start
+    room: u64,
 }
 
 impl Media {
@@ -52,14 +54,16 @@ impl Media {
     /// `path`: a pack at the start (a file or the pack's partition), or a whole drive with the pack's partition.
     pub fn open(path: &Path, manifest: Manifest) -> io::Result<Media> {
         let file = File::open(path)?;
-        let at = |start: u64| -> io::Result<Media> {
+        let at = |start: u64, room: u64| -> io::Result<Media> {
             let pack = Pack::open(Place(file.try_clone()?, start), manifest.clone())?;
-            Ok(Media { pack, raw: Place(file.try_clone()?, start), from_network: AtomicU64::new(0) })
+            Ok(Media { pack, raw: Place(file.try_clone()?, start), from_network: AtomicU64::new(0), room })
         };
-        at(0).or_else(|e| {
+        // a block device has no length of its own to ask for, but an end
+        let end = io::Seek::seek(&mut &file, io::SeekFrom::End(0))?;
+        at(0, end).or_else(|e| {
             let mut front = vec![0u8; gpt::FRONT];
             match At::read_at(&file, 0, &mut front).ok().and_then(|()| gpt::find_pack(&front)) {
-                Some((start, len)) if len >= manifest.pack_len => at(start),
+                Some((start, len)) if len >= manifest.pack_len => at(start, len.min(end.saturating_sub(start))),
                 _ => Err(e),
             }
         })

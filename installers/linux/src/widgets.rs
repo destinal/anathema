@@ -43,6 +43,8 @@ pub const V_SMALL: f64 = 15.0;
 /// Pixelify Sans is decoration only, and never smaller than this.
 pub const PIXEL: f64 = 19.0;
 pub const MONO: f64 = 12.0;
+/// The text to type on Confirm (DESIGN.md 6.7).
+pub const MONO_CONFIRM: f64 = 20.0;
 
 /// Set once at start when the desktop asks for high contrast: `line` is swapped for `ink` (DESIGN.md 8, 9.3).
 static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);

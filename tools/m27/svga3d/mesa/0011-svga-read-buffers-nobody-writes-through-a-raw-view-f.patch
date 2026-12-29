@@ -1,0 +1,141 @@
+From 382933da519e193615e511a6c6fbcddb597f6209 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:39:45 -0700
+Subject: [PATCH 11/13] svga: read buffers nobody writes through a raw view,
+ forget read bindings the device drops when a place is bound for writing
+
+---
+ src/gallium/drivers/svga/svga_pipe_cs.c       |  1 +
+ src/gallium/drivers/svga/svga_shader_buffer.c | 20 ++++++++--
+ src/gallium/drivers/svga/svga_state.h         |  1 +
+ src/gallium/drivers/svga/svga_state_uav.c     | 39 +++++++++++++++++++
+ 4 files changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_cs.c b/src/gallium/drivers/svga/svga_pipe_cs.c
+index 5751dff..760800a 100644
+--- a/src/gallium/drivers/svga/svga_pipe_cs.c
++++ b/src/gallium/drivers/svga/svga_pipe_cs.c
+@@ -223,6 +223,7 @@ svga_launch_grid(struct pipe_context *pipe,
+       memcpy(svga->state.hw_draw.csUAViewIds, ids, sizeof(ids));
+       memset(svga->state.hw_draw.csUAViews, 0, sizeof(svga->state.hw_draw.csUAViews));
+       svga->dirty |= SVGA_NEW_SHADER_BUFFER | SVGA_NEW_IMAGE_VIEW;
++      svga_forget_read_bindings(svga);
+    }
+ 
+    SVGA_STATS_TIME_POP(svga_sws(svga));
+diff --git a/src/gallium/drivers/svga/svga_shader_buffer.c b/src/gallium/drivers/svga/svga_shader_buffer.c
+index 577d922..a0e8e8b 100644
+--- a/src/gallium/drivers/svga/svga_shader_buffer.c
++++ b/src/gallium/drivers/svga/svga_shader_buffer.c
+@@ -340,9 +340,23 @@ svga_shader_buffer_can_use_srv(struct svga_context *svga,
+ {
+    if (buf->resource) {
+       struct svga_buffer *sbuf = svga_buffer(buf->resource);
+-      if (sbuf && !buf->writeAccess && svga_has_raw_buffer_view(sbuf)) {
+-         return true;
+-      }
++      const uint64_t both = SVGA3D_SURFACE_BIND_RAW_VIEWS |
++                            SVGA3D_SURFACE_BIND_SHADER_RESOURCE;
++      if (!sbuf || buf->writeAccess ||
++          !(svga_has_raw_buffer_view(sbuf) || (sbuf->key.flags & both) == both))
++         return false;
++
++      /* Bound for writing somewhere in the same pipeline, a buffer cannot be
++       * read through a shader resource view.
++       */
++      mesa_shader_stage first = shader == MESA_SHADER_COMPUTE ? shader : 0;
++      mesa_shader_stage last = shader == MESA_SHADER_COMPUTE ? shader : MESA_SHADER_COMPUTE - 1;
++      for (mesa_shader_stage s = first; s <= last; s++)
++         for (unsigned i = 0; i < svga->curr.num_shader_buffers[s]; i++)
++            if (svga->curr.shader_buffers[s][i].resource == buf->resource &&
++                svga->curr.shader_buffers[s][i].writeAccess)
++               return false;
++      return true;
+    }
+    return false;
+ }
+diff --git a/src/gallium/drivers/svga/svga_state.h b/src/gallium/drivers/svga/svga_state.h
+index 5a58c0b..ca8e831 100644
+--- a/src/gallium/drivers/svga/svga_state.h
++++ b/src/gallium/drivers/svga/svga_state.h
+@@ -71,6 +71,7 @@ extern struct svga_tracked_state svga_hw_uav;
+ 
+ extern struct svga_tracked_state svga_hw_cs;
+ extern struct svga_tracked_state svga_hw_cs_uav;
++void svga_forget_read_bindings(struct svga_context *svga);
+ extern struct svga_tracked_state svga_hw_cs_sampler;
+ extern struct svga_tracked_state svga_hw_cs_sampler_bindings;
+ 
+diff --git a/src/gallium/drivers/svga/svga_state_uav.c b/src/gallium/drivers/svga/svga_state_uav.c
+index 67e2e40..12f10a4 100644
+--- a/src/gallium/drivers/svga/svga_state_uav.c
++++ b/src/gallium/drivers/svga/svga_state_uav.c
+@@ -731,6 +731,25 @@ need_to_set_uav(struct svga_context *svga,
+ }
+ 
+ 
++/**
++ * Binding a buffer or picture for writing makes Direct3D 11 take it away as
++ * vertex buffer, index buffer and shader resource.  The device doesn't tell,
++ * so what the driver believes to be bound there is forgotten and sent again.
++ */
++void
++svga_forget_read_bindings(struct svga_context *svga)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(svga->state.hw_draw.vbuffers); i++)
++      pipe_resource_reference(&svga->state.hw_draw.vbuffers[i], NULL);
++   pipe_resource_reference(&svga->state.hw_draw.ib, NULL);
++
++   for (unsigned s = 0; s < ARRAY_SIZE(svga->state.hw_draw.sampler_views); s++)
++      for (unsigned i = 0; i < ARRAY_SIZE(svga->state.hw_draw.sampler_views[s]); i++)
++         pipe_sampler_view_reference(&svga->state.hw_draw.sampler_views[s][i], NULL);
++   svga->dirty |= SVGA_NEW_TEXTURE_BINDING;
++}
++
++
+ /**
+  * Update ua views in the HW for the draw pipeline by sending the
+  * SetUAViews command.
+@@ -753,12 +772,29 @@ update_uav(struct svga_context *svga, uint64_t dirty)
+ 
+    SVGA_STATS_TIME_PUSH(svga_sws(svga), SVGA_STATS_TIME_UPDATEUAV);
+ 
++   /* Which buffers are read through a shader resource view is decided while
++    * the list is made, and compiled into the shaders.
++    */
++   static const uint64_t variant[] = {
++      [MESA_SHADER_VERTEX] = SVGA_NEW_VS_RAW_BUFFER,
++      [MESA_SHADER_TESS_CTRL] = SVGA_NEW_TCS_RAW_BUFFER,
++      [MESA_SHADER_TESS_EVAL] = SVGA_NEW_TES_RAW_BUFFER,
++      [MESA_SHADER_GEOMETRY] = SVGA_NEW_GS_RAW_BUFFER,
++      [MESA_SHADER_FRAGMENT] = SVGA_NEW_FS_RAW_BUFFER,
++   };
++   uint64_t before[ARRAY_SIZE(variant)];
++   memcpy(before, svga->state.raw_shaderbufs, sizeof(before));
++
+    /* Create the uav list for graphics pipeline */
+    ret = svga_create_uav_list(svga, SVGA_PIPE_GRAPHICS, num_free_uavs,
+                               &num_uavs, uaViewIds, uaViews);
+    if (ret != PIPE_OK)
+       goto done;
+ 
++   for (unsigned i = 0; i < ARRAY_SIZE(variant); i++)
++      if (before[i] != svga->state.raw_shaderbufs[i])
++         svga->dirty |= variant[i];
++
+    /* nothing bound before, nothing now: only the splice index changes */
+    if (!num_uavs && !svga->state.hw_draw.num_uavs) {
+       svga_save_uav_state(svga, SVGA_PIPE_GRAPHICS, 0, uaViewIds, uaViews);
+@@ -786,6 +822,9 @@ update_uav(struct svga_context *svga, uint64_t dirty)
+    if (ret != PIPE_OK)
+       goto done;
+ 
++   if (num_uavs)
++      svga_forget_read_bindings(svga);
++
+    /* Save the uav hw state */
+    svga_save_uav_state(svga, SVGA_PIPE_GRAPHICS, num_uavs, uaViewIds, uaViews);
+ 
+-- 
+2.98.0
+

@@ -234,7 +234,15 @@ impl Platform for Linux {
     fn notes(&self) -> Vec<String> {
         std::mem::take(&mut *self.notes.lock().unwrap())
     }
+    fn firmware_file(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/run/anathema/macos.firmware")).filter(|f| f.is_file())
+    }
+
     fn media(&self) -> Option<PathBuf> {
+        // a TEST image takes the copy from a drive of its own: in a test VM the installer's drive has none
+        if let Some(d) = disks::test_pack() {
+            return Some(d);
+        }
         // written by /etc/anathema/rc for a start from a USB drive; a netboot has no such file
         let name = std::fs::read_to_string("/run/anathema/boot-disk").ok()?;
         let drive = Path::new("/dev").join(name.trim());
@@ -272,7 +280,7 @@ impl Platform for Linux {
         // written by the image build from the bundle's own metadata and the checkout it was built from
         let v: serde_json::Value = std::fs::read_to_string("/etc/anathema/versions.json").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("not recorded").to_string();
-        Versions { release: get("release"), bundle: get("bundle"), engine_commit: get("engine_commit"), engine_contains: get("engine_contains"), image_id: std::fs::read_to_string("/etc/anathema/image-id").unwrap_or_default().trim().to_string(), safe_mode: cmdline("anathema.safe").is_some(), ..Versions::of_this_program() }
+        Versions { release: get("release"), bundle: get("bundle"), engine_commit: get("engine_commit"), engine_contains: get("engine_contains"), image_id: std::fs::read_to_string("/etc/anathema/image-id").unwrap_or_default().trim().to_string(), safe_mode: cmdline("anathema.safe").is_some(), ready_files: Path::new("/etc/anathema/ready-files").exists(), ..Versions::of_this_program() }
     }
     fn temp_dir(&self) -> PathBuf {
         "/run/anathema/tmp".into()

@@ -70,6 +70,16 @@ enum Snapshots {
             }
             await save(NoticeView(text: NoticeText(versions: ["0.2.0"]), open: {}, later: {}), nil, after: 0.4, folder, "message")
         }
+        if only == nil || only == "Cards" {
+            let wifi = CardNeed.Maker(parts: ["Wi-Fi card"], bytes: 0), graphics = CardNeed.Maker(parts: ["graphics card"], bytes: 549_763_565)
+            for (name, makers, step, online) in [("offered", [wifi], .offered, nil), ("offered, one to download", [wifi, graphics], .offered, nil),
+                                                 ("getting ready", [wifi], .downloading(nil), true), ("not online", [graphics], .failed(CardSetup.needsInternet([graphics])), nil),
+                                                 ("one added", [wifi, graphics], .added, false)] as [(String, [CardNeed.Maker], CardSetup.Step, Bool?)] {
+                let pc = Demo()
+                pc.cardSetup = CardSetup(makers: makers, step: step, plan: online.map { CardPlan(makers, online: $0) })
+                await save(CardsPage().formStyle(.grouped).environment(pc).environment(log), CGSize(width: 508, height: 500), after: 0.5, folder, "Cards \(name)")
+            }
+        }
         await save(MenuBarView().environment(model).environment(log), nil, after: 3, folder, "menu")
         NSApp.terminate(nil)
     }

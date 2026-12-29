@@ -2,6 +2,7 @@
 // formats.mm: the pixel format table of spec 04 §4.4.3 (direct mappings first; formats needing emulation are absent
 // and refused) and the vertex formats of 03 §14.1 that Vulkan's vertex input takes directly.
 #import "formats.h"
+#include <atomic>
 
 #define F(m, v, b, k, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 1, 1, k, __VA_ARGS__}
 #define C(m, v, b, s, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 4, 4, 'f', false, false, s, __VA_ARGS__}
@@ -84,16 +85,33 @@ static const AnaFormat kFormats[] = {
 	C(BC7_RGBAUnorm_sRGB, BC7_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC7_RGBAUnorm),
 	A(4, 4), A(5, 4), A(5, 5), A(6, 5), A(6, 6), A(8, 5), A(8, 6), A(8, 8), A(10, 5), A(10, 6), A(10, 8), A(10, 10), A(12, 10), A(12, 12),
 };
+// Stencil8 on a card that keeps stencil only beside depth (Direct3D's, so VMware's): the depth is there and nobody uses it. A texel still
+// counts one byte, for only the stencil is ever copied
+static const AnaFormat kStencilInD24 = F(Stencil8, D24_UNORM_S8_UINT, 1, 'u', false, true, false, false);
+static const AnaFormat kStencilInD32 = F(Stencil8, D32_SFLOAT_S8_UINT, 1, 'u', false, true, false, false);
+static std::atomic<const AnaFormat *> gStencil8{nullptr};
 #undef F
 #undef C
 #undef A
 
 const AnaFormat *anaFormat(MTLPixelFormat f)
 {
+	if (const AnaFormat *s = f == MTLPixelFormatStencil8 ? gStencil8.load(std::memory_order_acquire) : nullptr)
+		return s;
 	for (const AnaFormat &x : kFormats)
 		if (x.mtl == f)
 			return &x;
 	return nullptr;
+}
+
+void anaStencil8In(VkFormat f)
+{
+	gStencil8.store(f == VK_FORMAT_D24_UNORM_S8_UINT ? &kStencilInD24 : f == VK_FORMAT_D32_SFLOAT_S8_UINT ? &kStencilInD32 : nullptr, std::memory_order_release);
+}
+
+bool anaHasUnusedDepth(const AnaFormat *f)
+{
+	return f && f->stencil && !f->depth && f->vk != VK_FORMAT_S8_UINT;
 }
 
 VkFormat anaScaledFormat(VkFormat f)

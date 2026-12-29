@@ -8,13 +8,15 @@ No function of Apple's is touched and none is looked at. Two things of the linke
 says which 6-byte stub (jmp *slot) stands for statfs, and between Security's last section and the next library are
 zeros. The code goes into those zeros and the stub jumps to it. Only Security's calls go through that stub.
 """
-import os, struct, subprocess, sys, tempfile
+import os, re, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SECURITY = '/System/Library/Frameworks/Security.framework/Versions/A/Security'
 STATFS, GETATTRLIST = '_statfs$INODE64', '_getattrlist'
 # what sysfolders.c's imports are called through: a call through statfs' own slot (its stub leads here), getattrlist's stub
 CALLS = {'_real_statfs': 0x12, '_getattrlist': 0x5e}
+# the clang that made sysfolders.bin and CALLS: another one may order the same code differently
+MADE_WITH = 23
 FLAGS = ('-target x86_64-apple-macos13 -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-jump-tables '
          '-fno-asynchronous-unwind-tables -fno-unwind-tables -mno-sse -mno-mmx -mno-red-zone -fomit-frame-pointer').split()
 
@@ -35,6 +37,12 @@ def link(code, at, targets, calls=CALLS):
 def source():
     with open(os.path.join(HERE, 'sysfolders.c')) as f:
         return f.read()
+
+
+def clang_major():
+    line = subprocess.run(['clang', '--version'], capture_output=True, text=True, check=True).stdout.split('\n')[0]
+    m = re.search(r'clang version (\d+)', line)
+    return int(m[1]) if m and not line.startswith('Apple') else None  # Apple counts its own way
 
 
 def build(text):
@@ -145,8 +153,8 @@ def sites(cache):
 if __name__ == '__main__':
     code, calls = build(source())
     print(len(code), 'bytes, imports at', {k: hex(v) for k, v in calls.items()})
-    if calls != CALLS:
-        raise SystemExit('update CALLS')
+    if calls != CALLS or clang_major() != MADE_WITH:
+        raise SystemExit(f'update CALLS and MADE_WITH (clang {clang_major()})')
     with open(os.path.join(HERE, 'sysfolders.bin'), 'wb') as f:
         f.write(code)
     if len(sys.argv) > 1:

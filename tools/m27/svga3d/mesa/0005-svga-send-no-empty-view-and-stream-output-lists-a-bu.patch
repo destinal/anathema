@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Sun, 27 Dec 2026 23:59:29 -0700
+Subject: [PATCH 5/5] svga: send no empty view and stream output lists; a
+ buffer copy no longer dropped in silence
+
+---
+ src/gallium/drivers/svga/svga_pipe_streamout.c | 2 ++
+ src/gallium/drivers/svga/svga_state_uav.c      | 7 +++++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_streamout.c b/src/gallium/drivers/svga/svga_pipe_streamout.c
+index 1d58e5f..3be49f9 100644
+--- a/src/gallium/drivers/svga/svga_pipe_streamout.c
++++ b/src/gallium/drivers/svga/svga_pipe_streamout.c
+@@ -480,6 +480,8 @@ svga_set_stream_output_targets(struct pipe_context *pipe,
+    }
+ 
+    num_so_targets = MAX2(svga->num_so_targets, num_targets);
++   if (!num_so_targets)
++      return;     /* none before, none now */
+    SVGA_RETRY(svga, SVGA3D_vgpu10_SetSOTargets(svga->swc, num_so_targets,
+                                                soBindings, svga->so_surfaces));
+    svga->num_so_targets = num_targets;
+diff --git a/src/gallium/drivers/svga/svga_state_uav.c b/src/gallium/drivers/svga/svga_state_uav.c
+index e437b00..67e2e40 100644
+--- a/src/gallium/drivers/svga/svga_state_uav.c
++++ b/src/gallium/drivers/svga/svga_state_uav.c
+@@ -759,6 +759,13 @@ update_uav(struct svga_context *svga, uint64_t dirty)
+    if (ret != PIPE_OK)
+       goto done;
+ 
++   /* nothing bound before, nothing now: only the splice index changes */
++   if (!num_uavs && !svga->state.hw_draw.num_uavs) {
++      svga_save_uav_state(svga, SVGA_PIPE_GRAPHICS, 0, uaViewIds, uaViews);
++      svga->state.hw_draw.uavSpliceIndex = uavSpliceIndex;
++      goto done;
++   }
++
+    /* check to see if we need to resend the SetUAViews command */
+    if (!need_to_set_uav(svga, uavSpliceIndex, num_uavs, uaViewIds, uaViews))
+       goto done;

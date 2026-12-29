@@ -1,0 +1,9 @@
+#version 460
+layout(local_size_x = 8, local_size_y = 2) in;
+layout(set = 0, binding = 0, std430) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1, std430) buffer B { uint b[]; };
+layout(set = 0, binding = 2, std140) uniform C { uvec4 c; };
+void main() {
+   uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 8 + gl_GlobalInvocationID.x;
+   b[i] = a[i] * c.y + b[i] + a.length();
+}

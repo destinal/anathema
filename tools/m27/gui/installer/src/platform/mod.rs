@@ -207,6 +207,15 @@ pub trait Platform: Send + Sync {
     fn media(&self) -> Option<PathBuf> {
         None
     }
+    /// The Wi-Fi and Bluetooth firmware every USB drive carries (image/firmware-file.py), where rc put it. A start
+    /// over the network has none.
+    fn firmware_file(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The licences and notices beside [`Platform::firmware_file`].
+    fn firmware_texts(&self) -> Option<String> {
+        std::fs::read_to_string(self.firmware_file()?.with_file_name("macos.firmware.txt")).ok()
+    }
 
     // ---- the target disk
     /// Checks the disk is still the one that was chosen, lays it out (wiping it, or only adding partitions beside

@@ -1,0 +1,70 @@
+From cf9b8e3b50f3caafa41c8b792ac1e8bf3cab408a Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:02:28 -0700
+Subject: [PATCH 23/29] lavapipe, svga: a fragment shader that writes fewer
+ than four components leaves 0, 0, 1 in the rest
+
+---
+ src/gallium/frontends/lavapipe/asv_nir.c | 39 ++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/src/gallium/frontends/lavapipe/asv_nir.c b/src/gallium/frontends/lavapipe/asv_nir.c
+index 77ca6f4..d01087a 100644
+--- a/src/gallium/frontends/lavapipe/asv_nir.c
++++ b/src/gallium/frontends/lavapipe/asv_nir.c
+@@ -783,6 +783,43 @@ count_samplers(struct state *s)
+       refuse(s, "more than 16 samplers", NULL);
+ }
+ 
++/*
++ * A fragment shader may write fewer components than its target has. The card's compiler takes the
++ * output for four and nothing says what the rest then hold; Metal programs see 0, 0, 1 there.
++ */
++static bool
++fill_color_store(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++   if (in->intrinsic != nir_intrinsic_store_deref)
++      return false;
++   nir_deref_instr *d = nir_src_as_deref(in->src[0]);
++   if (d->deref_type != nir_deref_type_var || d->modes != nir_var_shader_out || d->type == d->var->type)
++      return false;
++   unsigned have = in->num_components, bits = in->src[1].ssa->bit_size;
++   bool whole = glsl_base_type_is_integer(glsl_get_base_type(d->var->type));
++   b->cursor = nir_before_instr(&in->instr);
++   nir_def *c[4];
++   for (unsigned i = 0; i < 4; i++)
++      c[i] = i < have ? nir_channel(b, in->src[1].ssa, i) :
++             whole ? nir_imm_intN_t(b, i == 3, bits) : nir_imm_floatN_t(b, i == 3, bits);
++   d->type = d->var->type;
++   nir_src_rewrite(&in->src[1], nir_vec(b, c, 4));
++   in->num_components = 4;
++   nir_intrinsic_set_write_mask(in, nir_intrinsic_write_mask(in) | (0xf & ~BITFIELD_MASK(have)));
++   return true;
++}
++
++static void
++fill_colors(nir_shader *nir)
++{
++   nir_foreach_shader_out_variable(v, nir)
++      if ((v->data.location == FRAG_RESULT_COLOR || v->data.location >= FRAG_RESULT_DATA0) && !v->data.location_frac &&
++          glsl_type_is_vector_or_scalar(v->type) && glsl_get_vector_elements(v->type) < 4)
++         v->type = glsl_vector_type(glsl_get_base_type(v->type), 4);
++   nir_shader_intrinsics_pass(nir, fill_color_store, nir_metadata_control_flow, NULL);
++   nir_validate_shader(nir, "after asv fill_colors");
++}
++
+ static void
+ lower(nir_shader *nir, struct state *s)
+ {
+@@ -802,6 +839,8 @@ lower(nir_shader *nir, struct state *s)
+    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out | nir_var_shader_in);
+    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+    NIR_PASS(_, nir, nir_lower_var_copies);
++   if (stage == MESA_SHADER_FRAGMENT)
++      fill_colors(nir);
+    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+    NIR_PASS(_, nir, nir_lower_memcpy);
+ 
+-- 
+2.98.0
+

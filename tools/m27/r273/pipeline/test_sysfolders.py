@@ -180,8 +180,14 @@ class InTheCache(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('clang'), 'no clang')
     def test_source(self):
+        """The clang that made the stored bytes must make them again. Another one is held to the behaviour instead."""
         code, calls = sysfolders.build(sysfolders.source())
-        self.assertEqual(calls, sysfolders.CALLS)
+        if sysfolders.clang_major() == sysfolders.MADE_WITH:
+            self.assertEqual((code, calls), (sysfolders.blob(), sysfolders.CALLS))
+        elif platform.machine() in ('x86_64', 'AMD64'):
+            self.assertEqual(wrong(code, calls), [])
+        else:
+            self.skipTest(f'needs clang {sysfolders.MADE_WITH} or an x86_64 machine')
 
 
 @unittest.skipUnless(platform.machine() in ('x86_64', 'AMD64'), 'runs x86_64 code')

@@ -22,15 +22,7 @@ impl App {
             Screen::Network if self.snap.media.is_some() && !self.snap.net.ready() => "Internet is optional.",
             Screen::Network => "Get online.",
             Screen::ThisPc => "Will it run here?",
-            Screen::Licence => match self.firmware_page().map(|t| t.maker) {
-                None => "Apple’s terms.",
-                Some("Intel") => "Intel’s terms.",
-                Some("MediaTek") => "MediaTek’s terms.",
-                Some("Qualcomm") => "Qualcomm’s terms.",
-                Some("Realtek") => "Realtek’s terms.",
-                Some("NVIDIA") => "NVIDIA’s terms.",
-                Some(_) => "One more license.",
-            },
+            Screen::Licence => "Apple’s terms.",
             Screen::Disk => "Choose a drive.",
             Screen::Region => "Where are you?",
             Screen::Account => "Choose a login.",
@@ -79,7 +71,7 @@ impl App {
                 let can = !self.looking_only || s.net.ready() || s.media.is_some();
                 Foot::default().link("Save a hardware report", Act::SaveReport).back(true).button(Btn::Primary, "Next", can && (s.hw.done || s.hw.error.is_some()), Act::Next)
             }
-            Screen::Licence if self.firmware_page().is_some() => Foot::default().back(true).button(Btn::Plain, "Go on without", true, Act::Firmware(false)).button(Btn::Plain, "Agree", true, Act::Firmware(true)),
+            Screen::Licence if self.texts_open => Foot::default().back(true),
             // Agree has no ring and is not the default: Return never accepts (6.3)
             Screen::Licence => {
                 let ready = matches!(s.licence, Licence::Ready { .. });
@@ -234,6 +226,12 @@ impl App {
         }
         let n = self.snap.net.clone();
         let media = self.snap.media.is_some();
+        // what this PC's cards need and the USB drive lacks; the graphics card's can't be helped here
+        let stick_short = self.snap.stick_gaps.and_then(|g| Some((g.radios()?, match (g.wifi, g.bluetooth) {
+            (true, false) => "Wi-Fi card",
+            (false, true) => "Bluetooth adapter",
+            _ => "Wi-Fi card and Bluetooth adapter",
+        })));
         self.report_saved(ui);
         if media && !n.ready() {
             let said = w::para(ui, Type::Title, INK, OFFLINE_OK);
@@ -289,7 +287,12 @@ impl App {
                     Some(p) => {
                         w::notice(ui, Tone::Warn, "Not connected yet.", p, |_| {});
                     }
-                    None if media => {}
+                    // the copy on the drive has no Wi-Fi firmware: offline, nobody would be asked and macOS had no Wi-Fi
+                    None if media => {
+                        if let Some((radios, cards)) = stick_short {
+                            w::notice(ui, Tone::Note, &format!("Want {radios} in macOS? Connect now."), &format!("The {cards} in this PC needs firmware from its maker, and this USB drive doesn’t have it. Once connected, it’s downloaded during installation."), |_| {});
+                        }
+                    }
                     None => {
                         w::para(ui, Type::Title, INK, "macOS is downloaded from Apple, so this PC needs a connection. Plug in an Ethernet cable, or choose a Wi-Fi network.");
                     }
@@ -849,16 +852,10 @@ impl App {
     }
 
     // ---- license (6.3) ---------------------------------------------------------------------------------------
-    fn firmware_page(&self) -> Option<&crate::model::FirmwareTerms> {
-        self.snap.firmware.get(self.terms_page.checked_sub(1)?)
-    }
-
     fn licence(&mut self, ui: &mut Ui) {
-        if let Some(t) = self.firmware_page().cloned() {
-            let (card, without) = if t.graphics { ("graphics card", "Without it the desktop works, but the graphics card doesn’t help drawing it.") } else { ("Wi-Fi card", "Without it Wi-Fi won’t work. Everything else is the same.") };
-            w::para(ui, Type::Title, INK, format!("The {card} in this PC needs {}’s firmware, which has a license of its own. {without}", t.maker));
-            let from = if t.from.is_empty() { "the internet" } else { &t.from };
-            return self.terms_box(ui, &t.text, t.maker, &format!("If you agree, the installation downloads another {} from {from}.", human_size(t.bytes)));
+        if let Some(texts) = self.snap.firmware_texts.clone().filter(|_| self.texts_open) {
+            w::para(ui, Type::Title, INK, "Licenses of the chip makers’ firmware");
+            return self.terms_box(ui, &texts, "firmware", "They are installed on this PC along with the firmware.");
         }
         match self.snap.licence.clone() {
             Licence::Idle | Licence::Loading => w::waiting(ui, "Getting Apple’s license…", "This takes a few seconds."),
@@ -890,6 +887,15 @@ impl App {
                     w::text_nowrap(ui, Type::Mono, MUTED, BUILD);
                 });
                 w::para(ui, Type::Title, INK, "Read Apple’s terms before continuing. Choose Agree only if you accept them.");
+                if self.snap.firmware_texts.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = S8;
+                        w::text_nowrap(ui, Type::Small, MUTED, "The chip makers’ firmware is installed too.");
+                        if w::link(ui, "Their licenses").clicked() {
+                            self.texts_open = true;
+                        }
+                    });
+                }
                 self.terms_box(ui, &text, "apple", "macOS isn’t downloaded, and nothing on this PC’s drives is changed, until you choose a drive and confirm.");
             }
         }
@@ -1003,7 +1009,10 @@ impl App {
                     });
                     // on a line of its own, so that a narrow screen never cuts it off
                     if name != d.friendly() {
-                        w::text(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, format!("Serial number ending {}", serial_end(&disks, d)));
+                        w::text(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, match place(d) {
+                            Some(place) => format!("Disk {place}, no serial number"),
+                            None => format!("Serial number ending {}", serial_end(&disks, d)),
+                        });
                     }
                     if let Some(why) = d.refusal.as_ref().filter(|_| !ok) {
                         w::text(ui, Type::Small, MUTED, refusal_text(why));
@@ -1518,6 +1527,9 @@ impl App {
     fn install(&mut self, ui: &mut Ui) {
         let i = self.snap.install.clone();
         let failed = i.phase == Phase::Failed;
+        if self.snap.versions.ready_files {
+            w::notice(ui, Tone::Warn, "TEST: uses ready files", "Some parts were made by an earlier installation. Not for real use.", |_| {});
+        }
         match i.phase {
             Phase::Failed => {
                 let mut f = failure_words(i.failure.as_ref());
@@ -1668,6 +1680,13 @@ impl App {
         w::para(ui, Type::Title, INK2, format!("It took {}.{on} Your login on the new system is “{user}”.", spoken_duration(i.elapsed)));
         w::text(ui, Type::SysLabel, MUTED, self.snap.versions.plain_line());
         w::rule(ui);
+        let gaps = self.snap.gaps;
+        if let Some(radios) = gaps.radios() {
+            w::notice(ui, Tone::Note, &format!("{radios} isn’t set up in macOS."), &format!("This USB drive doesn’t have the firmware it needs. {ADD_LATER}"), |_| {});
+        }
+        if gaps.graphics {
+            w::notice(ui, Tone::Note, "The NVIDIA graphics card doesn’t help draw the desktop yet.", &format!("This USB drive doesn’t have the firmware it needs. {ADD_LATER}"), |_| {});
+        }
         // above the steps: whoever restarts without scrolling down has to have seen it
         if let Some(t) = i.outcome.as_ref().and_then(|_| locked_windows(&self.snap.disks)) {
             w::notice(ui, Tone::Note, "", t, |_| {});
@@ -1716,6 +1735,8 @@ impl App {
     }
 }
 
+/// Said where firmware was not there and only another installation can bring it: the app can't add it later.
+const ADD_LATER: &str = "When this PC is online in macOS, with a cable or your phone, open the Anathema app and choose Finish Setting Up.";
 const RESIZE_BAR_WHERE: &str = "It is in the PC’s setup screen (BIOS), and may also be called Re-Size BAR or Smart Access Memory. If macOS still stops, turn off Above 4G Decoding too.";
 /// A drive card narrower than this (a 640 by 480 screen) keeps the model on one line.
 const WRAP_FROM: f32 = 320.0;
@@ -1877,6 +1898,9 @@ fn suggest_user(full: &str) -> String {
 /// The line that tells this drive from the others. As much of the serial number as the text installer and the loader
 /// show, so that people can compare them.
 pub fn which_drive(d: &Disk) -> String {
+    if let Some(place) = place(d) {
+        return format!("{}  /  {}  /  disk {place}, no serial number", d.model, bus_name(d));
+    }
     let serial: Vec<char> = d.serial.trim().chars().collect();
     format!("{}  /  {}  /  serial ending {}", d.model, bus_name(d), serial[serial.len().saturating_sub(6)..].iter().collect::<String>())
 }
@@ -2196,6 +2220,7 @@ pub fn describe(i: &CheckItem) -> Row {
         ("secure-boot", Unsupported | Partial, _) => "If this PC has Windows with BitLocker, save its recovery key first: Windows can ask for it afterwards. Then turn Secure Boot off in the PC’s setup screen (BIOS), before starting macOS.",
         ("secure-boot", Unknown, _) => "We couldn’t tell whether Secure Boot is on. If macOS doesn’t start: if Windows uses BitLocker, save its recovery key first, then turn Secure Boot off in the PC’s setup screen (BIOS).",
         ("storage", Supported, _) => "Your drives can be used.",
+        ("storage", Partial, _) if i.detail.starts_with("VMware") => "New: the disk controller of this virtual machine. Please tell us whether macOS starts from it.",
         ("storage", Partial, _) if new => "New: your drives sit behind Intel VMD, and our driver for it has only run in a simulated PC. If macOS doesn’t find them, turn VMD off in the PC’s setup screen (BIOS). An installed Windows may not start afterwards, so back up first.",
         ("storage", Partial, _) => "Your drives should work. This kind hasn’t been tried on many PCs yet.",
         ("storage", Unknown, _) => "We don’t know yet whether macOS can use these drives.",
@@ -2288,6 +2313,14 @@ mod tests {
             d.serial = serial.into();
             assert!(which_drive(&d).ends_with(&format!("serial ending {shown}")), "{serial}");
         }
+        // a VMware disk has a place instead: no piece of it may be sold as a serial number
+        d.serial = "0000:03:00.0 disk 1.0".into();
+        assert!(which_drive(&d).ends_with("  /  disk 1.0 at PCI 03:00.0, no serial number"), "{}", which_drive(&d));
+        let mut twin = d.clone();
+        twin.id = "twin".into();
+        twin.serial = "0000:04:00.0 disk 1.0".into();
+        let all = [d.clone(), twin];
+        assert_eq!(drive_name(&all, &all[1]), format!("{} (disk 1.0 at PCI 04:00.0)", d.friendly()));
     }
 
     /// The words come from the core's own table: a card it calls new is called new here
@@ -2316,6 +2349,10 @@ mod tests {
             let r = row("storage", status, detail);
             assert!(!r.detail.is_empty(), "{detail}");
             assert_eq!(r.chip == Some("New"), detail.contains(": new, "), "{detail}");
+            if detail.starts_with("VMware") {
+                assert!(r.detail.contains("virtual machine") && !r.detail.contains("BIOS"), "{}", r.detail);
+                continue;
+            }
             // whoever is told to leave RAID mode is told what that can do to Windows
             if detail.starts_with("RAID mode") || detail.starts_with("NVMe drive hidden") || detail.contains(": new, ") {
                 assert!(r.detail.contains("AHCI") || r.detail.contains("VMD off"), "{}", r.detail);

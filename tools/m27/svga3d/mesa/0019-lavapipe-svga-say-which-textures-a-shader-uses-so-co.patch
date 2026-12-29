@@ -1,0 +1,42 @@
+From 68fdc851483b434d37bbf9109bfed8362c0696a0 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 01:52:42 -0700
+Subject: [PATCH 19/29] lavapipe, svga: say which textures a shader uses, so
+ compute shaders get their pictures
+
+---
+ src/gallium/drivers/svga/svga_state_sampler.c | 3 ++-
+ src/gallium/frontends/lavapipe/asv_nir.c      | 3 +++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/svga/svga_state_sampler.c b/src/gallium/drivers/svga/svga_state_sampler.c
+index 02df5f5..d1339f4 100644
+--- a/src/gallium/drivers/svga/svga_state_sampler.c
++++ b/src/gallium/drivers/svga/svga_state_sampler.c
+@@ -586,7 +586,8 @@ update_cs_sampler_resources(struct svga_context *svga, uint64_t dirty)
+ 
+ struct svga_tracked_state svga_hw_cs_sampler_bindings = {
+    "cs shader resources emit",
+-   SVGA_NEW_TEXTURE_BINDING,
++   (SVGA_NEW_CS |          /* how many are bound depends on the shader */
++    SVGA_NEW_TEXTURE_BINDING),
+    update_cs_sampler_resources
+ };
+ 
+diff --git a/src/gallium/frontends/lavapipe/asv_nir.c b/src/gallium/frontends/lavapipe/asv_nir.c
+index 4c912bb..77ca6f4 100644
+--- a/src/gallium/frontends/lavapipe/asv_nir.c
++++ b/src/gallium/frontends/lavapipe/asv_nir.c
+@@ -884,6 +884,9 @@ lower(nir_shader *nir, struct state *s)
+       nir->info.num_ssbos = 1;
+    }
+    nir->info.num_textures = u->num_tex;
++   BITSET_ZERO(nir->info.textures_used);   /* the driver takes from this whether views, swizzles and comparisons matter at all */
++   if (u->num_tex)
++      BITSET_SET_COUNT(nir->info.textures_used, 0, u->num_tex);
+    nir->info.num_images = u->num_images;
+    if (u->heap_written && u->num_images == ASV_MAX_IMAGES)
+       refuse(s, "8 storage images and stores to buffers", NULL);
+-- 
+2.98.0
+

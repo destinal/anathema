@@ -55,6 +55,21 @@ Releases offer the apps. The program inside them that writes the drive, `anathem
 
 Drives inside the computer and the drive it runs from are never offered, and the program refuses them even if asked by name. How it works and how it is tested: [apps/shared/FLASHER.md](../apps/shared/FLASHER.md).
 
+## Install without internet
+
+A USB drive can carry macOS, so that the PC you install on doesn't have to download it. This also works on a PC whose only connection is Wi-Fi.
+
+1. On a computer with internet, open the USB flasher and choose a drive of 16 GB or more.
+2. Tick "Also put macOS on this drive". It downloads about 10.5 GB more, once. By ticking it you agree to Apple's software license.
+3. Write the drive, then start the PC you want macOS on from it. On the Network page, choose Next without connecting.
+
+The installer's drive also carries the firmware that Wi-Fi, Bluetooth and NVIDIA graphics cards need in macOS, for every card we have a driver for. The installer puts all of it into macOS, so a card you add later finds its files too. The makers' licenses are in macOS under `/Library/Anathema/Firmware/macos.firmware.txt`. A drive made with 0.1.3 or older doesn't carry the firmware. macOS still installs.
+
+What still needs a connection:
+
+- The installer's own Wi-Fi on PCs with some Broadcom cards, which needs a download first. Wi-Fi in macOS is a separate matter: see [which cards work](hardware.md#wi-fi).
+- After you first log in, macOS downloads some files of its own.
+
 ## Experimental installers
 
 These are separate proposals outside `main`. Check which tool produced your media before following the [installer app instructions](#the-installer-app).
@@ -78,6 +93,7 @@ If Windows on the PC uses BitLocker, save its recovery key first: Windows can as
 The [app](../tools/m27/r273/usb/app/M27Installer.m) and [copy script](../tools/m27/r273/usb/agent/install-to-disk.sh) check for an x86_64 27.3 system, build 26C62, root volume `M27` and the installer marker. The app asks for a target identifier and a second confirmation. The minimum target size is 64 GB.
 
 * **Whole disk** erases every partition and creates a new GPT, EFI partition and APFS container.
+  macOS makes the new EFI partition 200 MiB (300 MiB on a drive with 4096-byte sectors). If the stick's is larger, the script stops before it erases.
 * **Partition** erases the selected partition and **overwrites the EFI partition immediately before it**. This can replace another system's boot files even if its data partition survives.
   It is refused when the drive holds any other partition, because erasing one partition can remove the entry of a Windows recovery partition from the partition table. Next to Windows or Linux use the graphical installer.
 

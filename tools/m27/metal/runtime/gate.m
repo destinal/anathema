@@ -262,7 +262,7 @@ static BOOL vulkanHardware(const char **why)
 		for (int k = 0; k < drivers; k++) {
 			if (!anaDriverFits(paths[k]))
 				continue;
-			PFN_vkGetInstanceProcAddr gipa = anaOpenDriver(paths[k]);
+			PFN_vkGetInstanceProcAddr gipa = anaOpenDriver(paths[k], NULL);
 			PFN_vkCreateInstance create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
 			VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
 			app.pApplicationName = "Anathema Metal gate";
@@ -596,6 +596,8 @@ static void plainPanels(void)
 		if (ws && gpuDisplayPath(&path)) drawInSoftware(why); // turned away for whatever reason, but the pipes are there
 		return nil;
 	}
+	static dispatch_once_t closed; // the layer reads variables while it is loaded, before it makes its device
+	dispatch_once(&closed, ^{ anaCloseEnvironment(); });
 	NSBundle *me = [NSBundle bundleForClass:[AnathemaMetalDevice class]];
 	NSString *lib = [me.bundlePath stringByAppendingPathComponent:@"Contents/Frameworks/libanametal.dylib"];
 	void *h = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);

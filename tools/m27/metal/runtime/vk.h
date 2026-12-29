@@ -30,6 +30,7 @@ struct AnaAlloc {
 	bool host = false;
 	uint32_t heap = 0;
 	uint64_t charged = 0;
+	bool staging = false; // made for nothing but copies out of it and into it (alloc)
 };
 
 class AnaVk {
@@ -137,7 +138,10 @@ public:
 	int memShared = -1, memPrivate = -1;
 	std::string driverName;
 
-	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
+	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr, bool staging = false);
+	// VMware's card has its own copy of all memory a shader could look at, compared and sent at every submit; from and
+	// to a buffer that is only copied the driver takes the bytes itself
+	bool wantsStaging = false;
 	bool importHost(void *p, uint64_t size, AnaAlloc &out); // a buffer that is the program's own memory
 	// n bytes out of mapped memory that the GPU wrote. In a virtual machine that memory can be write-combined, where
 	// ordinary loads take 40 ms for a 1080p picture and streaming ones 3; from cached memory both take the same
@@ -162,7 +166,7 @@ public:
 	// buffer while a window scrolls, and on Venus a new host-visible allocation made, mapped and freed each time took
 	// ~10 ms. Kept by size in 1 MiB steps, up to kRecycleMax bytes (plist Recycle = false: the old way)
 	static constexpr uint64_t kRecycleStep = 1ull << 20, kRecycleMax = 128ull << 20;
-	bool takeRecycled(uint64_t n, AnaAlloc &out);
+	bool takeRecycled(uint64_t n, AnaAlloc &out, bool staging = false);
 	void giveRecycled(AnaAlloc &a);
 	bool dropRecycled(uint64_t before); // frees them all if none was used since (CLOCK_UPTIME_RAW ns); false: none left
 	uint64_t recUsedAt = 0;             // under uploadLock
@@ -197,6 +201,8 @@ public:
 	void testStall(double seconds);
 	std::mutex submitLock;
 	std::atomic<bool> lost{false};
+	uint32_t (*dropped)(void) = nullptr; // how many commands our VMware driver left out for want of the card's memory
+	std::atomic<uint32_t> droppedSeen{0};
 	uint64_t watchdogNs = 0; // a command buffer segment not done by then ends with Timeout (R4.14.3)
 
 	// command buffers come from pools that are recycled whole after their work completed

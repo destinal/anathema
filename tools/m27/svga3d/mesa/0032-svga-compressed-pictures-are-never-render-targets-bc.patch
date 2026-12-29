@@ -1,0 +1,47 @@
+From a1ebee0796d59f6c772dc28773c6519242eb2d97 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 03:12:11 -0700
+Subject: [PATCH 32/32] svga: compressed pictures are never render targets, bc7
+ asks for its own capability
+
+---
+ src/gallium/drivers/svga/svga_format.c           | 4 ++--
+ src/gallium/drivers/svga/svga_resource_texture.c | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_format.c b/src/gallium/drivers/svga/svga_format.c
+index 91df479..5319b62 100644
+--- a/src/gallium/drivers/svga/svga_format.c
++++ b/src/gallium/drivers/svga/svga_format.c
+@@ -1396,13 +1396,13 @@ static const struct format_cap format_cap_table[] = {
+    {
+       "SVGA3D_BC7_UNORM",
+       SVGA3D_BC7_UNORM,
+-      SVGA3D_DEVCAP_DXFMT_BC6H_TYPELESS,
++      SVGA3D_DEVCAP_DXFMT_BC7_UNORM,
+       4, 4, 16, 0
+    },
+    {
+       "SVGA3D_BC7_UNORM_SRGB",
+       SVGA3D_BC7_UNORM_SRGB,
+-      SVGA3D_DEVCAP_DXFMT_BC6H_TYPELESS,
++      SVGA3D_DEVCAP_DXFMT_BC7_UNORM_SRGB,
+       4, 4, 16, 0
+    },
+    {
+diff --git a/src/gallium/drivers/svga/svga_resource_texture.c b/src/gallium/drivers/svga/svga_resource_texture.c
+index e644d46..a820706 100644
+--- a/src/gallium/drivers/svga/svga_resource_texture.c
++++ b/src/gallium/drivers/svga/svga_resource_texture.c
+@@ -1007,7 +1007,7 @@ svga_texture_create(struct pipe_screen *screen,
+     * relies on it in certain situations to render correctly.
+     */
+    if ((bindings & PIPE_BIND_RENDER_TARGET) &&
+-       !util_format_is_s3tc(template->format)) {
++       !util_format_is_compressed(template->format)) {
+       tex->key.flags |= SVGA3D_SURFACE_HINT_RENDERTARGET;
+       tex->key.flags |= SVGA3D_SURFACE_BIND_RENDER_TARGET;
+    }
+-- 
+2.98.0
+

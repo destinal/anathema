@@ -1,0 +1,137 @@
+From 0f2097c777d80074d32894e7838f32ecf7e1deb5 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 03:34:05 -0700
+Subject: [PATCH] svga: a lost device wakes its waiters, buffers up to 48 mb,
+ ANASVGA_SPOIL to test a refused stream
+
+---
+ src/gallium/frontends/lavapipe/lvp_device.c   | 20 ++++++++++++-------
+ .../frontends/lavapipe/lvp_pipe_sync.c        |  9 +++++++--
+ src/gallium/winsys/svga/drm/anasvga_iokit.c   | 14 ++++++++++++-
+ 3 files changed, 33 insertions(+), 10 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 07e0f20..3895a52 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -993,7 +993,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .maxImageArrayLayers                      = device->pscreen->caps.max_texture_array_layers,
+       .maxTexelBufferElements                   = device->pscreen->caps.max_texel_buffer_elements,
+       .maxUniformBufferRange                    = MIN_SHADER_CAP(device->pscreen, max_const_buffer0_size),
+-      .maxStorageBufferRange                    = MIN2(device->pscreen->caps.max_shader_buffer_size, 64u << 20),
++      .maxStorageBufferRange                    = MIN2(device->pscreen->caps.max_shader_buffer_size, 48u << 20),
+       .maxPushConstantsSize                     = MAX_PUSH_CONSTANTS_SIZE,
+       .maxMemoryAllocationCount                 = UINT32_MAX,
+       .maxSamplerAllocationCount                = 32 * 1024,
+@@ -1113,7 +1113,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .maxMultiviewInstanceIndex = INT_MAX,
+       .protectedNoFault = false,
+       .maxPerSetDescriptors = MAX_DESCRIPTORS,
+-      .maxMemoryAllocationSize = 64u << 20, /* one buffer of the card holds all; see asv_heap_init */
++      .maxMemoryAllocationSize = 48u << 20, /* one buffer of the card, 64 MB by default, holds all and more besides; see asv_heap_init */
+ 
+       /* Vulkan 1.2 */
+       .driverID = 0 /* none is registered for this driver */,
+@@ -1195,7 +1195,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .storageTexelBufferOffsetSingleTexelAlignment = true,
+       .uniformTexelBufferOffsetAlignmentBytes = texel_buffer_alignment,
+       .uniformTexelBufferOffsetSingleTexelAlignment = true,
+-      .maxBufferSize = 64u << 20,
++      .maxBufferSize = 48u << 20,
+ 
+       /* Vulkan 1.4 */
+       .lineSubPixelPrecisionBits = device->pscreen->caps.rasterizer_subpixel_bits,
+@@ -1886,17 +1886,19 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+       lvp_image_bind_sparse(device, queue, bind);
+    }
+ 
+-   if (submit->command_buffer_count > 0)
++   /* nothing runs on a lost device any more, but its signals still come */
++   const uint32_t command_buffer_count = anasvga_lost() ? 0 : submit->command_buffer_count;
++   if (command_buffer_count > 0)
+       asv_heap_upload(&device->heap, queue->ctx, queue->copier);
+ 
+-   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
++   for (uint32_t i = 0; i < command_buffer_count; i++) {
+       struct lvp_cmd_buffer *cmd_buffer =
+          container_of(submit->command_buffers[i], struct lvp_cmd_buffer, vk);
+ 
+       lvp_execute_cmds(device, queue, cmd_buffer);
+    }
+ 
+-   if (submit->command_buffer_count > 0) {
++   if (command_buffer_count > 0) {
+       asv_heap_download(&device->heap, queue->ctx);
+       queue->ctx->flush(queue->ctx, &queue->last_fence, 0);
+    }
+@@ -1908,8 +1910,12 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+    }
+    lvp_destroy_shaders(device, queue->ctx);
+ 
++   /* Not returned as an error: the queue's thread would then end without
++    * installing the signalled points, and whoever waits for them already
++    * would wait for ever. This way they wake up and find the device lost.
++    */
+    if (anasvga_lost())
+-      return vk_device_set_lost(&device->vk, "the card refused a command or doesn't answer");
++      vk_device_set_lost(&device->vk, "the card refused a command or doesn't answer");
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_pipe_sync.c b/src/gallium/frontends/lavapipe/lvp_pipe_sync.c
+index 90cc4a9..d53030f 100644
+--- a/src/gallium/frontends/lavapipe/lvp_pipe_sync.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipe_sync.c
+@@ -209,9 +209,14 @@ lvp_pipe_sync_wait_locked(struct lvp_device *device,
+ 
+    lvp_pipe_sync_validate(sync);
+ 
++   /* On a lost device everything counts as finished. Not returned as an
++    * error: the runtime waits here for its own old time points, too, and then
++    * hands us the timeline itself to signal. vkWaitForFences and the like ask
++    * for the device's state after waiting and say that it is lost.
++    */
+    if (anasvga_lost())
+-      return vk_device_set_lost(&device->vk, "the card refused a command or doesn't answer");
+-   if (!complete)
++      vk_device_set_lost(&device->vk, "the card refused a command or doesn't answer");
++   else if (!complete)
+       return VK_TIMEOUT;
+ 
+    if (sync->fence == fence) {
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+index 3d30a0a..b196156 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_iokit.c
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -276,15 +276,27 @@ trace(const struct ansvga_submit *w)
+    fflush(f);
+ }
+ 
++/* ANASVGA_SPOIL=N, for tests: the card's side must refuse the Nth stream */
++static void
++spoil(struct ansvga_submit *w)
++{
++   static const uint32_t nonsense[2] = { 0x7fffffff, 0 };
++   static unsigned n;
++   const char *e = getenv("ANASVGA_SPOIL");
++   if (e && ++n == strtoul(e, NULL, 0))
++      w->stream = (uintptr_t)nonsense, w->bytes = sizeof(nonsense);
++}
++
+ static int
+ exec_buffer(const struct drm_vmw_execbuf_arg *a)
+ {
+-   const struct ansvga_submit w = { .stream = a->commands, .bytes = a->command_size, .cid = a->context_handle };
++   struct ansvga_submit w = { .stream = a->commands, .bytes = a->command_size, .cid = a->context_handle };
+    uint64_t fence = 0, done = 0;
+    uint32_t n = 1;
+    if (anasvga_lost())
+       goto lost;
+    pthread_mutex_lock(&lock); /* so that fences reach last_fence in their order */
++   spoil(&w);
+    trace(&w);
+    const IOReturn r = IOConnectCallMethod(port, ANSVGA_SUBMIT, NULL, 0, &w, sizeof(w), &fence, &n, NULL, NULL);
+    if (r == kIOReturnSuccess)
+-- 
+2.98.0
+

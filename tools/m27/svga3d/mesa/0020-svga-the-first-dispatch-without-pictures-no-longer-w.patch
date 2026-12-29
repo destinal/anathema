@@ -1,0 +1,205 @@
+From f5586033de78ec00950e43cf77fb2c54099fe8c5 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:01:43 -0700
+Subject: [PATCH 20/29] svga: the first dispatch without pictures no longer
+ walks 0xcdcdcdcd of them; lavapipe: copying query results without the
+ driver's resource hook
+
+---
+ src/gallium/drivers/svga/svga_context.c      |  16 +++
+ src/gallium/frontends/lavapipe/lvp_execute.c | 143 +++++--------------
+ 2 files changed, 54 insertions(+), 105 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_context.c b/src/gallium/drivers/svga/svga_context.c
+index 4deefd8..897a619 100644
+--- a/src/gallium/drivers/svga/svga_context.c
++++ b/src/gallium/drivers/svga/svga_context.c
+@@ -308,6 +308,22 @@ svga_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+    svga->state.hw_draw.const0_buffer = NULL;
+    svga->state.hw_draw.const0_handle = NULL;
+ 
++   /* The pattern above ran over what svga_init_shader_image_functions() and
++    * svga_init_shader_buffer_functions() had set: the first dispatch without
++    * pictures then walked 0xcdcdcdcd of them.
++    */
++   memset(svga->state.hw_draw.image_views, 0,
++          sizeof(svga->state.hw_draw.image_views));
++   memset(svga->state.hw_draw.num_image_views, 0,
++          sizeof(svga->state.hw_draw.num_image_views));
++   memset(svga->state.hw_draw.shader_buffers, 0,
++          sizeof(svga->state.hw_draw.shader_buffers));
++   memset(svga->state.hw_draw.num_shader_buffers, 0,
++          sizeof(svga->state.hw_draw.num_shader_buffers));
++   memset(svga->state.hw_draw.atomic_buffers, 0,
++          sizeof(svga->state.hw_draw.atomic_buffers));
++   svga->state.hw_draw.num_atomic_buffers = 0;
++
+    if (svga_have_gl43(svga)) {
+       for (unsigned shader = 0; shader < MESA_SHADER_STAGES; ++shader) {
+          for (unsigned i = 0;
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index e4667ed..2fa95c8 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -3591,120 +3591,53 @@ static void handle_write_timestamp2(struct vk_cmd_queue_entry *cmd,
+    }
+ }
+ 
++/* The driver can't write a query's result into a buffer itself, so the queue's thread waits for it and writes it. */
+ static void handle_copy_query_pool_results(struct vk_cmd_queue_entry *cmd,
+                                            struct rendering_state *state)
+ {
+-   struct vk_cmd_copy_query_pool_results *copycmd = &cmd->u.copy_query_pool_results;
+-   struct vk_cmd_copy_query_pool_results_to_memory_khr *memcmd = &cmd->u.copy_query_pool_results_to_memory_khr;
+-   struct lvp_query_pool *pool;
+-   struct lvp_buffer *dstbuffer;
+-   size_t dst_offset = 0;
+-   uint32_t first_query = 0;
+-   uint32_t query_count = 0;
+-   size_t stride = 0;
+-   VkQueryResultFlags vkflags = 0;
+-   if (cmd->type == VK_CMD_COPY_QUERY_POOL_RESULTS) {
+-      dstbuffer = lvp_buffer_from_handle(copycmd->dst_buffer);
+-      pool = lvp_query_pool_from_handle(copycmd->query_pool);
+-      vkflags = copycmd->flags;
+-      first_query = copycmd->first_query;
+-      query_count = copycmd->query_count;
+-      dst_offset = copycmd->dst_offset;
+-      stride = copycmd->stride;
+-   } else {
+-      dstbuffer = lvp_buffer_from_handle(get_buffer(state, (void*)(uintptr_t)memcmd->dst_range->address, &dst_offset));
+-      stride = memcmd->dst_range->stride;
+-      pool = lvp_query_pool_from_handle(memcmd->query_pool);
+-      vkflags = memcmd->query_result_flags;
+-      first_query = memcmd->first_query;
+-      query_count = memcmd->query_count;
+-   }
+-   enum pipe_query_flags flags = (vkflags & VK_QUERY_RESULT_WAIT_BIT) ? PIPE_QUERY_WAIT : 0;
+-
+-   if (vkflags & VK_QUERY_RESULT_PARTIAL_BIT)
+-      flags |= PIPE_QUERY_PARTIAL;
+-   unsigned result_size = vkflags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
+-   for (unsigned i = first_query; i < first_query + query_count; i++) {
+-      unsigned offset = dst_offset + (stride * (i - first_query));
++   const struct vk_cmd_copy_query_pool_results *c = &cmd->u.copy_query_pool_results;
++   const struct vk_cmd_copy_query_pool_results_to_memory_khr *m = &cmd->u.copy_query_pool_results_to_memory_khr;
++   bool buffer = cmd->type == VK_CMD_COPY_QUERY_POOL_RESULTS;
++   struct lvp_query_pool *pool = lvp_query_pool_from_handle(buffer ? c->query_pool : m->query_pool);
++   VkQueryResultFlags flags = buffer ? c->flags : m->query_result_flags;
++   uint32_t first = buffer ? c->first_query : m->first_query, count = buffer ? c->query_count : m->query_count;
++   uint64_t stride = buffer ? c->stride : m->dst_range->stride;
++   uint32_t place = buffer ? asv_place(c->dst_buffer, c->dst_offset) : m->dst_range->address - ASV_VA_BASE;
++   unsigned size = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
++
++   for (uint32_t i = 0; i < count; i++) {
++      uint64_t v[16];
++      unsigned n = 0;
++      bool ready = true;
++      memset(v, 0, sizeof(v));
+       if (pool->base_type >= PIPE_QUERY_TYPES) {
+-         struct pipe_transfer *transfer;
+-         uint8_t *map = pipe_buffer_map(state->pctx, dstbuffer->bo, PIPE_MAP_WRITE, &transfer);
+-         map += offset;
+-
+-         void *data = &pool->queries;
+-
+-         if (vkflags & VK_QUERY_RESULT_64_BIT) {
+-            uint64_t *dst = (uint64_t *)map;
+-            uint64_t *src = (uint64_t *)data;
+-            *dst = src[i];
+-            if (vkflags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+-               *(dst + 1) = 1;
+-         } else {
+-            uint32_t *dst = (uint32_t *)map;
+-            uint64_t *src = (uint64_t *)data;
+-            *dst = (uint32_t) (src[i] & UINT32_MAX);
+-            if (vkflags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+-               *(dst + 1) = 1;
+-         }
+-
+-         state->pctx->buffer_unmap(state->pctx, transfer);
+-
+-         continue;
+-      }
+-
+-      if (pool->queries[i]) {
+-         unsigned num_results = 0;
+-         if (vkflags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+-            if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+-               num_results = util_bitcount(pool->vk.pipeline_statistics);
+-            } else
+-               num_results = pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2 : 1;
+-            state->pctx->get_query_result_resource(state->pctx,
+-                                                   pool->queries[i],
+-                                                   flags,
+-                                                   vkflags & VK_QUERY_RESULT_64_BIT ? PIPE_QUERY_TYPE_U64 : PIPE_QUERY_TYPE_U32,
+-                                                   -1,
+-                                                   dstbuffer->bo,
+-                                                   offset + num_results * result_size);
+-         }
++         v[n++] = ((uint64_t *)&pool->queries)[first + i];
++      } else {
++         union pipe_query_result r;
++         struct pipe_query *q = pool->queries[first + i];
++         memset(&r, 0, sizeof(r));
++         ready = q && state->pctx->get_query_result(state->pctx, q, true, &r);
+          if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+-            num_results = 0;
+             u_foreach_bit(bit, pool->vk.pipeline_statistics)
+-               state->pctx->get_query_result_resource(state->pctx,
+-                                                      pool->queries[i],
+-                                                      flags,
+-                                                      vkflags & VK_QUERY_RESULT_64_BIT ? PIPE_QUERY_TYPE_U64 : PIPE_QUERY_TYPE_U32,
+-                                                      bit,
+-                                                      dstbuffer->bo,
+-                                                      offset + num_results++ * result_size);
++               v[n++] = ((uint64_t *)&r.pipeline_statistics)[bit];
++         } else if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
++            v[n++] = r.so_statistics.num_primitives_written;
++            v[n++] = r.so_statistics.primitives_storage_needed;
+          } else {
+-            state->pctx->get_query_result_resource(state->pctx,
+-                                                   pool->queries[i],
+-                                                   flags,
+-                                                   vkflags & VK_QUERY_RESULT_64_BIT ? PIPE_QUERY_TYPE_U64 : PIPE_QUERY_TYPE_U32,
+-                                                   0,
+-                                                   dstbuffer->bo,
+-                                                   offset);
+-         }
+-      } else {
+-         /* if no queries emitted yet, just reset the buffer to 0 so avail is reported correctly */
+-         if (vkflags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+-            struct pipe_transfer *src_t;
+-            uint32_t *map;
+-
+-            struct pipe_box box = {0};
+-            box.x = offset;
+-            box.width = stride;
+-            box.height = 1;
+-            box.depth = 1;
+-            map = state->pctx->buffer_map(state->pctx,
+-                                            dstbuffer->bo, 0, PIPE_MAP_READ, &box,
+-                                            &src_t);
+-
+-            memset(map, 0, box.width);
+-            state->pctx->buffer_unmap(state->pctx, src_t);
++            v[n++] = pool->base_type == PIPE_QUERY_OCCLUSION_PREDICATE || pool->base_type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE ? r.b : r.u64;
+          }
+       }
++      uint32_t at = place + i * stride;
++      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
++         uint64_t a = ready;
++         asv_heap_write(state->heap, state->pctx, state->copier, at + n * size, &a, size);
++      }
++      if (!ready && !(flags & VK_QUERY_RESULT_PARTIAL_BIT))
++         continue;
++      if (size == 4)
++         for (unsigned k = 0; k < n; k++)
++            ((uint32_t *)v)[k] = MIN2(v[k], UINT32_MAX);
++      asv_heap_write(state->heap, state->pctx, state->copier, at, v, n * size);
+    }
+ }
+ 
+-- 
+2.98.0
+

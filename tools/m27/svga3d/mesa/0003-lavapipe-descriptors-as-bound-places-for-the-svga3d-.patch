@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Sun, 27 Dec 2026 23:36:25 -0700
+Subject: [PATCH 3/5] lavapipe: descriptors as bound places for the svga3d card
+ (syntax checked, not used yet)
+
+---
+ src/gallium/frontends/lavapipe/asv_desc.h | 33 +++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+ create mode 100644 src/gallium/frontends/lavapipe/asv_desc.h
+
+diff --git a/src/gallium/frontends/lavapipe/asv_desc.h b/src/gallium/frontends/lavapipe/asv_desc.h
+new file mode 100644
+index 0000000..7756955
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_desc.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: MIT
++ * What a descriptor is on the SVGA3D card: not memory a shader reads, but what is bound to a fixed place before the draw.
++ * The names are llvmpipe's, so that lvp_descriptor_set.c stays nearly as it is. */
++#ifndef ASV_DESC_H
++#define ASV_DESC_H
++#include <stdint.h>
++#include "pipe/p_state.h"
++#include "asv_heap.h"
++/* `functions` tells what a descriptor holds; llvmpipe keeps compiled code there */
++struct lp_texture_handle { void *functions; uint32_t sampler_index; };
++static struct lp_texture_handle asv_is_texture = { (void *)1, 0 }, asv_is_image = { (void *)2, 0 };
++struct lp_sampler_descriptor { struct pipe_sampler_state jit; uint32_t sampler_index; };
++struct lp_image_descriptor {
++   union { struct pipe_sampler_view texture; struct pipe_image_view image; }; /* borrowed: the view keeps the reference */
++   void *functions;
++};
++struct lp_buffer_descriptor { struct { uint64_t address; uint64_t size; } jit; };
++
++static inline struct lp_texture_handle *llvmpipe_create_texture_handle(struct pipe_screen *s, const struct pipe_sampler_view *v, const struct pipe_sampler_state *m) { return &asv_is_texture; }
++static inline struct lp_texture_handle *llvmpipe_create_image_handle(struct pipe_screen *s, const struct pipe_image_view *v) { return &asv_is_image; }
++static inline void llvmpipe_delete_texture_handle(struct pipe_screen *s, struct lp_texture_handle *h) {}
++static inline void llvmpipe_delete_image_handle(struct pipe_screen *s, struct lp_texture_handle *h) {}
++
++static inline void lp_jit_sampler_from_pipe(struct pipe_sampler_state *d, const struct pipe_sampler_state *s) { *d = *s; }
++static inline void lp_jit_bindless_texture_from_pipe(struct pipe_sampler_view *d, const struct pipe_sampler_view *s) { *d = *s; }
++static inline void lp_jit_image_from_pipe(struct pipe_image_view *d, const struct pipe_image_view *s) { *d = *s; }
++/* buffer_offset must already hold the place in the heap (buffer->place + the offset in the buffer) */
++#define lp_jit_buffer_from_pipe_const(d, s, screen) lp_jit_buffer_from_pipe(d, s)
++#define lp_jit_buffer_from_pipe(d, s) do { \
++      (d)->address = (s)->buffer ? ASV_VA_BASE + (s)->buffer_offset : 0; \
++      (d)->size = (s)->buffer ? (s)->buffer_size : 0; \
++   } while (0)
++#endif
