@@ -1157,6 +1157,8 @@ mod firmware {
             n += 1;
         }
         assert!(n > 20, "{n}");
+    }
+}
 
 /// Bluetooth's job got root with the version that brought /usr/libexec/anathema-bluetooth. The program up to 0.1.4 lies in /Library/Anathema, where
 /// an update of the system doesn't reach and one of the app may have put the new one: started as root the old one would stay root.
