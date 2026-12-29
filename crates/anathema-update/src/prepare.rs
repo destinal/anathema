@@ -161,6 +161,10 @@ impl Updater<'_> {
             self.log(&format!("boot files: {e}"));
             format!("This update does not fit this Mac's system ({e}). Nothing was prepared.")
         })?;
+        self.system().old_files_fit(&named).map_err(|e| {
+            self.log(&format!("system files: {e}"));
+            format!("This update does not fit this Mac's system ({e}). Nothing was prepared.")
+        })?;
         let list = dir.join(manifest::PARTS);
         fs::rename(incoming.join(&parts.name), &list).map_err(fe)?;
         // always anew: a power cut may have left half of it

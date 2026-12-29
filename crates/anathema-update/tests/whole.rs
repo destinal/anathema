@@ -1179,6 +1179,18 @@ fn the_mac_makes_the_new_files_itself() {
     assert!(said.contains("anathema/xcp3.bin is not the one the update was tried with") && said.contains("Nothing was prepared"), "{said}");
     assert!(!folder.join("kit/bin").exists() && !folder.join("keep/runs").exists(), "the work began");
 
+    // a system the list does not know: said then too, and nothing on the Mac is touched
+    let own = pc.env.root().join("usr/bin/p0");
+    let was = fs::read(&own).unwrap();
+    fs::write(&own, "altered").unwrap();
+    hand(MAKES, 34);
+    assert_eq!(prepare(), Outcome::Failed);
+    let said = status()["message"].as_str().unwrap().to_string();
+    assert!(said.contains("/usr/bin/p0: not the file of a released version") && said.contains("Nothing was prepared"), "{said}");
+    assert!(!folder.join("kit/bin").exists() && !folder.join("keep/runs").exists(), "the work began");
+    assert_eq!(fs::read(&own).unwrap(), b"altered");
+    fs::write(&own, was).unwrap();
+
     // stopped, with everything it started
     hand("echo $$ > \"$9/pid\"; sleep 600 & wait", 34);
     let requests = Paths::new(pc.env.root()).requests();
