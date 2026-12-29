@@ -15,6 +15,10 @@ fn the_signal_ends_the_wait_and_not_the_helper() {
     assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
     assert!(!child.wait().unwrap().success());
 
+    // a list of processes is longer than what a pipe holds
+    let long = trial::output_unless(Command::new("seq").arg("100000"), Duration::from_secs(60), &down::came).unwrap();
+    assert!(long.len() > 500_000 && long.ends_with("\n100000\n"));
+
     let begun = Instant::now();
     let kill = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));

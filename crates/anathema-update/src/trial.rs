@@ -77,8 +77,9 @@ pub struct Down {
 /// nobody has touched it: that start is not one of the three.
 ///
 /// A shutdown in order ends the wait early, `nap` says so. The power button can't be its cause: our ACPI driver never hands
-/// it to macOS, and holding it cuts the power. So somebody chose it, at a screen or over ssh, or an empty battery did.
-pub fn watch(look: &dyn Fn() -> Seen, asked: &dyn Fn() -> bool, nobody: &dyn Fn(), nap: &dyn Fn(Duration) -> Option<Down>) -> Trial {
+/// it to macOS, and holding it cuts the power. So somebody chose it, at a screen or over ssh, or an empty battery did. It
+/// also ends a look, which then has no answer (None): on a busy PC one can take longer than launchd waits for this helper.
+pub fn watch(look: &dyn Fn() -> Option<Seen>, asked: &dyn Fn() -> bool, nobody: &dyn Fn(), nap: &dyn Fn(Duration) -> Option<Down>) -> Trial {
     let (mut last, mut same, mut without, mut since, mut ready) = ((None, Sight::Nothing), 0, 0, 0, 0);
     // the processes that have shown a window: it may go again when nobody touches the PC
     let mut shown = None;
@@ -88,7 +89,12 @@ pub fn watch(look: &dyn Fn() -> Seen, asked: &dyn Fn() -> bool, nobody: &dyn Fn(
         if asked() {
             return Trial::Asked;
         }
-        let seen = look();
+        let Some(seen) = look() else {
+            if let Some(down) = nap(Duration::ZERO) {
+                return Trial::Down(end.says(down));
+            }
+            continue;
+        };
         end.look(&seen);
         let now = (seen.session, seen.sight);
         same = if now.0.is_some() && now == last { same + 1 } else { 0 };
@@ -229,19 +235,23 @@ pub fn output_within(command: &mut std::process::Command, limit: Duration) -> Op
 pub fn output_unless(command: &mut std::process::Command, limit: Duration, stop: &dyn Fn() -> bool) -> Option<String> {
     use std::process::Stdio;
     let mut c = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut from = c.stdout.take()?;
+    // a list of all processes is more than the pipe holds
+    let text = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut from, &mut out).map(|_| String::from_utf8_lossy(&out).into_owned()).ok()
+    });
     let end = std::time::Instant::now() + limit;
     loop {
         match c.try_wait() {
-            // a few words: they fit into the pipe
-            Ok(Some(s)) if s.success() => {
-                let mut out = String::new();
-                std::io::Read::read_to_string(&mut c.stdout.take()?, &mut out).ok()?;
-                return Some(out);
-            }
+            Ok(Some(s)) if s.success() => return text.join().ok()?,
             Ok(None) if std::time::Instant::now() < end && !stop() => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = c.kill();
-                let _ = c.wait();
+                // one that hangs in the kernel does not even end at that, and there is no time to wait for it
+                if !stop() {
+                    let _ = c.wait();
+                }
                 return None;
             }
         }

@@ -868,7 +868,7 @@ fn who_got_in() {
         (time.set(0), nobody.set(0));
         let look = || {
             let (t, (session, sight)) = (time.get(), f(time.get()));
-            Seen { session, sight, picture: sight == Sight::Desktop, ssh: ssh(t), idle: key(t).map(|k| std::time::Duration::from_secs(20 + t - k)) }
+            Some(Seen { session, sight, picture: sight == Sight::Desktop, ssh: ssh(t), idle: key(t).map(|k| std::time::Duration::from_secs(20 + t - k)) })
         };
         (watch(&look, &|| time.get() >= 50_000, &|| nobody.set(nobody.get() + 1), &nap), time.get(), nobody.get())
     };
@@ -949,14 +949,21 @@ fn an_early_end_in_order() {
     let ends = |looks: &[Look], after: u64, touched: bool| {
         let n = Cell::new(0);
         let look = || {
-            let (ids, sight, picture, ssh) = looks[n.replace(n.get() + 1)];
-            Seen { session: (ids != 0).then(|| ids.to_string()), sight, picture, ssh, idle: None }
+            let (ids, sight, picture, ssh) = *looks.get(n.replace(n.get() + 1))?;
+            Some(Seen { session: (ids != 0).then(|| ids.to_string()), sight, picture, ssh, idle: None })
         };
-        let nap = |_| (n.get() == looks.len()).then_some(Down { after: std::time::Duration::from_secs(after), touched });
-        match watch(&look, &|| false, &|| panic!("nobody?"), &nap) {
-            Trial::Down(e) => e,
-            t => panic!("{t:?}"),
-        }
+        let end = |cut: usize| {
+            n.set(0);
+            let nap = |_| (n.get() == looks.len() + cut).then_some(Down { after: std::time::Duration::from_secs(after), touched });
+            match watch(&look, &|| false, &|| panic!("nobody?"), &nap) {
+                Trial::Down(e) => e,
+                t => panic!("{t:?}"),
+            }
+        };
+        // between two looks, and in one that is given up because launchd does not wait for it
+        let e = end(0);
+        assert_eq!(end(1), e, "{looks:?}");
+        e
     };
     let (none, window, desktop) = ((0, Nothing, false, false), (1, LoginWindow, false, false), (1, Desktop, true, false));
     // a login, a short look around, Shut Down in the menu; the person is logged out before launchd says anything
@@ -980,6 +987,8 @@ fn an_early_end_in_order() {
     // never anything to log in at, and an end that came before there could be
     assert_eq!(ends(&[none, none], 120, true), End::Bad);
     assert_eq!(ends(&[none], 119, false), End::Open);
+    // in the look that would have been one too many: macOS is on its way down, nobody restarts it
+    assert_eq!(ends(&vec![none; 179], 900, false), End::Bad);
 }
 
 /// A PC that nobody sits at is started again and again: the update stays, and is still not called good. People who can't

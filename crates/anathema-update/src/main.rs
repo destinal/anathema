@@ -270,30 +270,37 @@ fn every_start(root: &std::path::Path) {
     let _ = root;
 }
 
-/// What a person sees now. The list of windows comes from a process of its own: it ends or hangs with WindowServer.
-fn look() -> trial::Seen {
-    let ps = |what| std::process::Command::new("/bin/ps").args(["-axo", what]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+/// What a person sees now; None when macOS is going down and there was no time to find out. The list of windows comes from a
+/// process of its own: it ends or hangs with WindowServer. `ps` took up to a minute in a busy VM, right after a login.
+fn look() -> Option<trial::Seen> {
+    #[cfg(unix)]
+    let stop = anathema_update::down::came;
+    #[cfg(not(unix))]
+    let stop = || false;
+    let answer = |c: &mut std::process::Command, seconds| trial::output_unless(c, std::time::Duration::from_secs(seconds), &stop);
+    let ps = |what| answer(std::process::Command::new("/bin/ps").args(["-axo", what]), 3600).unwrap_or_default();
     let ssh = trial::over_ssh(&ps("uid=,command="));
     #[cfg(target_os = "macos")]
     let idle = anathema_update::mac::idle();
     #[cfg(not(target_os = "macos"))]
     let idle = None;
-    let Some(ids) = trial::login_window(&ps("pid=,comm=")) else { return trial::Seen { session: None, sight: trial::Sight::Nothing, picture: false, ssh, idle } };
+    let ids = trial::login_window(&ps("pid=,comm="));
     #[cfg(unix)]
     let console = std::fs::metadata("/dev/console").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(0);
     #[cfg(not(unix))]
     let console = 0;
-    let windows = std::env::current_exe().ok().and_then(|me| {
-        let server = ids.split(' ').next()?;
-        // WindowServer goes too when macOS is shut down, and then nobody answers
-        #[cfg(unix)]
-        let stop = anathema_update::down::came;
-        #[cfg(not(unix))]
-        let stop = || false;
-        trial::output_unless(std::process::Command::new(me).args(["--windows", server]), std::time::Duration::from_secs(20), &stop)
-    });
-    let picture = console >= 501 && windows.as_deref().is_some_and(|w| w.trim() == "picture");
-    trial::Seen { session: Some(ids), sight: trial::sight(console, windows.as_deref()), picture, ssh, idle }
+    let seen = match ids {
+        None => trial::Seen { session: None, sight: trial::Sight::Nothing, picture: false, ssh, idle },
+        Some(ids) => {
+            let windows = std::env::current_exe().ok().and_then(|me| {
+                let server = ids.split(' ').next()?;
+                answer(std::process::Command::new(me).args(["--windows", server]), 20)
+            });
+            let picture = console >= 501 && windows.as_deref().is_some_and(|w| w.trim() == "picture");
+            trial::Seen { session: Some(ids), sight: trial::sight(console, windows.as_deref()), picture, ssh, idle }
+        }
+    };
+    (!stop()).then_some(seen)
 }
 
 /// Has launchd take a job whose file was written just now. `load` must never boot it out first, see battery::load.
