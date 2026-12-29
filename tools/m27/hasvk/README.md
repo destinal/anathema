@@ -73,6 +73,9 @@ checker and without a line in the log: a chained batch comes with length 0. With
 
 Haswell with 0025 to 0029: `standin/build.sh OUT.so gen7` is the same for a HD 4600 that isn't there. All 453 batches of the 8 programs are byte for byte those of the driver without them, but for one dword that differs from run to run anyway.
 
+`test/metal.sh`: the Metal translator's 300 compute cases on such a stand-in, for either chip: 900 batches each, none refused, no abort in the compiler (without 0028 all 300 fail). Broadwell gets half and double floats, Haswell neither;
+both get SIMD-groups of 32. The translator's triangle (vertex and fragment) is accepted for both, too. No value and no pixel was checked. Textures were not tried.
+
 ## Tests
 
 `standin/` answers the Anathema backend's IOKit calls on Linux's i915, with every bound buffer pinned at its address, and refuses batches that AnathemaHSW's parser would (`checkbatch.h`); `HSW_DUMP=DIR` keeps the batches for
