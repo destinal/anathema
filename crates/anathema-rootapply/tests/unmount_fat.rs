@@ -29,15 +29,21 @@ fn only_fat_volumes_and_never_by_force() {
     };
     fs::write(dir.join("mounts"), MOUNTS).unwrap();
     put("mount", format!("#!/bin/sh\ncat {d}/mounts\n"));
-    // a volume in use is refused, and the ones after it still have to go
-    put("umount", format!("#!/bin/sh\necho \"$*\" >> {d}/calls\n[ \"$1\" != /dev/disk4s1 ]\n"));
+    // a volume in use is refused and one hangs for a while: the others still have to go, and not after it
+    put("diskutil", format!("#!/bin/sh\n[ \"$2\" = /dev/disk0s1 ] && sleep 1\necho \"$*\" >> {d}/calls\n[ \"$2\" != /dev/disk4s1 ]\n"));
+    // what umount does is refused by a volume Spotlight has open
+    put("umount", format!("#!/bin/sh\necho \"umount $*\" >> {d}/calls\n"));
     put("timeout", "#!/bin/sh\n[ \"$1 $2\" = \"-k 1\" ] || exit 99\nshift 3\nexec \"$@\"\n".into());
     let path = "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n";
     assert!(SCRIPT.contains(path) && SCRIPT.contains("> /dev/console\n"));
     let script = SCRIPT.replace(path, &format!("export PATH={d}:/usr/bin:/bin\n")).replace("> /dev/console\n", &format!(">> {d}/console\n"));
     let run = Command::new("/bin/sh").args(["-c", &script]).status().unwrap();
     assert!(run.success(), "launchd goes on in any case");
-    assert_eq!(fs::read_to_string(dir.join("calls")).unwrap(), "/dev/disk0s1\n/dev/disk3s1\n/dev/disk4s1\n/dev/disk5s1\n");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    let mut calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls.last(), Some(&"unmount /dev/disk0s1"), "the slow one is waited for, and holds up nobody: {calls:?}");
+    calls.sort();
+    assert_eq!(calls, ["unmount /dev/disk0s1", "unmount /dev/disk3s1", "unmount /dev/disk4s1", "unmount /dev/disk5s1"]);
     let said = fs::read_to_string(dir.join("console")).unwrap();
     assert!(said.contains("/dev/disk0s1 before the shutdown: 0\n") && said.contains("/dev/disk4s1 before the shutdown: 1\n"), "{said}");
     fs::remove_dir_all(&dir).unwrap();
