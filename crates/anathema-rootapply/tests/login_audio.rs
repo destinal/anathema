@@ -20,8 +20,9 @@ show) cat $T/user;;
 n.watch) old=$(cat $T/user); while kill -0 $PPID 2>/dev/null; do new=$(cat $T/user); [ "$new" = "$old" ] || echo "  changedKey [0] = State:/Users/ConsoleUser"; old=$new; sleep 0.05; done;;
 esac; done"#,
     ),
-    // Linux's ps counts whole seconds only
-    ("ps", r#"if [ $1 = -Axo ]; then echo "    1 root /sbin/launchd"; echo "    1 ada /usr/libexec/audiomxd"; echo "  $(cat $T/pid) _audiomxd /usr/libexec/audiomxd"; elif [ -r /proc/$4/stat ]; then awk '{printf "0:%.2f\n", ($14 + $15) / 100}' /proc/$4/stat; else ps "$@"; fi"#),
+    // A busy audiomxd has used a second of processor per second, by the clock: a real one gets too little of a full
+    // machine for the script to act, and eight of them fill a small one. Linux's ps counts whole seconds only.
+    ("ps", r#"if [ $1 = -Axo ]; then echo "    1 root /sbin/launchd"; echo "    1 ada /usr/libexec/audiomxd"; echo "  $(cat $T/pid) _audiomxd /usr/libexec/audiomxd"; elif [ -e $T/busy ]; then perl -MTime::HiRes=time -e 'printf "0:%.2f\n", time'; elif [ -r /proc/$4/stat ]; then awk '{printf "0:%.2f\n", ($14 + $15) / 100}' /proc/$4/stat; else ps "$@"; fi"#),
     ("logger", r#"echo "$*" >> $T/log"#),
 ];
 
@@ -49,7 +50,10 @@ impl Run {
             fs::write(&p, format!("#!/bin/sh\nPATH=/usr/bin:/bin\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let audiomxd = Command::new("/bin/sh").args(["-c", if busy { "while :; do :; done" } else { "exec sleep 100" }]).spawn().unwrap();
+        let audiomxd = Command::new("sleep").arg("1000").spawn().unwrap();
+        if busy {
+            fs::write(dir.join("busy"), "").unwrap();
+        }
         fs::write(dir.join("pid"), format!("{}\n", audiomxd.id())).unwrap();
         fs::write(dir.join("user"), user).unwrap();
         let path = "$ENV{PATH} = '/usr/bin:/bin:/usr/sbin:/sbin';";
