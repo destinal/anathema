@@ -15,7 +15,7 @@ use ed25519_dalek::VerifyingKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -211,6 +211,55 @@ fn write_checked(root: &Root, data: &[u8], to: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn noted_space(record: &Path) -> Option<anathema_fat::Space> {
+    anathema_fat::Space::from_bytes(&fs::read(record).ok()?)
+}
+
+/// Before anything is written: what is free or ours goes into `record`, on the macOS volume. A cut from here on leaves space
+/// in use that no file has, and this says afterwards that it was ours.
+pub fn note_space(esp: &dyn EspOpener, record: &Path) -> Result<(), String> {
+    let mut own = Vec::new();
+    {
+        let fs = open_fs(esp)?;
+        let root = fs.root_dir();
+        for loader in [OWN_LOADER, LOADER] {
+            for end in ["", ".prev", ".new", ".prev.new"] {
+                let path = format!("{loader}{end}");
+                // the other place may hold another system's loader, and its old copy
+                if loader == OWN_LOADER || holds_ours(&root, &path)? {
+                    own.push(path);
+                }
+            }
+        }
+    }
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    let mut now = anathema_fat::Fat::open(esp.open()?)?.space(&own)?;
+    // an earlier cut's is still needed
+    if let Some(old) = noted_space(record).filter(|old| old.fits(&now)) {
+        now.add(&old);
+    }
+    write_atomic(record, &now.to_bytes(), 0o600).map_err(fe)
+}
+
+/// The space a cut left in use without a file goes back, if it was free or ours before. Not while an update waits for its
+/// first start or the loader has taken one back: the way back must not depend on this. How many bytes; after an error the
+/// record is kept for the next time.
+pub fn give_back(esp: &dyn EspOpener, record: &Path) -> Result<u64, String> {
+    let Some(was) = noted_space(record) else { return Ok(0) };
+    for file in [PENDING, ROLLED_BACK] {
+        if exists(&open_fs(esp)?.root_dir(), file)? {
+            return Ok(0);
+        }
+    }
+    // names that are gone are gone on the drive first: else a cut brings one back without its contents. And the record
+    // goes last, or a cut leaves the space in use and nothing that says whose it was
+    esp.settle()?;
+    let n = anathema_fat::Fat::open(esp.open()?)?.sweep(&was)?;
+    esp.settle()?;
+    let _ = fs::remove_file(record);
+    Ok(n)
+}
+
 fn holds_ours(root: &Root, path: &str) -> Result<bool, String> {
     if !exists(root, path)? {
         return Ok(false);
@@ -274,6 +323,35 @@ pub(crate) fn boot_files_fit(root: &Root, parts: &Parts, m: &Manifest) -> Result
 pub fn open_fs(esp: &dyn EspOpener) -> Result<Fs, String> {
     let dev = esp.open()?;
     fatfs::FileSystem::new(dev, fatfs::FsOptions::new()).map_err(|e| format!("Could not read the boot partition: {e}"))
+}
+
+/// Reading the free space makes the FAT library write it down: not on a partition that nobody
+/// allowed us to change yet, and an error there would be lost.
+pub struct Untouched<'a>(pub &'a dyn EspOpener);
+struct Unwritten(Box<dyn Dev>);
+impl EspOpener for Untouched<'_> {
+    fn open(&self) -> Result<Box<dyn Dev>, String> {
+        Ok(Box::new(Unwritten(self.0.open()?)))
+    }
+}
+impl Read for Unwritten {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(b)
+    }
+}
+impl Seek for Unwritten {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+impl Write for Unwritten {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.seek(SeekFrom::Current(b.len() as i64))?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Copy `src_dir/name` into `dst` (opened without following symlinks), hashing on the way.
@@ -340,7 +418,15 @@ fn turn(path: &str) -> u8 {
     }
 }
 
+/// Folders where other systems have files too.
+fn is_shared(path: &str) -> bool {
+    path.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("EFI/"))
+}
+
 impl Target {
+    fn shared(&self) -> bool {
+        is_shared(&self.path)
+    }
     fn new(p: &str) -> Self {
         Target { path: p.to_string() }
     }
@@ -508,7 +594,7 @@ impl<'a> Updater<'a> {
         }
 
         // 2. the boot partition
-        let fs = open_fs(self.esp)?;
+        let fs = open_fs(&Untouched(self.esp))?;
         // its pending file and undo files are still needed, so nothing may be written over them
         if exists(&fs.root_dir(), PENDING)? {
             return Err("Restart your Mac before installing another update.".into());
@@ -622,6 +708,15 @@ impl<'a> Updater<'a> {
             return Err("There is not enough free space on the boot partition for this update.".into());
         }
 
+        // nothing is written yet, and what this view holds of the folders is about to be old
+        fs.unmount().map_err(fe)?;
+        let names = targets.iter().flat_map(|t| [t.path.clone(), t.new_(), t.prev(), t.prev_new(), t.absent()]);
+        // and what the update, the start menu and the loader write beside them
+        self.room(&names.chain([PENDING, ROLLED_BACK, "anathema/some-more.cfg.new", "anathema/kernel-prev.log", "anathema/update.log"].map(String::from)).collect::<Vec<_>>()).map_err(|e| {
+            self.log(&format!("no room made on the boot partition: {e}"));
+            "Could not write the update to the boot partition. Nothing was changed.".to_string()
+        })?;
+        let fs = open_fs(self.esp)?;
         // in this view of the partition: another one would not know of what this one still has to write
         let first = self.macos_first(&fs).map_err(|e| {
             self.log(&format!("start menu: {e}"));
@@ -647,14 +742,7 @@ impl<'a> Updater<'a> {
             record["previous"]["keychain"] = json!(true);
         }
         let mut swap_started = false;
-        let r = self.write_new(&fs, m, &want, wd, &targets, &from, &loaders, installed, &record, earlier.as_deref(), &mut swap_started);
-        let r = match r {
-            Ok(()) => fs.unmount().map_err(fe),
-            Err(e) => {
-                drop(fs);
-                Err(e)
-            }
-        };
+        let r = self.write_new(fs, m, &want, wd, &targets, &from, &loaders, installed, &record, earlier.as_deref(), &mut swap_started);
         let r = r.and_then(|_| targets.iter().try_for_each(|t| self.put_in_place(t)));
         // read everything back from the device through a fresh mount
         let r = r.and_then(|_| {
@@ -715,7 +803,7 @@ impl<'a> Updater<'a> {
     #[allow(clippy::too_many_arguments)]
     fn write_new(
         &self,
-        fs: &Fs,
+        fs: Fs,
         m: &Manifest,
         want: &[String],
         wd: &Path,
@@ -734,6 +822,9 @@ impl<'a> Updater<'a> {
         for (i, (&file, t)) in from.iter().zip(targets).enumerate() {
             let f = &m.files[file];
             self.set("working", "apply", &m.version, "write", 0.3 + 0.4 * i as f64 / n, "Writing the update to the boot partition.");
+            if t.shared() {
+                continue;
+            }
             remove_if(&root, &t.new_())?;
             let mut out = root.create_file(&t.new_()).map_err(|e| format!("create {}: {e}", t.new_()))?;
             out.truncate().map_err(fe)?;
@@ -752,16 +843,28 @@ impl<'a> Updater<'a> {
                 return Err(format!("{} did not read back correctly.", t.new_()));
             }
         }
+        drop(root);
+        fs.unmount().map_err(fe)?;
+        for (&file, t) in from.iter().zip(targets).filter(|(_, t)| t.shared()) {
+            self.remove_shared(&t.new_())?;
+            let data = fs::read(wd.join(&m.files[file].name)).map_err(fe)?;
+            if sha_hex(&data) != want[file] {
+                return Err(format!("{} did not read back correctly.", m.files[file].name));
+            }
+            self.create_shared(&t.new_(), &data)?;
+        }
+        let fs = open_fs(self.esp)?;
+        let root = fs.root_dir();
         // swap. Old undo files go first, for every target, so a restore only ever sees this update's.
         self.set("working", "apply", &m.version, "swap", 0.7, "Switching to the new version.");
         drop_record(&root, targets.iter().map(|t| t.path.as_str()))?;
-        for t in targets {
+        for t in targets.iter().filter(|t| !t.shared()) {
             remove_if(&root, &t.prev())?;
             remove_if(&root, &t.absent())?;
             remove_if(&root, &t.prev_new())?;
         }
         remove_if(&root, ROLLED_BACK)?;
-        for t in targets {
+        for t in targets.iter().filter(|t| !t.shared()) {
             if exists(&root, &t.path)? {
                 match earlier.filter(|_| t.path.eq_ignore_ascii_case(KEXT_COLLECTION)) {
                     None => copy_checked(&root, &t.path, &t.prev_new())?,
@@ -769,6 +872,18 @@ impl<'a> Updater<'a> {
                 }
             }
         }
+        drop(root);
+        fs.unmount().map_err(fe)?;
+        for t in targets.iter().filter(|t| t.shared()) {
+            for f in [t.prev(), t.absent(), t.prev_new()] {
+                self.remove_shared(&f)?;
+            }
+            if let Some(old) = self.read_esp(&t.path)? {
+                self.create_shared(&t.prev_new(), &old)?;
+            }
+        }
+        let fs = open_fs(self.esp)?;
+        let root = fs.root_dir();
         // what the loader counts boots against (anathema-xboot update.rs). Written before the first move, so a swap
         // cut short is undone too; `end` marks a complete file.
         let mut text = format!("version={}\nprevious={}\ntries=0\nsession={}\n", m.version, installed, self.session);
@@ -789,14 +904,57 @@ impl<'a> Updater<'a> {
         write_atomic(&self.paths.applied(), &serde_json::to_vec_pretty(&applied).unwrap(), 0o644).map_err(fe)?;
         *swap_started = true;
         // every undo file before the first change: the loader leaves a file without one as it is
-        for t in targets {
+        for t in targets.iter().filter(|t| !t.shared()) {
             if exists(&root, &t.path)? {
                 root.rename(&t.prev_new(), &root, &t.prev()).map_err(|e| format!("rename {}: {e}", t.prev_new()))?;
             } else {
                 root.create_file(&t.absent()).map_err(fe)?.flush().map_err(fe)?;
             }
         }
+        drop(root);
+        fs.unmount().map_err(fe)?;
+        for t in targets.iter().filter(|t| t.shared()) {
+            let mut fat = self.fat()?;
+            if fat.find(&t.path)?.is_some() {
+                fat.rename(&t.prev_new(), &t.prev(), &mut || self.esp.settle())?;
+            } else {
+                fat.create(&t.absent(), &[], &mut || self.esp.settle())?;
+            }
+        }
         Ok(())
+    }
+
+    /// Files beside a loader: see [`anathema_fat::Fat::create`]. The boot partition is not open.
+    fn create_shared(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.fat()?.create(path, data, &mut || self.esp.settle())?;
+        if self.read_esp(path)?.as_deref() != Some(data) {
+            return Err(format!("{path} did not read back correctly"));
+        }
+        Ok(())
+    }
+
+    fn remove_shared(&self, path: &str) -> Result<(), String> {
+        self.fat()?.remove(path, &mut || self.esp.settle())
+    }
+
+    /// Any file of ours, in the way its folder needs.
+    fn remove_esp(&self, paths: &[String]) -> Result<(), String> {
+        let (shared, own): (Vec<_>, Vec<_>) = paths.iter().partition(|p| is_shared(p));
+        if !own.is_empty() {
+            let fs = open_fs(self.esp)?;
+            own.iter().try_for_each(|p| remove_if(&fs.root_dir(), p))?;
+            fs.unmount().map_err(fe)?;
+        }
+        shared.iter().try_for_each(|p| self.remove_shared(p))
+    }
+
+    fn read_esp(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let fs = open_fs(self.esp)?;
+        let root = fs.root_dir();
+        if !exists(&root, path)? {
+            return Ok(None);
+        }
+        whole(&root, path).map(Some).ok_or_else(|| format!("{path} cannot be read"))
     }
 
     /// The `.new` file takes the place of its target, by one sector: see anathema-fat. The boot partition is not open.
@@ -810,34 +968,37 @@ impl<'a> Updater<'a> {
         if there {
             anathema_fat::Fat::open(self.esp.open()?)?.take_over(&t.path, &t.new_(), &mut || self.esp.settle())?;
         }
+        if there {
+            return self.remove_esp(&[t.new_()]);
+        }
+        if t.shared() {
+            return self.fat()?.rename(&t.new_(), &t.path, &mut || self.esp.settle());
+        }
         let fs = open_fs(self.esp)?;
         let root = fs.root_dir();
-        if there {
-            remove_if(&root, &t.new_())?;
-        } else {
-            root.rename(&t.new_(), &root, &t.path).map_err(|e| format!("rename {}: {e}", t.new_()))?;
-        }
+        root.rename(&t.new_(), &root, &t.path).map_err(|e| format!("rename {}: {e}", t.new_()))?;
         drop(root);
         fs.unmount().map_err(fe)
     }
 
     /// The target as it was before the update, from the undo file, which stays: cut short, this can be done again.
     fn put_back(&self, t: &Target) -> Result<(), String> {
-        let fs = open_fs(self.esp)?;
-        let root = fs.root_dir();
-        remove_if(&root, &t.new_())?;
+        self.remove_esp(&[t.new_()])?;
         let mut copied = false;
-        if exists(&root, &t.prev())? {
-            let old = whole(&root, &t.prev()).ok_or_else(|| format!("{} cannot be read", t.prev()))?;
-            if whole(&root, &t.path).as_ref() != Some(&old) {
-                copy_checked(&root, &t.prev(), &t.new_())?;
+        if let Some(old) = self.read_esp(&t.prev())? {
+            if self.read_esp(&t.path)?.as_ref() != Some(&old) {
+                if t.shared() {
+                    self.create_shared(&t.new_(), &old)?;
+                } else {
+                    let fs = open_fs(self.esp)?;
+                    write_checked(&fs.root_dir(), &old, &t.new_())?;
+                    fs.unmount().map_err(fe)?;
+                }
                 copied = true;
             }
-        } else if exists(&root, &t.absent())? {
-            remove_if(&root, &t.path)?;
+        } else if self.read_esp(&t.absent())?.is_some() {
+            self.remove_esp(&[t.path.clone()])?;
         }
-        drop(root);
-        fs.unmount().map_err(fe)?;
         if copied { self.put_in_place(t) } else { Ok(()) }
     }
 
@@ -859,13 +1020,9 @@ impl<'a> Updater<'a> {
         if undo {
             drop_record(&root, targets.iter().map(|t| t.path.as_str()))?;
         }
-        for t in targets {
-            for f in which(t) {
-                remove_if(&root, &f)?;
-            }
-        }
         drop(root);
-        fs.unmount().map_err(fe)
+        fs.unmount().map_err(fe)?;
+        self.remove_esp(&targets.iter().flat_map(which).collect::<Vec<_>>())
     }
 
     /// Put the ESP back the way it was, from what is on it. The record is replaced first: cut short, this must not pass
@@ -888,7 +1045,12 @@ impl<'a> Updater<'a> {
     pub(crate) fn mend(&self) {
         match self.esp.open().and_then(anathema_fat::Fat::open).and_then(|mut f| f.mend()) {
             Ok(names) if names.is_empty() => {}
-            Ok(names) => self.log(&format!("half removed before a power cut, gone now: {}", names.join(", "))),
+            Ok(names) => {
+                self.log(&format!("half removed before a power cut, gone now: {}", names.join(", ")));
+                if let Err(e) = self.esp.settle() {
+                    self.log(&format!("boot partition: {e}"));
+                }
+            }
             Err(e) => self.log(&format!("boot partition not looked through: {e}")),
         }
         self.give_back();
@@ -898,62 +1060,40 @@ impl<'a> Updater<'a> {
         }
     }
 
+    /// Before `files` are written: their folders grow now, in an order that a power cut may stop anywhere. The fatfs crate
+    /// would do it in one that leaves a folder full of old bytes, so nothing is written after an error here.
+    pub(crate) fn room(&self, files: &[String]) -> Result<(), String> {
+        self.fat().and_then(|mut fat| {
+            let mut folders: Vec<(&str, usize)> = vec![];
+            for (folder, name) in files.iter().filter_map(|f| f.rsplit_once('/')) {
+                match folders.iter_mut().find(|(f, _)| f.eq_ignore_ascii_case(folder)) {
+                    Some(f) => f.1 += anathema_fat::places(name),
+                    None => folders.push((folder, anathema_fat::places(name))),
+                }
+            }
+            folders.iter().try_for_each(|(f, n)| fat.room(f, *n, &mut || self.esp.settle()))
+        })
+    }
+
+    /// The folder `path` of the boot partition, made whole or not at all.
+    pub(crate) fn folder(&self, path: &str) -> Result<(), String> {
+        self.fat()?.folder(path, &mut || self.esp.settle()).map_err(|e| format!("create {path}: {e}"))
+    }
+
     fn fat(&self) -> Result<anathema_fat::Fat<Box<dyn Dev>>, String> {
         self.esp.open().and_then(anathema_fat::Fat::open)
     }
 
-    fn noted_space(&self) -> Option<anathema_fat::Space> {
-        anathema_fat::Space::from_bytes(&fs::read(self.paths.boot_space()).ok()?)
-    }
-
     fn note_space(&self) -> Result<(), String> {
-        let mut own = Vec::new();
-        {
-            let fs = open_fs(self.esp)?;
-            let root = fs.root_dir();
-            for loader in [OWN_LOADER, LOADER] {
-                for end in ["", ".prev", ".new", ".prev.new"] {
-                    let path = format!("{loader}{end}");
-                    // the other place may hold another system's loader, and its old copy
-                    if loader == OWN_LOADER || holds_ours(&root, &path)? {
-                        own.push(path);
-                    }
-                }
-            }
-        }
-        let own: Vec<&str> = own.iter().map(String::as_str).collect();
-        let mut now = self.fat()?.space(&own)?;
-        // an earlier cut's is still needed
-        if let Some(old) = self.noted_space().filter(|old| old.fits(&now)) {
-            now.add(&old);
-        }
-        write_atomic(&self.paths.boot_space(), &now.to_bytes(), 0o600).map_err(fe)
+        note_space(self.esp, &self.paths.boot_space())
     }
 
-    /// The space a cut left in use without a file goes back, if it was free or ours before. Not while an update waits for
-    /// its first start or the loader has taken one back: the way back must not depend on this.
-    fn give_back(&self) {
-        let Some(was) = self.noted_space() else { return };
-        let r = (|| {
-            for file in [PENDING, ROLLED_BACK] {
-                if exists(&open_fs(self.esp)?.root_dir(), file)? {
-                    return Ok(None);
-                }
-            }
-            // names that are gone are gone on the drive first: else a cut brings one back without its contents. And the
-            // record goes last, or a cut leaves the space in use and nothing that says whose it was
-            self.esp.settle()?;
-            let n = self.fat()?.sweep(&was)?;
-            self.esp.settle().map(|()| Some(n))
-        })();
-        match r {
-            Ok(None) => return,
-            Ok(Some(0)) => {}
-            Ok(Some(n)) => self.log(&format!("{n} bytes of the boot partition were lost in a power cut, free again")),
-            // kept for the next time
-            Err(e) => return self.log(&format!("lost space on the boot partition not looked for: {e}")),
+    pub(crate) fn give_back(&self) {
+        match give_back(self.esp, &self.paths.boot_space()) {
+            Ok(0) => {}
+            Ok(n) => self.log(&format!("{n} bytes of the boot partition were lost in a power cut, free again")),
+            Err(e) => self.log(&format!("lost space on the boot partition not looked for: {e}")),
         }
-        let _ = fs::remove_file(self.paths.boot_space());
     }
 
     // ------------------------------------------------------------- rollback
@@ -1243,8 +1383,8 @@ impl<'a> Updater<'a> {
         if !swaps.is_empty() {
             drop_record(&fs.root_dir(), swaps.iter().map(|s| s.path.as_str()))?;
         }
-        swaps.iter().try_for_each(|s| remove_if(&fs.root_dir(), &s.from))?;
-        fs.unmount().map_err(fe)
+        fs.unmount().map_err(fe)?;
+        self.remove_esp(&swaps.iter().map(|s| s.from.clone()).collect::<Vec<_>>())
     }
 
     /// Only after the message: the loader's marker is all that knows the update was undone.

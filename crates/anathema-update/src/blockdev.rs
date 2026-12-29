@@ -121,6 +121,11 @@ impl<F: Read + Write + Seek> Write for Aligned<F> {
         self.cache[off..off + n].copy_from_slice(&buf[..n]);
         self.dirty = true;
         self.pos += n as u64;
+        if sector == 0 {
+            // closing the file system ends with its mark here. Left in the cache it would only go out when this is
+            // dropped, and nobody hears of an error there
+            self.flush_cache()?;
+        }
         Ok(n)
     }
 
