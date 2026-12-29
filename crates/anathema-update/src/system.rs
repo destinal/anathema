@@ -702,7 +702,7 @@ impl System<'_> {
             if left_out.is_some() && progress::TOGETHER.contains(&p.path.as_str()) {
                 continue;
             }
-            let (at, new) = (self.paths.system(&p.path), dir.join(&p.path[1..]));
+            let new = dir.join(&p.path[1..]);
             let why = |w: &str| format!("{}: {w}", p.path);
             let Some(Found { old, here, was }) = self.found(p, &root)? else {
                 if plain(&new)?.is_some() {
