@@ -19,11 +19,15 @@
 #include <xf86drm.h>
 #include "NVClean/src/uapi/AnathemaGPU.h"
 #ifdef GEN8
-#include "nochip.h"
+#define CHIPSET 0x80
+#define DRIVER AGPU_DRIVER_BROADWELL
 #else
 #include "checkbatch.h"
 #define CHIPSET 0x75
 #define DRIVER AGPU_DRIVER_HASWELL
+#endif
+#ifdef NOCHIP
+#include "nochip.h"
 #endif
 
 enum { MAXBO = 65536, MAXCONN = 64 };
@@ -35,10 +39,15 @@ static uint64_t nExec, nBytes, nCuts, nBad, nBoNow, nBoPeak;
 static int dumpNo;
 
 static void stat_(void) { const char *v = getenv("HSW_STAT"); if (v && *v) fprintf(stderr, "standin: %lu batches, %lu bytes, %lu cuts, %lu refused, %lu buffers at most, %lu left\n", nExec, nBytes, nCuts, nBad, nBoPeak, nBoNow); }
-#ifdef GEN8
+#ifdef NOCHIP
 static int xioctl(int fd, unsigned long r, void *a) { return nochip(fd, r, a); }
 #else
 static int xioctl(int fd, unsigned long r, void *a) { int e; do e = ioctl(fd, r, a); while (e == -1 && (errno == EINTR || errno == EAGAIN)); return e; }
+#endif
+#ifdef NOCHIP
+enum { NODE_ANY = 1 };
+#else
+enum { NODE_ANY = 0 };
 #endif
 static int openNode(void)
 {
@@ -49,7 +58,7 @@ static int openNode(void)
 		if (fd < 0) continue;
 		struct drm_i915_getparam g = { .param = I915_PARAM_CHIPSET_ID, .value = &id };
 		uint64_t timeline = 0;
-		if (DRIVER != AGPU_DRIVER_HASWELL && !drmGetCap(fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) && timeline) return fd;
+		if (NODE_ANY && !drmGetCap(fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) && timeline) return fd;
 		if (!xioctl(fd, DRM_IOCTL_I915_GETPARAM, &g) && (id == 0x0412 || id == 0x0416 || id == 0x041a || id == 0x0402)) return fd;
 		close(fd);
 	}
@@ -170,15 +179,17 @@ static int submit(struct Conn *c, const struct agpu_exec_push *p, const struct a
 	if (d) {
 		const char *no = checkBatch(d, p->va_len / 4, &cuts, &at, why, sizeof why);
 		if (no) { fprintf(stderr, "standin: REFUSED batch %lu at dword %u: %s\n", nExec, at, no); nBad++; return kIOReturnNotPrivileged; }
+	}
+#else
+	(void)at; (void)why;
+#endif
+	if (d) {
 		const char *dir = getenv("HSW_DUMP");
 		if (dir && *dir && dumpNo < 4096) {
 			char f[512]; snprintf(f, sizeof f, "%s/%d-%04d-%08lx.bin", dir, getpid(), dumpNo++, p->va);
 			FILE *o = fopen(f, "wb"); if (o) { fwrite(d, 1, p->va_len, o); fclose(o); }
 		}
 	}
-#else
-	(void)d; (void)at; (void)why;
-#endif
 	nExec++; nBytes += p->va_len; nCuts += cuts;
 	const struct agpu_sync *w = (void *)(uintptr_t)e->wait_ptr, *s = (void *)(uintptr_t)e->sig_ptr;
 	uint32_t nw = first ? e->wait_count : 0, ns = last ? e->sig_count : 0, k = 0;
@@ -257,7 +268,7 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 	case AGPU_VM_INIT: if (c->vm) return kIOReturnExclusiveAccess; c->vm = true; return 0;
 	case AGPU_CHANNEL_ALLOC:
 		if (!c->vm) return kIOReturnNotReady;
-		if (DRIVER == AGPU_DRIVER_HASWELL && l3(c)) return (int)0xe00002ca;
+		if (!NODE_ANY && DRIVER == AGPU_DRIVER_HASWELL && l3(c)) return (int)0xe00002ca;
 		memcpy(os, is, isz); ((struct agpu_channel_alloc *)os)->channel = c->chan = 1; return 0;
 	case AGPU_SYNC_CREATE: {
 		uint32_t h;
@@ -341,6 +352,10 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 		if (!xioctl(c->fd, DRM_IOCTL_I915_GET_RESET_STATS, &rs) && (rs.batch_active || rs.batch_pending)) c->lost = true;
 		if (c->lost) { rc = kIOReturnNoDevice; break; }
 		if (!e->push_count) { rc = e->wait_count || e->sig_count ? kIOReturnUnsupported : 0; break; }
+		bool bad = false;
+		for (uint32_t i = 0; !bad && i < e->push_count; i++)    /* the kernel's own rule, before any checker: a chained batch comes with length 0 */
+			if ((p[i].va | p[i].va_len) & 3 || !p[i].va_len || p[i].va_len >= 1u << 23) { fprintf(stderr, "standin: REFUSED at %lx: length %u\n", (unsigned long)p[i].va, p[i].va_len); bad = true; nBad++; }
+		if (bad) { rc = kIOReturnBadArgument; break; }
 		static pthread_mutex_t sm = PTHREAD_MUTEX_INITIALIZER;
 		pthread_mutex_lock(&sm);
 		rc = 0;

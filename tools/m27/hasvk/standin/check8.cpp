@@ -1,5 +1,4 @@
-// AnathemaBDW's checker for the stand-in without a chip, as the kernel calls it. SPDX-License-Identifier: MIT
-#define HGT_GEN 8
+// The checker of AnathemaBDW (HGT_GEN 8) or AnathemaHSW for the stand-in without a chip, as the kernel calls it. SPDX-License-Identifier: MIT
 #include "AnathemaHSW/hgt_parse.cpp"
 #include <cstdio>
 #include <cstdlib>

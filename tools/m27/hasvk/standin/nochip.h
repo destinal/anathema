@@ -1,10 +1,8 @@
-/* gen8 build of the stand-in: a HD 6000 that isn't there. Buffers are ordinary memory, and a batch is checked by AnathemaBDW's own
+/* gen8 and gen7 builds of the stand-in: a HD 6000 or HD 4600 that isn't there. Buffers are ordinary memory, and a batch is checked by the kext's own
  * checker (check8.cpp) and then counts as done. Nothing is drawn: it shows what the kernel would take and refuse, not that it is
  * right. Syncs are real ones, of whatever render node this PC has. SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <string.h>
-#define CHIPSET 0x80
-#define DRIVER AGPU_DRIVER_BROADWELL
 struct Seg { uint64_t va, size; const void *p; };
 extern const char *check8(const struct Seg *s, int n, uint64_t start, uint32_t bytes, uint32_t *at);
 
@@ -57,7 +55,7 @@ static int nochip(int fd, unsigned long r, void *a)
 		gem[h].used = false;
 		pthread_mutex_unlock(&gemLock); return 0;
 	}
-	case DRM_IOCTL_I915_GETPARAM: { struct drm_i915_getparam *g = a; *g->value = g->param == I915_PARAM_CHIPSET_ID ? 0x1626 : 9; return 0; }
+	case DRM_IOCTL_I915_GETPARAM: { struct drm_i915_getparam *g = a; *g->value = g->param == I915_PARAM_CHIPSET_ID ? (CHIPSET == 0x80 ? 0x1626 : 0x0412) : 9; return 0; }
 	case DRM_IOCTL_I915_GEM_SET_TILING: ((struct drm_i915_gem_set_tiling *)a)->swizzle_mode = I915_BIT_6_SWIZZLE_NONE; return 0;
 	case DRM_IOCTL_I915_GEM_CONTEXT_CREATE: ((struct drm_i915_gem_context_create *)a)->ctx_id = 1; return 0;
 	case DRM_IOCTL_I915_GEM_CONTEXT_SETPARAM: case DRM_IOCTL_I915_GET_RESET_STATS: return 0;
