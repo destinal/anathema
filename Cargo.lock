@@ -286,6 +286,7 @@ version = "0.1.0"
 dependencies = [
  "anathema-fat",
  "anathema-media",
+ "anathema-startcfg",
  "crc32fast",
  "uefi",
 ]
