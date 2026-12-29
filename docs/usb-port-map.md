@@ -80,9 +80,11 @@ identifiers fall back to selection without ACPI hints. This lookup reads
 the tables and does not evaluate firmware methods.
 
 Port selection is independent of the [optional reset experiment](https://github.com/destinal/anathema/pull/8).
-Ports carrying a device take priority over idle companion ports. If the
-firmware supplies the same group for many connectors, the loader will
-only infer a pair from a group identifying one USB 2 and one USB 3 port.
+Automatic selection applies to all controllers, including Intel. Ports with
+a device take priority over idle companions. The loader uses a nonzero
+group for one USB 2 port with one or two USB 3 ports. The second case
+covers USB-C without a switch, one USB 3 port per plug orientation.
+A group with more ports is ambiguous. The HSxx/SSxx name rule still works.
 The explicit keep list still takes precedence.
 
 For a local check, set `ANATHEMA_ACPI_DIR` to the saved firmware-acpi folder,

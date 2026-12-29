@@ -818,8 +818,42 @@ fn skip_ambiguous_routes_dynamic_segments_and_duplicate_roots() {
     ] {
         assert!(read(pci_root("PC00", 3, [bridge.clone(), extra].concat())).is_empty());
     }
-    let conflict = usb_hop("RP01", 0x80001, [name_obj("_ADR", &int(42)), ctl("XHC0")].concat());
-    assert!(read(pci_root("PC00", 3, conflict)).is_empty());
+    // Both orders matter. If the last _ADR matches the path, only
+    // checking for conflicting definitions can prevent a false match.
+    for (first, last) in [(0x80001, 42), (42, 0x80001)] {
+        let conflict = usb_hop("RP01", first, [name_obj("_ADR", &int(last)), ctl("XHC0")].concat());
+        assert!(read(pci_root("PC00", 3, conflict)).is_empty());
+    }
+    let same = usb_hop("RP01", 0x80001, [name_obj("_ADR", &int(0x80001)), ctl("XHC0")].concat());
+    assert_eq!(read(pci_root("PC00", 3, same)).len(), 1);
+}
+
+#[test]
+fn a_root_with_the_right_uid_still_needs_a_pci_hid() {
+    let route = usb_pci_path(3, &[(8, 1), (0, 3)]);
+    let hub = usb_hop("RHUB", 0, usb_hop("PRT1", 1, vec![]));
+    let port = usb_hop("RP01", 0x80001, usb_hop("XHC0", 3, hub));
+    for (hid, expected) in [(0x030a_d041, 1), (0x080a_d041, 1), (0x0303_d041, 0)] {
+        let root = device("PC00", &[name_obj("_HID", &int(hid)), name_obj("_UID", &int(3)), port.clone()].concat());
+        let bytes = sdt(b"DSDT", &scope("\\_SB_", &root));
+        let ports = UsbNamespace::new(&[&bytes]).bridged_ports(&route, 0, 3);
+        assert_eq!(ports.len(), expected, "_HID {hid:08x}");
+    }
+}
+
+#[test]
+fn an_idle_usb2_port_can_have_one_or_two_superspeed_companions() {
+    // One space short. No devices, no HSxx/SSxx hints. Only the group
+    // can save port 13 over 12, including USB-C without a switch.
+    let ranges = [ProtoRange { major: 2, first: 1, count: 13 }, ProtoRange { major: 3, first: 14, count: 3 }];
+    for (hs, ss, dropped) in [(1, 1, 12), (1, 2, 12), (1, 3, 13), (2, 1, 13), (2, 2, 13)] {
+        let mut acpi: Vec<_> = (1..=16).map(|p| ap(p, Some(true), None, None)).collect();
+        for a in &mut acpi[13 - hs..13 + ss] {
+            a.group = Some((2, 1));
+        }
+        let expected: Vec<u8> = (1..=16).filter(|p| *p != dropped).collect();
+        assert_eq!(nums(&run(&ranges, &acpi, None).0), expected, "{hs} USB 2, {ss} USB 3");
+    }
 }
 
 #[test]

@@ -660,7 +660,8 @@ pub fn select_ports(
     let dead = |port: u8| nodes(port).all(|a| a.connectable == Some(false)) && nodes(port).any(|a| a.adr != 0);
     // Some boards use GPLD(index, 1) for every port. The second argument
     // then names no particular connector. Only trust a group that identifies
-    // one USB 2 and one USB 3 port. The HSxx/SSxx name rule still works.
+    // one USB 2 port and one or two USB 3 ports. USB-C without a switch
+    // can use one USB 3 port per plug orientation.
     let mut groups = BTreeMap::new();
     for (&p, &usb3) in &cand {
         if let Some(g) = info(p).and_then(|a| a.group).filter(|g| *g != (0, 0)) {
@@ -670,7 +671,7 @@ pub fn select_ports(
     // the other half of a connector: the same _PLD group, or Intel's names, HSxx and SSxx with the same xx
     let paired = |a: u8, b: u8| {
         let (Some(x), Some(y)) = (info(a), info(b)) else { return false };
-        let group = x.group.is_some_and(|g| y.group == Some(g) && groups.get(&g) == Some(&[1, 1]));
+        let group = x.group.is_some_and(|g| y.group == Some(g) && matches!(groups.get(&g), Some([1, 1 | 2])));
         let half = |n: &[u8; 4], p: u8| &n[..2] == if cand[&p] { b"SS" } else { b"HS" };
         group || (x.name[2..] == y.name[2..] && half(&x.name, a) && half(&y.name, b))
     };
