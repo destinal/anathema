@@ -197,6 +197,14 @@ impl Xhcis {
     /// ExitBootServices must have returned, with ECAM and BAR mappings still
     /// valid and no other code accessing the controller.
     pub unsafe fn reset_at(&self, base: u64, wait_us: &dyn Fn(u32), trace: &dyn Fn(&str, u32)) -> Stopped {
+        self.reset_with_writes(base, wait_us, trace, |p, v| core::ptr::write_volatile(p, v))
+    }
+
+    // A write to the command register may not stick. Test that case with
+    // the same volatile readbacks and ordering as the firmware path.
+    unsafe fn reset_with_writes(
+        &self, base: u64, wait_us: &dyn Fn(u32), trace: &dyn Fn(&str, u32), mut write: impl FnMut(*mut u16, u16),
+    ) -> Stopped {
         if !self.bases().contains(&base) {
             return Stopped::Gone;
         }
@@ -223,7 +231,7 @@ impl Xhcis {
         }
         let enable = saved & 2 == 0;
         if enable {
-            core::ptr::write_volatile(command, saved | 2);
+            write(command, saved | 2);
         }
         let live = core::ptr::read_volatile(command);
         trace("decode", live as u32);
@@ -248,8 +256,14 @@ impl Xhcis {
         } else {
             Stopped::Gone
         };
-        if enable && matches() {
-            core::ptr::write_volatile(command, saved);
+        if enable {
+            // A different function must not receive the saved command.
+            // Losing the device also means restoration cannot be verified.
+            if !matches() {
+                trace("restore-skipped", saved as u32);
+                return Stopped::Gone;
+            }
+            write(command, saved);
             let restored = core::ptr::read_volatile(command);
             trace("restored", restored as u32);
             if restored != saved {
@@ -459,4 +473,57 @@ pub unsafe fn usb_handoff(ecam: u64, first: u8, last: u8, reset: Reset<'_>, stal
         }
     }
     found
+}
+
+#[cfg(test)]
+#[test]
+fn a_reset_is_not_successful_if_we_could_not_restore_the_pci_command() {
+    #[repr(align(4096))]
+    struct Bar([u32; 64]);
+    for fault in ["none", "ignore enable", "ignore restore", "replaced"] {
+        let mut bar = Bar([0; 64]);
+        bar.0[0] = 0x0120_0040;
+        bar.0[17] = 9;
+        let base = bar.0.as_mut_ptr() as u64;
+        let mut cfg = [0x2426_1b21, 0x0010_0401, 0x0c03_3001, 0, base as u32 | 4, (base >> 32) as u32];
+        let c = cfg.as_mut_ptr() as u64;
+        let mut found = Xhcis::default();
+        found.push(base);
+        found.selected = Some(Selected { cfg: c, id: cfg[0], bar: cfg[4], caps: bar.0[0], hcc: 0, legacy: None });
+        let mut writes = Vec::new();
+        let trace = core::cell::Cell::new(None);
+        let skipped = core::cell::Cell::new(None);
+        let result = unsafe {
+            found.reset_with_writes(base, &|us| {
+                assert_eq!(us, 1000);
+                assert_eq!(rd32(base + 0x40), USBCMD_HCRST);
+                wr32(base + 0x40, 0);
+                if fault == "replaced" {
+                    wr32(c, 0x2425_1b21);
+                }
+            }, &|label, value| {
+                if label == "restored" {
+                    trace.set(Some(value));
+                } else if label == "restore-skipped" {
+                    skipped.set(Some(value));
+                }
+            }, |p, v| {
+                assert_eq!(p as u64, c + 4);
+                writes.push(v);
+                if !matches!((fault, v), ("ignore enable", 0x0403) | ("ignore restore", 0x0401)) {
+                    core::ptr::write_volatile(p, v);
+                }
+            })
+        };
+        assert_eq!(result, if fault == "none" { Stopped::Reset } else { Stopped::Gone }, "{fault}");
+        assert_eq!(cfg[1] >> 16, 0x0010);
+        assert_eq!(skipped.get(), (fault == "replaced").then_some(0x0401));
+        if fault == "replaced" {
+            assert_eq!(writes, [0x0403]);
+            assert_eq!(trace.get(), None);
+        } else {
+            assert_eq!(writes, [0x0403, 0x0401]);
+            assert_eq!(trace.get(), Some(if fault == "ignore restore" { 0x0403 } else { 0x0401 }));
+        }
+    }
 }

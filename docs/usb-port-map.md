@@ -113,6 +113,12 @@ and result after exit. The earlier EFI log only records selection. A successful
 reset still needs a separate test of hub discovery, input and network traffic.
 Remove the option to go back to the normal handoff.
 
+In all modes the loader skips an xHCI returning HCCPARAMS1 = 0xffffffff.
+In single-controller mode it checks ownership at selection and after exit.
+If the selected PCI function changes before restoration, COM1 logs
+`restore-skipped` with the saved command. The replacement receives no write.
+A skipped restore or a mismatched command readback cancels a success result.
+
 ## Finding the right ports
 
 Boot once and read `usb map` in `\anathema\boot.log`. It says how many ports the controller has and which are USB 3.
