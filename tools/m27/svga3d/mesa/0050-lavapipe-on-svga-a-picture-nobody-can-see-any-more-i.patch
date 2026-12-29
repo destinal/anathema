@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 12:31:12 -0700
+Subject: [PATCH] lavapipe on svga: a picture nobody can see any more isn't
+ fetched: a waiting submit writes the same place anew
+
+---
+ src/gallium/frontends/lavapipe/lvp_device.c  |  6 +-
+ src/gallium/frontends/lavapipe/lvp_execute.c | 88 ++++++++++++++++++++
+ src/gallium/frontends/lavapipe/lvp_private.h |  2 +
+ 3 files changed, 95 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 203ae9e..a5a4c49 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -1966,7 +1966,10 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+       struct lvp_cmd_buffer *cmd_buffer =
+          container_of(submit->command_buffers[i], struct lvp_cmd_buffer, vk);
+ 
++      queue->now = submit;
++      queue->now_cb = i;
+       lvp_execute_cmds(device, queue, cmd_buffer);
++      queue->now = NULL;
+    }
+ 
+    if (command_buffer_count > 0) {
+@@ -2018,7 +2021,8 @@ lvp_queue_finish(struct lvp_queue *queue)
+ {
+    vk_queue_finish(&queue->vk);
+    if (getenv("ANASVGA_STATS"))
+-      fprintf(stderr, "queue: %u comparisons, %u submits served by an earlier one, %u needed none\n", queue->compares, queue->shared, queue->copies_only);
++      fprintf(stderr, "queue: %u comparisons, %u submits served by an earlier one, %u needed none, %u pictures overtaken\n", queue->compares, queue->shared, queue->copies_only,
++              queue->overtaken);
+    asv_late_fini(&lvp_queue_device(queue)->late, queue);
+    cso_unbind_context(queue->cso);
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index f2598f7..6af79e2 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -2498,6 +2498,87 @@ handle_copy_image_to_memory(struct vk_cmd_queue_entry *cmd,
+    }
+ }
+ 
++/* Would `later` put the same bytes to the same place as a copy of `region` from `image`? */
++static bool
++asv_same_target(const struct VkCopyImageToBufferInfo2 *later, uint32_t place, const struct lvp_image *image, const VkBufferImageCopy2 *region)
++{
++   const struct lvp_buffer *to = lvp_buffer_from_handle(later->dstBuffer);
++   const struct lvp_image *from = lvp_image_from_handle(later->srcImage);
++   const VkBufferImageCopy2 *r = later->pRegions;
++   if (later->regionCount != 1 || !to->cpu_only || to->place + r->bufferOffset != place || from->vk.format != image->vk.format ||
++       from->vk.image_type != image->vk.image_type || r->imageSubresource.aspectMask != region->imageSubresource.aspectMask ||
++       memcmp(&r->imageExtent, &region->imageExtent, sizeof(r->imageExtent)) ||
++       subresource_layercount(from, &r->imageSubresource) != subresource_layercount(image, &region->imageSubresource))
++      return false;
++   const struct vk_image_buffer_layout a = vk_image_buffer_copy_layout(&from->vk, r), b = vk_image_buffer_copy_layout(&image->vk, region);
++   return a.row_stride_B == b.row_stride_B && a.image_stride_B == b.image_stride_B;
++}
++
++/* A picture on its way to [place, place + size) that nobody can look at: a command already handed over writes all of it anew,
++ * and nothing before that reads it. The program itself may not look either, once a submit that waits for nothing and writes
++ * the place is in the queue. A desktop drawn in several submits a frame copies its picture out after each of them. */
++static bool
++asv_overtaken(struct lvp_queue *queue, struct vk_cmd_queue_entry *cmd, uint32_t place, uint32_t size, const struct lvp_image *image, const VkBufferImageCopy2 *region)
++{
++   /* ANASVGA_OVERTAKEN, for tests: 0 = copy every picture, 2 = wrong on purpose: readers in between don't count */
++   static int how = -1;
++   if (how < 0) {
++      const char *e = getenv("ANASVGA_OVERTAKEN");
++      how = e ? atoi(e) : 1;
++   }
++   if (!how || !queue->now)
++      return false;
++   struct vk_queue_submit *submits[16];
++   uint32_t n = 0;
++   mtx_lock(&queue->vk.submit.mutex);
++   bool on = false;
++   list_for_each_entry(struct vk_queue_submit, s, &queue->vk.submit.submits, link) {
++      on |= s == queue->now;
++      if (!on) continue;
++      if (n == ARRAY_SIZE(submits) || (s != queue->now && (s->wait_count || s->buffer_bind_count || s->image_opaque_bind_count || s->image_bind_count)))
++         break;
++      submits[n++] = s;
++   }
++   mtx_unlock(&queue->vk.submit.mutex);
++
++   for (uint32_t i = 0; i < n; i++)
++      for (uint32_t k = i ? 0 : queue->now_cb; k < submits[i]->command_buffer_count; k++) {
++         struct list_head *cmds = &container_of(submits[i]->command_buffers[k], struct lvp_cmd_buffer, vk)->vk.cmd_queue.cmds;
++         struct list_head *first = !i && k == queue->now_cb ? cmd->cmd_link.next : cmds->next;
++         for (struct list_head *l = first; l != cmds; l = l->next) {
++            struct vk_cmd_queue_entry *c = list_entry(l, struct vk_cmd_queue_entry, cmd_link);
++            const struct lvp_buffer *read = NULL;
++            switch (c->type) {
++            case VK_CMD_COPY_IMAGE_TO_BUFFER2:
++               if (asv_same_target(c->u.copy_image_to_buffer2.copy_image_to_buffer_info, place, image, region)) {
++                  queue->overtaken++;
++                  return true;
++               }
++               break;
++            case VK_CMD_COPY_BUFFER2:
++               read = lvp_buffer_from_handle(c->u.copy_buffer2.copy_buffer_info->srcBuffer);
++               break;
++            case VK_CMD_COPY_BUFFER_TO_IMAGE2:
++               read = lvp_buffer_from_handle(c->u.copy_buffer_to_image2.copy_buffer_to_image_info->srcBuffer);
++               break;
++            /* the program may look after the first, may hold up the second, and the third hides commands */
++            case VK_CMD_SET_EVENT:
++            case VK_CMD_SET_EVENT2:
++            case VK_CMD_WAIT_EVENTS:
++            case VK_CMD_WAIT_EVENTS2:
++            case VK_CMD_EXECUTE_COMMANDS:
++               if (how != 2) return false;
++               break;
++            default:
++               break;
++            }
++            if (read && how != 2 && read->place < place + size && place < read->place + read->vk.size)
++               return false;
++         }
++      }
++   return false;
++}
++
+ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
+                                              struct rendering_state *state)
+ {
+@@ -2524,6 +2605,8 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
+       uint32_t dst_size = asv_copy_size(dst_buf, &src_image->vk, region, box.depth);
+       if (dst_buf->cpu_only) {
+          const struct vk_image_buffer_layout to = vk_image_buffer_copy_layout(&src_image->vk, region);
++         if (copycmd->regionCount == 1 && asv_overtaken(&state->device->queue[0], cmd, dst_place, dst_size, src_image, region))
++            continue;
+          if (src_image->vk.image_type != VK_IMAGE_TYPE_3D &&
+              asv_late_copy(&state->device->late, &state->device->queue[0], src_image->planes[plane].bo, region->imageSubresource.mipLevel,
+                            &box, dst_place, to.row_stride_B))
+@@ -3426,6 +3509,10 @@ static void lvp_execute_cmd_buffer(struct list_head *cmds,
+ static void handle_execute_commands(struct vk_cmd_queue_entry *cmd,
+                                     struct rendering_state *state, bool print_cmds)
+ {
++   /* asv_overtaken doesn't look out of a secondary into what follows it */
++   struct lvp_queue *queue = &state->device->queue[0];
++   struct vk_queue_submit *now = queue->now;
++   queue->now = NULL;
+    for (unsigned i = 0; i < cmd->u.execute_commands.command_buffer_count; i++) {
+       VK_FROM_HANDLE(lvp_cmd_buffer, secondary_buf, cmd->u.execute_commands.command_buffers[i]);
+       bool dsa_no_depth = !secondary_buf->rendering_info.depthAttachmentFormat;
+@@ -3437,6 +3524,7 @@ static void handle_execute_commands(struct vk_cmd_queue_entry *cmd,
+       state->dsa_no_depth = !state->depth_att.imgv;
+       state->dsa_no_stencil = !state->stencil_att.imgv;
+    }
++   queue->now = now;
+ }
+ 
+ static void handle_event_set2(struct vk_cmd_queue_entry *cmd,
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+index e9ec8b3..234e20b 100644
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -207,6 +207,8 @@ struct lvp_queue {
+    void *state;
+    struct vk_queue_submit *seen_to; /* the queue's thread only: submits up to this one were handed over before the last comparison began */
+    uint32_t compares, shared, copies_only;
++   struct vk_queue_submit *now; /* the queue's thread only: the submit and the command buffer of it being run */
++   uint32_t now_cb, overtaken;
+ };
+ 
+ static inline struct lvp_device *

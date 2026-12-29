@@ -1,0 +1,44 @@
+From 0b7549a56228067edffd34b2633a7de0484ba419 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 01:21:01 -0700
+Subject: [PATCH] lavapipe: the svga front is a virtual graphics card, not the
+ processor
+
+---
+ src/gallium/frontends/lavapipe/lvp_device.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 859085b..d976bc3 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -985,7 +985,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .driverVersion = vk_get_driver_version(),
+       .vendorID = VK_VENDOR_ID_MESA,
+       .deviceID = 0,
+-      .deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU,
++      .deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
+       .maxImageDimension1D                      = device->pscreen->caps.max_texture_2d_size,
+       .maxImageDimension2D                      = device->pscreen->caps.max_texture_2d_size,
+       .maxImageDimension3D                      = (1 << device->pscreen->caps.max_texture_3d_levels),
+@@ -1116,7 +1116,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .maxMemoryAllocationSize = 64u << 20, /* one buffer of the card holds all; see asv_heap_init */
+ 
+       /* Vulkan 1.2 */
+-      .driverID = VK_DRIVER_ID_MESA_LLVMPIPE,
++      .driverID = 0 /* none is registered for this driver */,
+ 
+       .conformanceVersion = (VkConformanceVersion){
+          .major = 1,
+@@ -1447,7 +1447,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+ #endif
+ 
+    /* Vulkan 1.2 */
+-   snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "llvmpipe");
++   snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "svga3d");
+    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1
+ #ifdef MESA_LLVM_VERSION_STRING
+             " (LLVM " MESA_LLVM_VERSION_STRING ")"
+-- 
+2.98.0
+

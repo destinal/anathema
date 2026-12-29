@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 12:08:01 -0700
+Subject: [PATCH] lavapipe on svga: one comparison of the heap serves every
+ submit that was waiting when it began, copies of pictures need none
+
+---
+ src/gallium/frontends/lavapipe/lvp_device.c  | 75 +++++++++++++++++++-
+ src/gallium/frontends/lavapipe/lvp_private.h |  2 +
+ 2 files changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index f75ba49..203ae9e 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -1855,6 +1855,75 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(
+    return lvp_GetInstanceProcAddr(instance, pName);
+ }
+ 
++uint32_t vk_icdAnathemaDropped(void); /* drivers/svga/svga_context.c: what the full card left out */
++
++/* Whether a command looks at memory the program can write, other than staging buffers (never compared, asv_heap_use). What
++ * isn't listed here does. */
++static bool
++asv_needs_heap(const struct lvp_cmd_buffer *cmd_buffer)
++{
++   list_for_each_entry(struct vk_cmd_queue_entry, cmd, &cmd_buffer->vk.cmd_queue.cmds, cmd_link) {
++      switch (cmd->type) {
++      case VK_CMD_PIPELINE_BARRIER2:
++      case VK_CMD_RESET_QUERY_POOL:
++      case VK_CMD_WRITE_TIMESTAMP2:
++      case VK_CMD_BEGIN_DEBUG_UTILS_LABEL_EXT:
++      case VK_CMD_END_DEBUG_UTILS_LABEL_EXT:
++      case VK_CMD_COPY_IMAGE2:
++      case VK_CMD_CLEAR_COLOR_IMAGE:
++         break;
++      case VK_CMD_COPY_BUFFER_TO_IMAGE2:
++         if (!lvp_buffer_from_handle(cmd->u.copy_buffer_to_image2.copy_buffer_to_image_info->srcBuffer)->cpu_only)
++            return true;
++         break;
++      case VK_CMD_COPY_IMAGE_TO_BUFFER2:
++         if (!lvp_buffer_from_handle(cmd->u.copy_image_to_buffer2.copy_image_to_buffer_info->dstBuffer)->cpu_only)
++            return true;
++         break;
++      default:
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Sends what the program wrote, unless an earlier submit's comparison has seen all of it: what the program may count on is
++ * what it wrote before it handed the submit over, and a submit that lay in the queue when a comparison began was handed over
++ * before. With the queue behind, one comparison serves all that wait. */
++static void
++asv_send_changes(struct lvp_device *device, struct lvp_queue *queue, struct vk_queue_submit *submit)
++{
++   /* for tests: 0 = compare at every submit; wrong on purpose: 2 = the first comparison serves all submits,
++    * 3 = copies out of any buffer count as staging */
++   static int how = -1;
++   if (how < 0) {
++      const char *e = getenv("ANASVGA_SEEN");
++      how = e ? atoi(e) : 1;
++   }
++   bool needs = how == 0;
++   for (uint32_t i = 0; i < submit->command_buffer_count && !needs; i++)
++      needs = asv_needs_heap(container_of(submit->command_buffers[i], struct lvp_cmd_buffer, vk));
++   if (how == 3) needs = false;
++
++   const bool seen = queue->seen_to != NULL || (how == 2 && queue->compares);
++   if (submit == queue->seen_to)
++      queue->seen_to = NULL;
++   /* one that waited may count on what was written while it did */
++   if (how && (!needs || (seen && !submit->wait_count))) {
++      if (needs) queue->shared++; else queue->copies_only++;
++      return;
++   }
++
++   mtx_lock(&queue->vk.submit.mutex);
++   struct vk_queue_submit *last = list_last_entry(&queue->vk.submit.submits, struct vk_queue_submit, link);
++   mtx_unlock(&queue->vk.submit.mutex);
++   const uint32_t dropped = vk_icdAnathemaDropped();
++   asv_heap_upload(&device->heap, queue->ctx, queue->copier);
++   queue->compares++;
++   /* what the full card left out is tried again by the next */
++   queue->seen_to = last != submit && vk_icdAnathemaDropped() == dropped ? last : NULL;
++}
++
+ static VkResult
+ lvp_queue_submit(struct vk_queue *vk_queue,
+                  struct vk_queue_submit *submit)
+@@ -1889,7 +1958,9 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+    /* nothing runs on a lost device any more, but its signals still come */
+    const uint32_t command_buffer_count = anasvga_lost() ? 0 : submit->command_buffer_count;
+    if (command_buffer_count > 0)
+-      asv_heap_upload(&device->heap, queue->ctx, queue->copier);
++      asv_send_changes(device, queue, submit);
++   else if (submit == queue->seen_to)
++      queue->seen_to = NULL;
+ 
+    for (uint32_t i = 0; i < command_buffer_count; i++) {
+       struct lvp_cmd_buffer *cmd_buffer =
+@@ -1946,6 +2017,8 @@ static void
+ lvp_queue_finish(struct lvp_queue *queue)
+ {
+    vk_queue_finish(&queue->vk);
++   if (getenv("ANASVGA_STATS"))
++      fprintf(stderr, "queue: %u comparisons, %u submits served by an earlier one, %u needed none\n", queue->compares, queue->shared, queue->copies_only);
+    asv_late_fini(&lvp_queue_device(queue)->late, queue);
+    cso_unbind_context(queue->cso);
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+index 2d2c649..e9ec8b3 100644
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -205,6 +205,8 @@ struct lvp_queue {
+    struct u_upload_mgr *copier; /* sources of copies into the heap */
+    struct pipe_fence_handle *last_fence;
+    void *state;
++   struct vk_queue_submit *seen_to; /* the queue's thread only: submits up to this one were handed over before the last comparison began */
++   uint32_t compares, shared, copies_only;
+ };
+ 
+ static inline struct lvp_device *

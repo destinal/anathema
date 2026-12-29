@@ -1,0 +1,143 @@
+From dc3a7d8028872ae8434d9bdd2b8826bb8ab3509e Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:38:50 -0700
+Subject: [PATCH 28/29] svga: draws can read what the pass before stored: read
+ views are bound after the old writable ones are gone, also for dispatches;
+ ANASVGA_TRACE writes the command stream to a file
+
+---
+ src/gallium/drivers/svga/svga_pipe_cs.c     |  9 ++++++++
+ src/gallium/drivers/svga/svga_state.h       |  3 +++
+ src/gallium/drivers/svga/svga_state_uav.c   | 23 ++++++++++++++++++---
+ src/gallium/winsys/svga/drm/anasvga_iokit.c | 18 ++++++++++++++++
+ 4 files changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_cs.c b/src/gallium/drivers/svga/svga_pipe_cs.c
+index 760800a..3761cb2 100644
+--- a/src/gallium/drivers/svga/svga_pipe_cs.c
++++ b/src/gallium/drivers/svga/svga_pipe_cs.c
+@@ -196,6 +196,15 @@ svga_launch_grid(struct pipe_context *pipe,
+       }
+    }
+ 
++   /* What a draw left bound for writing can be neither read nor stored into
++    * by the dispatch.
++    */
++   if (svga->state.hw_draw.num_uavs) {
++      SVGA_RETRY(svga, svga_release_uavs(svga,
++                                         svga->state.hw_draw.uavSpliceIndex));
++      svga->dirty |= SVGA_NEW_SHADER_BUFFER | SVGA_NEW_IMAGE_VIEW;
++   }
++
+    svga_update_compute_state(svga);
+ 
+    /* validate compute resources */
+diff --git a/src/gallium/drivers/svga/svga_state.h b/src/gallium/drivers/svga/svga_state.h
+index 6fd357d..eba1ec9 100644
+--- a/src/gallium/drivers/svga/svga_state.h
++++ b/src/gallium/drivers/svga/svga_state.h
+@@ -74,6 +74,9 @@ extern struct svga_tracked_state svga_hw_cs_uav;
+ void svga_forget_read_bindings(struct svga_context *svga);
+ enum pipe_error svga_make_room_for_targets(struct svga_context *svga,
+                                            unsigned num_targets);
++
++enum pipe_error
++svga_release_uavs(struct svga_context *svga, unsigned splice_index);
+ extern struct svga_tracked_state svga_hw_cs_sampler;
+ extern struct svga_tracked_state svga_hw_cs_sampler_bindings;
+ 
+diff --git a/src/gallium/drivers/svga/svga_state_uav.c b/src/gallium/drivers/svga/svga_state_uav.c
+index e6c79dd..522ef22 100644
+--- a/src/gallium/drivers/svga/svga_state_uav.c
++++ b/src/gallium/drivers/svga/svga_state_uav.c
+@@ -762,14 +762,21 @@ svga_make_room_for_targets(struct svga_context *svga, unsigned num_targets)
+    if (!svga->state.hw_draw.num_uavs ||
+        (int) num_targets <= svga->state.hw_draw.uavSpliceIndex)
+       return PIPE_OK;
++   return svga_release_uavs(svga, num_targets);
++}
++
+ 
++/** Takes the writable views of the draws away. */
++enum pipe_error
++svga_release_uavs(struct svga_context *svga, unsigned splice_index)
++{
+    SVGA3dUAViewId ids[SVGA_MAX_UAVIEWS];
+    struct svga_winsys_surface *views[SVGA_MAX_UAVIEWS] = { NULL };
+    for (unsigned i = 0; i < ARRAY_SIZE(ids); i++)
+       ids[i] = SVGA3D_INVALID_ID;
+ 
+    enum pipe_error ret =
+-      SVGA3D_sm5_SetUAViews(svga->swc, num_targets, SVGA_MAX_UAVIEWS,
++      SVGA3D_sm5_SetUAViews(svga->swc, splice_index, SVGA_MAX_UAVIEWS,
+                             ids, views);
+    if (ret != PIPE_OK)
+       return ret;
+@@ -777,7 +784,8 @@ svga_make_room_for_targets(struct svga_context *svga, unsigned num_targets)
+    memcpy(svga->state.hw_draw.uaViewIds, ids, sizeof(ids));
+    memcpy(svga->state.hw_draw.uaViews, views, sizeof(views));
+    svga->state.hw_draw.num_uavs = 0;
+-   svga->state.hw_draw.uavSpliceIndex = num_targets;
++   svga->state.hw_draw.uavSpliceIndex = splice_index;
++   svga_forget_read_bindings(svga);
+    return PIPE_OK;
+ }
+ 
+@@ -854,8 +862,17 @@ update_uav(struct svga_context *svga, uint64_t dirty)
+    if (ret != PIPE_OK)
+       goto done;
+ 
+-   if (num_uavs)
++   /* Until this command the old views were bound: what was sent to be read
++    * from the same surfaces since then, by the list above too, did not stick.
++    */
++   if (num_uavs || svga->state.hw_draw.num_uavs)
+       svga_forget_read_bindings(svga);
++   if (svga->state.hw_draw.num_uavs) {
++      ret = svga_create_uav_list(svga, SVGA_PIPE_GRAPHICS, num_free_uavs,
++                                 &num_uavs, uaViewIds, uaViews);
++      if (ret != PIPE_OK)
++         goto done;
++   }
+ 
+    /* Save the uav hw state */
+    svga_save_uav_state(svga, SVGA_PIPE_GRAPHICS, num_uavs, uaViewIds, uaViews);
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+index 5f9c671..3d30a0a 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_iokit.c
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -259,6 +259,23 @@ long_fence(uint32_t f)
+    return last - (uint32_t)((uint32_t)last - f);
+ }
+ 
++/* ANASVGA_TRACE=FILE: what goes to the card, as EXEC records of the recorder's format */
++static void
++trace(const struct ansvga_submit *w)
++{
++   static FILE *f;
++   const char *e = getenv("ANASVGA_TRACE");
++   if (!f && e && (f = fopen(e, "wb")))
++      fwrite("ANASVGA1", 8, 1, f);
++   if (!f)
++      return;
++   const uint32_t h[4] = { 9, 8 + w->bytes, w->cid, 0 };
++   fwrite(h, sizeof(h), 1, f);
++   fwrite((const void *)(uintptr_t)w->stream, w->bytes, 1, f);
++   fwrite(h + 3, -w->bytes & 7, 1, f);
++   fflush(f);
++}
++
+ static int
+ exec_buffer(const struct drm_vmw_execbuf_arg *a)
+ {
+@@ -268,6 +285,7 @@ exec_buffer(const struct drm_vmw_execbuf_arg *a)
+    if (anasvga_lost())
+       goto lost;
+    pthread_mutex_lock(&lock); /* so that fences reach last_fence in their order */
++   trace(&w);
+    const IOReturn r = IOConnectCallMethod(port, ANSVGA_SUBMIT, NULL, 0, &w, sizeof(w), &fence, &n, NULL, NULL);
+    if (r == kIOReturnSuccess)
+       __atomic_store_n(&last_fence, fence, __ATOMIC_RELEASE);
+-- 
+2.98.0
+

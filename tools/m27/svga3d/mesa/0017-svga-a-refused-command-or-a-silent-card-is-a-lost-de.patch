@@ -1,0 +1,352 @@
+From 88d96a00ea91857f5851fe5b4d6bd1187a34f8a8 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 01:45:34 -0700
+Subject: [PATCH 17/29] svga: a refused command or a silent card is a lost
+ device, not abort()
+
+---
+ src/gallium/frontends/lavapipe/lvp_device.c   |   2 +
+ .../frontends/lavapipe/lvp_pipe_sync.c        |   2 +
+ src/gallium/frontends/lavapipe/lvp_private.h  |   2 +
+ src/gallium/winsys/svga/drm/anasvga.h         |   6 +
+ src/gallium/winsys/svga/drm/anasvga_iokit.c   | 117 +++++++++++++++---
+ src/gallium/winsys/svga/drm/anasvga_record.c  |  16 ++-
+ 6 files changed, 128 insertions(+), 17 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index d976bc3..1f2d989 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -1908,6 +1908,8 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+    }
+    lvp_destroy_shaders(device, queue->ctx);
+ 
++   if (anasvga_lost())
++      return vk_device_set_lost(&device->vk, "the card refused a command or doesn't answer");
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_pipe_sync.c b/src/gallium/frontends/lavapipe/lvp_pipe_sync.c
+index 5520adf..90cc4a9 100644
+--- a/src/gallium/frontends/lavapipe/lvp_pipe_sync.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipe_sync.c
+@@ -209,6 +209,8 @@ lvp_pipe_sync_wait_locked(struct lvp_device *device,
+ 
+    lvp_pipe_sync_validate(sync);
+ 
++   if (anasvga_lost())
++      return vk_device_set_lost(&device->vk, "the card refused a command or doesn't answer");
+    if (!complete)
+       return VK_TIMEOUT;
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+index de84524..d08bcbd 100644
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -217,6 +217,8 @@ struct lvp_pipeline_cache {
+    VkAllocationCallbacks alloc;
+ };
+ 
++bool anasvga_lost(void); /* winsys/svga/drm/anasvga.h */
++
+ struct lvp_device {
+    struct vk_device vk;
+ 
+diff --git a/src/gallium/winsys/svga/drm/anasvga.h b/src/gallium/winsys/svga/drm/anasvga.h
+index 6ae2759..4882d97 100644
+--- a/src/gallium/winsys/svga/drm/anasvga.h
++++ b/src/gallium/winsys/svga/drm/anasvga.h
+@@ -18,12 +18,18 @@
+ #endif
+ #endif
+ 
++#include <stdbool.h>
++
+ typedef struct { int version_major, version_minor, version_patchlevel; } anasvga_version;
+ 
+ int anasvga_open(void);      /* a number that stands for the connection, or -1 */
+ int anasvga_command(int fd, unsigned long nr, void *data, unsigned long size);
+ void *anasvga_map(int fd, uint64_t map_handle, size_t size);
+ int anasvga_unmap(void *p, size_t size);
++/* The card refused a stream of this process or doesn't answer any more. From then on nothing is sent: every request
++ * succeeds on memory of the process alone and every fence is reached, so that the driver can end what it is doing and the
++ * Vulkan front can say "device lost". It stays so until the process ends. */
++bool anasvga_lost(void);
+ anasvga_version *anasvga_get_version(int fd);
+ 
+ #ifdef ANASVGA_WINSYS
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+index 9e81d7f..abc3051 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_iokit.c
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -27,7 +27,7 @@
+ #include "vmw_screen.h"
+ #include "vmwgfx_drm.h"
+ 
+-struct mob { uint64_t size; char *map; uint32_t refs; };
++struct mob { uint64_t size; char *map; uint32_t refs; bool own; /* map is not the card's */ };
+ struct surf { uint32_t mob, refs; };
+ 
+ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -36,6 +36,27 @@ static struct mob mobs[ANSVGA_MAX_BOS];
+ static struct surf surfs[ANSVGA_MAX_SURFACES];
+ static uint64_t last_fence;
+ static bool always_wait;
++static bool lost;
++
++bool
++anasvga_lost(void)
++{
++   return __atomic_load_n(&lost, __ATOMIC_ACQUIRE);
++}
++
++static bool
++lose(const char *why, IOReturn r)
++{
++   if (!__atomic_exchange_n(&lost, true, __ATOMIC_ACQ_REL))
++      fprintf(stderr, "anasvga: %s: 0x%x; the device is lost for this program\n", why, r);
++   return true;
++}
++
++static bool
++gone(IOReturn r)
++{
++   return anasvga_lost() || ((r == kIOReturnNotResponding || r == kIOReturnOffline || r == MACH_SEND_INVALID_DEST) && lose("the card doesn't answer", r));
++}
+ 
+ static int
+ error(IOReturn r)
+@@ -73,12 +94,38 @@ make_surface(const struct ansvga_surface_create *q, struct ansvga_surface_create
+    return IOConnectCallStructMethod(port, ANSVGA_SURFACE_CREATE, q, sizeof(*q), made, &n);
+ }
+ 
++static char *
++own_memory(uint64_t size)
++{
++   char *p = mmap(NULL, MAX2(size, 4096), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++   return p == MAP_FAILED ? NULL : p;
++}
++
++/* after the loss: numbers from the top, the card's come from the bottom */
++static int
++own_mob(uint64_t size, uint32_t *id)
++{
++   uint32_t i = ANSVGA_MAX_BOS - 1;
++   while (i && mobs[i].refs)
++      i--;
++   char *p = i ? own_memory(size) : NULL;
++   if (!p)
++      return -ENOMEM;
++   mobs[i] = (struct mob){ .size = MAX2(size, 4096), .map = p, .refs = 1, .own = true };
++   *id = i;
++   return 0;
++}
++
+ static int
+ new_mob(uint64_t size, uint32_t *id)
+ {
++   if (anasvga_lost())
++      return own_mob(size, id);
+    const uint64_t in[2] = { size, 0 };
+    uint64_t out[2];
+    const IOReturn r = call(ANSVGA_BO_CREATE, in, 2, out, 2);
++   if (gone(r))
++      return own_mob(size, id);
+    if (r != kIOReturnSuccess)
+       return error(r);
+    *id = out[0];
+@@ -99,9 +146,11 @@ unref_mob(uint32_t id)
+    if (!is_mob(id) || --mobs[id].refs)
+       return;
+    const uint64_t in = id;
+-   if (mobs[id].map)
++   if (mobs[id].own)
++      munmap(mobs[id].map, mobs[id].size);
++   else if (mobs[id].map)
+       call(ANSVGA_BO_UNMAP, &in, 1, NULL, 0);
+-   mobs[id].map = NULL;
++   mobs[id].map = NULL, mobs[id].own = false;
+    call(ANSVGA_BO_DESTROY, &in, 1, NULL, 0);
+ }
+ 
+@@ -173,13 +222,24 @@ new_surface(const struct drm_vmw_gb_surface_create_ext_req *q, struct drm_vmw_gb
+       .byte_stride = q->buffer_byte_stride, .bo = given,
+    };
+    struct ansvga_surface_created made;
+-   const IOReturn r = make_surface(&w, &made);
+-   if (r != kIOReturnSuccess) {
++   const IOReturn r = anasvga_lost() ? kIOReturnNotResponding : make_surface(&w, &made);
++   if (gone(r)) {
++      uint32_t sid = ANSVGA_MAX_SURFACES - 1, bo = given;
++      while (sid && surfs[sid].refs)
++         sid--;
++      /* more than any format needs; pages nobody touches cost nothing */
++      const uint64_t bytes = w.format == SVGA3D_BUFFER ? w.width : (uint64_t)w.width * w.height * w.depth * w.array_size * MAX2(w.samples, 1) * 32 + 65536;
++      if (!sid || (given == SVGA3D_INVALID_ID && own_mob(bytes, &bo)))
++         return -ENOMEM;
++      made = (struct ansvga_surface_created){ .sid = sid, .bo = bo, .bytes = given == SVGA3D_INVALID_ID ? bytes : mobs[bo].size };
++   } else if (r != kIOReturnSuccess) {
+       fprintf(stderr, "anasvga: no surface: 0x%x (flags 0x%llx format %u %ux%ux%u mips %u array %u samples %u stride %u)\n", r,
+               w.flags, w.format, w.width, w.height, w.depth, w.mip_levels, w.array_size, w.samples, w.byte_stride);
+       return error(r);
+    }
+-   if (given == SVGA3D_INVALID_ID)
++   if (mobs[made.bo].own && given == SVGA3D_INVALID_ID)
++      ;
++   else if (given == SVGA3D_INVALID_ID)
+       mobs[made.bo] = (struct mob){ .size = align64(made.bytes, 4096), .refs = 1 };
+    else
+       mobs[made.bo].refs++;
+@@ -206,6 +266,8 @@ exec_buffer(const struct drm_vmw_execbuf_arg *a)
+    const struct ansvga_submit w = { .stream = a->commands, .bytes = a->command_size, .cid = a->context_handle };
+    uint64_t fence = 0, done = 0;
+    uint32_t n = 1;
++   if (anasvga_lost())
++      goto lost;
+    pthread_mutex_lock(&lock); /* so that fences reach last_fence in their order */
+    const IOReturn r = IOConnectCallMethod(port, ANSVGA_SUBMIT, NULL, 0, &w, sizeof(w), &fence, &n, NULL, NULL);
+    if (r == kIOReturnSuccess)
+@@ -214,8 +276,12 @@ exec_buffer(const struct drm_vmw_execbuf_arg *a)
+       fprintf(stderr, "anasvga: %u bytes refused: 0x%x, at %llu command %llu why %llu, lost %llu\n", w.bytes, r,
+               param(ANSVGA_PARAM_REFUSED_AT), param(ANSVGA_PARAM_REFUSED_CMD), param(ANSVGA_PARAM_REFUSED_WHY), param(ANSVGA_PARAM_LOST));
+    pthread_mutex_unlock(&lock);
+-   if (r != kIOReturnSuccess)
+-      return error(r);
++   if (error(r) == -EBUSY)
++      return -EBUSY;
++   if (r != kIOReturnSuccess) {
++      lose("a stream was refused", r);
++      goto lost;
++   }
+    if (always_wait) {
+       const uint64_t in[2] = { fence, UINT64_MAX };
+       call(ANSVGA_FENCE_WAIT, in, 2, NULL, 0);
+@@ -227,6 +293,14 @@ exec_buffer(const struct drm_vmw_execbuf_arg *a)
+          (struct drm_vmw_fence_rep){ .handle = fence, .mask = 0, .seqno = fence, .passed_seqno = done, .fd = -1 };
+    }
+    return 0;
++
++lost:
++   if (a->fence_rep) {
++      fence = __atomic_load_n(&last_fence, __ATOMIC_ACQUIRE);
++      *(struct drm_vmw_fence_rep *)(uintptr_t)a->fence_rep =
++         (struct drm_vmw_fence_rep){ .handle = fence, .seqno = fence, .passed_seqno = fence, .fd = -1 };
++   }
++   return 0;
+ }
+ 
+ static int
+@@ -235,21 +309,31 @@ sync_cpu(const struct drm_vmw_synccpu_arg *a)
+    if (a->op != drm_vmw_synccpu_grab)
+       return 0;
+    const uint64_t in[2] = { a->handle, a->flags & drm_vmw_synccpu_dontblock ? 0 : UINT64_MAX };
+-   return error(call(ANSVGA_BO_WAIT, in, 2, NULL, 0));
++   if (anasvga_lost())
++      return 0;
++   const IOReturn r = call(ANSVGA_BO_WAIT, in, 2, NULL, 0);
++   return gone(r) ? 0 : error(r);
+ }
+ 
+ static int
+ fence_wait(const struct drm_vmw_fence_wait_arg *a)
+ {
+    const uint64_t in[2] = { long_fence(a->handle), a->timeout_us * 1000 };
+-   return error(call(ANSVGA_FENCE_WAIT, in, 2, NULL, 0));
++   if (anasvga_lost())
++      return 0;
++   const IOReturn r = call(ANSVGA_FENCE_WAIT, in, 2, NULL, 0);
++   return gone(r) ? 0 : error(r);
+ }
+ 
+ static int
+ fence_signaled(struct drm_vmw_fence_signaled_arg *a)
+ {
+    uint64_t done = 0;
+-   const IOReturn r = call(ANSVGA_FENCE_DONE, NULL, 0, &done, 1);
++   const IOReturn r = anasvga_lost() ? kIOReturnNotResponding : call(ANSVGA_FENCE_DONE, NULL, 0, &done, 1);
++   if (gone(r)) {
++      a->signaled = 1, a->passed_seqno = __atomic_load_n(&last_fence, __ATOMIC_ACQUIRE), a->signaled_flags = a->flags;
++      return 0;
++   }
+    a->signaled = done >= long_fence(a->handle), a->passed_seqno = done, a->signaled_flags = a->signaled ? a->flags : 0;
+    return error(r);
+ }
+@@ -292,13 +376,16 @@ command(unsigned long nr, void *data)
+    case DRM_VMW_CREATE_CONTEXT:
+    case DRM_VMW_CREATE_EXTENDED_CONTEXT: {
+       uint64_t cid = 0;
+-      const IOReturn r = call(ANSVGA_CONTEXT_CREATE, NULL, 0, &cid, 1);
++      IOReturn r = anasvga_lost() ? kIOReturnNotResponding : call(ANSVGA_CONTEXT_CREATE, NULL, 0, &cid, 1);
++      if (gone(r))
++         r = kIOReturnSuccess;
+       ((struct drm_vmw_context_arg *)data)->cid = cid; /* the first word of both answers */
+       return error(r);
+    }
+    case DRM_VMW_UNREF_CONTEXT: {
+       const uint64_t cid = (uint32_t)((struct drm_vmw_context_arg *)data)->cid;
+-      return error(call(ANSVGA_CONTEXT_DESTROY, &cid, 1, NULL, 0));
++      const IOReturn r = call(ANSVGA_CONTEXT_DESTROY, &cid, 1, NULL, 0);
++      return anasvga_lost() ? 0 : error(r);
+    }
+    case DRM_VMW_GB_SURFACE_CREATE: {
+       union drm_vmw_gb_surface_create_arg *a = data;
+@@ -318,7 +405,7 @@ command(unsigned long nr, void *data)
+          return 0;
+       const IOReturn r = call(ANSVGA_SURFACE_DESTROY, &id, 1, NULL, 0);
+       unref_mob(surfs[id].mob);
+-      return error(r);
++      return anasvga_lost() ? 0 : error(r);
+    }
+    case DRM_VMW_ALLOC_BO: {
+       union drm_vmw_alloc_bo_arg *a = data;
+@@ -361,6 +448,8 @@ anasvga_map(int fd, uint64_t map_handle, size_t size)
+       uint64_t out[2];
+       if (!mobs[id].map && call(ANSVGA_BO_MAP, &id, 1, out, 2) == kIOReturnSuccess)
+          mobs[id].map = (char *)(uintptr_t)out[0];
++      if (!mobs[id].map && anasvga_lost() && (mobs[id].map = own_memory(mobs[id].size)))
++         mobs[id].own = true;
+       if (mobs[id].map)
+          p = mobs[id].map;
+    }
+diff --git a/src/gallium/winsys/svga/drm/anasvga_record.c b/src/gallium/winsys/svga/drm/anasvga_record.c
+index 218442f..9dd57f4 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_record.c
++++ b/src/gallium/winsys/svga/drm/anasvga_record.c
+@@ -218,21 +218,31 @@ changed(struct mob *m, uint32_t id)
+    }
+ }
+ 
++static bool lost;
++
++bool
++anasvga_lost(void)
++{
++   return lost;
++}
++
+ static int
+ run(uint32_t cid, const void *cmd, uint32_t size)
+ {
+    const uint32_t rec[2] = { cid, ++fence_no };
+    record(R_EXEC, rec, sizeof(rec), cmd, size);
+-   if (!live)
++   if (!live || lost)
+       return 0;
+    uint32_t answer[2];
+    if (recv(out, answer, sizeof(answer), MSG_WAITALL) != sizeof(answer) || answer[0] != fence_no) {
+       fprintf(stderr, "anasvga: the model went away in EXEC %u\n", fence_no);
+-      return -EIO;
++      lost = true;
++      return 0;
+    }
+    if (answer[1])
+       fprintf(stderr, "anasvga: the model refused EXEC %u: %u\n", fence_no, answer[1]);
+-   return answer[1] ? -EINVAL : 0;
++   lost = answer[1] != 0;
++   return 0;
+ }
+ 
+ static int
+-- 
+2.98.0
+

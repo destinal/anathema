@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 04:43:58 -0700
+Subject: [PATCH] svga: a gap in the vertex attribute numbers is a plain float
+ nobody reads, the device refuses a layout without a format (the driver half
+ of the desktop branch's bdbbc84)
+
+---
+ src/gallium/drivers/svga/svga_pipe_vertex.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_vertex.c b/src/gallium/drivers/svga/svga_pipe_vertex.c
+index b515cb2..40a70cf 100644
+--- a/src/gallium/drivers/svga/svga_pipe_vertex.c
++++ b/src/gallium/drivers/svga/svga_pipe_vertex.c
+@@ -111,6 +111,18 @@ define_input_element_object(struct svga_context *svga,
+       SVGA3dSurfaceFormat svga_format;
+       unsigned vf_flags;
+ 
++      /* a gap in the attribute numbers: no shader reads it, but element i stays
++       * register i, as this driver has always sent it */
++      if (elem->src_format == PIPE_FORMAT_NONE) {
++         elements[i] = (SVGA3dInputElementDesc) {
++            .format = SVGA3D_R32_FLOAT,
++            .inputSlotClass = SVGA3D_INPUT_PER_VERTEX_DATA,
++            .inputRegister = i,
++         };
++         velems->decl_type[i] = SVGA3D_DECLTYPE_FLOAT1;
++         continue;
++      }
++
+       svga_translate_vertex_format_vgpu10(elem->src_format,
+                                           &svga_format, &vf_flags);
+ 
+@@ -240,7 +252,8 @@ svga_create_vertex_elements_state(struct pipe_context *pipe,
+          translate_vertex_decls(svga, velems);
+       }
+       for (unsigned i = 0; i < count; i++)
+-         velems->strides[attribs[i].vertex_buffer_index] = attribs[i].src_stride;
++         if (attribs[i].src_format != PIPE_FORMAT_NONE)      /* a gap has no buffer: its 0 would replace buffer 0's stride */
++            velems->strides[attribs[i].vertex_buffer_index] = attribs[i].src_stride;
+    }
+ 
+    svga->hud.num_vertexelement_objects++;

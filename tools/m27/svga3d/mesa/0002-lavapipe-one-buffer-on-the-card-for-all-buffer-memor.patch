@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Sun, 27 Dec 2026 23:34:43 -0700
+Subject: [PATCH 2/5] lavapipe: one buffer on the card for all buffer memory
+ (not used yet)
+
+---
+ src/gallium/frontends/lavapipe/asv_heap.c | 194 ++++++++++++++++++++++
+ src/gallium/frontends/lavapipe/asv_heap.h |  38 +++++
+ 2 files changed, 232 insertions(+)
+ create mode 100644 src/gallium/frontends/lavapipe/asv_heap.c
+ create mode 100644 src/gallium/frontends/lavapipe/asv_heap.h
+
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+new file mode 100644
+index 0000000..a2fcc7d
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -0,0 +1,194 @@
++/* SPDX-License-Identifier: MIT */
++#include "asv_heap.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "util/u_inlines.h"
++#include "util/u_math.h"
++#include "util/u_upload_mgr.h"
++
++#ifndef MAP_NORESERVE
++#define MAP_NORESERVE 0
++#endif
++
++static uint8_t *reserve(uint64_t size)
++{
++   void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++   return p == MAP_FAILED ? NULL : p;
++}
++
++bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
++{
++   memset(h, 0, sizeof(*h));
++   const char *e = getenv("ANASVGA_HEAP_MB");
++   uint64_t mb = e ? strtoull(e, NULL, 0) : 128; /* what Direct3D 11 promises for one buffer */
++   h->size = CLAMP(mb, 16, 2047) << 20;
++   struct pipe_resource t = {
++      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = h->size, .height0 = 1, .depth0 = 1, .array_size = 1,
++      .usage = PIPE_USAGE_DEFAULT,
++      .bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_BUFFER,
++   };
++   h->map = reserve(h->size);
++   h->shadow = reserve(h->size);
++   h->unknown = calloc(h->size / ASV_BLOCK, 1);
++   h->res = h->map && h->shadow && h->unknown ? s->resource_create(s, &t) : NULL;
++   if (!h->res) {
++      free(h->unknown);
++      if (h->map) munmap(h->map, h->size);
++      if (h->shadow) munmap(h->shadow, h->size);
++      return false;
++   }
++   simple_mtx_init(&h->lock, mtx_plain);
++   /* the first 64 KiB stay zero: address 0 and small places behind it read as nothing */
++   util_vma_heap_init(&h->vma, 65536, h->size - 65536);
++   h->live = UTIL_DYNARRAY_INIT;
++   h->wrote = UTIL_DYNARRAY_INIT;
++   return true;
++}
++
++void asv_heap_fini(struct asv_heap *h)
++{
++   if (!h->res) return;
++   if (getenv("ANASVGA_STATS"))
++      fprintf(stderr, "heap: %llu KiB compared, %llu up, %llu down\n", (unsigned long long)h->compared >> 10, (unsigned long long)h->up_bytes >> 10,
++              (unsigned long long)h->down_bytes >> 10);
++   pipe_resource_reference(&h->res, NULL);
++   munmap(h->map, h->size);
++   munmap(h->shadow, h->size);
++   free(h->unknown);
++   util_vma_heap_finish(&h->vma);
++   util_dynarray_fini(&h->live);
++   util_dynarray_fini(&h->wrote);
++   simple_mtx_destroy(&h->lock);
++}
++
++uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size, bool visible)
++{
++   if (!size || size > h->size) return 0;
++   size = align64(size, ASV_BLOCK);
++   simple_mtx_lock(&h->lock);
++   uint64_t a = util_vma_heap_alloc(&h->vma, size, 65536);
++   if (a && visible)
++      util_dynarray_append(&h->live, ((struct asv_range){ a, size }));
++   simple_mtx_unlock(&h->lock);
++   return a;
++}
++
++void asv_heap_free(struct asv_heap *h, uint32_t off, uint64_t size, bool visible)
++{
++   if (!off) return;
++   size = align64(size, ASV_BLOCK);
++   simple_mtx_lock(&h->lock);
++   if (visible) {
++      struct asv_range *r = h->live.data;
++      unsigned n = util_dynarray_num_elements(&h->live, struct asv_range);
++      for (unsigned i = 0; i < n; i++)
++         if (r[i].off == off) {
++            r[i] = r[n - 1];
++            (void)util_dynarray_pop(&h->live, struct asv_range);
++            break;
++         }
++   } else {
++      /* the card may have written here without us fetching it: the next owner's bytes go up even if they equal the shadow */
++      memset(h->unknown + off / ASV_BLOCK, 1, size / ASV_BLOCK);
++   }
++   util_vma_heap_free(&h->vma, off, size);
++   simple_mtx_unlock(&h->lock);
++}
++
++static void send(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, uint32_t off, uint32_t size)
++{
++   while (size) {
++      uint32_t n = MIN2(size, 1u << 20);
++      unsigned at = 0;
++      struct pipe_resource *src = NULL;
++      /* the program may write on while we copy: the card gets what the shadow got */
++      memcpy(h->shadow + off, h->map + off, n);
++      u_upload_data_ref(up, 0, n, 16, h->shadow + off, &at, &src);
++      if (!src) return;
++      struct pipe_box b = { .x = at, .width = n, .height = 1, .depth = 1 };
++      p->resource_copy_region(p, h->res, 0, off, 0, 0, src, 0, &b);
++      pipe_resource_reference(&src, NULL);
++      h->up_bytes += n;
++      off += n; size -= n;
++   }
++}
++
++/* Sends what the program changed. Called on the queue's thread before the commands of a submit. */
++void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up)
++{
++   struct util_dynarray live = UTIL_DYNARRAY_INIT;
++   simple_mtx_lock(&h->lock);
++   util_dynarray_append_dynarray(&live, &h->live);
++   simple_mtx_unlock(&h->lock);
++   util_dynarray_foreach(&live, struct asv_range, r) {
++      uint32_t from = 0, n = 0;
++      for (uint32_t o = 0; o < r->size; o += ASV_BLOCK) {
++         uint8_t *unknown = &h->unknown[(r->off + o) / ASV_BLOCK];
++         if (*unknown || memcmp(h->map + r->off + o, h->shadow + r->off + o, ASV_BLOCK)) {
++            if (!n) from = o;
++            n = o + ASV_BLOCK - from;
++            *unknown = 0;
++         } else if (n) {
++            send(h, p, up, r->off + from, n);
++            n = 0;
++         }
++      }
++      if (n) send(h, p, up, r->off + from, n);
++      h->compared += r->size;
++   }
++   util_dynarray_fini(&live);
++   u_upload_unmap(up);
++}
++
++void asv_heap_wrote(struct asv_heap *h, uint64_t off, uint64_t size)
++{
++   if (off >= h->size) return;
++   size = MIN2(size, h->size - off);
++   if (size) util_dynarray_append(&h->wrote, ((struct asv_range){ off, size }));
++}
++
++/* A shader with an address may have written anywhere the program may look. */
++void asv_heap_wrote_all(struct asv_heap *h)
++{
++   util_dynarray_clear(&h->wrote);
++   simple_mtx_lock(&h->lock);
++   util_dynarray_append_dynarray(&h->wrote, &h->live);
++   simple_mtx_unlock(&h->lock);
++}
++
++/* Fetches what the card wrote; waits for it. A byte the card did not change keeps what the program wrote meanwhile. */
++void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
++{
++   util_dynarray_foreach(&h->wrote, struct asv_range, r) {
++      for (uint32_t done = 0; done < r->size;) {
++         uint32_t off = r->off + done, n = MIN2(r->size - done, 16u << 20);
++         struct pipe_resource *st = pipe_buffer_create(p->screen, 0, PIPE_USAGE_STAGING, n);
++         if (!st) return;
++         struct pipe_box b = { .x = off, .width = n, .height = 1, .depth = 1 };
++         p->resource_copy_region(p, st, 0, 0, 0, 0, h->res, 0, &b);
++         struct pipe_transfer *x = NULL;
++         const uint8_t *m = pipe_buffer_map(p, st, PIPE_MAP_READ, &x);
++         if (m) {
++            uint8_t *map = h->map + off, *sh = h->shadow + off;
++            for (uint32_t i = 0; i < n;) {
++               uint32_t k = MIN2(n - i, 64);
++               if (memcmp(m + i, sh + i, k)) {
++                  if (!memcmp(map + i, sh + i, k)) memcpy(map + i, m + i, k);
++                  else for (uint32_t j = i; j < i + k; j++) if (m[j] != sh[j]) map[j] = m[j];
++                  memcpy(sh + i, m + i, k);
++               }
++               i += k;
++            }
++            pipe_buffer_unmap(p, x);
++         }
++         pipe_resource_reference(&st, NULL);
++         h->down_bytes += n;
++         done += n;
++      }
++   }
++   util_dynarray_clear(&h->wrote);
++}
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.h b/src/gallium/frontends/lavapipe/asv_heap.h
+new file mode 100644
+index 0000000..a915220
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_heap.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: MIT
++ * One buffer on the card holds every VkDeviceMemory that buffers live in. A device address is ASV_VA_BASE + place, so its low
++ * 32 bits are the place itself and a shader needs no table. The program writes into `map`, plain memory of the process; at a
++ * submit what differs from `shadow` (what the card has) goes up, and what the card wrote comes back. */
++#ifndef ASV_HEAP_H
++#define ASV_HEAP_H
++#include <stdint.h>
++#include <stdbool.h>
++#include "util/simple_mtx.h"
++#include "util/u_dynarray.h"
++#include "util/vma.h"
++struct pipe_context;
++struct pipe_screen;
++struct pipe_resource;
++struct u_upload_mgr;
++#define ASV_VA_BASE (1ull << 32)
++#define ASV_BLOCK 4096u
++struct asv_range { uint32_t off, size; };
++struct asv_heap {
++   struct pipe_resource *res;
++   uint8_t *map, *shadow;
++   uint8_t *unknown;           /* a byte per block: 1 = the shadow may not be what the card has */
++   uint64_t size;
++   simple_mtx_t lock;
++   struct util_vma_heap vma;
++   struct util_dynarray live;  /* struct asv_range: pieces the processor can see */
++   struct util_dynarray wrote; /* struct asv_range: written by the card since the last asv_heap_download; the queue's thread only */
++   uint64_t up_bytes, down_bytes, compared;
++};
++bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s);
++void asv_heap_fini(struct asv_heap *h);
++uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size, bool visible); /* 0: full */
++void asv_heap_free(struct asv_heap *h, uint32_t off, uint64_t size, bool visible);
++void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up);
++void asv_heap_wrote(struct asv_heap *h, uint64_t off, uint64_t size);
++void asv_heap_wrote_all(struct asv_heap *h);
++void asv_heap_download(struct asv_heap *h, struct pipe_context *p);
++#endif

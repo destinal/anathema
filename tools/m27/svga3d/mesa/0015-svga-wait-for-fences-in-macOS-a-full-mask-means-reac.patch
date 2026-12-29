@@ -1,0 +1,28 @@
+From 21e5544dfd2a066b1dc77eb2a4119e541bac2d13 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 01:01:29 -0700
+Subject: [PATCH 15/15] svga: wait for fences in macOS (a full mask means
+ reached already)
+
+---
+ src/gallium/winsys/svga/drm/anasvga_iokit.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+index 6c47506..9e81d7f 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_iokit.c
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -222,8 +222,9 @@ exec_buffer(const struct drm_vmw_execbuf_arg *a)
+    }
+    if (a->fence_rep) {
+       call(ANSVGA_FENCE_DONE, NULL, 0, &done, 1);
++      /* mask 0: vmw_fence.c takes the flags in it as reached already and then never waits */
+       *(struct drm_vmw_fence_rep *)(uintptr_t)a->fence_rep =
+-         (struct drm_vmw_fence_rep){ .handle = fence, .mask = ~0u, .seqno = fence, .passed_seqno = done, .fd = -1 };
++         (struct drm_vmw_fence_rep){ .handle = fence, .mask = 0, .seqno = fence, .passed_seqno = done, .fd = -1 };
+    }
+    return 0;
+ }
+-- 
+2.98.0
+

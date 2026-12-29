@@ -1,0 +1,44 @@
+From 05617275bb1b13de1f33005a88a11007023b6ca5 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:29:06 -0700
+Subject: [PATCH 26/29] svga: a texture slot with nothing bound reads as zero;
+ level and sample counts have no coordinate to scale and no swizzle
+
+---
+ src/gallium/drivers/svga/svga_nir_passes.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/svga/svga_nir_passes.c b/src/gallium/drivers/svga/svga_nir_passes.c
+index a829c33..20dd907 100644
+--- a/src/gallium/drivers/svga/svga_nir_passes.c
++++ b/src/gallium/drivers/svga/svga_nir_passes.c
+@@ -1642,9 +1642,25 @@ svga_nir_lower_tex_instr(nir_builder *b, nir_tex_instr *tex, void *data)
+    nir_def *result = &tex->def;
+    bool progress = false;
+ 
+-   if (tex->op == nir_texop_txs)
++   /* Nothing bound: size zero, reads as zero. */
++   if (unit < key->num_textures && !key->tex[unit].sampler_view) {
++      b->cursor = nir_before_instr(&tex->instr);
++      nir_def_rewrite_uses(&tex->def,
++                           nir_imm_zero(b, tex->def.num_components,
++                                        tex->def.bit_size));
++      nir_instr_remove(&tex->instr);
++      return true;
++   }
++
++   /* Sizes and counts have no coordinate and no swizzle. */
++   if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
++       tex->op == nir_texop_texture_samples)
+       return false;
+ 
++   if (tex->op == nir_texop_lod)
++      return key->tex[unit].unnormalized &&
++             lower_tex_unnormalize(b, tex, false);
++
+    if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)
+       progress = lower_txf(b, tex);
+    else if (key->tex[unit].unnormalized)
+-- 
+2.98.0
+

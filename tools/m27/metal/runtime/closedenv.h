@@ -14,6 +14,7 @@ static const char *const anaClosedNames[] = {
 	"NVK_", "NAK_", "NV50_", "NOUVEAU_",
 	"ANV_", "INTEL_", "ISL_", "JAY_", "HASVK_",
 	"RADV_", "ACO_", "AMD_", "AMDGPU_", "ANDRM_", // RADV, its compiler, libdrm inside it
+	"SVGA_", "ANASVGA_", // VMware's card
 	"ANATHEMA_METAL_",
 };
 

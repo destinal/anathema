@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 11:46:28 -0700
+Subject: [PATCH] lavapipe on svga: pictures come back from the card without
+ holding up the queue
+
+---
+ .../drivers/svga/svga_resource_texture.c      |  35 +++
+ src/gallium/frontends/lavapipe/asv_late.c     | 246 ++++++++++++++++++
+ src/gallium/frontends/lavapipe/asv_late.h     |  38 +++
+ src/gallium/frontends/lavapipe/lvp_device.c   |   8 +-
+ src/gallium/frontends/lavapipe/lvp_execute.c  |  21 +-
+ src/gallium/frontends/lavapipe/lvp_private.h  |   2 +
+ src/gallium/frontends/lavapipe/meson.build    |   1 +
+ 7 files changed, 342 insertions(+), 9 deletions(-)
+ create mode 100644 src/gallium/frontends/lavapipe/asv_late.c
+ create mode 100644 src/gallium/frontends/lavapipe/asv_late.h
+
+diff --git a/src/gallium/drivers/svga/svga_resource_texture.c b/src/gallium/drivers/svga/svga_resource_texture.c
+index 67d5e0b..3387fb7 100644
+--- a/src/gallium/drivers/svga/svga_resource_texture.c
++++ b/src/gallium/drivers/svga/svga_resource_texture.c
+@@ -238,6 +238,41 @@ readback_texture_surface(struct svga_context *svga,
+    SVGA_STATS_COUNT_INC(svga_sws(svga), SVGA_STATS_COUNT_TEXREADBACK);
+ }
+ 
++/* For a frontend that fetches a texture later: the card is told to write it into the guest's memory, nobody waits. */
++bool svga_texture_readback_start(struct pipe_context *pipe, struct pipe_resource *texture);
++const void *svga_texture_readback_map(struct pipe_context *pipe, struct pipe_resource *texture);
++void svga_texture_readback_unmap(struct pipe_context *pipe, struct pipe_resource *texture);
++
++bool
++svga_texture_readback_start(struct pipe_context *pipe, struct pipe_resource *texture)
++{
++   struct svga_context *svga = svga_context(pipe);
++   struct svga_texture *tex = svga_texture(texture);
++   if (!svga_have_gb_objects(svga) || !tex->handle)
++      return false;
++   svga_surfaces_flush(svga);
++   readback_texture_surface(svga, tex, tex->handle);
++   svga_clear_texture_rendered_to(tex);
++   return true;
++}
++
++/* level 0, rows without gaps; any thread, after the fence of the flush that followed the start */
++const void *
++svga_texture_readback_map(struct pipe_context *pipe, struct pipe_resource *texture)
++{
++   struct svga_winsys_context *swc = svga_context(pipe)->swc;
++   bool retry = false, rebind = false;
++   return swc->surface_map(swc, svga_texture(texture)->handle, PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED, &retry, &rebind);
++}
++
++void
++svga_texture_readback_unmap(struct pipe_context *pipe, struct pipe_resource *texture)
++{
++   struct svga_winsys_context *swc = svga_context(pipe)->swc;
++   bool rebind = false;
++   swc->surface_unmap(swc, svga_texture(texture)->handle, &rebind);
++}
++
+ /**
+  * Use DMA for the transfer request
+  */
+diff --git a/src/gallium/frontends/lavapipe/asv_late.c b/src/gallium/frontends/lavapipe/asv_late.c
+new file mode 100644
+index 0000000..d09fd04
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_late.c
+@@ -0,0 +1,246 @@
++/* SPDX-License-Identifier: MIT */
++#include "asv_late.h"
++#include "lvp_private.h"
++#include "util/format/u_format.h"
++#include "util/os_time.h"
++#include "util/u_inlines.h"
++
++bool svga_texture_readback_start(struct pipe_context *pipe, struct pipe_resource *texture);
++const void *svga_texture_readback_map(struct pipe_context *pipe, struct pipe_resource *texture);
++void svga_texture_readback_unmap(struct pipe_context *pipe, struct pipe_resource *texture);
++
++#define MOST_BYTES (96u << 20) /* on their way at once */
++#define MOST_IDLE 8
++
++struct asv_piece {
++   struct pipe_resource *tex;
++   uint32_t place, stride, row, rows; /* bytes, bytes, bytes, count */
++};
++struct asv_job {
++   struct list_head link;
++   struct pipe_fence_handle *fence;
++   struct util_dynarray pieces;
++   uint32_t n;
++   struct lvp_pipe_sync *signals[];
++};
++
++static uint64_t
++bytes_of(const struct pipe_resource *t)
++{
++   return (uint64_t)t->width0 * t->height0 * util_format_get_blocksize(t->format);
++}
++
++static int
++late_thread(void *arg)
++{
++   struct asv_late *l = arg;
++   struct pipe_screen *s = l->device->pscreen;
++   struct pipe_context *ctx = l->device->queue[0].ctx;
++   u_thread_setname("lvp-late");
++   mtx_lock(&l->lock);
++   for (;;) {
++      while (list_is_empty(&l->jobs) && !l->stop)
++         cnd_wait(&l->more, &l->lock);
++      if (list_is_empty(&l->jobs))
++         break;
++      struct asv_job *j = list_first_entry(&l->jobs, struct asv_job, link);
++      mtx_unlock(&l->lock);
++
++      if (util_dynarray_num_elements(&j->pieces, struct asv_piece)) {
++         if (j->fence)
++            s->fence_finish(s, NULL, j->fence, OS_TIMEOUT_INFINITE);
++         util_dynarray_foreach(&j->pieces, struct asv_piece, p) {
++            const uint8_t *from = anasvga_lost() ? NULL : svga_texture_readback_map(ctx, p->tex);
++            if (!from)
++               continue;
++            for (uint32_t y = 0; y < p->rows; y++)
++               memcpy(l->device->heap.map + p->place + (uint64_t)y * p->stride, from + (uint64_t)y * p->row, p->row);
++            svga_texture_readback_unmap(ctx, p->tex);
++         }
++      }
++      for (uint32_t i = 0; i < j->n; i++)
++         lvp_pipe_sync_signal_with_fence(l->device, j->signals[i], j->fence);
++
++      mtx_lock(&l->lock);
++      util_dynarray_foreach(&j->pieces, struct asv_piece, p) {
++         l->bytes -= bytes_of(p->tex);
++         util_dynarray_append(&l->idle, p->tex);
++      }
++      list_del(&j->link);
++      cnd_broadcast(&l->less);
++      s->fence_reference(s, &j->fence, NULL);
++      util_dynarray_fini(&j->pieces);
++      free(j);
++   }
++   mtx_unlock(&l->lock);
++   return 0;
++}
++
++void
++asv_late_init(struct asv_late *l, struct lvp_device *d)
++{
++   memset(l, 0, sizeof(*l));
++   l->device = d;
++   mtx_init(&l->lock, mtx_plain);
++   cnd_init(&l->more);
++   cnd_init(&l->less);
++   list_inithead(&l->jobs);
++   l->idle = l->now = UTIL_DYNARRAY_INIT;
++   /* ANASVGA_LATE, for tests: 0 = copy on the spot, 2 = wrong on purpose: nothing waits for a picture on its way,
++    * 3 = wrong on purpose: later submits signal before earlier ones */
++   const char *e = getenv("ANASVGA_LATE");
++   l->broken = e ? atoi(e) : 1;
++   l->on = l->broken != 0;
++}
++
++void
++asv_late_fini(struct asv_late *l, struct lvp_queue *q)
++{
++   mtx_lock(&l->lock);
++   l->stop = true;
++   cnd_signal(&l->more);
++   mtx_unlock(&l->lock);
++   if (l->running)
++      thrd_join(l->thread, NULL);
++   util_dynarray_foreach(&l->idle, struct pipe_resource *, t)
++      pipe_resource_reference(t, NULL);
++   util_dynarray_fini(&l->idle);
++   util_dynarray_fini(&l->now);
++   cnd_destroy(&l->more);
++   cnd_destroy(&l->less);
++   mtx_destroy(&l->lock);
++}
++
++/* a texture for one picture: one that is free, or a new one */
++static struct pipe_resource *
++take(struct asv_late *l, const struct pipe_resource *like, unsigned w, unsigned h)
++{
++   struct pipe_resource *got = NULL, *old = NULL;
++   mtx_lock(&l->lock);
++   util_dynarray_foreach(&l->idle, struct pipe_resource *, t)
++      if ((*t)->format == like->format && (*t)->width0 == w && (*t)->height0 == h) {
++         got = *t;
++         *t = util_dynarray_pop(&l->idle, struct pipe_resource *);
++         break;
++      }
++   if (!got && util_dynarray_num_elements(&l->idle, struct pipe_resource *) >= MOST_IDLE) {
++      struct pipe_resource **first = util_dynarray_begin(&l->idle);
++      old = *first;
++      const unsigned n = util_dynarray_num_elements(&l->idle, struct pipe_resource *);
++      memmove(first, first + 1, (n - 1) * sizeof(*first));
++      (void)util_dynarray_pop(&l->idle, struct pipe_resource *);
++   }
++   mtx_unlock(&l->lock);
++   pipe_resource_reference(&old, NULL);
++   if (got)
++      return got;
++   struct pipe_resource t = {
++      .target = PIPE_TEXTURE_2D, .format = like->format, .width0 = w, .height0 = h, .depth0 = 1, .array_size = 1,
++      .usage = PIPE_USAGE_STAGING, .bind = like->bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET),
++   };
++   return l->device->pscreen->resource_create(l->device->pscreen, &t);
++}
++
++static void
++push(struct asv_late *l, struct lvp_queue *q, const struct vk_sync_signal *signals, uint32_t n)
++{
++   struct asv_job *j = calloc(1, sizeof(*j) + n * sizeof(j->signals[0]));
++   if (!j)
++      abort();
++   l->device->pscreen->fence_reference(l->device->pscreen, &j->fence, q->last_fence);
++   j->pieces = l->now;
++   l->now = UTIL_DYNARRAY_INIT;
++   j->n = n;
++   for (uint32_t i = 0; i < n; i++)
++      j->signals[i] = vk_sync_as_lvp_pipe_sync(signals[i].sync);
++   mtx_lock(&l->lock);
++   list_addtail(&j->link, &l->jobs);
++   cnd_signal(&l->more);
++   mtx_unlock(&l->lock);
++}
++
++bool
++asv_late_copy(struct asv_late *l, struct lvp_queue *q, struct pipe_resource *from, unsigned level, const struct pipe_box *box,
++              uint32_t place, uint32_t stride)
++{
++   if (!l->on || from->target != PIPE_TEXTURE_2D || from->nr_samples > 1 || box->depth != 1 || box->z ||
++       util_format_is_depth_or_stencil(from->format) || util_format_get_blockwidth(from->format) != 1 ||
++       util_format_get_blockheight(from->format) != 1 || box->width <= 0 || box->height <= 0)
++      return false;
++   if (!l->running) {
++      if (u_thread_create(&l->thread, late_thread, l) != thrd_success) {
++         l->on = false;
++         return false;
++      }
++      l->running = true;
++   }
++   const uint64_t bytes = (uint64_t)box->width * box->height * util_format_get_blocksize(from->format);
++   if (bytes > MOST_BYTES)
++      return false;
++   mtx_lock(&l->lock);
++   const bool full = l->bytes + bytes > MOST_BYTES;
++   mtx_unlock(&l->lock);
++   if (full)
++      asv_late_settle(l, q, 0, 0);
++
++   struct asv_piece p = {
++      .tex = take(l, from, box->width, box->height), .place = place, .stride = stride,
++      .row = box->width * util_format_get_blocksize(from->format), .rows = box->height,
++   };
++   if (!p.tex)
++      return false;
++   q->ctx->resource_copy_region(q->ctx, p.tex, 0, 0, 0, 0, from, level, box);
++   if (!svga_texture_readback_start(q->ctx, p.tex)) {
++      pipe_resource_reference(&p.tex, NULL);
++      return false;
++   }
++   util_dynarray_append(&l->now, p);
++   mtx_lock(&l->lock);
++   l->bytes += bytes_of(p.tex);
++   mtx_unlock(&l->lock);
++   return true;
++}
++
++static bool
++meets(const struct util_dynarray *pieces, uint64_t place, uint64_t size)
++{
++   util_dynarray_foreach(pieces, struct asv_piece, p)
++      if (!size || (place < (uint64_t)p->place + (uint64_t)p->stride * (p->rows - 1) + p->row && p->place < place + size))
++         return true;
++   return false;
++}
++
++void
++asv_late_settle(struct asv_late *l, struct lvp_queue *q, uint32_t place, uint64_t size)
++{
++   if (!l->running || l->broken == 2)
++      return;
++   bool wait = meets(&l->now, place, size);
++   if (wait) {
++      q->ctx->flush(q->ctx, &q->last_fence, 0);
++      push(l, q, NULL, 0);
++   }
++   mtx_lock(&l->lock);
++   if (!wait)
++      list_for_each_entry(struct asv_job, j, &l->jobs, link)
++         wait |= meets(&j->pieces, place, size);
++   while (wait && !list_is_empty(&l->jobs))
++      cnd_wait(&l->less, &l->lock);
++   mtx_unlock(&l->lock);
++}
++
++/* after the submit's flush */
++void
++asv_late_submit(struct asv_late *l, struct lvp_queue *q, const struct vk_sync_signal *signals, uint32_t n)
++{
++   const bool own = util_dynarray_num_elements(&l->now, struct asv_piece) != 0;
++   mtx_lock(&l->lock);
++   const bool before = !list_is_empty(&l->jobs) && l->broken != 3; /* a fence says that everything submitted earlier is done, too */
++   mtx_unlock(&l->lock);
++   if (own || (n && before)) {
++      push(l, q, signals, n);
++      return;
++   }
++   for (uint32_t i = 0; i < n; i++)
++      lvp_pipe_sync_signal_with_fence(l->device, vk_sync_as_lvp_pipe_sync(signals[i].sync), q->last_fence);
++}
+diff --git a/src/gallium/frontends/lavapipe/asv_late.h b/src/gallium/frontends/lavapipe/asv_late.h
+new file mode 100644
+index 0000000..b00d33c
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_late.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: MIT
++ * Pictures on their way back from the card into memory only the processor uses (lvp_buffer.cpu_only). The queue's thread has
++ * the card copy the piece into a texture of its own and goes on; a second thread waits for the submit's fence, copies the
++ * pixels to their place and only then signals the submit. Waiting on the spot took 17 ms per picture of the screen, during
++ * which nothing else reached the card. */
++#ifndef ASV_LATE_H
++#define ASV_LATE_H
++#include <stdint.h>
++#include <stdbool.h>
++#include "util/list.h"
++#include "util/u_dynarray.h"
++#include "util/u_thread.h"
++struct lvp_device;
++struct lvp_queue;
++struct pipe_box;
++struct pipe_resource;
++struct vk_sync_signal;
++struct asv_late {
++   struct lvp_device *device;
++   mtx_t lock;
++   cnd_t more, less;
++   thrd_t thread;
++   bool on, running, stop;
++   int broken;                  /* for tests, see asv_late_init */
++   struct list_head jobs;       /* under the lock; the first one is being worked on */
++   struct util_dynarray idle;   /* under the lock: struct pipe_resource *, free for the next picture */
++   struct util_dynarray now;    /* the queue's thread only: struct asv_piece of the submit being recorded */
++   uint64_t bytes;              /* under the lock: in jobs and `now` */
++};
++void asv_late_init(struct asv_late *l, struct lvp_device *d);
++void asv_late_fini(struct asv_late *l, struct lvp_queue *q); /* before the context goes */
++/* false: not possible for this picture, copy it on the spot */
++bool asv_late_copy(struct asv_late *l, struct lvp_queue *q, struct pipe_resource *from, unsigned level, const struct pipe_box *box,
++                   uint32_t place, uint32_t stride);
++/* [place, place + size) is about to be used by the queue's thread: first let what is on its way there arrive. size 0: all */
++void asv_late_settle(struct asv_late *l, struct lvp_queue *q, uint32_t place, uint64_t size);
++void asv_late_submit(struct asv_late *l, struct lvp_queue *q, const struct vk_sync_signal *signals, uint32_t n);
++#endif
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 64e065b..f75ba49 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -1903,11 +1903,7 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+       queue->ctx->flush(queue->ctx, &queue->last_fence, 0);
+    }
+ 
+-   for (uint32_t i = 0; i < submit->signal_count; i++) {
+-      struct lvp_pipe_sync *sync =
+-         vk_sync_as_lvp_pipe_sync(submit->signals[i].sync);
+-      lvp_pipe_sync_signal_with_fence(device, sync, queue->last_fence);
+-   }
++   asv_late_submit(&device->late, queue, submit->signals, submit->signal_count);
+    lvp_destroy_shaders(device, queue->ctx);
+ 
+    /* Not returned as an error: the queue's thread would then end without
+@@ -1940,6 +1936,7 @@ lvp_queue_init(struct lvp_device *device, struct lvp_queue *queue,
+    queue->uploader = u_upload_create(queue->ctx, 1024 * 1024, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_STREAM, 0);
+    queue->copier = u_upload_create(queue->ctx, 1024 * 1024, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, 0);
+ 
++   asv_late_init(&device->late, device);
+    queue->vk.driver_submit = lvp_queue_submit;
+ 
+    return VK_SUCCESS;
+@@ -1949,6 +1946,7 @@ static void
+ lvp_queue_finish(struct lvp_queue *queue)
+ {
+    vk_queue_finish(&queue->vk);
++   asv_late_fini(&lvp_queue_device(queue)->late, queue);
+    cso_unbind_context(queue->cso);
+ 
+    lvp_destroy_shaders(lvp_queue_device(queue), queue->ctx);
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index fa6728e..f2598f7 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -2519,16 +2519,23 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
+       box.height = region->imageExtent.height;
+       box.depth = src_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageExtent.depth : subresource_layercount(src_image, &region->imageSubresource);
+ 
++      struct lvp_buffer *dst_buf = lvp_buffer_from_handle(copycmd->dstBuffer);
++      uint32_t dst_place = dst_buf->place + region->bufferOffset;
++      uint32_t dst_size = asv_copy_size(dst_buf, &src_image->vk, region, box.depth);
++      if (dst_buf->cpu_only) {
++         const struct vk_image_buffer_layout to = vk_image_buffer_copy_layout(&src_image->vk, region);
++         if (src_image->vk.image_type != VK_IMAGE_TYPE_3D &&
++             asv_late_copy(&state->device->late, &state->device->queue[0], src_image->planes[plane].bo, region->imageSubresource.mipLevel,
++                           &box, dst_place, to.row_stride_B))
++            continue;
++         asv_late_settle(&state->device->late, &state->device->queue[0], dst_place, dst_size);
++      }
+       src_data = state->pctx->texture_map(state->pctx,
+                                            src_image->planes[plane].bo,
+                                            region->imageSubresource.mipLevel,
+                                            PIPE_MAP_READ,
+                                            &box,
+                                            &src_t);
+-
+-      struct lvp_buffer *dst_buf = lvp_buffer_from_handle(copycmd->dstBuffer);
+-      uint32_t dst_place = dst_buf->place + region->bufferOffset;
+-      uint32_t dst_size = asv_copy_size(dst_buf, &src_image->vk, region, box.depth);
+       dst_data = dst_buf->cpu_only ? state->heap->map + dst_place : asv_heap_cpu_begin(state->heap, state->pctx, dst_place, dst_size, dst_buf->visible);
+ 
+       enum pipe_format src_format = src_image->planes[plane].bo->format;
+@@ -2765,6 +2772,9 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
+       box.height = region->imageExtent.height;
+       box.depth = dst_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageExtent.depth : subresource_layercount(dst_image, &region->imageSubresource);
+       struct lvp_buffer *src_buf = lvp_buffer_from_handle(copycmd->srcBuffer);
++      if (src_buf->cpu_only)
++         asv_late_settle(&state->device->late, &state->device->queue[0], src_buf->place + region->bufferOffset,
++                         asv_copy_size(src_buf, &dst_image->vk, region, box.depth));
+       src_data = src_buf->cpu_only ? state->heap->map + src_buf->place + region->bufferOffset :
+                  asv_heap_cpu_begin(state->heap, state->pctx, src_buf->place + region->bufferOffset,
+                                     asv_copy_size(src_buf, &dst_image->vk, region, box.depth), src_buf->visible);
+@@ -3014,6 +3024,7 @@ static void handle_copy_memory_indirect(struct vk_cmd_queue_entry *cmd,
+ static void
+ asv_put(struct rendering_state *state, const struct lvp_buffer *to, uint32_t place, const void *data, uint64_t size)
+ {
++   if (to && to->cpu_only) asv_late_settle(&state->device->late, &state->device->queue[0], place, size);
+    if (to && to->cpu_only) { memmove(state->heap->map + place, data, size); return; }
+    for (uint64_t done = 0; done < size; done += 1u << 20)
+       asv_heap_write(state->heap, state->pctx, state->copier, place + done, (const uint8_t *)data + done, MIN2(size - done, 1u << 20));
+@@ -3028,6 +3039,7 @@ static void handle_copy_buffer(struct vk_cmd_queue_entry *cmd,
+       const VkBufferCopy2 *region = &copycmd->pRegions[i];
+       const struct lvp_buffer *from = lvp_buffer_from_handle(copycmd->srcBuffer), *to = lvp_buffer_from_handle(copycmd->dstBuffer);
+       const unsigned dst = asv_place(copycmd->dstBuffer, region->dstOffset), src = asv_place(copycmd->srcBuffer, region->srcOffset);
++      if (from->cpu_only) asv_late_settle(&state->device->late, &state->device->queue[0], src, region->size);
+       if (from->cpu_only) asv_put(state, to, dst, state->heap->map + src, region->size);
+       else if (to->cpu_only) asv_put(state, to, dst, asv_heap_cpu_begin(state->heap, state->pctx, src, region->size, from->visible), region->size);
+       else asv_heap_copy(state->heap, state->pctx, dst, src, region->size);
+@@ -3437,6 +3449,7 @@ static void handle_event_set2(struct vk_cmd_queue_entry *cmd,
+ 
+    if (src_stage_mask & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+       state->pctx->flush(state->pctx, NULL, 0);
++   asv_late_settle(&state->device->late, &state->device->queue[0], 0, 0); /* who sees the event looks at the copies before it */
+    event->event_storage = 1;
+ }
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+index 6d79040..2d2c649 100644
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -94,6 +94,7 @@ typedef uint32_t xcb_window_t;
+ #include "vk_meta.h"
+ #include "asv_desc.h"
+ #include "asv_nir.h"
++#include "asv_late.h"
+ 
+ #include "wsi_common.h"
+ 
+@@ -224,6 +225,7 @@ struct lvp_device {
+ 
+    struct lvp_queue queue[LVP_NUM_QUEUES];
+    struct asv_heap heap;
++   struct asv_late late;
+    uint32_t queue_count;
+    struct pipe_screen *pscreen;
+    struct pipe_screen *drv_pscreen;
+diff --git a/src/gallium/frontends/lavapipe/meson.build b/src/gallium/frontends/lavapipe/meson.build
+index cfcee8e..1638256 100644
+--- a/src/gallium/frontends/lavapipe/meson.build
++++ b/src/gallium/frontends/lavapipe/meson.build
+@@ -37,6 +37,7 @@ liblvp_files = files(
+     'nir/lvp_nir_ray_tracing.c',
+     'asv_bind.c',
+     'asv_heap.c',
++    'asv_late.c',
+     'asv_nir.c',
+     'asv_screen.c',
+     'lvp_acceleration_structure.c',

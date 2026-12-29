@@ -178,7 +178,8 @@ static inline int anaDrivers(char out[ANA_MAX_DRIVERS][PATH_MAX], bool processor
 }
 
 // a driver's own way in, without a loader between
-static inline PFN_vkGetInstanceProcAddr anaOpenDriver(const char *path)
+// *dropped: our VMware driver's count of commands it left out because the card was full (absent in every other driver)
+static inline PFN_vkGetInstanceProcAddr anaOpenDriver(const char *path, uint32_t (**dropped)(void))
 {
 	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 	if (!h)
@@ -187,5 +188,7 @@ static inline PFN_vkGetInstanceProcAddr anaOpenDriver(const char *path)
 	uint32_t v = CURRENT_LOADER_ICD_INTERFACE_VERSION;
 	if (hello && hello(&v) != VK_SUCCESS)
 		return NULL;
+	if (dropped)
+		*dropped = (uint32_t (*)(void))dlsym(h, "vk_icdAnathemaDropped");
 	return (PFN_vkGetInstanceProcAddr)dlsym(h, "vk_icdGetInstanceProcAddr");
 }

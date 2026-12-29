@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 05:09:54 -0700
+Subject: [PATCH] lavapipe, svga: 64 mb heaps for programs other than
+ WindowServer, a dozen of 128 mb used up the account all programs share and
+ the next one got none
+
+---
+ src/gallium/frontends/lavapipe/asv_heap.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index 949cb5a..d9604a9 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -30,7 +30,14 @@ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
+    };
+    /* VMware 26 with its default 256 MB of graphics memory took one buffer of 64 MB and not of 128 (measured 2026-12-27) */
+    const char *e = getenv("ANASVGA_HEAP_MB");
+-   uint64_t mb = e ? strtoull(e, NULL, 0) : 128;
++   /* wired memory out of one account for all programs (a quarter of the machine's): at 128 each, a dozen programs on the
++    * desktop used it up and the next program got no heap at all. 64 still holds the largest buffer we promise */
++#ifdef __APPLE__
++   const bool small = strcmp(getprogname(), "WindowServer");
++#else
++   const bool small = false;
++#endif
++   uint64_t mb = e ? strtoull(e, NULL, 0) : small ? 64 : 128;
+    for (mb = CLAMP(mb, 16, 2047); !h->res && mb >= 16; mb /= 2) {
+       h->size = mb << 20;
+       t.width0 = h->size;

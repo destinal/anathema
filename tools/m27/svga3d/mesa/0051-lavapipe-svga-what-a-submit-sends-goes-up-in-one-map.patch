@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 13:23:15 -0700
+Subject: [PATCH] lavapipe/svga: what a submit sends goes up in one mapping,
+ not one for each piece
+
+---
+ src/gallium/frontends/lavapipe/asv_heap.c | 59 ++++++++++++++++-------
+ 1 file changed, 42 insertions(+), 17 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index c914848..5f106da 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -156,26 +156,47 @@ void asv_heap_free(struct asv_heap *h, uint32_t off, uint64_t size, bool visible
+    simple_mtx_unlock(&h->lock);
+ }
+ 
+-static void send(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, uint32_t off, uint32_t size)
++struct asv_piece_up {
++   struct pipe_resource *src;
++   uint32_t at, off, n;
++};
++
++/* Puts [off, off + size) beside the others that go to the card; send_all has them copied to their places. */
++static void
++gather(struct asv_heap *h, struct u_upload_mgr *up, struct util_dynarray *pieces, uint32_t off, uint32_t size)
+ {
+    while (size) {
+       uint32_t n = MIN2(size, 1u << 20);
+-      unsigned at = 0;
+-      struct pipe_resource *src = NULL;
++      struct asv_piece_up u = { .off = off, .n = n };
+       /* the program may write on while we copy: the card gets what the shadow got */
+       memcpy(h->shadow + off, h->map + off, n);
+-      u_upload_data_ref(up, 0, n, 16, h->shadow + off, &at, &src);
+-      if (!src) { svga_command_dropped("what the program wrote", PIPE_ERROR_OUT_OF_MEMORY); return; }
+-      u_upload_unmap(up);     /* svga sends to the card what was written when the mapping ends */
+-      struct pipe_box b = { .x = at, .width = n, .height = 1, .depth = 1 };
++      u_upload_data_ref(up, 0, n, 16, h->shadow + off, &u.at, &u.src);
++      if (!u.src) {
++         /* the shadow has it, the card does not: the next submit sends it */
++         memset(h->unknown + off / ASV_BLOCK, 1, DIV_ROUND_UP(off % ASV_BLOCK + size, ASV_BLOCK));
++         svga_command_dropped("what the program wrote", PIPE_ERROR_OUT_OF_MEMORY);
++         return;
++      }
++      util_dynarray_append(pieces, u);
++      off += n; size -= n;
++   }
++}
++
++/* svga sends to the card what was written when the mapping ends: once for all pieces, not once for each */
++static void
++send_all(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, struct util_dynarray *pieces)
++{
++   u_upload_unmap(up);
++   util_dynarray_foreach(pieces, struct asv_piece_up, u) {
++      struct pipe_box b = { .x = u->at, .width = u->n, .height = 1, .depth = 1 };
+       const uint32_t dropped = vk_icdAnathemaDropped();
+-      p->resource_copy_region(p, h->res, 0, off, 0, 0, src, 0, &b);
++      p->resource_copy_region(p, h->res, 0, u->off, 0, 0, u->src, 0, &b);
+       /* the card was full: the next submit tries again */
+-      if (vk_icdAnathemaDropped() != dropped) memset(h->unknown + off / ASV_BLOCK, 1, DIV_ROUND_UP(n, ASV_BLOCK));
+-      pipe_resource_reference(&src, NULL);
+-      h->up_bytes += n;
+-      off += n; size -= n;
++      if (vk_icdAnathemaDropped() != dropped) memset(h->unknown + u->off / ASV_BLOCK, 1, DIV_ROUND_UP(u->off % ASV_BLOCK + u->n, ASV_BLOCK));
++      pipe_resource_reference(&u->src, NULL);
++      h->up_bytes += u->n;
+    }
++   util_dynarray_clear(pieces);
+ }
+ 
+ void asv_heap_use(struct asv_heap *h, uint32_t off, uint64_t size, bool on)
+@@ -203,6 +224,7 @@ void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload
+    h->next = NULL;
+    simple_mtx_unlock(&h->lock);
+    if (n) grow(h, p, n);
++   struct util_dynarray pieces = UTIL_DYNARRAY_INIT;
+    util_dynarray_foreach(&h->seen, struct asv_range, r) {
+       uint32_t from = 0, n = 0;
+       for (uint32_t o = 0; o < r->size; o += ASV_BLOCK) {
+@@ -212,14 +234,15 @@ void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload
+             n = o + ASV_BLOCK - from;
+             *unknown = 0;
+          } else if (n) {
+-            send(h, p, up, r->off + from, n);
++            gather(h, up, &pieces, r->off + from, n);
+             n = 0;
+          }
+       }
+-      if (n) send(h, p, up, r->off + from, n);
++      if (n) gather(h, up, &pieces, r->off + from, n);
+       h->compared += r->size;
+    }
+-   u_upload_unmap(up);
++   send_all(h, p, up, &pieces);
++   util_dynarray_fini(&pieces);
+ }
+ 
+ void asv_heap_wrote(struct asv_heap *h, uint64_t off, uint64_t size)
+@@ -303,8 +326,10 @@ void *asv_heap_cpu_begin(struct asv_heap *h, struct pipe_context *p, uint32_t of
+ 
+ void asv_heap_cpu_end(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, uint32_t off, uint32_t size)
+ {
+-   send(h, p, up, off, size);
+-   u_upload_unmap(up);
++   struct util_dynarray pieces = UTIL_DYNARRAY_INIT;
++   gather(h, up, &pieces, off, size);
++   send_all(h, p, up, &pieces);
++   util_dynarray_fini(&pieces);
+ }
+ 
+ /* A write or copy in the order of the commands. */

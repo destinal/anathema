@@ -1866,6 +1866,156 @@ static void windCases(void)
 	}
 }
 
+// a texture of stencil alone (cards of Direct3D's kind keep none without depth): made, marked, tested in a later pass, copied out, in and
+// across, read by a shader, and with four samples
+static NSString *const kStencilSource = @"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"vertex float4 s_vs(uint v [[vertex_id]], constant float4 &r [[buffer(0)]]) { return float4(v & 1 ? r.z : r.x, v & 2 ? r.w : r.y, 0.5, 1); }\n"
+	"fragment float4 s_fs() { return float4(1, 0, 0, 1); }\n"
+	"kernel void s_read(texture2d<uint> t [[texture(0)]], device uint *o [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { o[p.y * 16 + p.x] = t.read(p).r; }\n";
+
+// The card's memory of a program grows with what it allocates (VMware driver: one buffer that is replaced by a larger one).
+// A stage that read a buffer before and reads none now must not be left with the replaced one. MallocScribble=1 shows it surely.
+static NSString *const kGrowSource = @"#include <metal_stdlib>\nusing namespace metal;\n"
+	"struct V { float4 p [[position]]; };\n"
+	"vertex V g_vs(uint i [[vertex_id]]) { return { float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1) }; }\n"
+	"fragment float4 g_read(device const float4 *c [[buffer(0)]]) { return c[0]; }\n"
+	"fragment float4 g_plain() { return float4(0, 1, 0, 1); }\n";
+static void growCases(void)
+{
+	NSError *e = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:kGrowSource options:nil error:&e];
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	d.vertexFunction = [l newFunctionWithName:@"g_vs"], d.fragmentFunction = [l newFunctionWithName:@"g_read"];
+	id<MTLRenderPipelineState> rd = l ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+	d.fragmentFunction = [l newFunctionWithName:@"g_plain"];
+	id<MTLRenderPipelineState> plain = l ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+	if (!rd || !plain) { result("grow", NO, @"pipelines: %@", e.localizedDescription); return; }
+	static const float red[] = {1, 0, 0, 1};
+	id<MTLBuffer> c = [dev newBufferWithBytes:red length:16 options:MTLResourceStorageModeShared];
+	id<MTLTexture> t = tex2d(MTLPixelFormatRGBA8Unorm, 16, 16, NO, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	NSMutableArray *held = [NSMutableArray new];
+	int wrong = 0, failed = 0;
+	for (int k = 0; k < 24; k++) {
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+		p.colorAttachments[0].texture = t, p.colorAttachments[0].loadAction = MTLLoadActionClear, p.colorAttachments[0].storeAction = MTLStoreActionStore;
+		id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:p];
+		[r setRenderPipelineState:k & 1 ? plain : rd];
+		if (!(k & 1)) [r setFragmentBuffer:c offset:0 atIndex:0];
+		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[r endEncoding];
+		[cb commit], [cb waitUntilCompleted];
+		failed += cb.status != MTLCommandBufferStatusCompleted;
+		uint8_t px[4] = {0};
+		[t getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+		wrong += k & 1 ? px[0] != 0 || px[1] != 255 : px[0] != 255 || px[1] != 0;
+		id<MTLBuffer> more = [dev newBufferWithLength:6 << 20 options:MTLResourceStorageModeShared];
+		if (more) [held addObject:more];
+	}
+	result("grow", !wrong && !failed, @"24 passes, %d wrong, %d failed, %d buffers of 6 MB", wrong, failed, (int)held.count);
+}
+
+static void stencil8Cases(void)
+{
+	NSError *e = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:kStencilSource options:nil error:&e];
+	id<MTLTexture> st = tex2d(MTLPixelFormatStencil8, 16, 16, NO, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	id<MTLTexture> st2 = tex2d(MTLPixelFormatStencil8, 16, 16, NO, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	result("stencil8-made", l && st && st2 && st.pixelFormat == MTLPixelFormatStencil8, @"library %d, textures %d %d", l != nil, st != nil, st2 != nil);
+	if (!l || !st || !st2) return;
+	static const float left[] = {-1, -1, 0, 1}, all[] = {-1, -1, 1, 1};
+	MTLStencilDescriptor *mark = [MTLStencilDescriptor new], *test = [MTLStencilDescriptor new];
+	mark.depthStencilPassOperation = MTLStencilOperationReplace;
+	test.stencilCompareFunction = MTLCompareFunctionEqual;
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	dd.frontFaceStencil = dd.backFaceStencil = mark;
+	id<MTLDepthStencilState> sMark = [dev newDepthStencilStateWithDescriptor:dd];
+	dd.frontFaceStencil = dd.backFaceStencil = test;
+	id<MTLDepthStencilState> sTest = [dev newDepthStencilStateWithDescriptor:dd];
+	for (int k = 0; k < 3; k++) { // one sample, four, and four with the depth beside it: what a card has to have anyway
+		const int samples = k ? 4 : 1;
+		const MTLPixelFormat f = k == 2 ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatStencil8;
+		id<MTLTexture> c = tex2d(MTLPixelFormatRGBA8Unorm, 16, 16, NO, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead), cm = nil, s = st;
+		if (samples > 1) {
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+			td.textureType = MTLTextureType2DMultisample, td.sampleCount = samples, td.usage = MTLTextureUsageRenderTarget, td.storageMode = MTLStorageModePrivate;
+			cm = [dev newTextureWithDescriptor:td];
+			td.pixelFormat = f;
+			s = [dev newTextureWithDescriptor:td];
+		}
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [l newFunctionWithName:@"s_vs"], d.fragmentFunction = [l newFunctionWithName:@"s_fs"];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		d.stencilAttachmentPixelFormat = f, d.rasterSampleCount = samples;
+		if (k == 2) d.depthAttachmentPixelFormat = f;
+		id<MTLRenderPipelineState> on = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+		d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+		id<MTLRenderPipelineState> off = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		for (int pass = 0; pass < 2; pass++) { // the mark in the left half, then red wherever the mark is
+			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			rp.colorAttachments[0].texture = cm ?: c;
+			rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+			if (cm) rp.colorAttachments[0].resolveTexture = c, rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+			if (k == 2) rp.depthAttachment.texture = s;
+			rp.stencilAttachment.texture = s;
+			rp.stencilAttachment.loadAction = pass ? MTLLoadActionLoad : MTLLoadActionClear;
+			rp.stencilAttachment.clearStencil = 7;
+			rp.stencilAttachment.storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+			[en setRenderPipelineState:pass ? on : off];
+			[en setDepthStencilState:pass ? sTest : sMark];
+			[en setStencilReferenceValue:0x5a];
+			[en setVertexBytes:pass ? all : left length:16 atIndex:0];
+			[en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			[en endEncoding];
+		}
+		[cb commit];
+		[cb waitUntilCompleted];
+		uint8_t px[16 * 16 * 4] = {0};
+		[c getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
+		int bad = 0;
+		for (int i = 0; i < 256; i++) bad += px[i * 4] != (i % 16 < 8 ? 255 : 0) || px[i * 4 + 2] != (i % 16 < 8 ? 0 : 255);
+		result(k == 2 ? "stencil8-msaa-depth" : k ? "stencil8-msaa" : "stencil8-test", s && !bad && cb.status == MTLCommandBufferStatusCompleted,
+		       @"red where the earlier pass marked, %d samples%s: %d of 256 pixels wrong, left %d/%d, right %d/%d (red/blue)", samples, s ? "" : ", NO TEXTURE", bad,
+		       px[0], px[2], px[60], px[62]);
+	}
+	// out, in, across; the marks left in st by the passes above are 0x5a and the clear's 7
+	const MTLSize whole = MTLSizeMake(16, 16, 1);
+	const MTLOrigin zero = MTLOriginMake(0, 0, 0);
+	id<MTLBuffer> out = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared], in = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> back = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared], seen = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+	for (int i = 0; i < 256; i++) ((uint8_t *)in.contents)[i] = (uint8_t)(i * 7 + 3);
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+	[b copyFromTexture:st sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:whole toBuffer:out destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:256];
+	[b copyFromBuffer:in sourceOffset:0 sourceBytesPerRow:16 sourceBytesPerImage:256 sourceSize:whole toTexture:st destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+	[b copyFromTexture:st sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:whole toTexture:st2 destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+	[b copyFromTexture:st2 sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:whole toBuffer:back destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:256];
+	[b endEncoding];
+	id<MTLComputePipelineState> rd = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"s_read"] error:&e];
+	id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+	[ce setComputePipelineState:rd];
+	[ce setTexture:st2 atIndex:0];
+	[ce setBuffer:seen offset:0 atIndex:0];
+	[ce dispatchThreads:whole threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[ce endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	int b1 = 0, b2 = 0, b3 = 0;
+	for (int i = 0; i < 256; i++) {
+		b1 += ((uint8_t *)out.contents)[i] != (i % 16 < 8 ? 0x5a : 7);
+		b2 += ((uint8_t *)back.contents)[i] != ((uint8_t *)in.contents)[i];
+		b3 += ((uint32_t *)seen.contents)[i] != ((uint8_t *)in.contents)[i];
+	}
+	result("stencil8-out", !b1, @"a pass's stencil copied to a buffer: %d of 256 wrong", b1);
+	result("stencil8-copy", !b2, @"buffer to texture to texture to buffer: %d of 256 wrong", b2);
+	result("stencil8-read", !b3, @"read by a kernel: %d of 256 wrong", b3);
+}
+
 // spec 18 (RenderBox's path renderer): the features its path_interior pair and its accumulator depend on
 static NSString *const kPathSource = @"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
@@ -3364,6 +3514,10 @@ int main(int argc, char **argv)
 			pathCases();
 		if (want(only, @"wind"))
 			windCases();
+		if (want(only, @"stencil8"))
+			stencil8Cases();
+		if (want(only, @"grow"))
+			growCases();
 		if (want(only, @"fconst"))
 			fconstCases();
 		if (want(only, @"bounds"))
