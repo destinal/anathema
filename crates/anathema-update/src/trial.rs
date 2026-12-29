@@ -76,9 +76,9 @@ pub struct Down {
 /// the loader goes back after three such starts. `nobody` is called once when the PC has stood ready for half an hour and
 /// nobody has touched it: that start is not one of the three.
 ///
-/// A shutdown in order ends the wait early, `nap` says so. The power button can't be its cause: our ACPI driver never hands
-/// it to macOS, and holding it cuts the power. So somebody chose it, at a screen or over ssh, or an empty battery did. It
-/// also ends a look, which then has no answer (None): on a busy PC one can take longer than launchd waits for this helper.
+/// A shutdown in order ends the wait early, `nap` says so. A press of the power button alone isn't its cause: macOS sleeps or
+/// asks on it, and holding it cuts the power. So somebody chose it, at a screen or over ssh, or an empty battery did. It also
+/// ends a look, which then has no answer (None): on a busy PC one can take longer than launchd waits for this helper.
 pub fn watch(look: &dyn Fn() -> Option<Seen>, asked: &dyn Fn() -> bool, nobody: &dyn Fn(), nap: &dyn Fn(Duration) -> Option<Down>) -> Trial {
     let (mut last, mut same, mut without, mut since, mut ready) = ((None, Sight::Nothing), 0, 0, 0, 0);
     // the processes that have shown a window: it may go again when nobody touches the PC
