@@ -19,6 +19,12 @@ pub const LEN: usize = 512;
 /// The start menu's own place, which our boot entry names.
 pub const MENU_PATH: &str = "\\EFI\\Anathema\\menu.efi";
 
+/// While a screen size is on trial: the loader writes [`UP_WAIT`] here at each start of macOS, and the update helper,
+/// which runs only in a macOS that came up, turns it into [`UP_SEEN`]. Both are as long: one sector is written over.
+pub const UP_FILE: &str = "anathema/up.txt";
+pub const UP_WAIT: &[u8] = b"wait\n";
+pub const UP_SEEN: &[u8] = b"seen\n";
+
 /// Where the kernel's log stays in RAM over a restart, and in it the mark that macOS was shut down.
 pub const LOG_AREA_PA: u64 = 0x600_0000;
 pub const LOG_AREA_MAGIC: &[u8; 8] = b"ANXLOG01";

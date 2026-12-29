@@ -88,6 +88,11 @@ fn set() -> Result<(), &'static str> {
     (words(cstr16!("BootNext")) == [number]).then_some(()).ok_or("the PC did not keep it")
 }
 
+/// Whether the start menu is waiting to hear how a screen size somebody chose turned out.
+pub fn size_on_trial() -> bool {
+    runtime::get_variable_boxed(cstr16!("AnathemaSize"), &MENU).is_ok()
+}
+
 /// What `\anathema\next.txt` says afterwards, for the update helper. Never a reason not to start macOS.
 pub fn ask_for_the_menu() -> String {
     // by this the update helper knows that this loader does it

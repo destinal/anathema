@@ -1273,6 +1273,8 @@ impl<'a> Updater<'a> {
     pub fn process_queue(&self) -> Vec<Outcome> {
         let mut out = Vec::new();
         let begun = std::cell::Cell::new(false);
+        // first: somebody can restart this PC a moment from now
+        self.say_macos_is_up();
         // a request that comes during the trial of a new system goes first, then the trial goes on
         while self.process_once(&mut out, &begun) {}
         self.publish_start(None);

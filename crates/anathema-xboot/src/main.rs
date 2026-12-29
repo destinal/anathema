@@ -2444,6 +2444,9 @@ mod uefi_app {
         if fs.read(cstr16!("\\anathema\\next.txt")).ok().as_deref() != Some(next.as_bytes()) {
             let _ = fs.write(cstr16!("\\anathema\\next.txt"), next.as_bytes());
         }
+        if crate::boot_next::size_on_trial() && fs.read(cstr16!("\\anathema\\up.txt")).ok().as_deref() != Some(anathema_startcfg::UP_WAIT) {
+            let _ = fs.write(cstr16!("\\anathema\\up.txt"), anathema_startcfg::UP_WAIT);
+        }
         let note: &[u8] = b"no kernel log from a previous run found in RAM\n";
         let _ = fs.write(
             cstr16!("\\anathema\\kernel-prev.log"),

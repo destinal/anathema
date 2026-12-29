@@ -165,6 +165,21 @@ fn an_update_or_undo_keeps_macos_first_and_refuses_the_app() {
     assert!(!env.root().join("Library/Anathema/Updates/other-first").exists());
 }
 
+#[test]
+fn a_start_menu_waiting_for_macos_is_told_that_it_is_up() {
+    for (there, after) in [(Some("wait\n"), Some("wait\n".replace("wait", "seen"))), (Some("else\n"), Some("else\n".into())), (None, None)] {
+        let mem = standard_image();
+        if let Some(t) = there {
+            let fs = fatfs::FileSystem::new(mem.clone(), fatfs::FsOptions::new()).unwrap();
+            fs.root_dir().create_file("anathema/up.txt").unwrap().write_all(t.as_bytes()).unwrap();
+        }
+        let (env, disk) = (Env::new(), Opener::new(mem));
+        ask(&env, &disk, None);
+        let got = snapshot(&disk.mem).get("anathema/up.txt").map(|v| String::from_utf8(v.clone()).unwrap());
+        assert_eq!(got, after, "{there:?}");
+    }
+}
+
 /// Fills every free cluster of the image.
 fn fill(mem: &Mem) {
     let fs = fatfs::FileSystem::new(mem.clone(), fatfs::FsOptions::new()).unwrap();

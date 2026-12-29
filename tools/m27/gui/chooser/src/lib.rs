@@ -457,7 +457,8 @@ pub fn parse_size(text: &str) -> Option<(usize, usize)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
-/// The menu is back sooner than this after it started macOS with a size not yet proven: macOS did not get far.
+/// The menu is back sooner than this after it started macOS with a size not yet proven, and macOS never said that it
+/// was up: it did not get far.
 pub const SIZE_FAILED_WITHIN: u64 = 300;
 
 /// A size somebody chose, until a start of macOS has lasted with it.
@@ -486,9 +487,11 @@ impl Trial {
     pub fn read(b: &[u8]) -> Option<Trial> {
         Some(Trial { started: u64::from_le_bytes(b.get(..8)?.try_into().ok()?), before: b[8..].to_vec() })
     }
-    pub fn judge(&self, now: Option<u64>) -> Verdict {
+    /// `up`: macOS came up after that start, so a restart soon after it is somebody's own.
+    pub fn judge(&self, now: Option<u64>, up: bool) -> Verdict {
         match now {
             _ if self.started == 0 => Verdict::NotStartedYet,
+            _ if up => Verdict::Good,
             Some(now) if now >= self.started && now - self.started < SIZE_FAILED_WITHIN => Verdict::Failed,
             _ => Verdict::Good,
         }
@@ -524,12 +527,15 @@ mod size_tests {
     #[test]
     fn a_size_goes_back_only_after_a_start_that_did_not_get_far() {
         let t = |started| Trial { started, before: b"1024x768".to_vec() };
-        assert_eq!(t(0).judge(Some(1000)), Verdict::NotStartedYet);
-        assert_eq!(t(1000).judge(Some(1100)), Verdict::Failed);
-        assert_eq!(t(1000).judge(Some(1000 + SIZE_FAILED_WITHIN)), Verdict::Good);
+        assert_eq!(t(0).judge(Some(1000), false), Verdict::NotStartedYet);
+        assert_eq!(t(1000).judge(Some(1100), false), Verdict::Failed);
+        // macOS was up: somebody restarted it, and the size stays
+        assert_eq!(t(1000).judge(Some(1100), true), Verdict::Good);
+        assert_eq!(t(0).judge(Some(1100), true), Verdict::NotStartedYet);
+        assert_eq!(t(1000).judge(Some(1000 + SIZE_FAILED_WITHIN), false), Verdict::Good);
         // no clock, or one that went back: nothing is taken away
-        assert_eq!(t(1000).judge(None), Verdict::Good);
-        assert_eq!(t(1000).judge(Some(5)), Verdict::Good);
+        assert_eq!(t(1000).judge(None, false), Verdict::Good);
+        assert_eq!(t(1000).judge(Some(5), false), Verdict::Good);
         assert_eq!(Trial::read(&t(7).bytes()), Some(t(7)));
         assert_eq!(Trial::read(&[1, 2]), None);
         assert_eq!(parse_size(" 1440X900\n"), Some((1440, 900)));

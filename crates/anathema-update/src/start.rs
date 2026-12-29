@@ -30,6 +30,28 @@ fn has(data: Option<Vec<u8>>, text: &str) -> bool {
 }
 
 impl Updater<'_> {
+    /// macOS is up, as this program runs in it: the start menu is told where it waits to hear that.
+    pub(crate) fn say_macos_is_up(&self) {
+        let done = (|| -> Result<(), String> {
+            let fs = open_fs(self.esp)?;
+            let root = fs.root_dir();
+            if whole(&root, startcfg::UP_FILE).as_deref() != Some(startcfg::UP_WAIT) {
+                return Ok(());
+            }
+            (self.before_write)();
+            let mut f = root.open_file(startcfg::UP_FILE).map_err(fe)?;
+            f.write_all(startcfg::UP_SEEN).map_err(fe)?;
+            f.flush().map_err(fe)?;
+            drop(f);
+            drop(root);
+            fs.unmount().map_err(fe)?;
+            self.esp.settle()
+        })();
+        if let Err(e) = done {
+            self.log(&format!("start menu: {e}"));
+        }
+    }
+
     /// The settings and what they say, where all that is needed is there.
     fn start_settings(&self, fs: &Fs) -> Option<(String, Cfg)> {
         let root = fs.root_dir();

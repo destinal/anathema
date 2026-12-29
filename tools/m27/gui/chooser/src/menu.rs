@@ -29,6 +29,7 @@ const FALLBACK: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 const SETTINGS: &str = "\\anathema\\start.cfg";
 /// The screen size for macOS, WIDTHxHEIGHT; no file: the loader chooses.
 const XGOP: &str = "\\anathema\\xgop";
+const UP: &str = "\\anathema\\up.txt";
 /// OpenCore's own variables.
 const OPENCORE: VariableVendor = VariableVendor(guid!("4d1fda02-38c7-4a6a-9cc6-4bcca8b30102"));
 const OURS: VariableVendor = VariableVendor(guid!("a9a7be3a-6a2c-4f6e-9a5a-3c1d0b7e2f11"));
@@ -646,6 +647,8 @@ fn choose_size(screen: &mut Screen, own: Handle) {
             let (w, h) = offered[here - 1];
             // a choice that was never proven is not what to go back to
             let before = size_trial().map_or(before.clone(), |t| t.before);
+            // what an earlier trial heard says nothing about this one
+            put(own, UP, None);
             set_size_trial(Some(&Trial { started: 0, before }));
             if put(own, XGOP, Some(format!("{w}x{h}\n").as_bytes())) {
                 return;
@@ -836,7 +839,8 @@ pub fn run() -> Status {
     }
     // a size somebody chose, after which macOS did not get far, goes
     if let (Some(d), Some(t)) = (own, size_trial()) {
-        match t.judge(now()) {
+        let up = read(d, UP, 8).as_deref() == Some(startcfg::UP_SEEN);
+        match t.judge(now(), up) {
             Verdict::Failed => {
                 if put(d, XGOP, (!t.before.is_empty()).then_some(&t.before[..])) {
                     set_size_trial(None);
