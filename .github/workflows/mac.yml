@@ -108,6 +108,13 @@ jobs:
         if: ${{ !cancelled() && env.SWIFT == 'true' }}
         working-directory: apps/companion/Engine
         run: swift test
+      # the app's own tests: the Drivers page with safe start, the update page
+      - name: Anathema.app, its pages
+        if: ${{ !cancelled() && env.SWIFT == 'true' }}
+        working-directory: apps/companion
+        run: |
+          xcodebuild test -project Anathema.xcodeproj -scheme Tests -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/app-tests" CODE_SIGNING_ALLOWED=NO
 
       # ---- the cargo tests on macOS
       - name: Cargo tests
