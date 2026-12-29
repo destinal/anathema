@@ -66,7 +66,7 @@ final class RealSource: PCSource {
         self.ask = ask ?? { await updates.check(app: $0, system: $1) }
     }
 
-    private var notes: UpdateNotes { UpdateNotes(defaults) }
+    var notes: UpdateNotes { UpdateNotes(defaults) }
     var lastChecked: Date? { notes.lastChecked }
     /// "Automatic Updates". On until somebody turns it off.
     var automatic: Bool { notes.automatic }
@@ -82,7 +82,13 @@ final class RealSource: PCSource {
         if let app = model.components.first(where: { $0.name == "Anathema App" }) { installing.confirm(app.installed) }
         model.facts.graphics = graphics
         if let answer { show(answer, on: model) }
-        if automatic, !looked { Task { await look(model, byItself: true) } }
+        let goesOn = notes.goesOn(at: .now)
+        if automatic || goesOn, !looked {
+            Task {
+                await look(model, byItself: true)
+                if goesOn { goOn(model) }
+            }
+        }
         if !automatic { lookDaily() }
         guard again == nil else { return }
         again = Task { [weak self, weak model] in

@@ -41,6 +41,15 @@ import Testing
         #expect(facts.driversLeftOut == nil)
     }
 
+    /// An update without the matching files: going back is said only where it is offered.
+    @Test func whereGoingBackHelpsItIsSaid() {
+        var facts = PCFacts()
+        facts.driversNotReadyCode = "parts-other"
+        #expect(facts.driversNotReady?.contains("Report") == true && facts.driversNotReady?.contains("go back") == false)
+        facts.earlier = "0.1.4"
+        #expect(facts.driversNotReady?.contains("go back to before the update") == true)
+    }
+
     @Test func aPCWithoutTheServiceIsToldSo() {
         let model = PCModel(source: source(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json"))))
         (model.source as! RealSource).readDrivers(model)

@@ -101,7 +101,7 @@ fn no_esp(e: String) -> Bad {
 
 /// EBUSY: macOS has the partition mounted.
 fn esp_fault(e: &str) -> &'static str {
-    if e.contains("(os error 16)") { "boot-partition-open" } else { "no-boot-partition" }
+    if e.contains(anathema_update::esp::MOUNTED) { "boot-partition-open" } else { "no-boot-partition" }
 }
 
 /// The last line of every answer.

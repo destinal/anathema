@@ -428,6 +428,12 @@ impl<'a> Updater<'a> {
 
     pub fn apply(&self, staged: &str) -> Outcome {
         self.mend();
+        let out = self.apply_mended(staged);
+        self.give_back();
+        out
+    }
+
+    fn apply_mended(&self, staged: &str) -> Outcome {
         let mut version = String::new();
         self.log(&format!("apply requested, staged at {staged}"));
         self.set("working", "apply", "", "verify", 0.0, "Checking the update.");
@@ -913,12 +919,81 @@ impl<'a> Updater<'a> {
             Ok(names) => self.log(&format!("half removed before a power cut, gone now: {}", names.join(", "))),
             Err(e) => self.log(&format!("boot partition not looked through: {e}")),
         }
+        self.give_back();
+        // a cut from here on leaves space in use that no file has: this says afterwards that it was ours
+        if let Err(e) = self.note_space() {
+            self.log(&format!("space on the boot partition not noted: {e}"));
+        }
+    }
+
+    fn fat(&self) -> Result<anathema_fat::Fat<Box<dyn Dev>>, String> {
+        self.esp.open().and_then(anathema_fat::Fat::open)
+    }
+
+    fn noted_space(&self) -> Option<anathema_fat::Space> {
+        anathema_fat::Space::from_bytes(&fs::read(self.paths.boot_space()).ok()?)
+    }
+
+    fn note_space(&self) -> Result<(), String> {
+        let mut own = Vec::new();
+        {
+            let fs = open_fs(self.esp)?;
+            let root = fs.root_dir();
+            for loader in [OWN_LOADER, LOADER] {
+                for end in ["", ".prev", ".new", ".prev.new"] {
+                    let path = format!("{loader}{end}");
+                    // the other place may hold another system's loader, and its old copy
+                    if loader == OWN_LOADER || holds_ours(&root, &path)? {
+                        own.push(path);
+                    }
+                }
+            }
+        }
+        let own: Vec<&str> = own.iter().map(String::as_str).collect();
+        let mut now = self.fat()?.space(&own)?;
+        // an earlier cut's is still needed
+        if let Some(old) = self.noted_space().filter(|old| old.fits(&now)) {
+            now.add(&old);
+        }
+        write_atomic(&self.paths.boot_space(), &now.to_bytes(), 0o600).map_err(fe)
+    }
+
+    /// The space a cut left in use without a file goes back, if it was free or ours before. Not while an update waits for
+    /// its first start or the loader has taken one back: the way back must not depend on this.
+    fn give_back(&self) {
+        let Some(was) = self.noted_space() else { return };
+        let r = (|| {
+            for file in [PENDING, ROLLED_BACK] {
+                if exists(&open_fs(self.esp)?.root_dir(), file)? {
+                    return Ok(None);
+                }
+            }
+            // names that are gone are gone on the drive first: else a cut brings one back without its contents. And the
+            // record goes last, or a cut leaves the space in use and nothing that says whose it was
+            self.esp.settle()?;
+            let n = self.fat()?.sweep(&was)?;
+            self.esp.settle().map(|()| Some(n))
+        })();
+        match r {
+            Ok(None) => return,
+            Ok(Some(0)) => {}
+            Ok(Some(n)) => self.log(&format!("{n} bytes of the boot partition were lost in a power cut, free again")),
+            // kept for the next time
+            Err(e) => return self.log(&format!("lost space on the boot partition not looked for: {e}")),
+        }
+        let _ = fs::remove_file(self.paths.boot_space());
     }
 
     // ------------------------------------------------------------- rollback
 
     pub fn rollback(&self) -> Outcome {
         self.mend();
+        let out = self.rollback_mended();
+        self.give_back();
+        out
+    }
+
+    fn rollback_mended(&self) -> Outcome {
         self.log("rollback requested");
         self.set("working", "rollback", "", "verify", 0.0, "Checking what can be undone.");
         let mut version = String::new();
@@ -1008,6 +1083,12 @@ impl<'a> Updater<'a> {
     /// old files back, which is recorded here.
     pub fn confirm(&self) -> Outcome {
         self.mend();
+        let out = self.confirm_mended();
+        self.give_back();
+        out
+    }
+
+    fn confirm_mended(&self) -> Outcome {
         match self.finish_cut() {
             Ok(Some(o)) => {
                 // files that were taken back leave a plan for programs that is not used
