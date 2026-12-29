@@ -1157,5 +1157,76 @@ mod firmware {
             n += 1;
         }
         assert!(n > 20, "{n}");
+
+/// Bluetooth's job got root with the version that brought /usr/libexec/anathema-bluetooth. The program up to 0.1.4 lies in /Library/Anathema, where
+/// an update of the system doesn't reach and one of the app may have put the new one: started as root the old one would stay root.
+#[test]
+fn bluetooths_root_job_never_meets_the_program_of_a_version_before() {
+    const OLD_AT: &str = "Library/Anathema/anathema-btstub";
+    const NEW_AT: &str = "usr/libexec/anathema-bluetooth";
+    const BT: &str = "System/Library/LaunchDaemons/com.anathema.btstub.plist";
+    const TOOL: &str = "System/Library/LaunchDaemons/com.anathema.bluetool.plist";
+    let guest = |f: &str| fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/r273/pipeline/guest").join(f)).unwrap();
+    let (program, bt, tool) = (guest("anathema-btstub"), guest("com.anathema.btstub.plist"), guest("com.anathema.bluetool.plist"));
+    // what 0.1.3 and 0.1.4 have
+    let before = format!("<plist version=\"1.0\"><dict><key>ProgramArguments</key><array><string>/{OLD_AT}</string></array><key>UserName</key><string>nobody</string></dict></plist>");
+    // each file comes from the kit, or the update would bring a job without its program
+    let kit = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/kit-files.txt")).unwrap();
+    for f in [NEW_AT, BT, TOOL] {
+        assert!(kit.contains(&format!("\nfiles/{f}\trepo ")), "{f} is not in kit-files.txt");
+    }
+    // the user, the program's path and what lies there, of each of the two jobs that is there
+    let jobs = |m: &Mac| -> Vec<(bool, String, Option<Vec<u8>>)> {
+        let read = |j: &str| plist::Value::from_file(m.root().join(j)).ok().and_then(plist::Value::into_dictionary);
+        [BT, TOOL].iter().filter_map(|j| read(j)).map(|d| {
+            let at = d["ProgramArguments"].as_array().unwrap()[0].as_string().unwrap()[1..].to_string();
+            (!d.contains_key("UserName"), at.clone(), fs::read(m.root().join(at)).ok())
+        }).collect()
+    };
+    for app_is_new in [false, true] {
+        let in_the_app_folder = if app_is_new { program.clone() } else { b"the program of 0.1.4".to_vec() };
+        let mac = || {
+            let mut m = Mac::new();
+            let laid = Paths::new(&m.root()).whole_system().join("0.1.3/files");
+            fs::write(m.root().join(OLD_AT), &in_the_app_folder).unwrap();
+            fs::write(m.root().join(BT), &before).unwrap();
+            for (f, new, old, mode) in [(BT, &bt, vec![sha(before.as_bytes())], 0), (TOOL, &tool, vec![], 0o644), (NEW_AT, &program, vec![], 0o755)] {
+                fs::write(laid.join(f), new).unwrap();
+                m.parts.files.push(Part { was: None, path: format!("/{f}"), old, new: Some(sha(new)), mode, own: f == NEW_AT });
+            }
+            m.ready();
+            m
+        };
+        let old = vec![(false, OLD_AT.to_string(), Some(in_the_app_folder.clone()))];
+        let new = vec![(true, NEW_AT.to_string(), Some(program.clone())), (false, NEW_AT.to_string(), Some(program.clone()))];
+        let go = |m: &Mac, cut| m.run("a", cut, |s| s.begin(true).and_then(|_| s.exchange()).unwrap()).1;
+        let back = |m: &Mac, cut| m.run("c", cut, |s| s.undo().unwrap()).1;
+        // the old one never as root, at no moment
+        let safe = |m: &Mac, at: &str| for (root, path, there) in jobs(m) {
+            assert!(!root || path == NEW_AT && there.is_none_or(|t| t == program), "{at}: root runs /{path}");
+        };
+        let m = mac();
+        assert_eq!(jobs(&m), old);
+        let steps = go(&m, None);
+        assert_eq!(jobs(&m), new);
+        assert_eq!(fs::metadata(m.root().join(NEW_AT)).unwrap().mode() & 0o7777, 0o755);
+        let steps_back = back(&m, None);
+        assert_eq!(jobs(&m), old);
+        assert!(!m.root().join(NEW_AT).exists());
+        for n in 0..steps {
+            let m = mac();
+            go(&m, Some(n));
+            safe(&m, &format!("cut {n} of {steps}"));
+            starts(&m, BootFiles::Old);
+            assert_eq!(jobs(&m), old, "cut {n} of {steps}");
+        }
+        for n in 0..steps_back {
+            let m = mac();
+            go(&m, None);
+            back(&m, Some(n));
+            safe(&m, &format!("cut {n} of {steps_back} on the way back"));
+            starts(&m, BootFiles::Old);
+            assert_eq!(jobs(&m), old, "cut {n} of {steps_back} on the way back");
+        }
     }
 }

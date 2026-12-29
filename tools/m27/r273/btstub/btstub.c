@@ -9,6 +9,11 @@
 // ordinary SIGTERM, and the next start finds no adapter and answers again. btpick.h says which adapters count, and when a bluetoothd
 // that keeps ending is left alone.
 //
+// Only the job that starts it as root names it /usr/libexec/anathema-bluetooth; both come and go with the same update of the system. Up to
+// 0.1.4 the job started /Library/Anathema/anathema-btstub as nobody, with the first three names: an update of the app puts
+// this program there, and so it has to do that job too. Never let a job without UserName name the old path: the old program
+// there would keep root.
+//
 // "bluetool" answers in the place of Apple's BlueTool: bluetoothd asks it to run the scripts "boot" and "init" for a Mac's
 // built-in Bluetooth chip and waits for the answer. A PC has no such chip and no scripts; an empty answer means "done".
 //
@@ -206,7 +211,28 @@ long read(int, void *, unsigned long), pwrite(int, const void *, unsigned long, 
 int execv(const char *, char *const *), setuid(unsigned), setgid(unsigned), setgroups(int, const unsigned *);
 void exit(int) __attribute__((noreturn));
 uint64_t clock_gettime_nsec_np(int);
-enum { RDWR_CREAT_NOFOLLOW_CLOEXEC = 0x2 | 0x200 | 0x100 | 0x1000000, MONOTONIC_RAW = 4, NOBODY = -2 };
+unsigned getuid(void), geteuid(void), getgid(void), getegid(void);
+struct stat { // of 64 bit macOS
+	int dev;
+	uint16_t mode, nlink;
+	uint64_t ino;
+	uint32_t uid, gid;
+	char rest[120];
+};
+int fstat(int, struct stat *) __asm("_fstat$INODE64");
+enum { RDWR_CREAT_NOFOLLOW_CLOEXEC_NONBLOCK = 0x2 | 0x200 | 0x100 | 0x1000000 | 0x4, MONOTONIC_RAW = 4, NOBODY = -2 };
+
+// group daemon may write in that folder too: only a file that root made, and nobody else can write or reach by another name
+static _Bool roots_file(int f) {
+	struct stat s;
+	return !fstat(f, &s) && (s.mode & 0170000) == 0100000 && !(s.mode & 022) && !s.uid && s.nlink == 1;
+}
+
+static _Bool give_up_root(void) {
+	unsigned n = NOBODY;
+	if (setgroups(0, 0) || setgid(NOBODY) || setuid(NOBODY)) return 0;
+	return getuid() == n && geteuid() == n && getgid() == n && getegid() == n && setuid(0);
+}
 
 static uint64_t given_up_with; // the adapters bluetoothd could do nothing with
 
@@ -219,8 +245,8 @@ static void came(void *ctx, io_object_t it) {
 
 // "watch": the child of the job's process, which is bluetoothd by now. Awake time only: after waking an adapter comes back
 // a few seconds late. launchd ends this process with the job.
-enum { GONE_S = 20, SIGTERM = 15 };
-int getppid(void), kill(int, int), posix_spawn(int *, const char *, const void *, const void *, char *const *, char *const *);
+enum { GONE_S = 20, SIGTERM = 15, SIGKILL = 9 };
+int getppid(void), kill(int, int), waitpid(int, int *, int), posix_spawn(int *, const char *, const void *, const void *, char *const *, char *const *);
 extern char **environ;
 void dispatch_after_f(uint64_t, struct dispatch_queue_s *, void *, void (*)(void *));
 uint64_t dispatch_time(uint64_t, int64_t);
@@ -251,32 +277,41 @@ static int watch(void) {
 	dispatch_main();
 }
 
+static void serve_first(void) {
+	serve("com.apple.server.bluetooth.general.xpc", 0);
+	serve("com.apple.server.bluetooth.le.att.xpc", 1);
+	serve("com.apple.server.bluetooth.classic.xpc", 1);
+}
+
 int main(int argc, char **argv) {
 	if (argc > 1 && argv[1][0] == 'b') { // "bluetool", as nobody (its job says so)
 		serve("com.apple.BlueTool", 0);
 		dispatch_main();
 	}
 	if (argc > 1) return watch();
+	if (geteuid()) { // the job up to 0.1.4: no bluetoothd without root, so an adapter is nothing to end for
+		serve_first();
+		dispatch_main();
+	}
 	struct btpick was = { 0 };
 	uint64_t a = adapters();
-	int f = open("/private/var/run/anathema-bluetooth", RDWR_CREAT_NOFOLLOW_CLOEXEC, 0600); // empty after each start of macOS
-	if (f >= 0 && read(f, &was, sizeof was) != sizeof was) was = (struct btpick){ 0 };
+	int f = open("/private/var/run/anathema-bluetooth", RDWR_CREAT_NOFOLLOW_CLOEXEC_NONBLOCK, 0600); // empty after each start of macOS
+	_Bool ours = f >= 0 && roots_file(f);
+	if (ours && read(f, &was, sizeof was) != sizeof was) was = (struct btpick){ 0 };
 	_Bool go = btpick_start(&was, a, clock_gettime_nsec_np(MONOTONIC_RAW) / 1000000000);
 	// without a place to count, a bluetoothd that keeps ending would do so for good
-	if (f < 0 || pwrite(f, &was, sizeof was, 0) != sizeof was) go = 0;
+	if (!ours || pwrite(f, &was, sizeof was, 0) != sizeof was) go = 0;
 	if (go) {
-		char *const v[] = { "/usr/sbin/bluetoothd", 0 }, *const w[] = { "/Library/Anathema/anathema-btstub", "watch", 0 };
-		int pid;
-		(void)posix_spawn(&pid, w[0], 0, 0, w, environ); // without it bluetoothd only says "On" too long
+		char *const v[] = { "/usr/sbin/bluetoothd", 0 }, *const w[] = { "/usr/libexec/anathema-bluetooth", "watch", 0 };
+		int pid, none = posix_spawn(&pid, w[0], 0, 0, w, environ); // without it bluetoothd only says "On" too long
 		execv(v[0], v);
+		if (!none && !kill(pid, SIGKILL)) waitpid(pid, 0, 0); // still here: it would watch us, as root
 	}
 	if (f >= 0) close(f);
 	given_up_with = a;
-	if (setgroups(0, 0) || setgid(NOBODY) || setuid(NOBODY)) return 1;
+	if (!give_up_root()) return 1;
 
-	serve("com.apple.server.bluetooth.general.xpc", 0);
-	serve("com.apple.server.bluetooth.le.att.xpc", 1);
-	serve("com.apple.server.bluetooth.classic.xpc", 1);
+	serve_first();
 	for (unsigned i = 0; i < sizeof others / sizeof *others; i++) serve(others[i], 0);
 
 	// the interfaces too: those of a composite adapter come after it, and tell its class

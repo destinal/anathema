@@ -810,7 +810,7 @@ pub fn bluetooth_off(t: &mut Tree) -> Result<()> {
     t.say("== inst.sh: no Bluetooth controller in QEMU");
     t.off(&format!("{LD}/com.apple.bluetoothd.plist"))?;
     t.off(&format!("{LD}/com.apple.BlueTool.plist"))?;
-    t.put("Library/Anathema/anathema-btstub", BTSTUB, 0o755)?;
+    t.put("usr/libexec/anathema-bluetooth", BTSTUB, 0o755)?;
     t.put(&format!("{LD}/com.anathema.bluetool.plist"), BLUETOOL_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.put(&format!("{LD}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
@@ -1964,8 +1964,8 @@ mod tests {
             assert!(!t.exists(&bt) && t.exists(&format!("{bt}.off")));
             assert!(!t.exists(&tool) && t.exists(&format!("{tool}.off")));
             assert_eq!(t.mode_of(&format!("{LD}/com.anathema.bluetool.plist")).unwrap(), 0o644);
-            assert_eq!(fs::read(t.p("Library/Anathema/anathema-btstub")).unwrap(), BTSTUB);
-            assert_eq!(t.mode_of("Library/Anathema/anathema-btstub").unwrap(), 0o755);
+            assert_eq!(fs::read(t.p("usr/libexec/anathema-bluetooth")).unwrap(), BTSTUB);
+            assert_eq!(t.mode_of("usr/libexec/anathema-bluetooth").unwrap(), 0o755);
             assert_eq!(t.mode_of(&format!("{LD}/com.anathema.btstub.plist")).unwrap(), 0o644);
         }
     }

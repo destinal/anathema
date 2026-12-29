@@ -534,7 +534,7 @@ impl Applier {
         // In /System, so that the name is there before WindowServer first asks.
         say("== a stub that answers \"nothing here\" in bluetoothd's place");
         for (p, b, mode) in [
-            ("/Library/Anathema/anathema-btstub".to_string(), BTSTUB, 0o755),
+            ("/usr/libexec/anathema-bluetooth".to_string(), BTSTUB, 0o755),
             (format!("{ld}/com.anathema.bluetool.plist"), BLUETOOL_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
             (format!("{ld}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
         ] {
