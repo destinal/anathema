@@ -1,0 +1,12 @@
+#version 460
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P { uint place, add; };
+layout(binding = 0) buffer B { uint b[]; };
+shared uint s[32];
+void main()
+{
+	const uint i = gl_LocalInvocationIndex;
+	s[i] = add + i;
+	barrier();
+	b[place * 32 + i] += s[31 - i];         // of another invocation, so the shared memory has to work
+}

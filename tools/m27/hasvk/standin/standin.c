@@ -9,14 +9,22 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
-#include "../../kext/NVClean/src/uapi/AnathemaGPU.h"
+#include "NVClean/src/uapi/AnathemaGPU.h"
+#ifdef GEN8
+#include "nochip.h"
+#else
 #include "checkbatch.h"
+#define CHIPSET 0x75
+#define DRIVER AGPU_DRIVER_HASWELL
+#endif
 
 enum { MAXBO = 65536, MAXCONN = 64 };
 struct Bo { uint32_t gem; uint64_t size, va, boOff, range; void *map; bool used; };
@@ -27,7 +35,11 @@ static uint64_t nExec, nBytes, nCuts, nBad, nBoNow, nBoPeak;
 static int dumpNo;
 
 static void stat_(void) { const char *v = getenv("HSW_STAT"); if (v && *v) fprintf(stderr, "standin: %lu batches, %lu bytes, %lu cuts, %lu refused, %lu buffers at most, %lu left\n", nExec, nBytes, nCuts, nBad, nBoPeak, nBoNow); }
+#ifdef GEN8
+static int xioctl(int fd, unsigned long r, void *a) { return nochip(fd, r, a); }
+#else
 static int xioctl(int fd, unsigned long r, void *a) { int e; do e = ioctl(fd, r, a); while (e == -1 && (errno == EINTR || errno == EAGAIN)); return e; }
+#endif
 static int openNode(void)
 {
 	for (int i = 128; i < 136; i++) {
@@ -36,6 +48,8 @@ static int openNode(void)
 		int fd = open(p, O_RDWR | O_CLOEXEC);
 		if (fd < 0) continue;
 		struct drm_i915_getparam g = { .param = I915_PARAM_CHIPSET_ID, .value = &id };
+		uint64_t timeline = 0;
+		if (DRIVER != AGPU_DRIVER_HASWELL && !drmGetCap(fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) && timeline) return fd;
 		if (!xioctl(fd, DRM_IOCTL_I915_GETPARAM, &g) && (id == 0x0412 || id == 0x0416 || id == 0x041a || id == 0x0402)) return fd;
 		close(fd);
 	}
@@ -152,6 +166,7 @@ static int submit(struct Conn *c, const struct agpu_exec_push *p, const struct a
 	obj[n++] = (struct drm_i915_gem_exec_object2){ .handle = x->gem, .offset = x->va, .flags = EXEC_OBJECT_PINNED };
 	uint32_t *d = x->map ? (uint32_t *)((char *)x->map + (p->va - x->va)) : NULL, cuts = 0, at = 0;
 	char why[96];
+#ifndef GEN8
 	if (d) {
 		const char *no = checkBatch(d, p->va_len / 4, &cuts, &at, why, sizeof why);
 		if (no) { fprintf(stderr, "standin: REFUSED batch %lu at dword %u: %s\n", nExec, at, no); nBad++; return kIOReturnNotPrivileged; }
@@ -161,6 +176,9 @@ static int submit(struct Conn *c, const struct agpu_exec_push *p, const struct a
 			FILE *o = fopen(f, "wb"); if (o) { fwrite(d, 1, p->va_len, o); fclose(o); }
 		}
 	}
+#else
+	(void)d; (void)at; (void)why;
+#endif
 	nExec++; nBytes += p->va_len; nCuts += cuts;
 	const struct agpu_sync *w = (void *)(uintptr_t)e->wait_ptr, *s = (void *)(uintptr_t)e->sig_ptr;
 	uint32_t nw = first ? e->wait_count : 0, ns = last ? e->sig_count : 0, k = 0;
@@ -179,6 +197,7 @@ static int submit(struct Conn *c, const struct agpu_exec_push *p, const struct a
 	struct drm_i915_gem_execbuffer2 eb = { .buffers_ptr = (uintptr_t)obj, .buffer_count = n, .batch_start_offset = p->va - x->va, .batch_len = p->va_len,
 		.cliprects_ptr = (uintptr_t)&ext, .flags = I915_EXEC_RENDER | I915_EXEC_NO_RELOC | I915_EXEC_USE_EXTENSIONS, .rsvd1 = c->ctx };
 	if (xioctl(c->fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb)) {
+		if (errno == EACCES) { nBad++; return kIOReturnNotPrivileged; }
 		if (errno == EIO) { c->lost = true; return kIOReturnNoDevice; }
 		fprintf(stderr, "standin: execbuffer: %m (%u buffers)\n", n);
 		return (int)0xe00002ca;
@@ -213,7 +232,7 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 	case AGPU_GETPARAM:
 		switch (in[0]) {
 		case AGPU_PARAM_ABI_VERSION: *out = AGPU_ABI_VERSION; return 0;
-		case AGPU_PARAM_DRIVER: *out = AGPU_DRIVER_HASWELL; return 0;
+		case AGPU_PARAM_DRIVER: *out = DRIVER; return 0;
 		case AGPU_PARAM_FEATURES: *out = AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER | AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_EXEC | AGPU_FEATURE_USER_MEMORY; return 0;
 		case AGPU_PARAM_VA_BITS: *out = 31; return 0;
 		case AGPU_PARAM_SYNC_MAX: *out = 256; return 0;
@@ -232,13 +251,13 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 		struct agpu_device_info *o = os; int id = 0, rev = 0;
 		struct drm_i915_getparam g = { .param = I915_PARAM_CHIPSET_ID, .value = &id }, r = { .param = I915_PARAM_REVISION, .value = &rev };
 		xioctl(c->fd, DRM_IOCTL_I915_GETPARAM, &g); xioctl(c->fd, DRM_IOCTL_I915_GETPARAM, &r);
-		*o = (struct agpu_device_info){ .chipset = 0x75, .platform = AGPU_PLATFORM_IGP, .vendor_id = 0x8086, .device_id = id, .pci_dev = 2, .revision = rev };
+		*o = (struct agpu_device_info){ .chipset = CHIPSET, .platform = AGPU_PLATFORM_IGP, .vendor_id = 0x8086, .device_id = id, .pci_dev = 2, .revision = rev };
 		return 0;
 	}
 	case AGPU_VM_INIT: if (c->vm) return kIOReturnExclusiveAccess; c->vm = true; return 0;
 	case AGPU_CHANNEL_ALLOC:
 		if (!c->vm) return kIOReturnNotReady;
-		if (l3(c)) return (int)0xe00002ca;
+		if (DRIVER == AGPU_DRIVER_HASWELL && l3(c)) return (int)0xe00002ca;
 		memcpy(os, is, isz); ((struct agpu_channel_alloc *)os)->channel = c->chan = 1; return 0;
 	case AGPU_SYNC_CREATE: {
 		uint32_t h;

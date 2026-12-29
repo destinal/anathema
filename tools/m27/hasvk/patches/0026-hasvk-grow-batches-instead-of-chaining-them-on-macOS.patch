@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Tue, 29 Dec 2026 11:41:04 -0700
+Subject: [PATCH] hasvk: grow batches instead of chaining them on macOS
+
+AnathemaBDW checks a copy of the batch and runs that copy.  It has to know how
+long the batch is, and with chaining we say 0.  It also refuses secondaries
+that are called: the GPU itself fills in the address of the jump back, in the
+batch that was checked before.  Without chaining we do as on Haswell: one batch
+that grows, with secondaries copied into it.
+---
+ src/intel/vulkan_hasvk/anv_device.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 8c5ee0d..25c3321 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2773,8 +2773,13 @@ VkResult anv_CreateDevice(
+     * implement growing command buffers.  Prior to Haswell, the kernel
+     * command parser gets in the way and we have to fall back to growing
+     * the batch.
++    *
++    * AnathemaBDW has such a parser, too, on Broadwell: it wants to know how
++    * long a batch is, and runs a checked copy of it.  A called secondary
++    * can't work there, as the GPU itself writes its return jump into the
++    * batch.
+     */
+-   device->can_chain_batches = device->info->ver >= 8;
++   device->can_chain_batches = device->info->ver >= 8 && !ANV_ANATHEMA;
+ 
+    if (pthread_mutex_init(&device->mutex, NULL) != 0) {
+       result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);

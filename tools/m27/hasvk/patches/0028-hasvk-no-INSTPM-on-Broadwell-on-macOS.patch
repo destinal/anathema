@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Tue, 29 Dec 2026 11:41:04 -0700
+Subject: [PATCH] hasvk: no INSTPM on Broadwell on macOS
+
+---
+ src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c b/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c
+index 374af83..0760a63 100644
+--- a/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c
++++ b/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c
+@@ -106,7 +106,12 @@ anv_anathema_get_device_info(uint32_t conn, struct intel_device_info *devinfo)
+    devinfo->pci_dev = info.pci_dev;
+    devinfo->pci_func = info.pci_func;
+    devinfo->gtt_size = 1ull << va_bits;
+-   devinfo->has_context_isolation = true;
++
++   /* Without it constant buffer 0 stays relative to the dynamic state, as on
++    * Haswell.  The other way needs INSTPM, which AnathemaBDW doesn't let
++    * programs write.
++    */
++   devinfo->has_context_isolation = devinfo->verx10 == 75;
+ 
+    /* Shaders that access tiled images without the sampler or typed messages
+     * have to know how the memory controller is set up.

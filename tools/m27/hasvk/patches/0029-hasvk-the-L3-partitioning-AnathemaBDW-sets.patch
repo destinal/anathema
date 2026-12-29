@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Tue, 29 Dec 2026 11:41:04 -0700
+Subject: [PATCH] hasvk: the L3 partitioning AnathemaBDW sets
+
+0x7034 = 0x00410021: SLM on, 16 ways URB, 32 read-only, 16 data cache.
+---
+ src/intel/vulkan_hasvk/anv_device.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 7681757..8230fc0 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1897,9 +1897,10 @@ anv_physical_device_create(struct anv_instance *instance,
+    isl_device_init(&device->isl_dev, &device->info);
+ 
+    if (ANV_ANATHEMA) {
+-      /* AnathemaHSW keeps the L3 partitioned like this for all programs, and
+-       * doesn't let them write the registers.
++      /* AnathemaHSW and AnathemaBDW keep the L3 partitioned like this for all
++       * programs, and don't let them write the registers.
+        */
++      const bool gfx8 = device->info.ver == 8;
+       const struct intel_l3_weights weights = {
+          .w = {
+             [INTEL_L3P_SLM] = 0.25f, [INTEL_L3P_URB] = 0.25f,
+@@ -1907,10 +1908,10 @@ anv_physical_device_create(struct anv_instance *instance,
+          },
+       };
+       device->fixed_l3_config = intel_get_l3_config(&device->info, weights);
+-      assert(device->fixed_l3_config->n[INTEL_L3P_SLM] == 16 &&
++      assert(device->fixed_l3_config->n[INTEL_L3P_SLM] == (gfx8 ? 24 : 16) &&
+              device->fixed_l3_config->n[INTEL_L3P_URB] == 16 &&
+              device->fixed_l3_config->n[INTEL_L3P_DC] == 16 &&
+-             device->fixed_l3_config->n[INTEL_L3P_RO] == 16);
++             device->fixed_l3_config->n[INTEL_L3P_RO] == (gfx8 ? 32 : 16));
+    }
+ 
+    result = anv_physical_device_init_uuids(device);

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Tue, 29 Dec 2026 11:41:04 -0700
+Subject: [PATCH] hasvk: take Broadwell from AnathemaBDW, too
+
+The kernel driver says which commands it checks; the chip has to be of that
+generation.
+---
+ src/intel/vulkan_hasvk/anathema/AnathemaGPU.h      | 2 +-
+ src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anathema/AnathemaGPU.h b/src/intel/vulkan_hasvk/anathema/AnathemaGPU.h
+index ef433e2..01c9a97 100644
+--- a/src/intel/vulkan_hasvk/anathema/AnathemaGPU.h
++++ b/src/intel/vulkan_hasvk/anathema/AnathemaGPU.h
+@@ -96,7 +96,7 @@ enum agpu_param {
+     AGPU_PARAM_SURFACE_FENCE_PENALTY_NS = 0x10a, /* 1.1: a late writer is then not waited for this long */
+ };
+ 
+-enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2, AGPU_DRIVER_HASWELL = 3 /* AnathemaHSW: batches of Intel's Gen7.5 */ };
++enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2, AGPU_DRIVER_HASWELL = 3 /* AnathemaHSW: batches of Intel's Gen7.5 */, AGPU_DRIVER_BROADWELL = 8 /* AnathemaBDW: Gen8 */ };
+ 
+ /* Feature bits: a bit is set only when the call or behaviour works on this device and driver. User space checks
+  * them instead of the driver or the ABI minor. Bits are never reused. */
+diff --git a/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c b/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c
+index fe24e34..374af83 100644
+--- a/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c
++++ b/src/intel/vulkan_hasvk/anathema/anv_gem_anathema.c
+@@ -82,7 +82,7 @@ anv_anathema_get_device_info(uint32_t conn, struct intel_device_info *devinfo)
+    uint64_t driver, features, va_bits;
+ 
+    if (anv_anathema_param(conn, AGPU_PARAM_DRIVER, &driver) ||
+-       driver != AGPU_DRIVER_HASWELL ||
++       (driver != AGPU_DRIVER_HASWELL && driver != AGPU_DRIVER_BROADWELL) ||
+        anv_anathema_param(conn, AGPU_PARAM_FEATURES, &features) ||
+        (features & required) != required ||
+        anv_anathema_param(conn, AGPU_PARAM_VA_BITS, &va_bits))
+@@ -97,7 +97,7 @@ anv_anathema_get_device_info(uint32_t conn, struct intel_device_info *devinfo)
+    if (info.vendor_id != 0x8086 ||
+        !intel_get_device_info_from_pci_info(info.device_id, info.revision,
+                                             devinfo) ||
+-       devinfo->verx10 != 75)
++       devinfo->verx10 != (driver == AGPU_DRIVER_BROADWELL ? 80 : 75))
+       return false;
+ 
+    devinfo->kmd_type = INTEL_KMD_TYPE_I915;
