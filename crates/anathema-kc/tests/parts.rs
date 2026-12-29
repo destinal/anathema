@@ -105,6 +105,47 @@ fn walk(d: &Path) -> Vec<String> {
     v
 }
 
+/// The installers of 0.1.3 and 0.1.4 took the list of roots apart at every space, comments and all, and had one mistyped id
+/// in it. Their link skipped such names, so they stand in the parts of every PC installed with them.
+#[test]
+fn names_no_kext_ever_had_do_not_spoil_the_parts_of_older_installers() {
+    let d = temp_dir("parts-old-names");
+    let cfg = system(&d);
+    let p = d.join("parts");
+    let (rec, _) = parts::pack(&cfg, &p).unwrap();
+    let mut files = Vec::new();
+    for e in tar::Archive::new(flate2::read::GzDecoder::new(&fs::read(p.join(parts::ARCHIVE)).unwrap()[..])).entries().unwrap() {
+        let mut e = e.unwrap();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut e, &mut data).unwrap();
+        files.push((e.path().unwrap().into_owned(), data));
+    }
+    let mut out = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    for (name, mut data) in files {
+        if name == Path::new("link.json") {
+            let mut j: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let roots = j["roots"].as_array_mut().unwrap();
+            roots.extend(["hdiutil", "and", "tools/xcp/loadkexts.c", "com.apple.driver.usb.AppleUSBAudio"].map(Into::into));
+            data = serde_json::to_vec(&j).unwrap();
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        out.append_data(&mut h, &name, &data[..]).unwrap();
+    }
+    let old = out.into_inner().unwrap().finish().unwrap();
+    fs::write(p.join(parts::ARCHIVE), &old).unwrap();
+    let rec = parts::Record { sha256: anathema_media::hash::sha256(&old), ..rec };
+    fs::write(p.join(parts::RECORD), rec.to_json()).unwrap();
+
+    parts::unpack(&p, &d.join("un")).unwrap();
+    let cfg2 = parts::config(&d.join("un")).unwrap();
+    assert_eq!(cfg2.roots, cfg.roots, "the real ones stay, the replaced and the codeless kext too");
+    let again = parts::complete(link(&cfg2).unwrap(), &list(5)).unwrap();
+    assert_eq!(parts::bare(&again).unwrap(), rec.collection, "another collection");
+    fs::remove_dir_all(&d).unwrap();
+}
+
 #[test]
 fn packing_is_the_same_twice_and_carries_no_list() {
     let d = temp_dir("parts-twice");

@@ -5,6 +5,7 @@
 //!
 //! `parts.tgz` is a tar of `kernel`, `link.json`, `ext<N>/...` and `ov/...`; `parts.json` beside it says what it belongs to.
 
+use crate::bundles::find_bundles;
 use crate::link::{link, Config, Output};
 use crate::macho::x86_64_slice;
 use anathema_media::{hash, trustcache};
@@ -181,7 +182,25 @@ pub fn unpack(dir: &Path, to: &Path) -> Result<Record> {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
         f.write_all(&data)?;
     }
+    drop_unknown_roots(to)?;
     Ok(record)
+}
+
+/// The installers of 0.1.3 and 0.1.4 put the words of their list's comments and a mistyped id among the roots, and their link
+/// skipped what it didn't know, as this one's still does. A linker that stops there would refuse every added driver, so they
+/// go. The archive was just checked: a root without a kext in it never was in this collection either.
+fn drop_unknown_roots(dir: &Path) -> Result<()> {
+    let cfg = config(dir)?;
+    let mut known: Vec<String> = find_bundles(&cfg.ext).into_iter().map(|(id, _)| id).collect();
+    known.extend(cfg.overrides.into_iter().map(|(id, _)| id));
+    if cfg.roots.iter().all(|r| known.contains(r)) {
+        return Ok(());
+    }
+    let at = dir.join(OPTIONS);
+    let mut j: J = serde_json::from_slice(&fs::read(&at)?)?;
+    j["roots"] = cfg.roots.iter().filter(|r| known.contains(r)).cloned().collect();
+    fs::write(&at, serde_json::to_vec_pretty(&j)?)?;
+    Ok(())
 }
 
 /// IONDRV waits on a timestamp that never comes, in two places.
