@@ -246,6 +246,36 @@ class Parts(unittest.TestCase):
         self.assertIn(f'const IO80211_DRIVER: &str = "{s.WIFI.removesuffix(".kext")}"', open(os.path.join(s.REPO, "crates/anathema-core/src/kc.rs"), encoding="utf-8").read())
 
 
+class Folders(unittest.TestCase):
+    """0.2.0 has the wallpapers' small pictures in a folder no version before has: no kit from 0.1.x could be made."""
+    def disk(self, folders, files):
+        d = s.Disk("", "disk", os.devnull); d.folders |= set(folders); d.files = {q: ("f", 0o644, 1, "aa") for q in files}; return d
+
+    def test_the_updater_makes_the_folder_of_the_small_pictures(self):
+        new = self.disk((), (s.THUMBNAILS + "/a.heic", s.THUMBNAILS + "/b.heic"))
+        self.assertEqual(s.homeless([self.disk([os.path.dirname(s.THUMBNAILS)], ())], new), {})
+        # not the one around it, nor one inside
+        self.assertEqual(s.homeless([self.disk((), ())], new), {s.THUMBNAILS: 2})
+        self.assertEqual(s.homeless([self.disk([os.path.dirname(s.THUMBNAILS)], ())], self.disk((), [s.THUMBNAILS + "/x/a.heic"])), {s.THUMBNAILS + "/x": 1})
+
+    def test_every_other_folder_that_is_missing_is_named_at_once(self):
+        new = self.disk((), [f"/System/a/{i}" for i in range(30)] + ["/usr/lib/z/1", "/usr/bin/x"] + list(s.FIRMWARE))
+        old, older = self.disk(["/usr/bin", "/usr/lib/z"], ()), self.disk(["/usr/bin"], ["/usr/bin/x"])
+        self.assertEqual(s.homeless([old, older], new), {"/System/a": 30, "/usr/lib/z": 1})
+
+    def test_the_updater_makes_the_same_ones(self):
+        with open(os.path.join(s.REPO, "crates/anathema-update/src/system.rs"), encoding="utf-8") as f: rust = f.read()
+        self.assertIn(f'const THUMBNAILS: &str = "{s.THUMBNAILS}";', rust)
+        made = re.findall(r'"([^"]+)"|(THUMBNAILS)', re.search(r"FOLDERS: \[&str; \d+\] = \[(.*?)\];", rust, re.S)[1])
+        self.assertEqual({a or s.THUMBNAILS for a, _ in made}, {os.path.dirname(q) for q in s.PARTS + s.FIRMWARE} | {"/Library/Anathema/Drivers", s.THUMBNAILS})
+
+    def test_only_pictures_right_in_it_come_from_apple(self):
+        for q, mode, first, good in (("/a b.heic", 0o644, b"\0\0\0\x24ftypheic", True), ("/a.heic", 0o755, b"\0\0\0\x24ftypheic", False), ("/x/a.heic", 0o644, b"\0\0\0\x24ftypheic", False),
+                                     ("/a", 0o644, b"\xcf\xfa\xed\xfe", False), ("/a", 0o644, b"\xca\xfe\xba\xbe", False), ("/a", 0o644, b"#!/bin/sh", False)):
+            self.assertEqual(s.apples(s.THUMBNAILS + q, mode, first), good, (q, mode, first))
+        self.assertFalse(s.apples("/System/Library/Desktop Pictures/a.heic", 0o644, b"\0\0\0\x24ftypheic"))
+
+
 class Settings(unittest.TestCase):
     def of(self, new, old=lambda v: None, also=()):
         with tempfile.TemporaryDirectory() as d:

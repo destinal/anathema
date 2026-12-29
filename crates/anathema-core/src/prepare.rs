@@ -49,6 +49,9 @@ struct Recipe {
     link: HashSet<String>,
     /// a file of this Mac under another name
     copy: BTreeMap<String, String>,
+    /// files of Apple's as they are in its package, where the version before has none (without the first /, as the
+    /// programs): the small pictures of the wallpapers
+    apple: HashSet<String>,
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -74,6 +77,7 @@ impl Recipe {
             absent: set("absent")?,
             strings: set("strings")?,
             link: set("link")?,
+            apple: set("apple")?,
             place,
             spare: v["spare"].as_u64().context("recipe.json has no spare")?,
             download: v["download"].as_u64().context("recipe.json has no download")?,
@@ -94,6 +98,11 @@ impl Recipe {
     fn programs(&self, todo: &[&str]) -> Vec<&str> {
         let todo: HashSet<&str> = todo.iter().map(|p| p.trim_start_matches('/')).collect();
         self.translate.keys().map(String::as_str).filter(|p| todo.contains(self.place_of(p))).collect()
+    }
+
+    /// Those among `todo` that Apple's package has just as they have to be.
+    fn taken<'a>(&self, todo: &[&'a str]) -> Vec<&'a str> {
+        todo.iter().map(|p| p.trim_start_matches('/')).filter(|p| self.apple.contains(*p)).collect()
     }
 }
 
@@ -270,12 +279,21 @@ fn from_images(source: &str, paths: &[&str], work: &Path, put: &mut dyn FnMut(&s
     Ok(())
 }
 
+/// What a recipe needs of Apple's package: what is translated, and what is taken as it is.
+fn from_apple(recipe: &Value) -> Result<Vec<&str>> {
+    let mut l: Vec<&str> = recipe["translate"].as_object().context("the recipe has no programs")?.keys().map(String::as_str).collect();
+    if !recipe["apple"].is_null() {
+        l.extend(recipe["apple"].as_array().and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>()).context("apple in the recipe")?);
+    }
+    Ok(l)
+}
+
 /// `kit-index --source PACKAGE --build B --recipe recipe-part.json --out files.txt`, for whoever makes the update: where every
-/// program of the recipe is in Apple's package. One that is not found stops the release, not each Mac.
+/// program and file of the recipe is in Apple's package. One that is not found stops the release, not each Mac.
 pub fn kit_index(a: &crate::Args) -> Result<()> {
     let source = a.need("source")?;
     let recipe: Value = serde_json::from_slice(&fs::read(a.need("recipe")?)?)?;
-    let want: Vec<&str> = recipe["translate"].as_object().context("the recipe has no programs")?.keys().map(String::as_str).collect();
+    let want = from_apple(&recipe)?;
     let mut ix = anathema_media::sysindex::make(anathema_media::m27::open_any(source)?, a.need("build")?, &|p| want.contains(&p))?;
     let out = PathBuf::from(a.need("out")?);
     from_images(source, &want, &out.with_extension("app"), &mut |p, from| {
@@ -288,7 +306,7 @@ pub fn kit_index(a: &crate::Args) -> Result<()> {
     fs::write(&out, ix.format())?;
     // for make-kit.py --download, which adds the two images
     let bytes = Files::open(anathema_media::m27::open_any(source)?, &ix)?.cost(&(0..ix.chunks.len()).collect())?;
-    println!("{} programs, {} chunks, {bytes} bytes to download, of the images more", ix.files.len(), ix.chunks.len());
+    println!("{} files, {} chunks, {bytes} bytes to download, of the images more", ix.files.len(), ix.chunks.len());
     Ok(())
 }
 
@@ -384,13 +402,16 @@ pub fn run(a: &crate::Args) -> Result<()> {
         }
     }
     let programs = recipe.programs(&todo);
-    let fetch: u64 = programs.iter().filter(|p| !keep.join("originals").join(p).is_file()).map(|p| index.files.get(*p).map_or(0, |f| f.size)).sum();
-    let made: u64 = programs.iter().map(|p| recipe.translate[*p]).sum();
+    let taken = recipe.taken(&todo);
+    let theirs: Vec<&str> = programs.iter().chain(&taken).copied().collect();
+    let size = |p: &str| index.files.get(p).map_or(0, |f| f.size);
+    let fetch: u64 = theirs.iter().filter(|p| !keep.join("originals").join(p).is_file()).map(|p| size(p)).sum();
+    let made: u64 = programs.iter().map(|p| recipe.translate[*p]).sum::<u64>() + taken.iter().map(|p| size(p)).sum::<u64>();
     let boot = keep.join("boot/xkc.bin");
     let link = hash_of(&boot)?.as_deref() != Some(collection) || todo.iter().any(|p| recipe.link.contains(*p));
     enough_room(&out, fetch + made + recipe.spare)?;
 
-    originals(&source, &index, &programs, &keep.join("originals"), recipe.download)?;
+    originals(&source, &index, &theirs, &keep.join("originals"), recipe.download)?;
 
     let tools = crate::root::Tools { m27aot: kit.join("bin/m27aot"), rt: kit.join("rt"), system: system.clone(), libraries: a.path("libraries").unwrap_or_else(|| system.clone()), absent: recipe.absent.clone() };
     // which imports count as there depends on all programs of the update, also those an earlier run made
@@ -467,6 +488,8 @@ pub fn run(a: &crate::Args) -> Result<()> {
             let old = under(&system, p);
             let new = anathema_rootapply::software_update_strings(&fs::read(&old).with_context(|| old.display().to_string())?)?;
             fs::write(&part, new.with_context(|| format!("{p} has nothing to change"))?)?;
+        } else if recipe.apple.contains(p.trim_start_matches('/')) {
+            clone(&under(&keep.join("originals"), p), &part)?;
         } else {
             match recipe.copy.get(*p) {
                 Some(q) => clone(&under(&system, q), &part)?,
@@ -535,6 +558,50 @@ mod tests {
         // a Mac reads 1.6 GB instead of 22 MB when the pinned index doesn't name them
         let ix = anathema_media::chunkindex::pinned().iter().find(|i| i.member.ends_with("cryptex-system-arm64e")).unwrap();
         assert!(crate::root::CRYPTEX_OS_PROGRAMS.iter().all(|p| ix.only.iter().any(|o| o == p)));
+    }
+
+    /// Files of Apple's that no program is made of (the wallpapers' small pictures) come out of the same download.
+    #[test]
+    fn files_taken_from_apple_as_they_are() {
+        let q = "System/Library/Desktop Pictures/.thumbnails/Big Sur Road.heic";
+        let r = Recipe::parse(RECIPE.replace(r#""copy":{}"#, &format!(r#""copy":{{}},"apple":["{q}"]"#)).as_bytes()).unwrap();
+        let p = format!("/{q}");
+        assert_eq!(r.taken(&["/usr/bin/x", &p]), [q]);
+        assert!(r.taken(&["/usr/bin/x"]).is_empty() && r.programs(&[&p]).is_empty());
+        // the index is made with them, or a Mac would not know where to read
+        let want = |s: &str| from_apple(&serde_json::from_str(s).unwrap()).unwrap();
+        assert_eq!(want(&format!(r#"{{"translate":{{"usr/bin/x":1}},"apple":["{q}"]}}"#)), ["usr/bin/x", q]);
+        assert_eq!(want(r#"{"translate":{"usr/bin/x":1}}"#), ["usr/bin/x"]);
+        assert!(from_apple(&serde_json::from_str(r#"{"translate":{},"apple":[1]}"#).unwrap()).is_err());
+    }
+
+    /// A whole run with just such files, Apple's being there already as after a run that was stopped.
+    #[test]
+    fn apples_files_are_laid_out_with_the_hash_of_the_list() {
+        let t = std::env::temp_dir().join(format!("anathema-taken-{}", std::process::id()));
+        let d = |n: &str| t.join(n);
+        let q = "System/Library/Desktop Pictures/.thumbnails/Big Sur Road.heic";
+        let hex = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+        for (p, b) in [(format!("keep/originals/{q}"), "picture"), ("keep/boot/xkc.bin".into(), "kc")] {
+            fs::create_dir_all(d(&p).parent().unwrap()).unwrap();
+            fs::write(d(&p), b).unwrap();
+        }
+        fs::create_dir_all(d("kit")).unwrap();
+        fs::write(d("kit/recipe.json"), format!(r#"{{"format":1,"source":"{}","spare":0,"download":9,"translate":{{}},"patch":{{}},"copy":{{}},"apple":["{q}"]}}"#, d("none.pkg").display())).unwrap();
+        fs::write(d("kit/files.txt"), format!("anathema file index 1\nbuild 26C62\nchunks 0\nfiles 1\n0\t7\t{}\t{q}\n", hex(b"picture"))).unwrap();
+        let go = |want: &[u8]| {
+            fs::write(d("parts.json"), format!(r#"{{"files":[{{"path":"/{q}","new":"{}","mode":420}}]}}"#, hex(want))).unwrap();
+            let s = |n: &str| d(n).display().to_string();
+            let a = ["--kit", &s("kit"), "--parts", &s("parts.json"), "--out", &s("out"), "--work", &s("keep"), "--system", &s(""), "--collection-sha256", &hex(b"kc")].map(String::from);
+            run(&crate::Args::parse(&a, &[]).unwrap())
+        };
+        go(b"picture").unwrap();
+        assert_eq!(fs::read(d("out").join(q)).unwrap(), b"picture");
+        // what the installation has under the name is another one: nothing is laid out
+        fs::remove_file(d("out").join(q)).unwrap();
+        assert!(go(b"other").unwrap_err().to_string().contains("could not be prepared correctly"));
+        assert!(!d("out").join(q).exists() && !part_name(&d("out").join(q)).exists());
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

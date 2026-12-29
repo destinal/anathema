@@ -54,6 +54,9 @@ OLD_NAME, NEW_NAME = b"/usr/local/sbin/anathema-", b"/Library/Anathema/anathema-
 # the cards' firmware and its licences: the update makes this folder too, and the files travel packed (make-kit.py)
 FIRMWARE = ("/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt")
 PARTS = ("/Library/Anathema/Drivers/parts/parts.tgz", RECORD)
+# the small pictures of System Settings' Wallpaper page, there since 0.2.0. The updater makes this one folder of Apple's too
+# (THUMBNAILS in crates/anathema-update/src/system.rs), and each Mac takes the files from Apple's download as they are
+THUMBNAILS = "/System/Library/Desktop Pictures/.thumbnails"
 WIFI = "AnxWiFi80211.kext"  # IO80211_DRIVER in crates/anathema-core/src/kc.rs
 # macOS's shared cache and the one of its drivers outside the kernel: our changes in both are a few instructions
 CACHES = ("/System/Library/dyld/dyld_shared_cache_x86_64", "/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64")
@@ -81,6 +84,23 @@ def renamed(text):
 def by_helper(q, was, n):
     """Is this change the link the helper sets? Only from Apple's to ours: any other change of it has nobody who makes it."""
     return q == LOGIN_PICTURE and all(x and x[0] == "l" for x in (n, *was)) and n[3] == LOGIN_JPEG and all(x[3] in (LOGIN_HEIC, LOGIN_JPEG) for x in was)
+
+
+def homeless(before_all, new):
+    """The folders a version before doesn't have and the updater doesn't make, each with how many new files it would need."""
+    out = {}
+    for q in new.files:
+        d = os.path.dirname(q)
+        if q in PARTS + FIRMWARE: continue
+        lacks = [b for b in before_all if q not in b.files and d not in b.folders]
+        if lacks and not (d == THUMBNAILS and all(os.path.dirname(d) in b.folders for b in lacks)): out[d] = out.get(d, 0) + 1
+    return dict(sorted(out.items()))
+
+
+def apples(q, mode, start):
+    """Is this new file one that each Mac takes from Apple's package? Only a picture right in that folder; that it is the one
+    in the package shows when the trial makes it, and check-kit.py compares the hashes."""
+    return os.path.dirname(q) == THUMBNAILS and mode == 0o644 and start[4:8] == b"ftyp"
 
 
 def another_kind(was, n):
@@ -333,9 +353,8 @@ def main():
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
     unlike = [q for d in before_all for q in d.files if q in new.files and another_kind(d.files[q], new.files[q])]
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
-    homeless = [q for d in before_all for q in new.files if q not in d.files and q not in PARTS + FIRMWARE and os.path.dirname(q) not in d.folders]  # the update makes these folders
-    if homeless: no("the version before has no folder for " + ", ".join(homeless[:20]))
-    files, translate, patch, insert, copy, strings, link, own, unknown, replaced = [], {}, {}, {}, {}, [], [], [], [], set()
+    if lost := homeless(before_all, new): no("the version before lacks folders the updater does not make: " + ", ".join(f"{d} ({n} files)" for d, n in lost.items()))
+    files, translate, patch, insert, copy, strings, link, apple, own, unknown, replaced = [], {}, {}, {}, {}, [], [], [], [], [], set()
     tmp = [os.path.join(a.out, n) for n in ("old.tmp", "new.tmp")]
     for q in sorted(set(new.files).union(*(d.files for d in before_all))):
         o, n = old.files.get(q), new.files.get(q); was = [d.files.get(q) for d in before_all]
@@ -379,6 +398,7 @@ def main():
                 if not o and e["mode"] != 0o755: no(f"{q} is a new program with mode {e['mode']:o}: launchd would refuse it")
                 if not on_it(y): no(f"{q} is not on the installation's list of system programs")
                 translate[of.get(q, q[1:])] = n[2]; continue
+            if not o and apples(q, n[1], y[:8]): apple.append(q[1:]); continue
             i = insertion(open(old.get(q, tmp[0]), "rb").read(), y) if o else None
             if i: insert[q] = i
             else: unknown.append(q)
@@ -401,12 +421,12 @@ def main():
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
     prefs = settings(old, new, tmp[0], also)
     w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot, "settings": prefs, **({"launcher": plugin} if plugin else {})})
-    w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, link=link, absent=a.absent))
+    w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, link=link, apple=apple, absent=a.absent))
     w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False), e.get("was")] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs, "launcher": plugin, "layer": new.layer})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
     for s in prefs: print(f"setting {s['key']} of {s['file']}: {' or '.join(map(str, s['old']))} -> {s['new']}")
     if plugin: print(f"{LAUNCHER} comes back from {os.path.dirname(LAUNCHER_OFF)}")
-    print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
+    print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(apple)} Apple's as they are, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 
 if __name__ == "__main__": main()
