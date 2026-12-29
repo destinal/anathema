@@ -8,10 +8,10 @@
 //! The size in the key is changed only after a look at the whole module: one that reads a field behind `start_env` by
 //! its arm64 place would read the wrong one, so it is left as it is, with a warning, and perl goes on refusing it.
 use crate::callsites::callee;
-use crate::cfg::{writes, Program};
+use crate::cfg::{writes, Program, Resolved};
 use crate::decode::{decode, Addr, Insn, SP};
 use crate::macho::Macho;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// sizeof(struct interpreter) in 5.34.1, darwin-thread-multi-2level
 const SIZE_ARM: u16 = 0xfb8;
@@ -21,10 +21,11 @@ const START_ENV: i64 = 0x300;
 const FP: u8 = 29;
 
 /// What `code`, one function's instructions in order, does with the interpreter: the places of handshake keys, and of
-/// accesses that may be to a field at or behind `start_env`. `label`: a branch goes to this address. `call`: the
-/// instruction there calls something; Some(true) = Perl_xs_handshake.
-fn look(code: &[(u64, Insn)], label: &dyn Fn(u64) -> bool, call: &dyn Fn(u64) -> Option<bool>) -> (Vec<u64>, Vec<u64>) {
+/// accesses that may be to a field at or behind `start_env`. `table`: where a jump goes that a table decides. `call`:
+/// the instruction there calls something; Some(true) = Perl_xs_handshake.
+fn look(code: &[(u64, Insn)], entries: &[u64], table: &dyn Fn(u64) -> Vec<u64>, call: &dyn Fn(u64) -> Option<bool>) -> (Vec<u64>, Vec<u64>) {
     let (mut keys, mut behind) = (vec![], vec![]);
+    let before = ways_in(code, entries, table);
     for (n, &(a, i)) in code.iter().enumerate() {
         let (base, off) = match i {
             Insn::MovW { rd: 0, imm16: SIZE_ARM, hw: 1, .. } => {
@@ -48,24 +49,52 @@ fn look(code: &[(u64, Insn)], label: &dyn Fn(u64) -> bool, call: &dyn Fn(u64) ->
         if base == SP || base == FP || !(START_ENV..SIZE_ARM as i64).contains(&off) {
             continue;
         }
-        // the low part of an address in the module itself: the register's last value is an adrp's, on every way here
-        let mut from = None;
-        for &(b, j) in code[..n].iter().rev() {
-            if label(b + 4) {
-                break;
-            }
-            let mut w = vec![];
-            writes(&j, &mut w);
-            if w.contains(&base) {
-                from = Some(j);
-                break;
-            }
-        }
-        if !matches!(from, Some(Insn::Adrp { .. })) {
+        // the low part of an address in the module itself: the register comes from an adrp, on every way here
+        if !from_adrp(code, &before, call, n, base) {
             behind.push(a);
         }
     }
     (keys, behind)
+}
+
+/// Per instruction, those that may run right before it; `usize::MAX`: it is one of the function's `entries`.
+fn ways_in(code: &[(u64, Insn)], entries: &[u64], table: &dyn Fn(u64) -> Vec<u64>) -> Vec<Vec<usize>> {
+    let at: HashMap<u64, usize> = code.iter().enumerate().map(|(n, x)| (x.0, n)).collect();
+    let mut v: Vec<Vec<usize>> = code.iter().map(|x| if entries.contains(&x.0) { vec![usize::MAX] } else { vec![] }).collect();
+    for (n, &(a, i)) in code.iter().enumerate() {
+        let mut to = match i {
+            Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => vec![(a as i64 + off) as u64],
+            Insn::Br { .. } => table(a),
+            _ => vec![],
+        };
+        if !matches!(i, Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret | Insn::Exc { .. }) {
+            to.push(a + 4);
+        }
+        to.iter().filter_map(|t| at.get(t)).for_each(|&t| v[t].push(n));
+    }
+    v
+}
+
+/// Whether `reg` holds what an adrp put there when instruction `n` runs, whichever way led to it.
+fn from_adrp(code: &[(u64, Insn)], before: &[Vec<usize>], call: &dyn Fn(u64) -> Option<bool>, n: usize, reg: u8) -> bool {
+    let (mut todo, mut seen) = (vec![n], BTreeSet::new());
+    while let Some(n) = todo.pop() {
+        if before[n].is_empty() || before[n].contains(&usize::MAX) {
+            return false; // the function's start, or a place nothing seen here leads to: the value is somebody else's
+        }
+        for &b in &before[n] {
+            let mut w = vec![];
+            writes(&code[b].1, &mut w);
+            // a call may leave anything in x0 to x18
+            match (w.contains(&reg) || (reg < 19 && call(code[b].0).is_some()), code[b].1) {
+                (true, Insn::Adrp { .. }) => {}
+                (true, _) => return false,
+                (false, _) if seen.insert(b) => todo.push(b),
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 /// Fits one of Apple's perl modules to the x86_64 perl; `ident` is its signature's name. Some(places changed), or None
@@ -78,7 +107,11 @@ pub fn apply(ident: Option<&str>, m: &mut Macho) -> Result<Option<usize>, String
     for u in &p.units {
         let code: Vec<(u64, Insn)> = u.addrs.iter().map(|a| (*a, p.insns[a].1)).collect();
         let call = |a: u64| matches!(p.insns[&a].1, Insn::Bl { .. } | Insn::Blr { .. }).then(|| callee(&p, a) == Some(shake));
-        let (k, b) = look(&code, &|a| u.labels.contains(&a), &call);
+        let table = |a: u64| match p.resolved.get(&a) {
+            Some(Resolved::Table(t)) => t.clone(),
+            _ => vec![],
+        };
+        let (k, b) = look(&code, &u.entries, &table, &call);
         keys.extend(k);
         behind.extend(b);
     }
@@ -111,15 +144,15 @@ mod tests {
     const BL: u32 = 0x9400_0000;
     const NOP: u32 = 0xd503_201f;
 
-    fn run(words: &[u32], labels: &[u64], shake: bool) -> (Vec<u64>, Vec<u64>) {
+    fn run(words: &[u32], shake: bool) -> (Vec<u64>, Vec<u64>) {
         let code: Vec<(u64, Insn)> = words.iter().enumerate().map(|(i, w)| (i as u64 * 4, decode(*w))).collect();
-        look(&code, &|a| labels.contains(&a), &|a| (words[a as usize / 4] == BL).then_some(shake))
+        look(&code, &[0], &|_| vec![], &|a| (words[a as usize / 4] == BL).then_some(shake))
     }
 
     #[test]
     fn the_key_gets_the_x86_64_size() {
-        assert_eq!(run(&[NOP, KEY, NOP, BL], &[], true), (vec![4], vec![]));
-        assert_eq!(run(&[NOP, KEY, NOP, BL], &[], false), (vec![], vec![]), "the same number for another function");
+        assert_eq!(run(&[NOP, KEY, NOP, BL], true), (vec![4], vec![]));
+        assert_eq!(run(&[NOP, KEY, NOP, BL], false), (vec![], vec![]), "the same number for another function");
         assert_eq!(with_x86_size(KEY), 0x72a1_f100); // movk w0, #0xf88, lsl #16
         // the two sizes differ by what sigjmp_buf does, each rounded up as struct jmpenv is
         assert_eq!((8 + 196 + 4 + 4 + 7) / 8 * 8 - (8 + 152 + 4 + 4 + 7) / 8 * 8, (SIZE_ARM - SIZE_X86) as i32);
@@ -129,14 +162,19 @@ mod tests {
     fn a_field_behind_start_env_is_seen() {
         let ldr = 0xf942_0269; // ldr x9, [x19, #0x400]
         let add = 0x9110_0269; // add x9, x19, #0x400
-        assert_eq!(run(&[ldr], &[], true).1, [0]);
-        assert_eq!(run(&[add], &[], true).1, [0]);
-        assert_eq!(run(&[0xf940_7e69], &[], true).1, [], "ldr x9, [x19, #0xf8]: the same place in both");
-        assert_eq!(run(&[0xf942_03e9], &[], true).1, [], "ldr x9, [sp, #0x400]");
-        // adrp x19, page; add x9, x19, #0x400: an address of the module, unless a branch comes in between
-        assert_eq!(run(&[0x9000_0013, add], &[], true).1, []);
-        assert_eq!(run(&[0x9000_0013, NOP, add], &[8], true).1, [8]);
-        // mov x19, x0 since then
-        assert_eq!(run(&[0x9000_0013, 0xaa00_03f3, add], &[], true).1, [8]);
+        assert_eq!(run(&[ldr], true).1, [0]);
+        assert_eq!(run(&[add], true).1, [0]);
+        assert_eq!(run(&[0xf940_7e69], true).1, [], "ldr x9, [x19, #0xf8]: the same place in both");
+        assert_eq!(run(&[0xf942_03e9], true).1, [], "ldr x9, [sp, #0x400]");
+        // adrp x19, page; add x9, x19, #0x400: an address of the module, also behind a call
+        let adrp = 0x9000_0013;
+        assert_eq!(run(&[adrp, add], true).1, []);
+        assert_eq!(run(&[adrp, BL, add], true).1, []);
+        // mov x19, x0 since then, on one way of two (cbz x1, +8) too
+        assert_eq!(run(&[adrp, 0xaa00_03f3, add], true).1, [8]);
+        assert_eq!(run(&[adrp, 0xb400_0041, 0xaa00_03f3, add], true).1, [12]);
+        assert_eq!(run(&[adrp, 0xb400_0041, NOP, add], true).1, []);
+        // adrp x0, page; bl: x0 is the call's result, perhaps the interpreter; add x9, x0, #0x400
+        assert_eq!(run(&[0x9000_0000, BL, 0x9110_0009], true).1, [8]);
     }
 }
