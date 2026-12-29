@@ -66,6 +66,43 @@ pub struct Fat<D> {
     /// FAT32: the root folder's first cluster. FAT16: None, it has a place and length of its own.
     root: Option<u64>,
     root16: (u64, u64),
+    /// how many copies of the table there are, and how long one is
+    tables: (u64, u64),
+    /// FAT32: the sector that says how much is free
+    info: Option<u64>,
+    /// FAT32 can keep only one of its copies up to date
+    mirrored: bool,
+    volume: u32,
+}
+
+/// The clusters of a partition that were Anathema's to fill or to give back at one moment: the free ones and those of
+/// its own files. Kept outside the partition before it is written to, it tells afterwards whose a cluster without a
+/// name is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Space {
+    volume: u32,
+    ours: Vec<u8>,
+}
+
+impl Space {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [&self.volume.to_le_bytes()[..], &self.ours].concat()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Space> {
+        let (v, ours) = b.split_first_chunk::<4>()?;
+        Some(Space { volume: u32::from_le_bytes(*v), ours: ours.to_vec() })
+    }
+    /// Of the same partition?
+    pub fn fits(&self, other: &Space) -> bool {
+        self.volume == other.volume && self.ours.len() == other.ours.len()
+    }
+    /// What was ours at either moment.
+    pub fn add(&mut self, other: &Space) {
+        self.ours.iter_mut().zip(&other.ours).for_each(|(a, b)| *a |= b);
+    }
+    fn has(&self, c: u64) -> bool {
+        self.ours.get(c as usize / 8).is_some_and(|b| b >> (c % 8) & 1 == 1)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -169,7 +206,20 @@ impl<D: Disk> Fat<D> {
             4085..=65524 => None,
             _ => Some(n32(44)),
         };
-        Ok(Fat { d, cluster: per_cluster * SECTOR, clusters, table: reserved * SECTOR, data: data * SECTOR, root, root16: (root16 * SECTOR, roots * 32) })
+        let wide = root.is_some();
+        Ok(Fat {
+            cluster: per_cluster * SECTOR,
+            clusters,
+            table: reserved * SECTOR,
+            data: data * SECTOR,
+            root,
+            root16: (root16 * SECTOR, roots * 32),
+            tables: (fats, per_fat * SECTOR),
+            info: wide.then(|| n16(48)).filter(|s| (1..reserved).contains(s)).map(|s| s * SECTOR),
+            mirrored: !wide || n16(40) & 0x80 == 0,
+            volume: n32(if wide { 67 } else { 39 }) as u32,
+            d,
+        })
     }
 
     fn read(&mut self, at: u64, len: u64) -> Result<Vec<u8>, String> {
@@ -317,6 +367,119 @@ impl<D: Disk> Fat<D> {
         Ok(done)
     }
 
+    /// The whole table, one number for each cluster; the first two stand for none.
+    fn links(&mut self) -> Result<Vec<u32>, String> {
+        let len = if self.root.is_some() { 4 } else { 2 };
+        let t = self.read(self.table, (self.clusters + 2) * len)?;
+        Ok(t.chunks_exact(len as usize).map(|n| n.iter().rev().fold(0, |a, b| a << 8 | u32::from(*b)) & 0x0FFF_FFFF).collect())
+    }
+
+    /// Marks the chain from `first`. An error if it does not end, or shares a cluster with a marked one.
+    fn mark(&self, links: &[u32], first: u64, seen: &mut [bool]) -> Result<(), String> {
+        let end = if self.root.is_some() { 0x0FFF_FFF8 } else { 0xFFF8 };
+        let mut c = first as usize;
+        loop {
+            if c < 2 || c >= links.len() || links[c] == 0 || core::mem::replace(&mut seen[c], true) {
+                return Err("the boot partition has a damaged file".into());
+            }
+            if links[c] >= end {
+                return Ok(());
+            }
+            c = links[c] as usize;
+        }
+    }
+
+    /// Marks everything in `folder` and below.
+    fn mark_all(&mut self, links: &[u32], folder: Option<u64>, seen: &mut [bool]) -> Result<(), String> {
+        let mut todo = vec![folder];
+        while let Some(f) = todo.pop() {
+            for e in self.entries(f)? {
+                let first = u64::from(e.place.first());
+                if first == 0 || e.dir && (e.name == "." || e.name == "..") {
+                    continue;
+                }
+                self.mark(links, first, seen)?;
+                if e.dir {
+                    todo.push(Some(first));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What is free now, in the folder `anathema`, or in one of the files `own`. An error if any of it is damaged.
+    pub fn space(&mut self, own: &[&str]) -> Result<Space, String> {
+        let links = self.links()?;
+        let mut seen = vec![false; links.len()];
+        if let Some(f) = self.look("anathema", true)? {
+            self.mark_all(&links, Some(u64::from(f.place.first())), &mut seen)?;
+        }
+        for path in own {
+            if let Some(first) = self.find(path)?.map(|e| u64::from(e.place.first())).filter(|f| *f != 0) {
+                self.mark(&links, first, &mut seen)?;
+            }
+        }
+        let mut ours = vec![0u8; links.len().div_ceil(8)];
+        for c in 2..links.len() {
+            ours[c / 8] |= u8::from(links[c] == 0 || seen[c]) << (c % 8);
+        }
+        Ok(Space { volume: self.volume, ours })
+    }
+
+    /// The clusters in use that no file and no folder of the partition has. An error if anything on it is damaged: then
+    /// nobody can tell.
+    fn nameless(&mut self) -> Result<Vec<u64>, String> {
+        let links = self.links()?;
+        let mut seen = vec![false; links.len()];
+        if let Some(root) = self.root {
+            self.mark(&links, root, &mut seen)?;
+        }
+        self.mark_all(&links, None, &mut seen)?;
+        Ok((2..links.len()).filter(|&c| links[c] != 0 && !seen[c]).map(|c| c as u64).collect())
+    }
+
+    /// Gives back what a cut left in use without a name, where `was` says that it was ours. How many bytes. Nothing may
+    /// be half done: a [`Swap`] that is not finished has a file without a name. Whatever a cut leaves of this, the next
+    /// call does.
+    pub fn sweep(&mut self, was: &Space) -> Result<u64, String> {
+        if was.volume != self.volume || was.ours.len() as u64 != (self.clusters + 2).div_ceil(8) || !self.mirrored {
+            return Err("not the boot partition it was".into());
+        }
+        let lost: Vec<u64> = self.nameless()?.into_iter().filter(|c| was.has(*c)).collect();
+        if lost.is_empty() {
+            return Ok(0);
+        }
+        if let Some(at) = self.info {
+            let s = self.read(at, SECTOR)?;
+            if s.starts_with(b"RRaA") {
+                // how much is free is not known: whoever wants to know counts
+                self.change(at, &[(488, &[0xFF; 4])])?;
+            }
+        }
+        let wide = self.root.is_some();
+        let (len, per_sector) = if wide { (4, SECTOR / 4) } else { (2, SECTOR / 2) };
+        for part in lost.chunk_by(|a, b| a / per_sector == b / per_sector) {
+            for copy in 0..self.tables.0 {
+                let at = self.table + copy * self.tables.1 + part[0] / per_sector * SECTOR;
+                let mut sector = self.read(at, SECTOR)?;
+                for c in part {
+                    let n = &mut sector[(c % per_sector * len) as usize..][..len as usize];
+                    // the top four bits of FAT32 are nobody's to change
+                    let keep = if wide { n[3] & 0xF0 } else { 0 };
+                    n.fill(0);
+                    n[len as usize - 1] = keep;
+                }
+                self.d.write(at, &sector).map_err(io)?;
+            }
+        }
+        Ok(lost.len() as u64 * self.cluster)
+    }
+
+    /// Bytes in use that nothing on the partition has.
+    pub fn lost(&mut self) -> Result<u64, String> {
+        Ok(self.nameless()?.len() as u64 * self.cluster)
+    }
+
     /// What [`Fat::finish`] is to do for `path` to get the contents of `from`. Both must be there. Writes nothing.
     pub fn swap(&mut self, path: &str, from: &str) -> Result<Swap, String> {
         let missing = |p: &str| format!("{p} is not on the boot partition");
@@ -370,7 +533,7 @@ impl<D: Disk> Fat<D> {
     }
 
     /// `path` gets the contents of `from`, and `from` those `path` had: remove it afterwards. What a cut half way leaves
-    /// without a name is only space lost until the partition is checked.
+    /// without a name is only space lost until [`Fat::sweep`].
     pub fn take_over(&mut self, path: &str, from: &str, settle: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         let s = self.swap(path, from)?;
         self.finish(&s, settle).map(drop)

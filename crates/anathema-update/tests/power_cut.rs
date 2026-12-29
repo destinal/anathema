@@ -32,6 +32,10 @@ fn set(all: &BTreeMap<String, Vec<u8>>) -> Vec<Option<Vec<u8>>> {
 /// What the drive can hold after a cut at each write of the log: all up to there, or of the writes since it last had to
 /// keep everything only the newest. With what the watched files on the volume held then.
 fn cuts(start: &Mem, op: &Opener, see: &mut dyn FnMut(&str, &Mem, &[Option<Vec<u8>>])) {
+    assert!(cuts_of(start, op, see) > 20);
+}
+
+fn cuts_of(start: &Mem, op: &Opener, see: &mut dyn FnMut(&str, &Mem, &[Option<Vec<u8>>])) -> usize {
     let log = op.log.lock().unwrap();
     let (kept, mut open) = (start.deep_clone(), Vec::<&Write1>::new());
     let put = |m: &Mem, w: &Write1| m.data.lock().unwrap()[w.at as usize..][..w.data.len()].copy_from_slice(&w.data);
@@ -49,7 +53,7 @@ fn cuts(start: &Mem, op: &Opener, see: &mut dyn FnMut(&str, &Mem, &[Option<Vec<u
             seen += 1;
         }
     }
-    assert!(seen > 20, "{seen}");
+    seen
 }
 
 /// The files of the old version, of the new one, and none that is anything else.
@@ -457,4 +461,95 @@ fn no_cut_loses_a_driver_that_is_tried_once_more() {
         }
         assert_eq!((start(&mut esp), &snapshot(m)[kc]), (Loader::Nothing, &all), "{at}");
     });
+}
+
+/// Space of the boot partition that no file has.
+fn lost(m: &Mem) -> Result<u64, String> {
+    anathema_fat::Fat::open(Opener::new(m.clone()).open().unwrap()).unwrap().lost()
+}
+
+/// Cut anywhere in an update or its undo, the next start of the helper gives back what was in use under no name, and
+/// never space that was somebody else's.
+#[test]
+fn no_cut_loses_space_for_good() {
+    for kind in [Fat32, Fat16] {
+        // the update again on FAT16 shows nothing the other three don't
+        for undo in [false, true].into_iter().filter(|undo| *undo || kind == Fat32) {
+            let (env, mut op) = (Env::new(), Opener::new(standard_fat(kind)));
+            let foreign = leave_nameless(&op.mem);
+            let lib = env.root().join("Library/Anathema");
+            op.watch = vec![env.install_path(), lib.join("Updates/applied.json"), lib.join("boot-space")];
+            if undo {
+                apply(&env, &op);
+                assert_eq!(updater(&env, &op, "two").confirm(), Outcome::Done);
+                op.log.lock().unwrap().clear();
+            }
+            let before = op.mem.deep_clone();
+            if undo {
+                assert_eq!(updater(&env, &op, "two").rollback(), Outcome::Done);
+            } else {
+                apply(&env, &op);
+            }
+            let (mut worst, mut cut_again) = (0, None);
+            let watch = op.watch.clone();
+            let again = |files: &[Option<Vec<u8>>]| {
+                let e = Env::new();
+                std::fs::create_dir_all(e.root().join("Library/Anathema/Updates")).unwrap();
+                for (path, f) in watch.iter().zip(files) {
+                    let path = e.root().join(path.strip_prefix(env.root()).unwrap());
+                    match f {
+                        Some(f) => std::fs::write(path, f).unwrap(),
+                        None => drop(std::fs::remove_file(path)),
+                    }
+                }
+                e
+            };
+            cuts(&before, &op, &mut |at, m, files| {
+                let e = again(files);
+                // a file that was half removed is no loss yet: the start takes its name away first
+                let was = lost(m).unwrap_or(0);
+                if was > worst {
+                    worst = was;
+                    cut_again = Some((m.deep_clone(), files.to_vec()));
+                }
+                start(&mut Image(m.clone()));
+                updater(&e, &Opener::new(m.clone()), "three").confirm();
+                let files = snapshot(m);
+                assert_eq!(lost(m), Ok(foreign), "{at}, {kind:?}, undo {undo}: before the start {was}");
+                assert_eq!(snapshot(m), files);
+                assert!(!e.root().join("Library/Anathema/boot-space").exists(), "{at}");
+            });
+            assert!(worst > foreign + 5000, "{worst}");
+            // and the power goes again while it is given back
+            let (m, files) = cut_again.unwrap();
+            let e = again(&files);
+            let mut op = Opener::new(m);
+            op.watch = watch.iter().map(|p| e.root().join(p.strip_prefix(env.root()).unwrap())).collect();
+            let before = op.mem.deep_clone();
+            updater(&e, &op, "three").confirm();
+            let mut half = false;
+            let seen = cuts_of(&before, &op, &mut |at, m, files| {
+                half |= lost(m) != Ok(foreign);
+                updater(&again(files), &Opener::new(m.clone()), "four").confirm();
+                assert_eq!(lost(m), Ok(foreign), "{at}, {kind:?}, undo {undo}: cut again");
+            });
+            assert!(seen > 2 && half, "{seen}");
+        }
+    }
+}
+
+/// A chain in use that nobody has, from before Anathema wrote anything: another system's. How long.
+fn leave_nameless(m: &Mem) -> u64 {
+    let mut d = m.data.lock().unwrap();
+    let n16 = |d: &[u8], i: usize| usize::from(u16::from_le_bytes([d[i], d[i + 1]]));
+    let (table, wide) = (n16(&d, 14) * 512, n16(&d, 22) == 0);
+    let per_fat = if wide { u32::from_le_bytes(d[36..40].try_into().unwrap()) as usize } else { n16(&d, 22) } * 512;
+    for copy in 0..usize::from(d[16]) {
+        for c in 4000..4003usize {
+            let next = if c == 4002 { 0x0FFF_FFFF } else { c as u32 + 1 };
+            let len = if wide { 4 } else { 2 };
+            d[table + copy * per_fat + c * len..][..len].copy_from_slice(&next.to_le_bytes()[..len]);
+        }
+    }
+    3 * 512 * u64::from(d[13])
 }

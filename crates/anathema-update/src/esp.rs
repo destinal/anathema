@@ -127,12 +127,22 @@ pub fn discover(src: &dyn DiskSource, boot_uuid: &str) -> Result<(String, u64), 
     match found.len() {
         1 => Ok(found.remove(0)),
         0 => Err(match busy {
-            Some(e) => format!("Could not open the boot partition: {e}"),
+            Some(e) => not_opened(&e),
             None => "Could not find the boot partition of this Anathema install.".into(),
         }),
         _ => Err("More than one boot partition claims to belong to this install.".into()),
     }
 }
+
+/// macOS lets nobody write to a partition that is mounted, and whoever mounted it may be using it: they take it away.
+fn not_opened(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::ResourceBusy {
+        return MOUNTED.into();
+    }
+    format!("Could not open the boot partition: {e}")
+}
+
+pub const MOUNTED: &str = "Anathema's boot partition is open. Eject the drive called EFI in Finder and try again.";
 
 /// Opener that discovers once and then reuses the partition it found.
 pub struct Discovering<S: DiskSource> {
@@ -160,7 +170,7 @@ impl<S: DiskSource> EspOpener for Discovering<S> {
             *slot = Some(discover(&self.source, &self.boot_uuid)?);
         }
         let (path, len) = slot.clone().unwrap();
-        self.source.open(&path, true, (len > 0).then_some(len)).map_err(|e| format!("Could not open the boot partition: {e}"))
+        self.source.open(&path, true, (len > 0).then_some(len)).map_err(|e| not_opened(&e))
     }
 }
 
@@ -201,7 +211,10 @@ mod tests {
     #[test]
     fn a_mounted_boot_partition_is_not_said_to_be_missing() {
         let e = discover(&Mounted, "x").unwrap_err();
-        assert!(e.starts_with("Could not open") && e.contains("os error 16"), "{e}");
+        assert_eq!(e, MOUNTED);
+        // mounted after it was found
+        let late = Discovering { source: Mounted, boot_uuid: "x".into(), found: Some(("disk1s1".into(), 0)).into() };
+        assert_eq!(late.open().err().unwrap(), MOUNTED);
     }
 
     #[test]

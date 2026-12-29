@@ -262,4 +262,6 @@ for f in "$out"/* "$out"/.[!.]*; do
     case " manifest.json manifest.json.sig ${names[*]} " in *" $n "*) [ "$n" != "$linked" ] || die "$f holds Apple's kexts" ;; *) die "$f is not part of this release: take it away" ;; esac
 done
 [ -z "$private" ] || echo "  PRIVATE: may hold Apple's code, never upload it"
+# with a kit started-set.py insists on the new parts of the collection; a bare collection has no way to bring them
+[ -z "$private" ] || [ -z "$kc_file" ] || [ -n "$system_list" ] || echo "  NOTE: comes without the files for adding drivers: a driver somebody added is switched off, and none can be added until it is taken back"
 [ -z "$linked" ] || echo "  $linked is not there: every Mac links it, only its hash is in the manifest"

@@ -232,7 +232,25 @@ pub fn unpack(dir: &Path, to: &Path) -> Result<Record> {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
         f.write_all(&data)?;
     }
+    drop_unknown_roots(to)?;
     Ok(record)
+}
+
+/// The installers of 0.1.3 and 0.1.4 put the words of their list's comments and a mistyped id among the roots, and their link
+/// skipped what it didn't know. Today's stops there, and nobody could add a driver on those PCs any more. The archive was just
+/// checked: a root without a kext in it never was in this collection either.
+fn drop_unknown_roots(dir: &Path) -> Result<()> {
+    let cfg = config(dir)?;
+    let mut known: Vec<String> = find_bundles(&cfg.ext).into_iter().map(|(id, _)| id).collect();
+    known.extend(cfg.overrides.into_iter().map(|(id, _)| id));
+    if cfg.roots.iter().all(|r| known.contains(r)) {
+        return Ok(());
+    }
+    let at = dir.join(OPTIONS);
+    let mut j: J = serde_json::from_slice(&fs::read(&at)?)?;
+    j["roots"] = cfg.roots.iter().filter(|r| known.contains(r)).cloned().collect();
+    fs::write(&at, serde_json::to_vec_pretty(&j)?)?;
+    Ok(())
 }
 
 /// Takes the drivers `gone` out of the parts unpacked in `dir`. Their folders go too: whoever adds a driver keeps

@@ -40,7 +40,7 @@ extension RealSource {
     }
 
     func apply(_ state: DriverState, to facts: inout PCFacts) {
-        facts.driversNotReady = state.ready ? nil : DriverTrouble.sentence(state.whyNot ?? "")
+        facts.driversNotReadyCode = state.ready ? nil : state.whyNot ?? ""
         facts.driverRestartNeeded = state.restartNeeded
         let dates = ISO8601DateFormatter()
         facts.addedDrivers = state.drivers.map { driver in
@@ -145,7 +145,7 @@ extension RealSource {
                     let fault = error as? DriverFault ?? DriverFault("internal")
                     // the password window was closed: back to the question, nothing said
                     if fault.code == "cancelled" { model.lookingAt = .found(file) }
-                    else { model.lookingAt = Self.failed(fault) }
+                    else { model.lookingAt = Self.failed(fault, canGoBack: model.facts.earlier != nil) }
                 }
             }
         case .keepDriver(let driver):
@@ -163,8 +163,8 @@ extension RealSource {
         }
     }
 
-    static func failed(_ fault: DriverFault) -> LookingAt {
-        let why = refusal(fault.refused)?.sentence ?? DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb)
+    static func failed(_ fault: DriverFault, canGoBack: Bool = false) -> LookingAt {
+        let why = refusal(fault.refused)?.sentence ?? DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb, canGoBack: canGoBack)
         var details = [fault.code, fault.detail].compactMap { $0 }.joined(separator: ": ")
         if let names = fault.refused?.names ?? fault.names { details += "\n" + names.joined(separator: "\n") }
         return .failed(title: "The driver couldn't be added. Nothing was changed.", sentence: why, details: details)
@@ -189,7 +189,7 @@ extension RealSource {
             } catch {
                 let fault = error as? DriverFault ?? DriverFault("internal")
                 if fault.code != "cancelled" {
-                    model.facts.driverProblem = DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb)
+                    model.facts.driverProblem = DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb, canGoBack: model.facts.earlier != nil)
                 }
             }
         }

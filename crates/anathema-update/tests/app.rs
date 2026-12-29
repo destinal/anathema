@@ -552,7 +552,9 @@ fn a_failing_self_check_stops_before_the_swap() {
         let mut r = Rig::new();
         r.runner.fail = Some(exe);
         assert_eq!(r.apply(&r.stage("0.2.0", &bundle("0.2.0", ID))), Outcome::Failed);
-        assert!(r.message().contains("self check"), "{}", r.message());
+        assert!(r.message().contains("you keep the one you have") && !r.message().contains("exited"), "{}", r.message());
+        let log = fs::read_to_string(r.env.root().join("Library/Logs/Anathema/updater.log")).unwrap();
+        assert!(log.contains(&format!("{exe} failed its self check: {exe} exited with 1")), "the cause is in the log: {log}");
         r.assert_untouched(exe);
     }
 }
