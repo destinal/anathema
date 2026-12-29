@@ -67,6 +67,7 @@ struct PCFacts {
     var driversNotReady: String? { driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) } }
     var driverRestartNeeded = false
     var driverNotice: DriverNotice?
+    var driversLeftOut: DriversLeftOut?
     var administrator = true
     /// What the driver service has to say for the maker of a driver.
     var driverServiceReport: String?
@@ -115,7 +116,7 @@ enum PCAction {
     case retryGraphics
     /// Get what the cards need from their makers.
     case setUpCards, stopCards, restartForCards
-    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, readDriverNotice(Int)
+    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, useAllDrivers, readDriverNotice(Int)
 }
 
 @MainActor

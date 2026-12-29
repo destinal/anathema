@@ -108,6 +108,11 @@ pub struct Added {
 
 const USUAL: &str = "anathema/xkc.bin";
 
+/// Whether the next start is one on trial: it is told apart before anything is counted.
+pub fn trial_waits(esp: &mut impl Esp) -> bool {
+    esp.read(TRIAL).and_then(|r| Record::parse(&r)).is_some_and(|r| r.tries < 1)
+}
+
 /// The collection with added drivers this start uses, already counted; None: the usual one. `usable` says whether
 /// a collection's own list of system programs is whole.
 pub fn choose(esp: &mut impl Esp, usable: impl Fn(&[u8]) -> bool, log: &mut String) -> Option<Added> {

@@ -29,6 +29,8 @@ final class RealSource: PCSource {
     /// The driver service's own request that is under way.
     var call: DriverCall?
     var askedAboutDrivers = false
+    /// The drivers this start does without were not said yet when the app opened.
+    var leftOutIsNew = false
     /// The tests put their own in place of these.
     var cardProgram: () -> CardProgram = { CardProgram() }
     var online: () -> Bool = { CardProgram.online }

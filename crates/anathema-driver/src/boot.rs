@@ -7,6 +7,7 @@ use anathema_update::blockdev::Dev;
 use anathema_update::esp::EspOpener;
 use anathema_update::updater::{open_fs, remove_if, whole, Root};
 use anathema_xboot::added::{self, Record, KEPT, PLACES, RECORD_LEN, TRIAL};
+use anathema_xboot::panicloop;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 pub const USUAL: &str = "anathema/xkc.bin";
@@ -123,6 +124,29 @@ impl Boot<'_> {
             return Err(format!("{path} did not read back correctly"));
         }
         Ok(())
+    }
+
+    /// How the last starts went, by the loader's own count. None: it has not written one, or half of one.
+    pub fn starts(&self) -> Result<Option<panicloop::Record>, String> {
+        Ok(self.read(panicloop::RECORD)?.and_then(|r| panicloop::Record::parse(&r)))
+    }
+
+    /// This start is good. True: it had to be written.
+    pub fn close_start(&self) -> Result<bool, String> {
+        let r = self.starts()?.unwrap_or_default();
+        if !r.is_open() {
+            return Ok(false);
+        }
+        self.set_record(panicloop::RECORD, &r.closed().text())?;
+        Ok(true)
+    }
+
+    /// The next start uses all drivers again.
+    pub fn use_all(&self) -> Result<(), String> {
+        match self.starts()? {
+            Some(r) if r != r.all_on() => self.set_record(panicloop::RECORD, &r.all_on().text()),
+            _ => Ok(()),
+        }
     }
 
     pub fn off(&self, path: &str) -> Result<(), String> {

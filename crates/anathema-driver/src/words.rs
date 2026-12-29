@@ -61,6 +61,7 @@ pub fn fault(v: &Value) -> String {
         "trial-running" => "Another driver is being tried right now. Keep or remove it first.".into(),
         "unknown-driver" => "There is no added driver with this name. This shows them all: anathema-driver list".into(),
         "several-named" => format!("More than one driver has this name. Say which one by its id: {}", v["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+        "all-in-use" => "No drivers are left out of this start.".into(),
         "busy" => "Another change is being made right now. Try again in a minute.".into(),
         "too-big" => refused(v),
         c => format!("Something went wrong ({c} {}). Nothing was changed.", v["detail"].as_str().unwrap_or("")),
@@ -123,6 +124,9 @@ pub fn window(state: &Value) -> Option<(String, String, bool)> {
         };
         return Some((format!("You are trying the driver {n}"), format!("{so_far}Does it work? Then open Terminal and type:\n\nanathema-driver keep {}\n\nIf you do nothing, the next restart is without it.", quoted(n)), false));
     }
+    if state["left_out"]["new"] == true {
+        return left_out(&state["left_out"]);
+    }
     let n = &state["notice"];
     let name = n["name"].as_str().filter(|_| state["notice_new"] == true)?;
     let code = n["code"].as_str()?;
@@ -154,6 +158,46 @@ pub fn window(state: &Value) -> Option<(String, String, bool)> {
         Some((last, rest)) => format!("Drivers {name}, {} and {last}", rest.join(", ")),
     };
     Some((title, text.into(), !matches!(code, "trial-over" | "rejoined" | "set-aside")))
+}
+
+pub fn listed(all: &[&str]) -> String {
+    match all.split_last() {
+        None => String::new(),
+        Some((one, [])) => one.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why this start is without some drivers. There may be no network in it: all that is to be done stands here.
+pub fn left_out(l: &Value) -> Option<(String, String, bool)> {
+    let names = |k: &str| listed(&l[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>());
+    let (mut what, added) = (names("drivers"), names("added"));
+    if !added.is_empty() {
+        what += &format!(". It is also without {added}, which you added");
+    }
+    let by_hand = "open Terminal and type:\n\nanathema-driver use-all\n\nThen restart. Or open Anathema in Applications and click Turn On.";
+    Some(match l["why"].as_str()? {
+        "once" => (
+            "This start is without some drivers".into(),
+            format!("The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for {what}. There may be no network and no sound.\n\nYou don't have to do anything: the next restart uses them again. If that one goes wrong too, they stay off until you turn them on."),
+            true,
+        ),
+        "was" => (
+            "All drivers are in use again".into(),
+            "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it.\n\nYou don't have to do anything. If this start goes wrong too, they stay off until you turn them on.".into(),
+            false,
+        ),
+        "stay" => (
+            "Some drivers are off".into(),
+            format!("Twice this PC didn't get as far as the desktop with all drivers, and without some it did. The drivers for {what} are off until you turn them on. There may be no network and no sound.\n\nTo turn them on, {by_hand}"),
+            true,
+        ),
+        _ => (
+            "This start is without some drivers".into(),
+            format!("macOS stopped several times in a row while it was starting. This start leaves out the drivers for {what}.\n\nYou don't have to do anything: the next restart uses them again."),
+            true,
+        ),
+    })
 }
 
 #[cfg(test)]
