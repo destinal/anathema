@@ -21,8 +21,15 @@ jobs:
   # the companion app lives on main: built there at a pinned commit, with its own make-app.sh (needs Xcode 27)
   companion:
     name: Anathema.app for the stick (cancelled means not run)
-    runs-on: xcode-27
+    runs-on: macos-latest
     steps:
+      - name: Xcode 27 (this fork has no xcode-27 machine)
+        run: |
+          sw_vers; ls -d /Applications/Xcode*.app
+          x=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$x" ] || { echo "::error::no Xcode 27 on this machine"; exit 1; }
+          echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$x/Contents/Developer" xcodebuild -version
       - uses: actions/checkout@v7
         with:
           path: companion
