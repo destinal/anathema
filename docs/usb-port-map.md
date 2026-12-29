@@ -93,6 +93,26 @@ Where a board's ACPI tables are wrong or missing, put a text file on the stick's
 
 `\anathema\no-usb-map` turns the map off: macOS then keeps its first 15 ports.
 
+## Optional controller reset
+
+A map only helps after the controller starts. If one xHCI times out before a hub
+appears, the loader can halt and reset that controller after ExitBootServices.
+This is an experiment. Keep a keyboard on a different controller and a known
+working boot entry. Leave the option out for normal startup.
+
+Use the controller address and both IDs from the same boot log. For example,
+`anxusbreset=73:00.0@1b21:2426` selects segment zero, bus 73 hex, device 00,
+function 0 with vendor 1b21 and device 2426. A different PCI address or ID
+skips the reset. Multiple options also skip it. The existing `anxusbreset=1`
+requests all controllers and does not opt into temporary memory decoding.
+
+The loader rechecks the selected function and BAR. If firmware disabled both
+memory decoding and bus mastering at exit, the loader can temporarily enable
+memory decoding alone, then restore the command word. COM1 records the values
+and result after exit. The earlier EFI log only records selection. A successful
+reset still needs a separate test of hub discovery, input and network traffic.
+Remove the option to go back to the normal handoff.
+
 ## Finding the right ports
 
 Boot once and read `usb map` in `\anathema\boot.log`. It says how many ports the controller has and which are USB 3.
