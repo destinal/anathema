@@ -173,6 +173,22 @@ impl<W: World> Engine<W> {
         write_atomic(&self.dir.join("store.json"), &s.to_disk().map_err(internal)?, 0o600).map_err(internal)
     }
 
+    /// The memory as it will be once the boot partition is changed, on the drive before that is touched: a full drive
+    /// must be able to say "nothing was changed" and be right.
+    fn prepare(&self, s: &Store) -> Result<PathBuf, Bad> {
+        let next = self.dir.join("store.next");
+        write_atomic(&next, &s.to_disk().map_err(internal)?, 0o600).map_err(internal)?;
+        Ok(next)
+    }
+
+    /// The boot partition is changed, so whatever fails from here on, it is done: the next start reads the same there.
+    fn done(&self, next: &Path, s: &Store) {
+        if fs::rename(next, self.dir.join("store.json")).is_ok() {
+            let _ = self.publish(s);
+            self.sweep(s);
+        }
+    }
+
     /// What follows from a saved store: the list everybody reads, and the window after login. It reads the whole
     /// installed collection, so what runs at every start calls it without [`Self::changing`]: a shutdown waits for that.
     fn publish(&self, s: &Store) -> Result<(), Bad> {
@@ -572,20 +588,13 @@ impl<W: World> Engine<W> {
             return bad("not-in-trial");
         }
         s.keep(&now_rfc3339());
-        // The new memory takes its place on the drive before the boot partition is touched: a full drive must be able to
-        // say "nothing was changed" and be right.
-        let next = self.dir.join("store.next");
-        write_atomic(&next, &s.to_disk().map_err(internal)?, 0o600).map_err(internal)?;
+        let next = self.prepare(&s)?;
         if let Err(e) = self.boot().keep_trial() {
             // the record may be there in spite of the error: then the next start takes it for kept (Store::new_start)
             let _ = fs::remove_file(&next);
             return Err(internal(e));
         }
-        // It is kept now, whatever fails from here on: the next start reads the same from the boot partition.
-        if fs::rename(&next, self.dir.join("store.json")).is_ok() {
-            let _ = self.publish(&s);
-        }
-        self.sweep(&s);
+        self.done(&next, &s);
         self.answer(&s)
     }
 
@@ -600,12 +609,16 @@ impl<W: World> Engine<W> {
             return bad("unknown-driver");
         }
         let _held = self.world.hold_boot().ok_or(Bad("busy", json!({})))?;
-        self.boot().off(TRIAL).map_err(no_esp)?;
-        self.boot().tidy().map_err(no_esp)?;
         s.drivers.retain(|d| d.state != store::WAITING);
         s.trial = None;
-        self.save(&s)?;
-        self.sweep(&s);
+        let next = self.prepare(&s)?;
+        if let Err(e) = self.boot().off(TRIAL) {
+            let _ = fs::remove_file(&next);
+            return Err(no_esp(e));
+        }
+        // only leftovers: the next start tidies too
+        let _ = self.boot().tidy();
+        self.done(&next, &s);
         self.answer(&s)
     }
 
@@ -656,30 +669,38 @@ impl<W: World> Engine<W> {
         s.drivers[i].state = store::REMOVING.into();
         s.drivers[i].removed_from = s.kept.clone().filter(|_| was == store::KEPT);
         s.drivers[i].since = now_rfc3339();
+        // first that it is being removed: a start that finds this and the old collection keeps the driver
         self.save(&s)?;
+        let mut after = s.clone();
         if was == store::KEPT {
+            after.kept = new.as_ref().map(|(xkc, _)| sha256(xkc));
+        }
+        if !runs {
+            after.drivers.remove(i);
+        }
+        let next = self.prepare(&after)?;
+        let changed = (|| -> Result<(), Bad> {
+            if was != store::KEPT {
+                return Ok(());
+            }
             match &new {
                 Some((xkc, base)) => {
                     if sha256(&self.installed()?) != *base {
                         return bad("update-waiting");
                     }
                     let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
-                    self.boot().put(KEPT, xkc, base, &names.join(", ")).map_err(boot_fault)?;
-                    s.kept = Some(sha256(xkc));
+                    self.boot().put(KEPT, xkc, base, &names.join(", ")).map_err(boot_fault)
                 }
-                None => {
-                    self.boot().off(KEPT).map_err(no_esp)?;
-                    s.kept = None;
-                }
+                None => self.boot().off(KEPT).map_err(no_esp),
             }
+        })();
+        if let Err(e) = changed {
+            let _ = fs::remove_file(&next);
+            return Err(e);
         }
-        self.boot().tidy().map_err(no_esp)?;
-        if !runs {
-            s.drivers.remove(i);
-        }
-        self.save(&s)?;
-        self.sweep(&s);
-        self.answer(&s)
+        let _ = self.boot().tidy();
+        self.done(&next, &after);
+        self.answer(&after)
     }
 
     /// Plain text for a bug report: nothing that says who or where somebody is.
@@ -799,20 +820,18 @@ impl<W: World> Engine<W> {
         s.drivers[i].since = now_rfc3339();
         let (xkc, base) = self.joined(&s)?;
         s.kept = Some(sha256(&xkc));
-        // as in "keep": the new memory is on the drive before the boot partition is touched
-        let next = self.dir.join("store.next");
-        write_atomic(&next, &s.to_disk().map_err(internal)?, 0o600).map_err(internal)?;
+        let next = self.prepare(&s)?;
         let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
         if let Err(e) = self.boot().put(KEPT, &xkc, &base, &names.join(", ")) {
             let _ = fs::remove_file(&next);
             return Err(boot_fault(e));
         }
-        // it is kept now, whatever fails from here on
+        // publishing reads the whole collection, and a shutdown doesn't wait for that
         if fs::rename(&next, self.dir.join("store.json")).is_ok() {
             drop(changes);
             let _ = self.publish(&s);
+            self.sweep(&s);
         }
-        self.sweep(&s);
         self.answer(&s)
     }
 

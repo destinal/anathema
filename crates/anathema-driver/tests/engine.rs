@@ -56,11 +56,18 @@ static MOUNTED: AtomicBool = AtomicBool::new(false);
 /// Set: the partition of the test "slow" gives no answer.
 static SLOW: AtomicBool = AtomicBool::new(false);
 
+/// Run each time the partition of this image is opened: for what happens to the drive in the middle of a request.
+type Hook = (PathBuf, Box<dyn FnMut() + Send>);
+static ON_OPEN: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
 struct Image(PathBuf, Arc<AtomicI64>);
 impl EspOpener for Image {
     fn open(&self) -> Result<Box<dyn Dev>, String> {
         if MOUNTED.load(SeqCst) && self.0.parent().is_some_and(|p| p.to_string_lossy().contains("mounted")) {
             return Err("Could not open the boot partition: Resource busy (os error 16)".into());
+        }
+        for (_, hook) in ON_OPEN.lock().unwrap().iter_mut().filter(|h| h.0 == self.0) {
+            hook();
         }
         while SLOW.load(SeqCst) && self.0.to_string_lossy().contains("slow-look") {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1385,6 +1392,22 @@ impl FullDrive {
         let drive = FullDrive(at.clone());
         run("/bin/cp", &["-R".as_ref(), s.e.dir.as_ref(), at.join("Drivers").as_ref()]);
         s.e.dir = at.join("Drivers");
+        fill(&at);
+        drive
+    }
+    /// The same with room left, for now.
+    fn roomy(s: &mut Sys) -> FullDrive {
+        let drive = FullDrive::new(s);
+        drive.free();
+        drive
+    }
+    fn free(&self) {
+        fs::remove_file(self.0.join("fill")).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fill(at: &Path) {
         let mut fill = fs::File::create(at.join("fill")).unwrap();
         let mut piece = 1 << 20;
         while piece > 0 {
@@ -1392,11 +1415,6 @@ impl FullDrive {
                 piece /= 2;
             }
         }
-        drive
-    }
-    fn free(&self) {
-        fs::remove_file(self.0.join("fill")).unwrap();
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1436,4 +1454,76 @@ fn keep_of_a_set_aside_driver_on_a_full_drive() {
     drive.free();
     assert_eq!(s.restart(false), None);
     assert_eq!(s.states(), ["1.1 set-aside false"]);
+}
+
+// ------------------------------------------------------------- "remove" and a drive that takes nothing more
+
+/// A driver that waits for its restart, or a kept one.
+#[cfg(unix)]
+fn to_remove(tag: &str, kept: bool) -> Sys {
+    let s = system(tag);
+    assert_eq!(s.try_it(&s.mine("1.0"))["ok"], true);
+    if kept {
+        s.restart(false);
+        s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    }
+    s
+}
+
+/// "remove" says it couldn't: then the boot partition is as it was.
+#[cfg(unix)]
+fn refused_and_untouched(s: &Sys) -> Value {
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.remove(&ADMIN, "org.example.mine", &pw(), &mut |_| {}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    r
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_on_a_drive_that_takes_no_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    for (tag, kept) in [("rm-nowrite-waiting", false), ("rm-nowrite-kept", true)] {
+        let s = to_remove(tag, kept);
+        let dir = s.d.join("Drivers");
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        refused_and_untouched(&s);
+        mode(0o700);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn remove_on_a_full_drive() {
+    for (tag, kept) in [("rm-full-waiting", false), ("rm-full-kept", true)] {
+        let mut s = to_remove(tag, kept);
+        let _drive = FullDrive::new(&mut s);
+        assert_eq!(refused_and_untouched(&s)["code"], "disk-full", "{tag}");
+    }
+}
+
+/// The drive fills up after "remove" has begun: once the boot partition is changed, the answer says so.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_drive_fills_while_a_driver_is_removed() {
+    let mut s = to_remove("rm-fills", true);
+    s.restart(false);
+    let drive = FullDrive::roomy(&mut s);
+    let (at, state) = (drive.0.clone(), s.e.dir.join("state.json"));
+    let mut done = false;
+    ON_OPEN.lock().unwrap().push((s.img().into(), Box::new(move || {
+        if !done && fs::read_to_string(&state).is_ok_and(|t| t.contains("removing")) {
+            done = true;
+            fill(&at);
+        }
+    })));
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.remove(&ADMIN, "org.example.mine", &pw(), &mut |_| {}));
+    assert!(fs::read(s.img()).unwrap() != before, "{r}");
+    assert_eq!(r["ok"], true, "the boot partition was changed: {r}");
+    drive.free();
+    assert_eq!(s.restart(false), None);
+    assert!(s.states().is_empty());
 }
