@@ -90,11 +90,11 @@ extension RealSource {
         }
     }
 
-    /// A question or news about a driver is why the app was opened: it starts on that page.
     func openDriversIfAsked(_ model: PCModel) {
         guard driversOffered, drivers.isThere, !askedAboutDrivers else { return }
         askedAboutDrivers = true
-        if model.facts.driverNotice != nil || model.driverOnTrial?.state == .trying { model.go(.drivers) }
+        showAQuestion(model)
+        lookAgainWhenTheServiceHas(model)
     }
 
     func inspect(_ url: URL) async -> DriverFile {

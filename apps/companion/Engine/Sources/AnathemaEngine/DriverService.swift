@@ -56,6 +56,8 @@ public struct DriverState: Decodable, Sendable, Equatable {
     public var thisStart: String?
     public var drivers: [Added]
     public var notice: Notice?
+    /// The start the service wrote this in.
+    public var session: String?
     public var builtin: [BuiltIn]?
 
     /// The state inside the answer to `try`, `keep`, `remove` or `cancel`.

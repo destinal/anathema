@@ -192,6 +192,43 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(DriverTrouble.sentence("no-room", neededMB: 34, freeMB: 12).contains("34 MB, and 12 MB"))
     }
 
+    /// anathema-driver opens the app only when the key is there (mac.rs, notice).
+    @Test func theInfoPlistSaysThereIsADriversPage() throws {
+        let at = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "Info.plist")
+        let plist = try #require(NSDictionary(contentsOf: at))
+        #expect((plist["AnathemaDriversPage"] as? Int == 1) == source().driversOffered)
+    }
+
+    /// The service asks after a login: the app it opens starts on the Drivers page, also when it is there first.
+    @Test func theAppOpensOnTheDriversPageForAQuestion() async throws {
+        let at = FileManager.default.temporaryDirectory.appending(path: "state-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: at) }
+        func write(_ state: String, session: String) throws {
+            try Data("""
+            {"v":1,"ready":true,"restart_needed":false,"notice":null,"session":"\(session)",
+             "drivers":[{"id":"org.a","name":"Mine","version":"1","file":"a.zip","state":"\(state)","running":true}]}
+            """.utf8).write(to: at, options: .atomic)
+        }
+        let fake = FakeService(answer: nil)
+        var service = fake.service
+        service.stateFile = at
+        try write("on-trial", session: DriverSystem.bootSession)
+        let fresh = PCModel(source: source(service))
+        (fresh.source as! RealSource).readDrivers(fresh)
+        (fresh.source as! RealSource).openDriversIfAsked(fresh)
+        #expect(fresh.page == .drivers)
+        // the service has not looked at this start yet
+        try write("waiting-for-restart", session: "the start before")
+        let early = PCModel(source: source(service))
+        let real = early.source as! RealSource
+        real.readDrivers(early)
+        real.openDriversIfAsked(early)
+        #expect(early.page == .yourPC)
+        try write("on-trial", session: DriverSystem.bootSession)
+        await until("the question") { early.page == .drivers }
+        #expect(early.driverOnTrial?.state == .trying)
+    }
+
     @Test func tryGoesThroughTheSocketWithItsSteps() async throws {
         let fake = FakeService(answer: try sample("try-whole-answer.jsonl"))
         let steps = Steps()
