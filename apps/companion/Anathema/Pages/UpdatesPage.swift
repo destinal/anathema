@@ -130,6 +130,20 @@ struct UpdatesPage: View {
             top("Look for updates", model.lastCheck.map { "Last checked: \($0.spoken)" } ?? "This PC hasn't looked yet.") {
                 Button("Check Now") { model.checkAgain() }
             }
+        case .newer where model.facts.newerOut?.refused == true:
+            // no way to the page: what lies there may not be the project's
+            top("A newer version is out", "This app couldn't make sure that Anathema \(model.facts.newerOut?.version ?? "") really comes from the Anathema project, so it won't install it. Nothing was changed. Try again later.") {
+                Button("Check Now") { model.checkAgain() }
+            }
+        case .newer:
+            top("A newer version is out", "Anathema \(model.facts.newerOut?.version ?? "") can't be installed from here. See the release notes.") {
+                VStack(alignment: .trailing) {
+                    if let page = model.facts.newerOut?.page {
+                        Button("Open Release Notes…") { openURL(page) }.buttonStyle(.borderedProminent)
+                    }
+                    Button("Check Now") { model.checkAgain() }
+                }
+            }
         case .partly:
             top("No newer version of this app",
                 "This app can't check macOS, the boot loader or drivers on this PC. The releases page shows the newest versions.") {

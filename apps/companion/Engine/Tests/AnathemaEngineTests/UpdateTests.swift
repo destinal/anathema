@@ -72,6 +72,30 @@ final class UpdateTests: XCTestCase {
         XCTAssertGreaterThan(answer.system?.bytes ?? 0, 0)
     }
 
+    func testANewerReleaseWithoutAPackageIsSaid() async throws {
+        let feed = Feed()
+        feed.releases = [("installer-v0.2.0", ["Anathema-macos-0.2.0.zip"])]
+        let answer = await feed.updates.check(app: "0.2.0", system: "0.1.4")
+        XCTAssertEqual([answer.app == nil, answer.system == nil, answer.failed], [true, true, false])
+        XCTAssertEqual(answer.newerOut?.version, "0.2.0")
+        XCTAssertEqual(answer.newerOut?.page.lastPathComponent, "installer-v0.2.0")
+        // the same release on a PC that has it, and a withdrawn one
+        let same = await feed.updates.check(app: "0.2.0", system: "0.2.0")
+        XCTAssertNil(same.newerOut)
+        feed.withdrawn = ([], ["0.2.0"])
+        let gone = await feed.updates.check(app: "0.2.0", system: "0.1.4")
+        XCTAssertNil(gone.newerOut)
+    }
+
+    func testAReleaseWithAPackageIsOfferedNotOnlySaid() async throws {
+        let feed = Feed()
+        feed.releases = [("installer-v0.3.0", [])]
+        try feed.release("app-v0.3.0", version: "0.3.0", kind: "app")
+        let answer = await feed.updates.check(app: "0.2.0", system: "0.2.0")
+        XCTAssertEqual(answer.app?.version, "0.3.0")
+        XCTAssertNil(answer.newerOut)
+    }
+
     func testTheOldTagAndTheFirstBetasGetNoSystemUpdate() async throws {
         let feed = Feed()
         try feed.release("system-v0.3.1", version: "0.3.1")
@@ -92,11 +116,28 @@ final class UpdateTests: XCTestCase {
         try feed.release("app-v0.3.0", version: "0.3.0", kind: "app", signedBy: Curve25519.Signing.PrivateKey())
         let unsigned = await feed.updates.check(app: "0.2.0", system: nil)
         XCTAssertNil(unsigned.app)
+        XCTAssertFalse(unsigned.failed)
+        XCTAssertEqual(unsigned.newerOut?.version, "0.3.0", "refused is not up to date")
+        XCTAssertEqual(unsigned.newerOut?.refused, true)
+        XCTAssertFalse(feed.asked.contains { $0.hasSuffix("Anathema.app.tar") }, "nothing of it is downloaded")
+        // the same for the system
+        feed.releases = []
+        try feed.release("system-update-v0.3.1", version: "0.3.1", signedBy: Curve25519.Signing.PrivateKey())
+        let system = await feed.updates.check(app: "0.2.0", system: "0.2.0")
+        XCTAssertNil(system.system)
+        XCTAssertEqual(system.newerOut?.version, "0.3.1")
+        XCTAssertEqual(system.newerOut?.refused, true)
+        // a signature that can't be fetched now says nothing about it
+        feed.files["system-update-v0.3.1/manifest.json.sig"] = nil
+        let cut = await feed.updates.check(app: "0.2.0", system: "0.2.0")
+        XCTAssertTrue(cut.failed)
+        XCTAssertNil(cut.newerOut)
         feed.releases = []
         try feed.release("app-v0.3.0", version: "0.3.0", kind: "app")
         feed.withdrawn.app = ["0.3.0"]
         let withdrawn = await feed.updates.check(app: "0.2.0", system: nil)
         XCTAssertNil(withdrawn.app)
+        XCTAssertNil(withdrawn.newerOut)
         XCTAssertFalse(withdrawn.failed)
     }
 

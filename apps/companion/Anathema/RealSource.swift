@@ -99,6 +99,7 @@ final class RealSource: PCSource {
         facts.checkFailed = answer.failed
         facts.checkedNow = true
         facts.systemChecked = answer.systemChecked
+        facts.newerOut = answer.newerOut
         facts.components.removeAll { $0.name == "Anathema" }
         for i in facts.components.indices {
             let name = facts.components[i].name
@@ -157,6 +158,7 @@ final class RealSource: PCSource {
             var f = PCFacts()
             f.checkedNow = false
             f.systemChecked = false
+            f.newerOut = nil
             f.kind = PCKind(chassis: r.chassis, battery: battery)
             f.name = r.name ?? PCFacts.unnamed
             f.drive = r.drive
