@@ -362,8 +362,8 @@ struct DriversLeftOut: Equatable {
         if !added.isEmpty { what += ". It is also without \(added.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))), which you added" }
         if back { return "Restart, and all drivers are used again." }
         let more = off.isEmpty || why == "stay" ? "" : " The drivers for \(listed(off)) stay off until you turn them on."
+        if why == "twice" { return "macOS stopped more than once while it was starting, and the drivers for \(listed(off)) are the likely cause. They are off until you turn them on. Everything else is in use." }
         let text = switch why {
-        case "twice": return "macOS stopped more than once while it was starting, and the drivers for \(listed(off)) are the likely cause. They are off until you turn them on. Everything else is in use."
         case "once": "The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for \(what). The next restart uses them again. If that one goes wrong too, they stay off until you turn them on."
         case "was": "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it. If this start goes wrong too, they stay off until you turn them on."
         case "stay": "Twice this PC didn't get as far as the desktop with all drivers, or it was turned off or lost its power before that. The drivers for \(what) are off until you turn them on."
