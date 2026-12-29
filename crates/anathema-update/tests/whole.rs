@@ -1178,6 +1178,7 @@ fn the_mac_makes_the_new_files_itself() {
     let said = status()["message"].as_str().unwrap().to_string();
     assert!(said.contains("anathema/xcp3.bin is not the one the update was tried with") && said.contains("Nothing was prepared"), "{said}");
     assert!(!folder.join("kit/bin").exists() && !folder.join("keep/runs").exists(), "the work began");
+    assert!(!Paths::new(pc.env.root()).work().join("incoming").exists(), "the refused kit is still there");
 
     // a system the list does not know: said then too, and nothing on the Mac is touched
     let own = pc.env.root().join("usr/bin/p0");
@@ -1188,6 +1189,7 @@ fn the_mac_makes_the_new_files_itself() {
     let said = status()["message"].as_str().unwrap().to_string();
     assert!(said.contains("/usr/bin/p0: not the file of a released version") && said.contains("Nothing was prepared"), "{said}");
     assert!(!folder.join("kit/bin").exists() && !folder.join("keep/runs").exists(), "the work began");
+    assert!(!Paths::new(pc.env.root()).work().join("incoming").exists(), "the refused kit is still there");
     assert_eq!(fs::read(&own).unwrap(), b"altered");
     fs::write(&own, was).unwrap();
 

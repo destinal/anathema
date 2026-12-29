@@ -126,6 +126,8 @@ impl Updater<'_> {
                 Outcome::Nothing
             }
             Err(e) => {
+                // a kit that is refused leaves nothing of its size behind
+                let _ = fs::remove_dir_all(self.paths.work().join("incoming"));
                 self.log(&format!("prepare failed: {e}"));
                 self.set("failed", "prepare", &version, "verify", 0.0, &format!("{} Your system is unchanged.", e.trim_end()));
                 Outcome::Failed
