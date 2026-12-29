@@ -144,6 +144,9 @@ impl Drop for Parts {
     }
 }
 
+#[path = "again.rs"]
+mod again;
+
 impl<W: World> Engine<W> {
     fn boot(&self) -> Boot<'_> {
         Boot(self.world.esp())
@@ -256,8 +259,10 @@ impl<W: World> Engine<W> {
             store::OFF_BAD => d.running,
             _ => false,
         }) || s.left_out.as_ref().is_some_and(|l| l.back);
+        let retry_waits = self.retry_waits();
         json!({
-            "v": 1, "written": now_rfc3339(), "ready": why.is_none(), "why_not": why, "restart_needed": restart,
+            "v": 1, "written": now_rfc3339(), "ready": why.is_none(), "why_not": why, "restart_needed": restart || retry_waits,
+            "turned_off": left_out.as_ref().map(|l| self.left_out_here(l)).unwrap_or_default(), "retry_waits": retry_waits,
             "this_start": if trial { "trial" } else { "normal" }, "drivers": drivers,
             "notice": s.notice, "notice_new": s.notice.is_some() && s.notice_session == s.session, "session": s.session, "left_out": s.left_out,
             "builtin": left_out.as_ref().map(|l| self.builtin(s, l)).unwrap_or_default(),
@@ -736,7 +741,10 @@ impl<W: World> Engine<W> {
         let todo = s.new_start(&Start {
             session: &session, now: &now, with, base: &base, ended_well: self.ended_well(&s.session.clone()),
             trial: boot.record(TRIAL).map_err(no_esp)?, kept: boot.record(KEPT).map_err(no_esp)?,
-            left_out: boot.starts().map_err(no_esp)?.and_then(|r| Some((why_out(&r)?, r.left_out().into_iter().map(Into::into).collect()))),
+            left_out: boot.starts().map_err(no_esp)?.and_then(|r| {
+                let words = |v: Vec<&str>| v.into_iter().map(Into::into).collect();
+                Some((why_out(&r)?, words(r.left_out()), words(r.stay_off())))
+            }),
         });
         // it can take a minute after a login until all is read, and the PC can be off again by then
         if s.left_out.as_ref().is_some_and(|l| l.new) {
@@ -746,6 +754,7 @@ impl<W: World> Engine<W> {
         if !self.list_is_current() && !todo.join_again {
             let _ = self.unpacked();
         }
+        self.list_left_out();
         let mut changes = None;
         if todo != Default::default() {
             // not "quiet": a system update that waits for its restart has nothing to do with these files
@@ -954,10 +963,12 @@ impl<W: World> Engine<W> {
 /// Why this start is without some drivers, None when it has all. "was": the last one was without them.
 fn why_out(r: &Starts) -> Option<&'static str> {
     match r.safe() {
-        Safe::Trial => Some("was"),
+        Safe::Trial if r.stay_off().is_empty() => Some("was"),
         _ if r.left_out().is_empty() => None,
-        Safe::Once => Some("once"),
         Safe::Stay => Some("stay"),
+        // the rest is in use, or comes back by itself
+        _ if !r.more_than_off() => Some("twice"),
+        Safe::Once => Some("once"),
         _ => Some("panics"),
     }
 }

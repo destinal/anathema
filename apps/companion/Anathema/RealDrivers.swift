@@ -45,12 +45,14 @@ extension RealSource {
     func apply(_ state: DriverState, to facts: inout PCFacts) {
         // said on every PC, also while adding drivers isn't offered
         facts.driversLeftOut = state.leftOut.map {
-            DriversLeftOut(why: $0.why, drivers: $0.drivers, added: $0.added ?? [], back: $0.back == true)
+            DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
         }
         leftOutIsNew = state.leftOut?.new == true
         guard driversOffered else { return }
         facts.driversNotReadyCode = state.ready ? nil : state.whyNot ?? ""
         facts.driverRestartNeeded = state.restartNeeded
+        facts.turnedOffDrivers = (state.turnedOff ?? []).map(\.name)
+        facts.driverRetryWaits = state.retryWaits == true
         let dates = ISO8601DateFormatter()
         facts.addedDrivers = state.drivers.map { driver in
             let kind: AddedDriver.State = switch driver.state {
@@ -169,6 +171,8 @@ extension RealSource {
             change(["do": "use-all"], password: false, model)
         case .restartForDrivers:
             restart(model)
+        case .retryDrivers:
+            change(["do": "retry"], password: true, model)
         default:
             break
         }

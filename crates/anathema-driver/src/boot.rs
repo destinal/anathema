@@ -141,6 +141,10 @@ impl Boot<'_> {
         Ok(true)
     }
 
+    pub fn put_starts(&self, r: &panicloop::Record) -> Result<(), String> {
+        self.set_record(panicloop::RECORD, &r.text())
+    }
+
     /// The next start uses all drivers again.
     pub fn use_all(&self) -> Result<(), String> {
         match self.starts()? {

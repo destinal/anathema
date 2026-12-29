@@ -56,6 +56,7 @@ enum DriverTrouble {
         case "no-boot-partition": "The partition this PC starts from wasn't found. Tell us in Report."
         case "not-in-trial": "It can only be kept while it is on trial. Add the file again to try it once more."
         case "unknown-driver": "It is no longer in the list."
+        case "nothing-left-out": "No driver of this PC is turned off any more."
         case "busy": "Something else is being added or removed. Try again in a moment."
         default: "Try again. If it keeps happening, tell us in Report."
         }
@@ -317,6 +318,7 @@ extension PCModel {
     func removeDriver(_ driver: AddedDriver) { source.perform(.removeDriver(driver), on: self) }
     func useAllDrivers() { source.perform(.useAllDrivers, on: self) }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
+    func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
     func readDriverNotice() {
         guard let notice = facts.driverNotice else { return }
         source.perform(.readDriverNotice(notice.n), on: self)
@@ -341,26 +343,32 @@ enum LookingAt: Identifiable, Equatable {
 struct DriversLeftOut: Equatable {
     var why: String
     var drivers: [String]
+    /// Those that macOS stopped with twice in a row.
+    var off: [String] = []
     var added: [String] = []
     var back = false
 
-    /// They stay off until a person turns them on.
-    var stay: Bool { why == "stay" }
+    /// Some stay off until a person turns them on.
+    var stay: Bool { why == "stay" || !off.isEmpty }
 
     /// This start has them all: the last one was without, and nobody was told then.
     var over: Bool { why == "was" }
 
-    var title: String { over ? "All drivers are in use again" : stay ? "Some drivers are off" : "This start is without some drivers" }
+    var title: String { over ? "All drivers are in use again" : why == "stay" || why == "twice" ? "Some drivers are off" : "This start is without some drivers" }
 
     var about: String {
-        var what = drivers.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+        func listed(_ names: [String]) -> String { names.formatted(.list(type: .and).locale(Locale(identifier: "en_US"))) }
+        var what = listed(why == "stay" ? drivers : drivers.filter { !off.contains($0) })
         if !added.isEmpty { what += ". It is also without \(added.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))), which you added" }
         if back { return "Restart, and all drivers are used again." }
-        return switch why {
+        let more = off.isEmpty || why == "stay" ? "" : " The drivers for \(listed(off)) stay off until you turn them on."
+        let text = switch why {
+        case "twice": return "macOS stopped more than once while it was starting, and the drivers for \(listed(off)) are the likely cause. They are off until you turn them on. Everything else is in use."
         case "once": "The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for \(what). The next restart uses them again. If that one goes wrong too, they stay off until you turn them on."
         case "was": "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it. If this start goes wrong too, they stay off until you turn them on."
-        case "stay": "Twice this PC didn't get as far as the desktop with all drivers, and without some it did. The drivers for \(what) are off until you turn them on."
+        case "stay": "Twice this PC didn't get as far as the desktop with all drivers, or it was turned off or lost its power before that. The drivers for \(what) are off until you turn them on."
         default: "macOS stopped several times in a row while it was starting. This start leaves out the drivers for \(what). The next restart uses them again."
         }
+        return text + more
     }
 }
