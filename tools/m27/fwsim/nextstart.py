@@ -95,6 +95,9 @@ class Pc:
     # ---- the PC
     def on(self, drives=("other", "ours"), readonly=False):
         self.off()
+        # a shared test box has one VM at a time: somebody else's goes first
+        while subprocess.run(["pgrep", "-f", "^qemu-system"], capture_output=True).returncode == 0:
+            time.sleep(5)
         self.log, port, self.qmp_at, self.gdb_at = self.dir / "serial.log", WORK / "s", WORK / "q", WORK / "g"
         for f in (self.log, port, self.qmp_at, self.gdb_at):
             f.unlink(missing_ok=True)
