@@ -117,6 +117,15 @@ extern "C" {
 /// "no screen" when macOS only has the one it makes up for a PC without any; None: there is no answer. A daemon of the system is told about the windows of whoever has the screen (seen in 0.1.2, before
 /// and after a login). CoreGraphics is opened only here: the updater itself never talks to WindowServer.
 pub fn windows(server: i64) -> Option<&'static str> {
+    shown(server, false)
+}
+
+/// The same for somebody who has to know whether the desktop is drawn: "picture" when the desktop picture is there.
+pub fn picture(server: i64) -> Option<&'static str> {
+    shown(server, true)
+}
+
+fn shown(server: i64, picture: bool) -> Option<&'static str> {
     const ON_SCREEN: u32 = 1;
     // SAFETY: the signature of CGWindowListCopyWindowInfo; the array follows the create rule, what it holds the get rule
     unsafe {
@@ -145,13 +154,18 @@ pub fn windows(server: i64) -> Option<&'static str> {
                 if b.is_null() {
                     return None;
                 }
-                Some((number(w, "kCGWindowOwnerPID")? as i64, number(b, "Width")?, number(b, "Height")?))
+                let layer = number(w, "kCGWindowLayer").unwrap_or(0.0) as i64;
+                Some(((number(w, "kCGWindowOwnerPID")? as i64, number(b, "Width")?, number(b, "Height")?), layer))
             })
             .collect();
         // WindowServer's own background is always there: without it this is no answer
         if all.is_empty() {
             return None;
         }
+        if picture && crate::trial::desktop_picture(&all, server) {
+            return Some("picture");
+        }
+        let all: Vec<_> = all.into_iter().map(|(w, _)| w).collect();
         if crate::trial::usable(&all, server) {
             return Some("window");
         }

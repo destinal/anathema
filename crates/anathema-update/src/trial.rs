@@ -13,6 +13,8 @@ const STUCK: u32 = 300 / 5;
 const GIVE_UP: u32 = 900 / 5;
 /// Whoever stands before a dead keyboard has switched the PC off long before that.
 const NOBODY_HERE: u32 = 1800 / 5;
+/// Nothing drawn for so long after the helper began: a shutdown asked for now, over ssh say, can be because of that.
+const TOO_LATE: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sight {
@@ -31,6 +33,8 @@ pub struct Seen {
     /// the processes that show the login window, None while one is missing
     pub session: Option<String>,
     pub sight: Sight,
+    /// the desktop picture is drawn: until then the screen behind a login is black, whatever windows there are
+    pub picture: bool,
     /// somebody is logged in over ssh at this moment
     pub ssh: bool,
     /// for how long no key was pressed and no mouse moved
@@ -44,21 +48,54 @@ pub enum Trial {
     Stuck,
     /// a request came in between
     Asked,
+    /// macOS is being shut down or restarted in order
+    Down(End),
+}
+
+/// What a start says that ended in order before it was `Passed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// somebody had got in
+    Good,
+    /// nobody had, and nothing kept them from it
+    Open,
+    /// there was nothing to log in at: it counts like one that was cut off
+    Bad,
+}
+
+/// macOS goes down in order (down.rs).
+#[derive(Clone, Copy, Debug)]
+pub struct Down {
+    /// since the helper began
+    pub after: Duration,
+    /// a key was pressed or the mouse moved in that time
+    pub touched: bool,
 }
 
 /// Waits as long as it takes for a login while there is a window: whoever can't log in turns the PC off and on again, and
 /// the loader goes back after three such starts. `nobody` is called once when the PC has stood ready for half an hour and
 /// nobody has touched it: that start is not one of the three.
-pub fn watch(look: &dyn Fn() -> Seen, asked: &dyn Fn() -> bool, nobody: &dyn Fn(), nap: &dyn Fn(Duration)) -> Trial {
+///
+/// A shutdown in order ends the wait early, `nap` says so. The power button can't be its cause: our ACPI driver never hands
+/// it to macOS, and holding it cuts the power. So somebody chose it, at a screen or over ssh, or an empty battery did. It
+/// also ends a look, which then has no answer (None): on a busy PC one can take longer than launchd waits for this helper.
+pub fn watch(look: &dyn Fn() -> Option<Seen>, asked: &dyn Fn() -> bool, nobody: &dyn Fn(), nap: &dyn Fn(Duration) -> Option<Down>) -> Trial {
     let (mut last, mut same, mut without, mut since, mut ready) = ((None, Sight::Nothing), 0, 0, 0, 0);
     // the processes that have shown a window: it may go again when nobody touches the PC
     let mut shown = None;
     let (mut over_ssh, mut idle, mut touched) = (false, None, false);
+    let mut end = Ending::default();
     loop {
         if asked() {
             return Trial::Asked;
         }
-        let seen = look();
+        let Some(seen) = look() else {
+            if let Some(down) = nap(Duration::ZERO) {
+                return Trial::Down(end.says(down));
+            }
+            continue;
+        };
+        end.look(&seen);
         let now = (seen.session, seen.sight);
         same = if now.0.is_some() && now == last { same + 1 } else { 0 };
         if matches!(now.1, Sight::LoginWindow | Sight::Desktop) && now.0 != shown {
@@ -95,7 +132,55 @@ pub fn watch(look: &dyn Fn() -> Seen, asked: &dyn Fn() -> bool, nobody: &dyn Fn(
             return Trial::Stuck;
         }
         last = now;
-        nap(LOOK_EVERY);
+        if let Some(down) = nap(LOOK_EVERY) {
+            return Trial::Down(end.says(down));
+        }
+    }
+}
+
+/// What the looks have shown, for a start that ends in order.
+#[derive(Default)]
+struct Ending {
+    /// the processes of the last look that found them, and how often others had taken their place
+    session: Option<String>,
+    falls: u32,
+    login_window: bool,
+    /// a window, on a screen that is there
+    window: bool,
+    ssh: bool,
+    /// the processes that have drawn a desktop
+    desktop: Option<String>,
+}
+
+impl Ending {
+    fn look(&mut self, seen: &Seen) {
+        self.ssh |= seen.ssh;
+        if seen.session.is_some() && seen.session != self.session {
+            self.falls += u32::from(self.session.is_some());
+            self.session = seen.session.clone();
+        }
+        self.login_window |= seen.sight == Sight::LoginWindow;
+        self.window |= seen.sight == Sight::LoginWindow || seen.picture;
+        if seen.picture {
+            self.desktop = seen.session.clone();
+        }
+    }
+
+    fn says(&self, down: Down) -> End {
+        // WindowServer crashes again and again: a graphics driver can do that
+        if self.falls >= 2 {
+            return End::Bad;
+        }
+        // other processes since then: a login that was thrown out again looks like that
+        let desktop = self.desktop.is_some() && self.desktop == self.session;
+        // a desktop that came by itself (automatic login) can stand on a screen that is black
+        if desktop && (self.login_window || down.touched) || self.ssh && self.window {
+            End::Good
+        } else if self.window || down.after < TOO_LATE {
+            End::Open
+        } else {
+            End::Bad
+        }
     }
 }
 
@@ -114,11 +199,11 @@ pub fn over_ssh(ps: &str) -> bool {
     })
 }
 
-/// `console`: the user id that owns the console, `windows`: what `windows` of mac.rs printed, None when it could not tell.
+/// `console`: the user id that owns the console, `windows`: what `picture` of mac.rs printed, None when it could not tell.
 pub fn sight(console: u32, windows: Option<&str>) -> Sight {
     match (console >= 501, windows.map(str::trim)) {
-        (true, Some("window") | None) => Sight::Desktop,
-        (false, Some("window")) => Sight::LoginWindow,
+        (true, Some("window" | "picture") | None) => Sight::Desktop,
+        (false, Some("window" | "picture")) => Sight::LoginWindow,
         // logged in and nothing drawn: no reason to restart under them, and none to call it good
         (true, _) => Sight::Unknown,
         (false, Some("nothing")) => Sight::Nothing,
@@ -133,23 +218,40 @@ pub fn usable(windows: &[(i64, f64, f64)], window_server: i64) -> bool {
     windows.iter().any(|(pid, w, h)| *pid != window_server && *w >= 600.0 && *h >= 400.0)
 }
 
+/// Is the desktop picture there, a window below the Finder's icons? While the screen is still black after a login, the Dock
+/// and the Finder already have windows as big as the screen, with nothing in them (seen in 27.3, for up to 100 s).
+/// Each window as for `usable`, and its layer.
+pub fn desktop_picture(windows: &[((i64, f64, f64), i64)], window_server: i64) -> bool {
+    const ICONS: i64 = -2147483603;
+    windows.iter().any(|(w, layer)| *layer < ICONS && usable(&[*w], window_server))
+}
+
 /// The output of a command that may hang when WindowServer does.
 pub fn output_within(command: &mut std::process::Command, limit: Duration) -> Option<String> {
+    output_unless(command, limit, &|| false)
+}
+
+/// The same, given up as soon as `stop` says so.
+pub fn output_unless(command: &mut std::process::Command, limit: Duration, stop: &dyn Fn() -> bool) -> Option<String> {
     use std::process::Stdio;
     let mut c = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut from = c.stdout.take()?;
+    // a list of all processes is more than the pipe holds
+    let text = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut from, &mut out).map(|_| String::from_utf8_lossy(&out).into_owned()).ok()
+    });
     let end = std::time::Instant::now() + limit;
     loop {
         match c.try_wait() {
-            // a few words: they fit into the pipe
-            Ok(Some(s)) if s.success() => {
-                let mut out = String::new();
-                std::io::Read::read_to_string(&mut c.stdout.take()?, &mut out).ok()?;
-                return Some(out);
-            }
-            Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+            Ok(Some(s)) if s.success() => return text.join().ok()?,
+            Ok(None) if std::time::Instant::now() < end && !stop() => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = c.kill();
-                let _ = c.wait();
+                // one that hangs in the kernel does not even end at that, and there is no time to wait for it
+                if !stop() {
+                    let _ = c.wait();
+                }
                 return None;
             }
         }
