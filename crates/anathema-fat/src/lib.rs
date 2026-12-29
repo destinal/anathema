@@ -45,6 +45,8 @@ const SECTOR: u64 = 512;
 const DIR: u8 = 0x10;
 const LABEL: u8 = 0x08;
 const LONG: u8 = 0x0F;
+/// The first byte of an entry that was removed.
+const GONE: u8 = 0xE5;
 
 /// The `swap=` lines of a text that ends with `end`, none if it does not: then it was cut short.
 pub fn swaps(text: &str) -> Vec<Swap> {
@@ -177,6 +179,39 @@ fn io(e: String) -> String {
     format!("the boot partition: {e}")
 }
 
+/// One of a folder's places, and where it is on the partition.
+struct Slot {
+    at: u64,
+    raw: [u8; 32],
+}
+
+/// What each part of a long name says about the short name it belongs to.
+fn checksum(short: &[u8]) -> u8 {
+    short.iter().fold(0, |sum: u8, c| sum.rotate_right(1).wrapping_add(*c))
+}
+
+/// The long name of the last of `slots`, and where its parts are. They stand right before the entry, the first one next
+/// to it, are numbered and carry the checksum of the short name. A power cut leaves parts whose entry was never written or
+/// is gone, and any file, another system's too, can get the place after them: taken for its name, it would be ours.
+fn long_name(slots: &[Slot]) -> Option<(String, Vec<u64>)> {
+    let (e, before) = slots.split_last()?;
+    let (sum, mut text, mut parts) = (checksum(&e.raw[..11]), Vec::<u16>::new(), vec![]);
+    for (n, s) in (1u8..=20).zip(before.iter().rev()) {
+        let r = &s.raw;
+        if r[11] & 0x3F != LONG || r[0] & !0x40 != n || r[13] != sum {
+            return None;
+        }
+        text.extend([&r[1..11], &r[14..26], &r[28..32]].concat().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+        parts.push(s.at);
+        if r[0] & 0x40 != 0 {
+            // a name that fills its parts has no end mark
+            let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+            return Some((String::from_utf16_lossy(&text[..end]), parts));
+        }
+    }
+    None
+}
+
 fn short_name(e: &[u8]) -> String {
     let part = |b: &[u8]| String::from_utf8_lossy(b).trim_end().to_string();
     match (part(&e[..8]), part(&e[8..11])) {
@@ -249,37 +284,34 @@ impl<D: Disk> Fat<D> {
         Err("a folder of the boot partition is damaged".into())
     }
 
-    fn entries(&mut self, folder: Option<u64>) -> Result<Vec<Entry>, String> {
-        let (mut all, mut long, mut parts) = (vec![], Vec::<u16>::new(), vec![]);
+    /// The places of a folder up to its end mark, 32 bytes each.
+    fn slots(&mut self, folder: Option<u64>) -> Result<Vec<Slot>, String> {
+        let mut all = vec![];
         for (start, len) in self.pieces(folder)? {
             for (i, e) in self.read(start, len)?.chunks_exact(32).enumerate() {
-                let at = start + 32 * i as u64;
-                match (e[0], e[11]) {
-                    (0, _) => return Ok(all),
-                    (0xE5, _) => {
-                        long.clear();
-                        parts.clear();
-                    }
-                    (_, a) if a & 0x3F == LONG => {
-                        // the parts of a long name stand before the entry, the last one first
-                        let part = [&e[1..11], &e[14..26], &e[28..32]].concat();
-                        parts.push(at);
-                        long.splice(0..0, part.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
-                    }
-                    (_, a) => {
-                        let end = long.iter().position(|c| *c == 0 || *c == 0xFFFF).unwrap_or(long.len());
-                        let name = if long.is_empty() { short_name(e) } else { String::from_utf16_lossy(&long[..end]) };
-                        long.clear();
-                        let long = core::mem::take(&mut parts);
-                        if a & LABEL == 0 {
-                            let place = Place { high: [e[20], e[21]], low: [e[26], e[27]], size: [e[28], e[29], e[30], e[31]] };
-                            all.push(Entry { at, long, name, short: e[..11].try_into().unwrap(), place, dir: a & DIR != 0 });
-                        }
-                    }
+                if e[0] == 0 {
+                    return Ok(all);
                 }
+                all.push(Slot { at: start + 32 * i as u64, raw: e.try_into().unwrap() });
             }
         }
         Ok(all)
+    }
+
+    fn entries(&mut self, folder: Option<u64>) -> Result<Vec<Entry>, String> {
+        let slots = self.slots(folder)?;
+        let names = slots.iter().enumerate().filter(|(_, s)| s.raw[0] != GONE && s.raw[11] & LABEL == 0);
+        Ok(names.map(|(i, s)| {
+            let (e, long) = (&s.raw, long_name(&slots[..=i]));
+            Entry {
+                at: s.at,
+                name: long.as_ref().map_or_else(|| short_name(e), |l| l.0.clone()),
+                long: long.map_or(vec![], |l| l.1),
+                short: e[..11].try_into().unwrap(),
+                place: Place { high: [e[20], e[21]], low: [e[26], e[27]], size: [e[28], e[29], e[30], e[31]] },
+                dir: e[11] & DIR != 0,
+            }
+        }).collect())
     }
 
     /// `path` with `/` between its parts, in any case. None: it is not there.
@@ -350,11 +382,12 @@ impl<D: Disk> Fat<D> {
     pub fn mend(&mut self) -> Result<Vec<String>, String> {
         let mut done = vec![];
         // on a shared boot partition the rest of EFI/BOOT is another system's, and a loader in use is never removed
-        for (folder, ours) in [("anathema", ""), ("EFI/BOOT", "BOOTX64.EFI."), ("EFI/Anathema", "BOOTX64.EFI.")] {
+        const LOADERS: &[&str] = &["BOOTX64.EFI.new", "BOOTX64.EFI.prev", "BOOTX64.EFI.prev.new", "BOOTX64.EFI.prev-absent"];
+        for (folder, ours) in [("anathema", None), ("EFI/BOOT", Some(LOADERS)), ("EFI/Anathema", Some(LOADERS))] {
             let Some(f) = self.look(folder, true)? else { continue };
             for e in self.entries(Some(u64::from(f.place.first())))? {
                 let first = u64::from(e.place.first());
-                let mine = e.name.get(..ours.len()).is_some_and(|n| n.eq_ignore_ascii_case(ours));
+                let mine = ours.is_none_or(|o| o.iter().any(|n| e.name.eq_ignore_ascii_case(n)));
                 if !e.dir && mine && first != 0 && !self.is_whole(first)? {
                     // the entry itself first: without it the parts of the long name mean nothing
                     for at in core::iter::once(e.at).chain(e.long.iter().copied()) {
