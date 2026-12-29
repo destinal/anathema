@@ -798,12 +798,20 @@ impl<W: World> Engine<W> {
         s.drivers[i].state = store::KEPT.into();
         s.drivers[i].since = now_rfc3339();
         let (xkc, base) = self.joined(&s)?;
-        let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
-        self.boot().put(KEPT, &xkc, &base, &names.join(", ")).map_err(boot_fault)?;
         s.kept = Some(sha256(&xkc));
-        self.remember(&s)?;
-        drop(changes);
-        self.publish(&s)?;
+        // as in "keep": the new memory is on the drive before the boot partition is touched
+        let next = self.dir.join("store.next");
+        write_atomic(&next, &s.to_disk().map_err(internal)?, 0o600).map_err(internal)?;
+        let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
+        if let Err(e) = self.boot().put(KEPT, &xkc, &base, &names.join(", ")) {
+            let _ = fs::remove_file(&next);
+            return Err(boot_fault(e));
+        }
+        // it is kept now, whatever fails from here on
+        if fs::rename(&next, self.dir.join("store.json")).is_ok() {
+            drop(changes);
+            let _ = self.publish(&s);
+        }
         self.sweep(&s);
         self.answer(&s)
     }

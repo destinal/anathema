@@ -468,6 +468,27 @@ fn keep_on_a_drive_that_takes_no_writes() {
     assert_eq!(s.states(), ["1.0 trial-over false"]);
 }
 
+/// The same for "keep" of a driver that an update set aside: a full drive must not leave it kept.
+#[cfg(unix)]
+#[test]
+fn keep_of_a_set_aside_driver_on_a_drive_that_takes_no_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = with_kit("nowrite-aside", false);
+    update_to(&s, "1.2");
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.1 set-aside false"]);
+    let dir = s.d.join("Drivers");
+    let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.keep(&ADMIN, "AnathemaRE", &pw(), &mut |_| {}));
+    mode(0o700);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.1 set-aside false"]);
+}
+
 #[test]
 fn a_mounted_boot_partition() {
     let s = system("mounted");
