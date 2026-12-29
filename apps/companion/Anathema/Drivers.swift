@@ -125,6 +125,8 @@ struct DriverFile: Identifiable, Equatable {
     var replacesBuiltIn: String?
     /// The part's hardware id, when the service names one.
     var device: String?
+    /// The driver that waited to be tried until this one took its place.
+    var pushedOut: String?
 
     var madeBy: String {
         if fromAnathema { return "Anathema" }

@@ -183,7 +183,9 @@ extension RealSource {
                         Task { @MainActor in if case .adding = model.lookingAt { model.lookingAt = .adding(file, step: Self.step(step)) } }
                     }
                     take(answer, model)
-                    model.lookingAt = .ready(file)
+                    var added = file
+                    added.pushedOut = DriverState.replacedWaiting(answer: answer)
+                    model.lookingAt = .ready(added)
                 } catch {
                     let fault = error as? DriverFault ?? DriverFault("internal")
                     // the password window was closed: back to the question, nothing said

@@ -65,6 +65,12 @@ public struct DriverState: Decodable, Sendable, Equatable {
         return parse(data)
     }
 
+    /// The driver that waited to be tried and that the answer to `try` says was pushed out, if one was.
+    public static func replacedWaiting(answer: Data) -> String? {
+        let said = try? JSONSerialization.jsonObject(with: answer) as? [String: Any]
+        return (said?["replaced_waiting"] as? String).map(shown)
+    }
+
     /// Nil for anything but a whole answer of version 1.
     public static func parse(_ data: Data) -> DriverState? {
         guard var state = try? DriverService.decoder.decode(DriverState.self, from: data), state.v == 1 else { return nil }

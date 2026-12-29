@@ -351,6 +351,7 @@ struct DriverSheet: View {
                 case .ready(let file):
                     Row(title: "“\(file.name)” is ready to try.", about: "It starts with the next restart. After you log in, Anathema asks whether to keep it. It is on for one start only. If this PC doesn't start with it, restart again and the driver is off.",
                         symbol: "checkmark.circle.fill", color: .green) {}
+                    if let old = file.pushedOut { Text("“\(old)” was waiting to be tried. This one replaces it.") }
                 case .failed(let title, let sentence, let details):
                     Row(title: title, about: sentence, symbol: "exclamationmark.triangle.fill", color: .orange) {}
                     DisclosureGroup("Details") { Text(details).textSelection(.enabled).foregroundStyle(.secondary) }

@@ -202,6 +202,21 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(DriverState.parse(answer: try sample("try-ok.json"))?.drivers.count == 1)
     }
 
+    @Test func aSecondTrySaysWhichDriverItPushedOut() async throws {
+        let answer = #"{"v":1,"ok":true,"replaced_waiting":"Older","state":{"v":1,"ready":true,"restart_needed":true,"drivers":[],"notice":null}}"#
+        let fake = FakeService(answer: Data((answer + "\n").utf8))
+        var service = fake.service
+        service.stateFile = samples.appending(path: "state-none.json")
+        let real = source(service)
+        let model = PCModel(source: real)
+        var file = DriverFile(name: "Newer", identifier: "org.newer", version: "1", fileName: "n.zip", maker: nil, bytes: 1, verdict: .unknown)
+        file.sha256 = String(repeating: "a", count: 64)
+        model.tryDriver(file)
+        await until("the answer") { if case .ready = model.lookingAt { true } else { false } }
+        guard case .ready(let added) = model.lookingAt else { return }
+        #expect(added.pushedOut == "Older")
+    }
+
     @Test func checkSendsTheBytesAndNeverAPath() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "check-\(UUID().uuidString)")
         let kext = folder.appending(path: "Example.kext")
