@@ -14,6 +14,7 @@
 //!   they go before the first login. From then on a program is known by its name and as a part of the system, and what
 //!   it saves outlives every later update. Nothing gets access to an item it had none to.
 
+use crate::firmware::{Added, CardSide, PACK};
 use crate::home;
 use crate::layer::{Layer, JOB};
 use crate::programs::{path_ok, sync_dir};
@@ -241,6 +242,9 @@ struct Journal {
     /// [`OLD_ITEMS`] are still to go
     #[serde(default)]
     old_items: bool,
+    /// see firmware.rs
+    #[serde(default)]
+    firmware: Added,
     #[serde(default)]
     settings: Vec<settings::Change>,
     /// the next start looks at them once more
@@ -329,6 +333,7 @@ pub struct System<'a> {
     /// runs pmset, see [`crate::sleep_switch::take_back`]
     pub pmset: &'a dyn Fn(&[&str]) -> Option<String>,
     pub apps: AppSide<'a>,
+    pub cards: CardSide<'a>,
 }
 
 /// What the containers of apps need to know of the running Mac.
@@ -708,7 +713,7 @@ impl System<'_> {
             self.note(&parts.version, &format!("MiniLauncherPlugin.bundle stays as it is, new accounts may not get the Setup Assistant: {e}"));
             0
         });
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new(), launcher })
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new(), launcher, firmware: Added::default() })
     }
 
     /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
@@ -750,6 +755,11 @@ impl System<'_> {
         self.already_asked();
         // after .skipbuddy, or who has an account would be asked like a new one
         self.turn_launcher(&j, true);
+        let brought = j.files.iter().any(|f| f.path == PACK && f.new != 0);
+        let mut added = std::mem::take(&mut j.firmware);
+        let said = self.add_firmware(brought, &mut added, &|a| self.save(&Journal { firmware: a.clone(), ..j.clone() }));
+        self.note(&j.version, &said);
+        j.firmware = added;
         j.stage = Stage::New;
         j.moved_in = self.session.clone();
         self.save(&j)
@@ -950,6 +960,7 @@ impl System<'_> {
         self.save(j)?;
         self.turn_launcher(j, false);
         self.move_all(j, false)?;
+        self.firmware_back(&j.firmware);
         // one with something of the person's in it stays
         for d in folders(j.files.iter().filter(|f| f.old == 0).map(|f| f.path.as_str())).rev() {
             let _ = fs::remove_dir(self.paths.system(d));

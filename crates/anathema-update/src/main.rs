@@ -151,6 +151,12 @@ fn main() {
     {
         u.apps = anathema_update::system::AppSide { boxed: &boxed, folders: &anathema_update::boxes::folders, running: &running, meet: &meet };
     }
+    #[cfg(target_os = "macos")]
+    let cards = move || if real { anathema_update::mac::pci_cards() } else { Vec::new() };
+    #[cfg(target_os = "macos")]
+    {
+        u.cards.pci = &cards;
+    }
     // what this helper does at every start; never beside files of the system that are still changing places
     let each_start = || every_start(&root);
     u.each_start = &each_start;
