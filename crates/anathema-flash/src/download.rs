@@ -588,6 +588,25 @@ mod tests {
         assert_eq!(asked.try_iter().count(), ATTEMPTS as usize);
     }
 
+    /// However often the line breaks: each time some more arrives.
+    #[test]
+    fn a_line_that_breaks_all_the_time_gets_there() {
+        let whole = b"abcdefghij";
+        let (base, asked) = server((0..10).map(|i| (format!("206 Partial Content\r\ncontent-range: bytes {i}-9/10\r\ncontent-length: {}", 10 - i), whole[i..=i].to_vec(), false)).collect());
+        let (r, got) = get(base, b"");
+        r.unwrap();
+        assert_eq!((got.as_slice(), asked.try_iter().count()), (&whole[..], 10));
+    }
+
+    /// The PC went down between the last byte and the check: there is nothing left to ask for.
+    #[test]
+    fn a_part_that_is_whole_already_is_enough() {
+        let (base, _asked) = server(vec![("416 Range Not Satisfiable\r\ncontent-range: bytes */10\r\ncontent-length: 0".into(), vec![], false)]);
+        let (r, got) = get(base, b"abcdefghij");
+        r.unwrap();
+        assert_eq!(got, b"abcdefghij");
+    }
+
     /// Longer in all than any wait may be, but it never stands still.
     #[test]
     fn a_slow_line_is_left_alone() {

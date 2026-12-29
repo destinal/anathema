@@ -216,3 +216,19 @@ impl ReadAt for PartitionReader {
         self.len
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Room for as many chunks as a damaged table claims is more memory than a PC has, which ends the program.
+    #[test]
+    fn a_table_that_claims_more_than_it_has_is_an_error() {
+        let mut d = vec![0; 204 + 40];
+        d[..4].copy_from_slice(b"mish");
+        d[200..204].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(parse_mish(&d, 0).unwrap().1.len(), 1);
+        d[200..204].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_mish(&d, 0).is_err());
+    }
+}
