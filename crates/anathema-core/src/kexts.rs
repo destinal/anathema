@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
+const UNLISTED: &str = " is not in crates/anathema-core/data/kexts.json";
 const LIST: &str = include_str!("../data/kexts.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +99,13 @@ pub fn linked(assets: &Path, name: &str) -> bool {
     linkable().any(|k| k.name == name && has(assets, name))
 }
 
+/// A kext somebody built and put here, that the list doesn't have, would only be missed on the PC it was made for.
+pub fn all_listed(list: &[Kext], assets: &Path) -> Result<()> {
+    let l: Vec<String> = left_out(list, assets)?.into_iter().filter(|l| l.ends_with(UNLISTED)).collect();
+    ensure!(l.is_empty(), "{}: it would be left out of macOS; add it there, with \"ship\": \"no\" if that is meant", l.join(", "));
+    Ok(())
+}
+
 /// The kexts in the assets that no collection gets, and why: said aloud, a kext used to be ignored without a word.
 pub fn left_out(list: &[Kext], assets: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -105,7 +113,7 @@ pub fn left_out(list: &[Kext], assets: &Path) -> Result<Vec<String>> {
         let n = e?.file_name().to_string_lossy().into_owned();
         let Some(name) = n.strip_suffix(".kext") else { continue };
         match list.iter().find(|k| k.name == name) {
-            None => out.push(format!("{n} is not in crates/anathema-core/data/kexts.json")),
+            None => out.push(format!("{n}{UNLISTED}")),
             Some(k) if k.ship == Ship::No => out.push(format!("{n} is not linked: {}", k.why)),
             Some(_) => {}
         }
@@ -450,9 +458,11 @@ mod tests {
         check(&d).unwrap();
         put("AnathemaNew.kext");
         assert!(check(&d).unwrap_err().to_string().contains("AnathemaNew.kext is not in"));
+        assert!(all_listed(all(), &d).unwrap_err().to_string().contains("AnathemaNew.kext is not in"));
         fs::remove_dir_all(d.join("AnathemaNew.kext")).unwrap();
         put("AnathemaAXEN.kext");
         assert!(check(&d).unwrap_err().to_string().contains("AnathemaAXEN.kext is not linked"));
+        all_listed(all(), &d).unwrap();
         fs::remove_dir_all(d.join("AnathemaAXEN.kext")).unwrap();
         fs::remove_dir_all(d.join("AnathemaIGC.kext")).unwrap();
         assert!(check(&d).unwrap_err().to_string().contains("AnathemaIGC.kext is missing"));

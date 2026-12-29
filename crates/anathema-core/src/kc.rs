@@ -652,6 +652,7 @@ pub fn parts(ctx: &Ctx, out: &Path) -> Result<()> {
         ev::log(crate::firmware::wifi_cards(ctx.pci.as_deref()));
     }
     kexts::no_rivals(&have.iter().map(|k| k.name.as_str()).collect())?;
+    kexts::all_listed(kexts::all(), &ctx.assets)?;
     for l in kexts::left_out(kexts::all(), &ctx.assets)? {
         ev::warn(l);
     }
