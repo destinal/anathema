@@ -98,11 +98,12 @@ class Pc:
         # a shared test box has one VM at a time: somebody else's goes first
         while subprocess.run(["pgrep", "-f", "^qemu-system"], capture_output=True).returncode == 0:
             time.sleep(5)
-        self.log, port, self.qmp_at, self.gdb_at = self.dir / "serial.log", WORK / "s", WORK / "q", WORK / "g"
-        for f in (self.log, port, self.qmp_at, self.gdb_at):
+        self.log, self.qmp_at, self.gdb_at = self.dir / "serial.log", WORK / "q", WORK / "g"
+        for f in (self.log, self.qmp_at, self.gdb_at):
             f.unlink(missing_ok=True)
         cmd = ["qemu-system-x86_64", "-name", "fwsim-next", "-machine", "q35,accel=kvm", "-cpu", "host", "-m", "256", "-smp", "1", "-display", "none", "-vga", "none",
-               "-nic", "none", "-monitor", "none", "-chardev", f"socket,id=s,path={port},server=on,wait=off,logfile={self.log}", "-serial", "chardev:s",
+               # to a plain file: through a socket, QEMU loses and doubles characters of what the firmware's console writes
+               "-nic", "none", "-monitor", "none", "-serial", f"file:{self.log}",
                "-qmp", f"unix:{self.qmp_at},server=on,wait=off", "-chardev", f"socket,id=g,path={self.gdb_at},server=on,wait=off", "-gdb", "chardev:g",
                "-drive", f"if=pflash,format=raw,readonly=on,file={run.OVMF}/OVMF_CODE_4M.fd", "-drive", f"if=pflash,format=raw,file={self.vars}"]
         if self.quirks:
@@ -115,27 +116,18 @@ class Pc:
             else:
                 cmd += ["-drive", f"if=none,id=d{i},format=raw,file={image}", "-device", f"ide-hd,drive=d{i},bus=ide.{i}"]
         self.qemu = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        while not port.exists():
+        while not self.qmp_at.exists():
             time.sleep(0.05)
-        self.serial = socket.socket(socket.AF_UNIX)
-        self.serial.connect(str(port))
-        self.serial.setblocking(False)
         self.seen = 0
 
     def off(self):
         if self.qemu:
             self.qemu.kill()
             self.qemu.wait()
-            self.serial.close()
             self.qemu = None
 
     def text(self):
         import re
-        try:
-            while self.serial.recv(65536):
-                pass
-        except (BlockingIOError, OSError):
-            pass
         t = self.log.read_bytes().decode(errors="replace") if self.log.exists() else ""
         return re.sub(r"\x1b\[[0-9;?=]*[A-Za-z]", "\n", t.replace("\r", ""))[self.seen:]
 
@@ -173,13 +165,19 @@ class Pc:
         return what in self.text()
 
     def restart(self):
+        # a system that was up is restarted later than any start menu would take for "came straight back"
+        if "@@ RUN stays" in self.text():
+            time.sleep(31)
         self.mark()
+        self.qmp({"execute": "system_reset"})
+
+    def qmp(self, command):
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(str(self.qmp_at))
             f = s.makefile("rw")
             f.readline()
-            for c in ("qmp_capabilities", "system_reset"):
-                f.write(json.dumps({"execute": c}) + "\n"), f.flush(), f.readline()
+            for c in ({"execute": "qmp_capabilities"}, command):
+                f.write(json.dumps(c) + "\n"), f.flush(), f.readline()
 
     def shut_down_macos(self):
         """What the kernel leaves behind at a shutdown, and the reset it ends in."""
@@ -202,7 +200,7 @@ class Pc:
         self.restart()
 
     def key(self, k):
-        self.serial.send(k.encode())
+        self.qmp({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "spc" if k == " " else k}]}})
 
     def macos_line(self):
         import re
@@ -387,14 +385,20 @@ def read_only(pc, first):
     pc.helper()
     pc.choose("macos" if first == "other" else "other")
     pc.once()
-    before, order = get(pc.ours, "anathema/start.cfg"), None
+    before = get(pc.ours, "anathema/start.cfg")
+    # the read-only drive sits on another controller: the firmware sorts its own entries once for that, before the order
+    # is taken down
+    pc.on(readonly=True)
+    pc.wait(usual(first))
     pc.off()
     pc.pick_ours_in_boot_menu()
     order = pc.order()
     pc.on(readonly=True)
     pc.wait(" in 10", " in 9")
     pc.wait(usual(first))
-    assert get(pc.ours, "anathema/start.cfg") == before and pc.order() == order and not pc.screens("Press any key"), pc.text()
+    assert get(pc.ours, "anathema/start.cfg") == before, get(pc.ours, "anathema/start.cfg")
+    assert pc.order() == order, f"order {order} before, {pc.order()} after"
+    assert not pc.screens("Press any key"), pc.text()[-900:]
 
 
 def old_menu_ignores_the_new_lines(pc, first):
