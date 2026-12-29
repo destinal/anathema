@@ -74,7 +74,11 @@ checker and without a line in the log: a chained batch comes with length 0. With
 Haswell with 0025 to 0029: `standin/build.sh OUT.so gen7` is the same for a HD 4600 that isn't there. All 453 batches of the 8 programs are byte for byte those of the driver without them, but for one dword that differs from run to run anyway.
 
 `test/metal.sh`: the Metal translator's 300 compute cases on such a stand-in, for either chip: 900 batches each, none refused, no abort in the compiler (without 0028 all 300 fail). Broadwell gets half and double floats, Haswell neither;
-both get SIMD-groups of 32. The translator's triangle (vertex and fragment) is accepted for both, too. No value and no pixel was checked. Textures were not tried.
+both get SIMD-groups of 32. The translator's triangle (vertex and fragment) is accepted for both, too. No value and no pixel was checked.
+
+`test/textures.sh`: the Metal layer's binding cases (textures, samplers, texel buffers; translated AIR through `vkrun`/`vkdraw`, not the layer itself) on the same stand-ins: 16 cases, 148 batches for either chip, none refused.
+`test/layer`: one job for each thing the Metal layer turns on by itself where the chip has it: stores in vertex functions, half and double floats in them and in fragment functions, 2/4/8 samples with resolve (depth and stencil to min and max too),
+images of the full width, and every format the driver offers, sampled with a border, drawn into and written. 134 jobs on Broadwell, 109 on Haswell, none refused; all values right on lavapipe, none computed on a stand-in.
 
 ## Tests
 
