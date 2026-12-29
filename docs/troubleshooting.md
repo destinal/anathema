@@ -58,6 +58,22 @@ The drive or space you chose has been erased at this point. Connect an Ethernet 
 4. Unplug all screens except one.
 5. Still there? Send us a photo of the screen and the names of your board and graphics card.
 
+### It hung or the screen stayed black, so I turned it off
+
+Hold the power button until the PC is off, then turn it on again. That start leaves the drivers Anathema adds out by itself: graphics, Wi-Fi, Bluetooth, sound, Ethernet and the ones you added. The drive, keyboard and mouse go on working. So this start has no internet, and the picture is plain.
+
+- Shut that start down or restart it as usual: the next one tries all drivers again. If you never saw the message in the start without them, because you didn't log in, the next start tells you afterwards: "All drivers are in use again".
+- If the start with all drivers fails a second time, they stay out until you say otherwise. Anathema says so after login. To turn them on again, open Anathema in Applications and click Turn On, or type `anathema-driver use-all` in Terminal. Then restart.
+- Did the start without them fail too? Then they are not the cause, and all are used again.
+
+It takes one start as failed when nobody logged in, the login window wasn't up for five minutes, and the PC wasn't shut down, restarted or put to sleep in order. What it can't see: a screen that stays black while macOS thinks it shows a picture, if the PC stays on longer than five minutes or somebody logs in blind. Turn it off within five minutes then. A screen that is black after sleep doesn't count either.
+
+It also doesn't notice a graphics driver that brings the desktop down again and again if that begins after the start was taken as good, which can be 10 seconds after you log in. Then turn the PC off, turn it on again, and don't log in: hold the power button within five minutes of the login window coming up. The next start is without these drivers.
+
+In a start without the graphics drivers, 3D graphics (Metal) is off too, also if you had turned it on by hand with `anametal=`, `anaiop=` or `anvgpu3d=`. Maps and other programs that need it show no picture until the drivers are back. Your own boot arguments are not changed.
+
+A power cut within the first five minutes at the login window looks the same to it: the next start is without these drivers, the one after has them again.
+
 ### The PC restarts by itself
 
 1. Unplug all screens except one, then try again.

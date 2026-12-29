@@ -19,6 +19,28 @@ import Testing
         #expect(DriverTrouble.sentence("no-parts").contains("erases"))
     }
 
+    /// Adding drivers isn't offered yet, but a start without some of them is said on every PC, with the way back.
+    @Test func aStartWithoutSomeDriversIsSaidWhileThePageIsOff() throws {
+        func state(_ out: String) throws -> DriverState {
+            try #require(DriverState.parse(Data(#"{"v":1,"ready":true,"restart_needed":true,"drivers":[],"notice":null,"left_out":\#(out)}"#.utf8)))
+        }
+        let real = source(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json")))
+        real.driversOffered = false
+        var facts = PCFacts()
+        real.apply(try state(#"{"why":"once","drivers":["graphics","Wi-Fi"],"added":["My\u202EDriver"],"new":true}"#), to: &facts)
+        let once = try #require(facts.driversLeftOut)
+        #expect(!once.stay && once.about.contains("graphics and Wi-Fi") && once.about.contains("which you added") && once.about.contains("The next restart uses them again"))
+        #expect(!once.about.contains("\u{202E}") && !facts.driverRestartNeeded)
+        real.apply(try state(#"{"why":"stay","drivers":["graphics"],"new":false}"#), to: &facts)
+        #expect(facts.driversLeftOut?.stay == true && facts.driversLeftOut?.about.contains("until you turn them on") == true)
+        real.apply(try state(#"{"why":"stay","drivers":["graphics"],"back":true}"#), to: &facts)
+        #expect(facts.driversLeftOut?.about == "Restart, and all drivers are used again.")
+        real.apply(try state(#"{"why":"was","drivers":[],"new":true}"#), to: &facts)
+        #expect(facts.driversLeftOut?.title == "All drivers are in use again" && facts.driversLeftOut?.stay == false)
+        real.apply(try state("null"), to: &facts)
+        #expect(facts.driversLeftOut == nil)
+    }
+
     @Test func aPCWithoutTheServiceIsToldSo() {
         let model = PCModel(source: source(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json"))))
         (model.source as! RealSource).readDrivers(model)
