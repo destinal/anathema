@@ -70,6 +70,31 @@ usb map 00:14.0: map: 1 usb2 HS01, 2 usb2 HS02, ..., 22 usb3 SS06
 On Intel 8 and 9 series it also logs the port routing it finds (`XUSB2PR`, `USB3_PSSEN`). On real hardware the
 loader saves the firmware's DSDT and SSDTs to `\anathema\firmware-acpi\`, where you can check its choice.
 
+## Controllers behind PCI bridges
+
+Many xHCIs end at device 00, function 0 on different buses. To find the
+right set of ACPI ports, the loader uses the current segment-zero PCI I/O
+handle. It matches the PCI root UID and each device and function in the
+UEFI path. Duplicate complete routes, missing handles and nonconstant root
+identifiers fall back to selection without ACPI hints. This lookup reads
+the tables and does not evaluate firmware methods.
+
+Port selection is independent of the [optional reset experiment](https://github.com/destinal/anathema/pull/8).
+Automatic selection applies to all controllers, including Intel. Ports with
+a device take priority over idle companions. The loader uses a nonzero
+group for one USB 2 port with one or two USB 3 ports. The second case
+covers USB-C without a switch, one USB 3 port per plug orientation.
+A group with more ports is ambiguous. The HSxx/SSxx name rule still works.
+The explicit keep list still takes precedence.
+
+For a local check, set `ANATHEMA_ACPI_DIR` to the saved firmware-acpi folder,
+`ANATHEMA_XHCI_PROTOS` to the protocol ranges, and `ANATHEMA_IN_USE` to the
+comma-separated port numbers. Set `ANATHEMA_USB_PCI_ROUTE` to the root UID
+followed by each device.function hop, all in hexadecimal. For example,
+`0/02.2/00.0/02.0/00.0` describes a route through three bridges. Run
+`cargo test -p anathema-xboot --test usbmap real_tables_from_a_folder -- --ignored --nocapture`.
+Keep the firmware tables local.
+
 ## Override: `\anathema\usbmap.txt`
 
 Where a board's ACPI tables are wrong or missing, put a text file on the stick's EFI partition at
