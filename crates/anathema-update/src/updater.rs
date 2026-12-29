@@ -6,7 +6,7 @@ use crate::blockdev::Dev;
 use crate::esp::EspOpener;
 use crate::manifest::{self, Manifest};
 use crate::revoked::Channel;
-use crate::trial::Trial;
+use crate::trial::{End, Trial};
 use crate::state::*;
 use crate::system::{Parts, BOOT_FILES};
 use crate::trustlist;
@@ -61,6 +61,8 @@ pub struct Updater<'a> {
     /// waits until somebody has logged in, or until it's clear that nobody can (trial.rs)
     /// It calls what it's given when nobody came to this PC in this start.
     pub trial: &'a dyn Fn(&dyn Fn()) -> Trial,
+    /// No answer of the trial is waiting to be written any more. The trial keeps macOS from ending this helper until then.
+    pub settled: &'a dyn Fn(),
     /// keeps the login window back until this start is over; false when somebody is logged in already
     pub hold: &'a dyn Fn() -> bool,
     /// free bytes on the system's drive
@@ -406,7 +408,7 @@ fn free_bytes(_: &Path) -> Option<u64> {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, serials: &crate::clean::system_serials, before_write: &|| {}, restart: &|| {}, trial: &|_| Trial::Passed, free: &free_bytes, hold: &|| true, forget_items: &|_, _| {}, login_list: &|| {}, pmset: &|_| None, each_start: &|| {}, #[cfg(unix)] apps: crate::system::NO_BOXES }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, serials: &crate::clean::system_serials, before_write: &|| {}, restart: &|| {}, trial: &|_| Trial::Passed, settled: &|| {}, free: &free_bytes, hold: &|| true, forget_items: &|_, _| {}, login_list: &|| {}, pmset: &|_| None, each_start: &|| {}, #[cfg(unix)] apps: crate::system::NO_BOXES }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -1365,9 +1367,12 @@ impl<'a> Updater<'a> {
 
     pub fn process_queue(&self) -> Vec<Outcome> {
         let mut out = Vec::new();
-        let begun = std::cell::Cell::new(false);
+        let (begun, down) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
         // a request that comes during the trial of a new system goes first, then the trial goes on
-        while self.process_once(&mut out, &begun) {}
+        while self.process_once(&mut out, &begun, &down) {}
+        if down.get() {
+            return out;
+        }
         #[cfg(unix)]
         if let Err(e) = self.system().meet_apps() {
             self.log(&format!("new apps: {e}"));
@@ -1376,7 +1381,7 @@ impl<'a> Updater<'a> {
     }
 
     /// True: once more, somebody still has to show that the new system lets people in.
-    fn process_once(&self, out: &mut Vec<Outcome>, begun: &std::cell::Cell<bool>) -> bool {
+    fn process_once(&self, out: &mut Vec<Outcome>, begun: &std::cell::Cell<bool>, down: &std::cell::Cell<bool>) -> bool {
         let settled = self.settle_system();
         match &settled {
             // requests stay where they are until then
@@ -1454,14 +1459,24 @@ impl<'a> Updater<'a> {
             if self.system_on_trial() || drivers.is_some() {
                 match (self.trial)(&|| self.start_does_not_count("ready for half an hour and nobody came")) {
                     Trial::Passed => {}
-                    Trial::Asked => return true,
+                    Trial::Asked => {
+                        (self.settled)();
+                        return true;
+                    }
+                    Trial::Down(end) => {
+                        down.set(true);
+                        out.push(self.ends_in_order(end));
+                        return false;
+                    }
                     // nothing the loader could still take back, and the drivers were not at fault
                     Trial::Stuck if drivers == Some(DriverTrial::Without) && !self.system_on_trial() => {
+                        (self.settled)();
                         self.log("no login window without the new drivers either");
                         out.push(Outcome::Failed);
                         return false;
                     }
                     Trial::Stuck => {
+                        (self.settled)();
                         // the loader counts, and goes back when this happens at every start
                         self.log("system update: no login window in this start, not confirmed: restarting");
                         (self.restart)();
@@ -1470,9 +1485,9 @@ impl<'a> Updater<'a> {
                     }
                 }
             }
-            let o = self.confirm();
+            let o = self.confirm_to_the_drive();
+            (self.settled)();
             if o != Outcome::Failed {
-                self.confirm_system();
                 #[cfg(unix)]
                 self.apply_was_cut();
                 if let Err(e) = self.tidy_layers() {
@@ -1528,6 +1543,40 @@ impl<'a> Updater<'a> {
             out.push(o);
         }
         self.system_on_trial() || self.drivers_on_trial().is_some()
+    }
+
+    fn confirm_to_the_drive(&self) -> Outcome {
+        let o = self.confirm();
+        if o == Outcome::Failed {
+            return o;
+        }
+        self.confirm_system();
+        // the drive may lose its power right after this
+        if o != Outcome::Nothing {
+            if let Err(e) = self.esp.settle() {
+                self.log(&format!("confirm: {e}"));
+            }
+        }
+        o
+    }
+
+    /// macOS is shut down in order before the trial was over. launchd waits a few seconds for this helper, so only what the
+    /// loader reads at the next start is written now; the next start does the rest.
+    fn ends_in_order(&self, end: End) -> Outcome {
+        match end {
+            End::Good => {
+                self.log("macOS is shut down, somebody had got in: this start is good");
+                self.confirm_to_the_drive()
+            }
+            End::Open => {
+                self.start_does_not_count("shut down before anybody got in");
+                Outcome::Nothing
+            }
+            End::Bad => {
+                self.log("macOS is shut down, and there was nothing to log in at: this start counts as a failed one");
+                Outcome::Nothing
+            }
+        }
     }
 
     /// Removes the drivers' notes, nothing else: the drivers look at them at the next start.

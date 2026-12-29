@@ -50,7 +50,7 @@ fn main() {
             "--self-check" => std::process::exit(0),
             #[cfg(target_os = "macos")]
             "--windows" => {
-                println!("{}", args.next().and_then(|p| anathema_update::mac::windows(p.parse().ok()?)).unwrap_or("unknown"));
+                println!("{}", args.next().and_then(|p| anathema_update::mac::picture(p.parse().ok()?)).unwrap_or("unknown"));
                 std::process::exit(0)
             }
             "--root" => root = args.next().map(PathBuf::from).unwrap_or_else(|| usage()),
@@ -58,6 +58,7 @@ fn main() {
             _ => usage(),
         }
     }
+    let began = std::time::Instant::now();
     let opener: Box<dyn EspOpener> = match esp {
         Some(p) => Box::new(FileEsp(p)),
         None => discovered(),
@@ -120,7 +121,42 @@ fn main() {
     u.restart = &restart;
     // the name of a request that is still being written begins with a dot
     let asked = || std::fs::read_dir(&requests).is_ok_and(|d| d.flatten().any(|e| !e.file_name().to_string_lossy().starts_with('.')));
-    let trial = |nobody: &dyn Fn()| if real { trial::watch(&look, &asked, nobody, &std::thread::sleep) } else { Trial::Passed };
+    #[cfg(unix)]
+    let nap = |d| {
+        use anathema_update::down;
+        down::nap(d);
+        if !down::came() {
+            return None;
+        }
+        let after = began.elapsed();
+        #[cfg(target_os = "macos")]
+        let touched = anathema_update::mac::idle().is_some_and(|i| i < after);
+        #[cfg(not(target_os = "macos"))]
+        let touched = false;
+        Some(trial::Down { after, touched })
+    };
+    #[cfg(not(unix))]
+    let nap = |d| {
+        let _ = began;
+        std::thread::sleep(d);
+        None
+    };
+    // between two trials, and once the loader has its answer, macOS may end this helper at any moment
+    let settled = || {
+        #[cfg(unix)]
+        if real && anathema_update::down::stop_listening() {
+            std::process::exit(0);
+        }
+    };
+    u.settled = &settled;
+    let trial = |nobody: &dyn Fn()| {
+        if !real {
+            return Trial::Passed;
+        }
+        #[cfg(unix)]
+        anathema_update::down::listen();
+        trial::watch(&look, &asked, nobody, &nap)
+    };
     u.trial = &trial;
     let login_list = move || {
         if real {
@@ -242,16 +278,22 @@ fn look() -> trial::Seen {
     let idle = anathema_update::mac::idle();
     #[cfg(not(target_os = "macos"))]
     let idle = None;
-    let Some(ids) = trial::login_window(&ps("pid=,comm=")) else { return trial::Seen { session: None, sight: trial::Sight::Nothing, ssh, idle } };
+    let Some(ids) = trial::login_window(&ps("pid=,comm=")) else { return trial::Seen { session: None, sight: trial::Sight::Nothing, picture: false, ssh, idle } };
     #[cfg(unix)]
     let console = std::fs::metadata("/dev/console").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(0);
     #[cfg(not(unix))]
     let console = 0;
     let windows = std::env::current_exe().ok().and_then(|me| {
         let server = ids.split(' ').next()?;
-        trial::output_within(std::process::Command::new(me).args(["--windows", server]), std::time::Duration::from_secs(20))
+        // WindowServer goes too when macOS is shut down, and then nobody answers
+        #[cfg(unix)]
+        let stop = anathema_update::down::came;
+        #[cfg(not(unix))]
+        let stop = || false;
+        trial::output_unless(std::process::Command::new(me).args(["--windows", server]), std::time::Duration::from_secs(20), &stop)
     });
-    trial::Seen { session: Some(ids), sight: trial::sight(console, windows.as_deref()), ssh, idle }
+    let picture = console >= 501 && windows.as_deref().is_some_and(|w| w.trim() == "picture");
+    trial::Seen { session: Some(ids), sight: trial::sight(console, windows.as_deref()), picture, ssh, idle }
 }
 
 /// Has launchd take a job whose file was written just now. `load` must never boot it out first, see battery::load.

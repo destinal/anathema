@@ -1,6 +1,8 @@
 //! The helper and the loader agree on the ESP: the real loader check runs on the image the real helper wrote.
 mod common;
-use anathema_update::trial::Trial;
+use anathema_update::blockdev::Dev;
+use anathema_update::esp::EspOpener;
+use anathema_update::trial::{End, Trial};
 use anathema_update::updater::{Outcome, Updater};
 use anathema_xboot::update::{on_screen, take_back, undo_damaged, Esp, Outcome as Loader};
 use common::image::{start, Image};
@@ -249,6 +251,71 @@ fn a_first_start_with_a_dark_screen_is_not_a_good_one() {
     assert_eq!((start(&mut esp), &snapshot(&mem)["anathema/xkc.bin"][..]), (Loader::Nothing, WITHOUT));
     assert_eq!(helper(&env, &op, "good without", Trial::Passed), (vec![Outcome::Done], 0));
     assert!(env.status()["message"].as_str().unwrap().ends_with("once more at the next restart. Until then the screen is drawn without the graphics card, which is slower. The network port may not work."));
+}
+
+/// A start that ends in order while it is on trial. `kept`: whether the drive had been told to keep everything at the end.
+fn ends(env: &Env, mem: &Mem, session: &str, end: End) -> (Vec<Outcome>, bool) {
+    struct Drive<'a>(Opener, &'a std::cell::RefCell<Vec<u8>>, Mem);
+    impl EspOpener for Drive<'_> {
+        fn open(&self) -> Result<Box<dyn Dev>, String> {
+            self.0.open()
+        }
+        fn settle(&self) -> Result<(), String> {
+            self.1.replace(self.2.data.lock().unwrap().clone());
+            Ok(())
+        }
+    }
+    let on_the_drive = std::cell::RefCell::new(mem.data.lock().unwrap().clone());
+    let drive = Drive(Opener::new(mem.clone()), &on_the_drive, mem.clone());
+    let trial = |_: &dyn Fn()| Trial::Down(end);
+    let mut u = Updater::new(env.root(), key().verifying_key(), &drive);
+    (u.session, u.trial) = (session.into(), &trial);
+    let o = u.process_queue();
+    let kept = *on_the_drive.borrow() == *mem.data.lock().unwrap();
+    (o, kept)
+}
+
+/// Whoever installs, looks around for half a minute and shuts down has had a good start.
+#[test]
+fn a_shutdown_soon_after_the_login_keeps_the_graphics_driver() {
+    let (env, mem, all) = installed_with("NVClean", 2);
+    let mut esp = Image(mem.clone());
+    assert_eq!(start(&mut esp), Loader::Counted(3));
+    assert_eq!(ends(&env, &mem, "short", End::Good), (vec![Outcome::Done], true));
+    for _ in 0..3 {
+        assert_eq!(start(&mut esp), Loader::Nothing);
+    }
+    assert_eq!(snapshot(&mem)["anathema/xkc.bin"], all);
+}
+
+/// The same in the start without the driver: the next one has it again.
+#[test]
+fn a_short_start_without_the_graphics_driver_brings_it_back() {
+    let (env, mem, all) = installed_with("NVClean", 2);
+    let mut esp = Image(mem.clone());
+    assert_eq!((start(&mut esp), start(&mut esp)), (Loader::Counted(3), Loader::RolledBack));
+    // nobody logged in: still without, and still not for good
+    assert_eq!(ends(&env, &mem, "nobody", End::Open).0, [Outcome::Nothing]);
+    assert_eq!((start(&mut esp), &snapshot(&mem)["anathema/xkc.bin"][..]), (Loader::Nothing, WITHOUT));
+    assert_eq!(ends(&env, &mem, "short", End::Good), (vec![Outcome::Done], true));
+    assert_eq!(start(&mut esp), Loader::Counted(3));
+    assert_eq!(snapshot(&mem)["anathema/xkc.bin"], all);
+    assert_eq!(ends(&env, &mem, "short again", End::Good), (vec![Outcome::Done], true));
+    assert_eq!(start(&mut esp), Loader::Nothing);
+}
+
+/// Shut down at the login window as often as you like: neither good nor bad. With nothing on the screen it is a bad start.
+#[test]
+fn a_shutdown_before_the_login_uses_no_start_up() {
+    let (env, mem, _) = installed_with("AnathemaHSW", 2);
+    let mut esp = Image(mem.clone());
+    for n in 0..4 {
+        assert_eq!(start(&mut esp), Loader::Counted(3), "{n}");
+        assert_eq!(ends(&env, &mem, &format!("start {n}"), End::Open), (vec![Outcome::Nothing], true));
+    }
+    assert_eq!(start(&mut esp), Loader::Counted(3));
+    assert_eq!(ends(&env, &mem, "black", End::Bad).0, [Outcome::Nothing]);
+    assert_eq!(start(&mut esp), Loader::RolledBack);
 }
 
 /// Half an hour at the login window with nobody there: that one start does not count, but the driver has not three more.
