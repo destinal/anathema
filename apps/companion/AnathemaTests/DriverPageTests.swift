@@ -47,7 +47,7 @@ import Testing
             close(client)
         }
         let real = source(DriverService(socketPath: path, stateFile: URL(filePath: "/nowhere/state.json")))
-        real.getList = { throw URLError(.notConnectedToInternet) }
+        real.getDrivers = { nil }
         let model = PCModel(source: real)
         real.readDrivers(model)
         #expect(model.facts.driversNotReady == nil, "not known yet")

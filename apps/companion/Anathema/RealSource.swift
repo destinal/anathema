@@ -10,7 +10,7 @@ final class RealSource: PCSource {
     var abilities: Abilities {
         var all: Abilities = [.checkForUpdates, .send]
         if installing.ready() { all.insert(.update) }
-        if driversOffered { all.formUnion(drivers.isThere ? [.driversPage, .addDrivers] : .driversPage) }
+        if driversOffered { all.formUnion(drivers.isThere ? [.driversPage, .addDrivers, .tryListed] : .driversPage) }
         return all
     }
 
@@ -21,9 +21,12 @@ final class RealSource: PCSource {
     let installing: Installing
 
     let drivers: DriverService
-    /// The list of drivers, asked for when the page is opened and at most once an hour.
-    var getList: @Sendable () async throws -> Data = { try await ListDownload.get() }
-    var list: DriverList?
+    /// The signed release of drivers, asked for with "Check Now", and when the page is opened at most once an hour.
+    var getDrivers: @Sendable () async -> DriverRelease?
+    var downloadDriver: @Sendable (ListedDriver, DriverRelease, URL) async throws -> [DriverService.File]
+    var hardware: @Sendable () -> PCHardware = { PCHardware.read() }
+    var release: DriverRelease?
+    var offers: [DriverOffer]?
     var listAsked: Date?
     var listFailed = false
     /// The driver service's own request that is under way.
@@ -60,6 +63,9 @@ final class RealSource: PCSource {
         if defaults.object(forKey: "checkForUpdates") == nil, let old = defaults.object(forKey: "checkForUpdatesAutomatically") as? Bool {
             defaults.set(old, forKey: "checkForUpdates")
         }
+        let releases = PCDrivers(defaults: defaults)
+        getDrivers = { await releases.newest() }
+        downloadDriver = { try await releases.download($0, of: $1, into: $2) }
         let updates = PCUpdates(defaults: defaults)
         self.ask = ask ?? { await updates.check(app: $0, system: $1) }
     }
@@ -103,6 +109,7 @@ final class RealSource: PCSource {
         notes.looked(at: .now, failed: answer.failed)
         if !answer.failed { model.lastCheck = .now }
         if byItself { tell(model) }
+        if driversOffered { await askForDrivers(model) }
         lookDaily()
         await resumeWhole(model)
     }

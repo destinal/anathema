@@ -1,4 +1,5 @@
 import AnathemaEngine
+import AnathemaKit
 import Foundation
 import Testing
 
@@ -62,7 +63,7 @@ nonisolated private final class Steps: @unchecked Sendable {
     }
 
     @Test func everySampleIsCovered() throws {
-        let all = try FileManager.default.contentsOfDirectory(atPath: samples.path).filter { !$0.hasPrefix("list-") }
+        let all = try FileManager.default.contentsOfDirectory(atPath: samples.path)
         let covered = try names("state-") + names("check-") + names("error-") + ["report-ok.json", "try-ok.json", "try-whole-answer.jsonl"]
         #expect(all.count == 55 && Set(all) == Set(covered))
     }
@@ -242,50 +243,85 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(without.lookingAt == nil)
         let fake = FakeService(answer: nil)
         let with = PCModel(source: source(fake.service))
-        #expect(with.can(.addDrivers) && !with.can(.tryListed), "the list is never installed from")
+        #expect(with.can(.addDrivers) && with.can(.tryListed))
     }
 
-    @Test func theRepositorysOwnListAndOneMadeByItsTool() throws {
-        #expect(DriverList.read(try sample("list-of-the-repository.json"))?.drivers == [])
-        let made = try #require(DriverList.read(try sample("list-from-make-list.json")))
-        let entry = try #require(made.drivers.first)
-        #expect(entry.level == .test && entry.checkedBy == ["reader"] && entry.hardware.contains("pci:14e4:4359"))
-        #expect(entry.tested == [DriverList.Tested(pc: "Dell OptiPlex 7010", hardware: "pci:14e4:4359")])
-        #expect(entry.page?.absoluteString == "https://github.com/summythq/anathema-drivers/tree/main/drivers/sample-wifi")
-    }
-
-    @Test func aBrokenOrStrangeListIsNotShown() throws {
-        let good = String(decoding: try sample("list-from-make-list.json"), as: UTF8.self)
-        for bad in [good.replacingOccurrences(of: #""format": 1"#, with: #""format": 2"#), String(good.dropLast(20)), "<html></html>",
-                    good.replacingOccurrences(of: "drivers/sample-wifi", with: "../../elsewhere"),
-                    good.replacingOccurrences(of: #""level": "test""#, with: #""level": "new""#),
-                    good + String(repeating: " ", count: 5 << 20)] {
-            #expect(DriverList.read(Data(bad.utf8)) == nil, "\(bad.prefix(60))")
+    private func offering(_ service: DriverService, release: DriverRelease?) -> PCModel {
+        // with a state file the page asks the fake service nothing of its own
+        var service = service
+        service.stateFile = samples.appending(path: "state-none.json")
+        let real = source(service)
+        real.getDrivers = { release }
+        real.hardware = {
+            var pc = PCHardware()
+            pc.pci = [.init(vendor: "14e4", device: "4359"), .init(vendor: "10ec", device: "8125")]
+            return pc
         }
+        real.downloadDriver = { driver, _, folder in
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let at = folder.appending(path: driver.file)
+            try Data("bytes".utf8).write(to: at)
+            return [.init(path: driver.file, size: 5, url: at)]
+        }
+        return PCModel(source: real)
     }
 
-    @Test func theListIsAskedForAtMostOnceAnHourAndAgainWhenPressed() async throws {
-        actor Count { var n = 0; func next() -> Int { n += 1; return n } }
-        let count = Count()
-        let real = source()
-        let good = try sample("list-from-make-list.json")
-        real.getList = { if await count.next() == 1 { throw URLError(.timedOut) } else { return good } }
-        let model = PCModel(source: real)
-        #expect(await count.n == 0, "nothing before the page is opened")
+    private var released: DriverRelease {
+        func driver(_ name: String, _ device: String, _ level: ListedDriver.Level = .approved) -> ListedDriver {
+            ListedDriver(file: "\(name).kext.tar", name: name, version: "1.0", level: level, match: DriverMatch(pci: [.init(vendor: "14e4", device: device)]))
+        }
+        return DriverRelease(version: "1.0.0", drivers: [driver("Wireless", "4359"), driver("Unfinished", "4359", .test), driver("Elsewhere", "0000")])
+    }
+
+    @Test func onlyWhatFitsThisPCIsOffered() async {
+        let model = offering(FakeService(answer: nil).service, release: released)
         await model.openDrivers()
-        #expect(model.facts.driverListFailed && model.facts.driverList == nil)
-        await model.openDrivers()
-        #expect(await count.n == 1 && model.facts.driverListFailed)
-        await model.openDrivers(again: true)
-        #expect(await count.n == 2 && !model.facts.driverListFailed && model.facts.driverList?.drivers.count == 1)
-        await model.openDrivers()
-        #expect(await count.n == 2)
-        // a part is compared here, on the PC
         model.situation = .fine
         model.hardware = [Part.wifi("Broadcom", .notYet).with(id: "pci:14e4:4359")]
-        #expect(model.needs(withTest: false).first?.drivers == [])
-        #expect(model.needs(withTest: true).first?.drivers.map(\.name) == ["Sample Wi-Fi"])
-        model.look(at: model.needs(withTest: true)[0].drivers[0], for: model.parts[0])
-        #expect(model.lookingAt == nil, "nothing to try from a list that isn't signed")
+        #expect(!model.facts.driverListFailed)
+        #expect(model.needs(withTest: false).first?.drivers.map(\.driver.name) == ["Wireless"])
+        #expect(model.needs(withTest: true).first?.drivers.map(\.driver.name) == ["Wireless", "Unfinished"])
+        #expect(model.testDriversForThisPC == 1 && model.otherOffers(withTest: true).isEmpty)
+        // a part that works, or none of those shown: still offered
+        model.hardware = []
+        #expect(model.otherOffers(withTest: false).map(\.driver.name) == ["Wireless"])
+    }
+
+    @Test func withoutATrustedListNothingIsOffered() async {
+        let model = offering(FakeService(answer: nil).service, release: nil)
+        #expect(model.facts.driverOffers == nil && !model.facts.driverListFailed)
+        await model.openDrivers()
+        #expect(model.facts.driverListFailed && model.facts.driverOffers == nil && model.offers(withTest: true).isEmpty)
+    }
+
+    private func looked(at answer: String, expect: Int) async -> (DriverFile?, FakeService) {
+        let fake = FakeService(answer: Data((answer + "\n").utf8), expect: expect)
+        let model = offering(fake.service, release: released)
+        await model.openDrivers()
+        model.facts.administrator = true
+        model.facts.driversNotReady = nil
+        model.look(at: model.offers(withTest: false)[0])
+        await until("the answer") { if case .found = model.lookingAt { true } else { false } }
+        guard case .found(let file) = model.lookingAt else { return (nil, fake) }
+        return (file, fake)
+    }
+
+    @Test func aChosenOfferGoesToTheServiceWhichSaysItIsOurs() async throws {
+        let answer = String(decoding: try sample("check-fits.json"), as: UTF8.self).replacingOccurrences(of: #""anathema": false"#, with: #""anathema": true"#)
+        #expect(answer.contains(#""anathema": true"#))
+        let (file, fake) = await looked(at: answer, expect: 5)
+        #expect(file?.fromAnathema == true && file?.usable == true && file?.listed?.name == "Wireless")
+        #expect(String(decoding: fake.received, as: UTF8.self).contains(#""do":"check-listed""#))
+    }
+
+    @Test func theServicesWordIsTheOnlyOneThatCounts() async throws {
+        let (file, _) = await looked(at: String(decoding: try sample("check-fits.json"), as: UTF8.self), expect: 5)
+        #expect(file?.usable == false && file?.fromAnathema == false)
+    }
+
+    @Test func anOlderServiceSaysAnathemaHasToBeUpdated() async {
+        let (file, _) = await looked(at: #"{"v":1,"ok":false,"code":"bad-request","detail":"unknown request check-listed"}"#, expect: 0)
+        guard case .refused(let why) = file?.verdict else { Issue.record("not refused"); return }
+        #expect(why.sentence == "Anathema has to be updated first. Then this driver can be tried.")
     }
 }

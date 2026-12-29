@@ -16,16 +16,28 @@ extension RealSource {
         if drivers.isThere, model.facts.administrator, !model.facts.addedDrivers.isEmpty, model.facts.driverServiceReport == nil {
             model.facts.driverServiceReport = await serviceReport()
         }
-        if again || listAsked.map({ Date.now.timeIntervalSince($0) >= 3600 }) ?? true {
-            listAsked = .now
-            listFailed = false
-            model.facts.driverListFailed = false
-            let data = try? await getList()
-            list = data.flatMap(DriverList.read)
-            listFailed = list == nil
+        if again || listAsked.map({ Date.now.timeIntervalSince($0) >= 3600 }) ?? true { await askForDrivers(model) }
+        show(on: &model.facts)
+    }
+
+    /// The newest signed release, matched against this PC. Without one that can be trusted nothing is offered.
+    func askForDrivers(_ model: PCModel) async {
+        listAsked = .now
+        listFailed = false
+        model.facts.driverListFailed = false
+        release = await getDrivers()
+        listFailed = release == nil
+        let read = hardware
+        let pc = await Task.detached { read() }.value
+        offers = release.map { release in
+            release.drivers.compactMap { driver in pc.parts(for: driver).map { DriverOffer(driver: driver, parts: $0) } }
         }
-        model.facts.driverList = list
-        model.facts.driverListFailed = listFailed
+        show(on: &model.facts)
+    }
+
+    private func show(on facts: inout PCFacts) {
+        facts.driverOffers = offers
+        facts.driverListFailed = listFailed
     }
 
     /// What is added and what comes with Anathema, as the service left it in its state file. A file that can't be
@@ -33,8 +45,7 @@ extension RealSource {
     func readDrivers(_ model: PCModel) {
         guard driversOffered else { return }
         model.facts.administrator = Self.isAdministrator
-        model.facts.driverList = list
-        model.facts.driverListFailed = listFailed
+        show(on: &model.facts)
         model.facts.noDriverService = !drivers.isThere
         if let state = drivers.state() { apply(state, to: &model.facts) }
     }
@@ -99,6 +110,37 @@ extension RealSource {
             return file
         } catch {
             file.verdict = .refused(DriverRefusal(code: "damaged"))
+            return file
+        }
+    }
+
+    func inspect(_ offer: DriverOffer) async -> DriverFile {
+        let driver = offer.driver
+        var file = DriverFile(name: driver.name, identifier: "", version: driver.version, fileName: driver.file,
+                              maker: nil, bytes: Int64(driver.bytes), verdict: .refused(DriverRefusal(code: "download")))
+        file.listed = driver
+        guard let release else { return file }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "driver-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let call = DriverCall()
+        self.call = call
+        do {
+            let files = try await downloadDriver(driver, release, folder)
+            let answer = try await drivers.ask(["do": "check-listed"], files: files, call: call)
+            // only the service says it is from Anathema, and nothing that it doesn't say so about goes on from here
+            guard let check = DriverCheck.parse(answer), check.maker.anathema else {
+                file.verdict = .refused(DriverRefusal(code: "list-bad"))
+                return file
+            }
+            var found = Self.file(from: check, fileName: driver.file)
+            found.listed = driver
+            return found
+        } catch let fault as DriverFault {
+            // a service from before this doesn't know the request
+            file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code == "bad-request" ? "update-first" : fault.code,
+                                                                                 said: DriverTrouble.sentence(fault.code)))
+            return file
+        } catch {
             return file
         }
     }

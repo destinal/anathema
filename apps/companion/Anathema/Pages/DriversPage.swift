@@ -116,9 +116,9 @@ struct DriversPage: View {
     // MARK: Parts of this PC that need one
 
     private var needs: some View {
-        let needs = model.needs(withTest: withTest)
+        let needs = model.needs(withTest: withTest), others = model.otherOffers(withTest: withTest)
         return Section {
-            if needs.isEmpty {
+            if needs.isEmpty, others.isEmpty {
                 Row(title: "Every part has a driver", about: idle ? "There's nothing to add on this PC." : "Counting the one you're trying.", symbol: "checkmark.circle.fill", color: .green) {}
             }
             ForEach(needs) { need in
@@ -130,39 +130,22 @@ struct DriversPage: View {
                     }
                     Spacer()
                     if need.drivers.isEmpty {
-                        if model.facts.driverList != nil { Text("No driver yet").foregroundStyle(.secondary) }
+                        if model.facts.driverOffers != nil { Text("No driver yet").foregroundStyle(.secondary) }
                         else if !model.facts.driverListFailed { ProgressView().controlSize(.small) }
                     }
                     VStack(alignment: .trailing, spacing: 6) {
-                        ForEach(need.drivers) { driver in
-                            HStack(spacing: 8) {
-                                if driver.level == .test { TestTag() }
-                                if model.can(.tryListed) {
-                                    Text("\(driver.version) by \(driver.maker)").foregroundStyle(.secondary)
-                                    Button("Try…") { model.look(at: driver, for: need.part) }
-                                        .buttonStyle(.borderedProminent).disabled(!idle)
-                                        .accessibilityLabel("Try \(driver.name)")
-                                } else {
-                                    VStack(alignment: .trailing, spacing: 1) {
-                                        Text("\(driver.name) \(driver.version)")
-                                        Text("\(driver.level.word). Not ready to install yet").font(.subheadline).foregroundStyle(.secondary)
-                                    }
-                                    if let page = driver.page {
-                                        Button("Show on GitHub") { openURL(page) }.accessibilityLabel("Show \(driver.name) on GitHub")
-                                    }
-                                }
-                            }
-                        }
+                        ForEach(need.drivers) { OfferButton(offer: $0, named: true) }
                     }
                 }
                 .padding(.vertical, 1)
             }
+            ForEach(others) { OfferRow(offer: $0) }
             if model.facts.driverListFailed {
                 Row(title: "Couldn't get the list", symbol: "wifi.exclamationmark", color: .gray) {
                     Button("Try Again") { Task { await model.openDrivers(again: true) } }
                 }
             }
-            if model.facts.driverList != nil {
+            if model.facts.driverOffers != nil {
                 Toggle(isOn: $withTest.animation()) {
                     Text("Show test drivers")
                     Text(model.testDriversForThisPC == 0 ? "Not finished yet. There are none for this PC right now."
@@ -218,6 +201,44 @@ struct DriversPage: View {
             Text(driver.name)
             Text(driver.about)
         }
+    }
+}
+
+/// The button that downloads an offer and shows what the driver service says about it.
+struct OfferButton: View {
+    let offer: DriverOffer
+    /// Says the name too, where the row is about a part.
+    var named = false
+    @Environment(PCModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if offer.driver.level == .test { TestTag() }
+            Text(named ? "\(offer.driver.name) \(offer.driver.version)" : offer.driver.version).foregroundStyle(.secondary)
+            if model.can(.tryListed) {
+                Button("Try…") { model.look(at: offer) }
+                    .buttonStyle(.borderedProminent).disabled(!model.canAddDrivers || model.driverOnTrial != nil)
+                    .accessibilityLabel("Try \(offer.driver.name)")
+            }
+        }
+    }
+}
+
+/// An offer on a row of its own.
+struct OfferRow: View {
+    let offer: DriverOffer
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Tile(symbol: "puzzlepiece.extension.fill", color: .purple, size: 28)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(offer.driver.name)
+                if !offer.driver.about.isEmpty { Text(offer.driver.about).font(.subheadline).foregroundStyle(.secondary) }
+            }
+            Spacer()
+            OfferButton(offer: offer)
+        }
+        .padding(.vertical, 1)
     }
 }
 
@@ -302,8 +323,8 @@ private struct DriverFacts: View {
         LabeledContent("Version", value: file.replaces.map { "\(file.version), replaces \($0)" } ?? file.version)
         LabeledContent("Made by", value: file.madeBy)
         if case .fits(let part) = file.verdict { LabeledContent("For", value: part) }
-        if let listed = file.listed {
-            LabeledContent("Ran on", value: listed.tested.isEmpty ? "No PC yet" : listed.tested.map(\.pc).formatted(.list(type: .and)))
+        if file.listed != nil {
+            LabeledContent("Download", value: file.bytes.formatted(.byteCount(style: .file)))
         } else if !file.fileName.isEmpty {
             LabeledContent("File", value: "\(file.fileName), \(file.bytes.formatted(.byteCount(style: .file)))")
         }
@@ -372,31 +393,23 @@ struct DriverSheet: View {
                 if file.listed?.level == .test { TestTag() }
             }
             .padding(.vertical, 2)
-            if let about = file.listed?.about { Text(about).foregroundStyle(.secondary) }
+            if let about = file.listed?.about, !about.isEmpty { Text(about).foregroundStyle(.secondary) }
         }
         if file.usable {
             Section { DriverFacts(file: file) }
             Section {
-                if file.listed == nil, !file.fromAnathema {
-                    Row(title: "This driver is not from Anathema.", about: "It will have full control of this PC, including your files and passwords. Add it only if you trust its maker.",
-                        symbol: "exclamationmark.triangle.fill", color: .red) {}
-                    if let replaced = file.replacesBuiltIn { Text("It takes the place of Anathema's own \(replaced) for this trial.") }
-                    Text("It is on for one start only. If this PC doesn't start with it, restart again and the driver is off.").foregroundStyle(.secondary)
-                } else if file.listed != nil {
-                    Row(title: "A driver gets full control of your PC", about: warning(file),
+                if file.fromAnathema {
+                    Row(title: "A driver gets full control of your PC",
+                        about: "It can read your files and stop macOS from starting. This one is from Anathema\(file.listed?.level == .test ? ", but it isn't finished" : ""). macOS asks for your password.",
                         symbol: "exclamationmark.triangle.fill", color: .orange) {}
                 } else {
-                    Text("This driver is from Anathema.")
+                    Row(title: "This driver is not from Anathema.", about: "It will have full control of this PC, including your files and passwords. Add it only if you trust its maker.",
+                        symbol: "exclamationmark.triangle.fill", color: .red) {}
                 }
+                if let replaced = file.replacesBuiltIn { Text("It takes the place of Anathema's own \(replaced) for this trial.") }
+                Text("It is on for one start only. If this PC doesn't start with it, restart again and the driver is off.").foregroundStyle(.secondary)
             }
         }
-    }
-
-    private func warning(_ file: DriverFile) -> String {
-        let names = file.listed?.checkedBy ?? []
-        let who = names.isEmpty ? "Nobody at Anathema has checked this one. Only add it if you trust the person who made it."
-            : "Checked by \(names.formatted(.list(type: .and)))\(file.listed?.level == .test ? ", but not finished." : ".")"
-        return "It can read your files and stop macOS from starting. \(who) macOS asks for your password."
     }
 
     @ViewBuilder private func verdict(_ file: DriverFile) -> some View {

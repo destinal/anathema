@@ -59,8 +59,8 @@ struct PCFacts {
     var saves: [Save] = []
     var addedDrivers: [AddedDriver] = []
     var builtInDrivers: [BuiltInDriver] = []
-    /// Nil until the list was downloaded and its signature checked.
-    var driverList: DriverList?
+    /// For this PC, from the signed release. Nil until it was downloaded and its signature checked.
+    var driverOffers: [DriverOffer]?
     var driverListFailed = false
     /// Why this installation can't add drivers, in words. Nil when it can.
     var driversNotReady: String?
@@ -128,6 +128,8 @@ protocol PCSource: AnyObject {
     func usbDrives() async -> [USBDrive]
     /// Looks at a driver file and changes nothing.
     func inspect(_ url: URL) async -> DriverFile
+    /// The same for one of the signed release, which is downloaded first.
+    func inspect(_ offer: DriverOffer) async -> DriverFile
     /// The driver page is shown: read what is added and get the list. `again` after "Try Again".
     func openDrivers(_ model: PCModel, again: Bool) async
     /// Gives up looking at a file.
