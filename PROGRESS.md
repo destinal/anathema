@@ -79,6 +79,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-28
 
+- Added tests for [#8](https://github.com/destinal/anathema/pull/8). When the selected xHCI changes identity during reset, the loader reports the skipped command restore and leaves the replacement alone.
 - The loader can reset just one xHCI by PCI address and ID. OVMF cleared its PCI command at ExitBootServices. The selected controller reset with temporary memory decoding (0x0000 → 0x0002 → 0x0000) in a two-controller test using the 0.1.4 backport. Off by default, untested on physical hardware. See [USB handoff](docs/usb-port-map.md#optional-controller-reset).
 
 - Loader: it can reset the USB 3 controllers once the firmware has let go of them (`anxusbreset=1`), off by default, because no real PC has started with it yet. Without it a QEMU guest with USB devices and 2 GB of memory can panic: QEMU's controller goes on writing into memory that is the kernel's by then. Give such a guest 3 GB or the switch.
