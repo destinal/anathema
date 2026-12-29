@@ -238,6 +238,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "anathema-startcfg"
+version = "0.1.0"
+
+[[package]]
 name = "anathema-test"
 version = "0.1.0"
 dependencies = [
