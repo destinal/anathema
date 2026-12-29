@@ -54,6 +54,7 @@ enum DriverTrouble {
         case "no-boot-partition": "The partition this PC starts from wasn't found. Tell us in Report."
         case "not-in-trial": "It can only be kept while it is on trial. Add the file again to try it once more."
         case "unknown-driver": "It is no longer in the list."
+        case "nothing-left-out": "No driver of this PC is turned off any more."
         case "busy": "Something else is being added or removed. Try again in a moment."
         default: "Try again. If it keeps happening, tell us in Report."
         }
@@ -313,6 +314,7 @@ extension PCModel {
     func keepDriver(_ driver: AddedDriver) { source.perform(.keepDriver(driver), on: self) }
     func removeDriver(_ driver: AddedDriver) { source.perform(.removeDriver(driver), on: self) }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
+    func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
     func readDriverNotice() {
         guard let notice = facts.driverNotice else { return }
         source.perform(.readDriverNotice(notice.n), on: self)

@@ -44,6 +44,7 @@ public struct DriverState: Decodable, Sendable, Equatable {
         /// The names of the others the same happened to. Absent when there are none.
         public var more: [String]?
     }
+    public struct LeftOut: Decodable, Sendable, Equatable { public var id, name: String }
     public var v: Int
     public var ready: Bool
     public var whyNot: String?
@@ -52,6 +53,10 @@ public struct DriverState: Decodable, Sendable, Equatable {
     public var drivers: [Added]
     public var notice: Notice?
     public var builtin: [BuiltIn]?
+    /// Drivers of Anathema that are turned off because the last starts failed.
+    public var leftOut: [LeftOut]?
+    /// One more start with them is set up.
+    public var retryWaits: Bool?
 
     /// The state inside the answer to `try`, `keep`, `remove` or `cancel`.
     public static func parse(answer: Data) -> DriverState? {
@@ -72,6 +77,7 @@ public struct DriverState: Decodable, Sendable, Equatable {
         state.builtin = state.builtin?.map { var b = $0; b.name = shown(b.name); b.version = shown(b.version); return b }
         let noticed = state.notice?.name.map(shown)
         state.notice?.name = noticed
+        state.leftOut = state.leftOut?.map { var l = $0; l.name = shown(l.name); return l }
         let others = state.notice?.more?.map(shown)
         state.notice?.more = others
         return state

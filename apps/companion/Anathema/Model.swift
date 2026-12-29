@@ -65,6 +65,10 @@ struct PCFacts {
     /// Why this installation can't add drivers, in words. Nil when it can.
     var driversNotReady: String?
     var driverRestartNeeded = false
+    /// The names of Anathema's drivers that are turned off because the last starts failed.
+    var turnedOffDrivers: [String] = []
+    /// One more start with them is set up and waits for a restart.
+    var driverRetryWaits = false
     var driverNotice: DriverNotice?
     var administrator = true
     /// What the driver service has to say for the maker of a driver.
@@ -112,7 +116,7 @@ enum PCAction {
     case retryGraphics
     /// Get what the cards need from their makers.
     case setUpCards, stopCards, restartForCards
-    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, readDriverNotice(Int)
+    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, readDriverNotice(Int), retryDrivers
 }
 
 @MainActor

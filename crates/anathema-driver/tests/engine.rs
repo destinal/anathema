@@ -102,10 +102,12 @@ impl World for Fake {
         self.asked.fetch_add(1, SeqCst);
         if self.accepts.load(SeqCst) && matches!(proof, Proof::Password { .. }) { Ok(()) } else { Err("password") }
     }
-    fn device(&self, _: &Path, ours: &[(String, PathBuf)]) -> Device {
+    fn device(&self, kext: &Path, ours: &[(String, PathBuf)]) -> Device {
         let shared: Vec<String> = self.shared.lock().unwrap().clone();
         assert!(shared.iter().all(|s| ours.iter().any(|(id, p)| id == s && p.is_dir())));
-        Device { fits: "unknown", name: None, shared }
+        // hardware this PC does not have
+        let fits = if kext.ends_with("AnathemaElsewhere.kext") { "no" } else { "unknown" };
+        Device { fits, name: None, shared }
     }
     fn in_use(&self) -> Option<Vec<String>> {
         while self.stuck.load(SeqCst) {
@@ -1146,4 +1148,55 @@ mod firmware {
         names.dedup();
         assert_eq!(names.len(), n);
     }
+}
+
+/// The loader left the new drivers out: the list says so for those this PC has hardware for, and the button sets up one
+/// more start, once.
+#[test]
+fn a_left_out_driver_gets_one_more_start() {
+    let s = system("again");
+    let (all, less) = collections(&s.d, "1.2", &[NEW_KEXT, ("AnathemaElsewhere", "net.summyt.anathema.elsewhere")]);
+    let names = |st: &Value| st["left_out"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let retry = |p: &Peer, proof: &Proof| line(s.e.retry(p, proof, &mut |_| {}));
+    let esp = |f: &str| Boot(&s.e.world.esp).read(f).unwrap();
+
+    // never left out: no button, and asking does nothing
+    put_file(s.img(), USUAL, &all);
+    s.restart(false);
+    assert!(names(&s.state()).is_empty(), "{}", s.state());
+    assert_eq!(retry(&ADMIN, &pw())["code"], "nothing-left-out");
+
+    put_file(s.img(), USUAL, &less);
+    s.restart(false);
+    let st = s.state();
+    assert_eq!((names(&st), st["retry_waits"].clone(), st["restart_needed"].clone()), (vec!["AnathemaNew".to_string()], json!(false), json!(false)), "{st}");
+
+    // a driver of somebody else's on trial comes first
+    s.try_it(&s.mine("1.0"));
+    assert_eq!(retry(&ADMIN, &pw())["code"], "trial-running");
+    s.restart(false);
+    assert_eq!(retry(&ADMIN, &pw())["code"], "trial-running");
+    s.restart(false);
+    assert!(esp("anathema/update-pending").is_none());
+
+    // nobody gets past the checks, and nothing is written
+    let before = fs::read(s.img()).unwrap();
+    let asked = s.e.world.asked.load(SeqCst);
+    assert_eq!(retry(&Peer { uid: 502, admin: false, sandboxed: false }, &pw())["code"], "not-admin");
+    assert_eq!(s.e.world.asked.load(SeqCst), asked);
+    assert_eq!(retry(&ADMIN, &Proof::None)["code"], "password");
+    assert!(fs::read(s.img()).unwrap() == before);
+
+    let r = retry(&ADMIN, &pw());
+    assert!(r["ok"] == true && r["state"]["retry_waits"] == true && r["state"]["restart_needed"] == true, "{r}");
+    assert!(names(&r["state"]).is_empty());
+    assert_eq!(esp(USUAL).unwrap(), all);
+    assert_eq!(esp("anathema/xkc.bin.prev").unwrap(), less);
+    let pending = String::from_utf8(esp("anathema/update-pending").unwrap()).unwrap();
+    assert!(pending.contains("\ntries=2\n") && pending.contains("\nnew-drivers=AnathemaNew (second try)\n"), "{pending}");
+    // a second press
+    assert_eq!(retry(&ADMIN, &pw())["code"], "update-waiting");
+    assert_eq!(esp("anathema/xkc.bin.prev").unwrap(), less);
+    // and adding a driver waits too
+    assert_eq!(s.try_it(&s.mine("2.0"))["code"], "update-waiting");
 }

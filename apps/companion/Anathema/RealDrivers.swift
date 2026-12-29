@@ -42,6 +42,8 @@ extension RealSource {
     func apply(_ state: DriverState, to facts: inout PCFacts) {
         facts.driversNotReady = state.ready ? nil : DriverTrouble.sentence(state.whyNot ?? "")
         facts.driverRestartNeeded = state.restartNeeded
+        facts.turnedOffDrivers = (state.leftOut ?? []).map(\.name)
+        facts.driverRetryWaits = state.retryWaits == true
         let dates = ISO8601DateFormatter()
         facts.addedDrivers = state.drivers.map { driver in
             let kind: AddedDriver.State = switch driver.state {
@@ -158,6 +160,8 @@ extension RealSource {
             defaults.set(n, forKey: "driverNoticeRead")
         case .restartForDrivers:
             restart(model)
+        case .retryDrivers:
+            change(["do": "retry"], password: true, model)
         default:
             break
         }

@@ -17,6 +17,7 @@ const HELP: &str = "anathema-driver adds a driver (.kext, .zip or .dmg) to this 
   anathema-driver list           show the drivers you added
   anathema-driver check FILE     only look whether a driver fits
   anathema-driver cancel         take back a driver that waits for the restart
+  anathema-driver retry          give a driver of Anathema that was turned off one more start
   anathema-driver report [FILE]  text for a bug report
 
 FILE: type the command and a space, then drag the file from the Finder into this window.";
@@ -311,6 +312,11 @@ pub fn run(args: Vec<String>) -> i32 {
                 }
                 Ok(0)
             }
+            ["retry"] => {
+                let v = locked(json!({"v": 1, "do": "retry"}))?;
+                if as_json { println!("{v}") } else { println!("{}", words::AFTER_RETRY) }
+                Ok(0)
+            }
             ["cancel"] => {
                 let v = end(talk(socket, &json!({"v": 1, "do": "cancel"}), None, !as_json))?;
                 if as_json { println!("{v}") } else { println!("Cancelled. The next restart is without the driver.") }
@@ -325,6 +331,9 @@ pub fn run(args: Vec<String>) -> i32 {
                 let all = v["state"]["drivers"].as_array().cloned().unwrap_or_default();
                 if all.is_empty() {
                     println!("You have added no drivers.");
+                }
+                for d in v["state"]["left_out"].as_array().into_iter().flatten() {
+                    println!("{}: turned off because the last starts failed. To try once more: anathema-driver retry", d["name"].as_str().unwrap_or("?"));
                 }
                 for d in &all {
                     // with two of one name the id is what tells them apart

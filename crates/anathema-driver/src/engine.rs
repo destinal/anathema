@@ -139,6 +139,9 @@ impl Drop for Parts {
     }
 }
 
+#[path = "again.rs"]
+mod again;
+
 impl<W: World> Engine<W> {
     fn boot(&self) -> Boot<'_> {
         Boot(self.world.esp())
@@ -234,8 +237,10 @@ impl<W: World> Engine<W> {
             store::OFF_BAD => d.running,
             _ => false,
         });
+        let retry_waits = self.retry_waits();
         json!({
-            "v": 1, "written": now_rfc3339(), "ready": why.is_none(), "why_not": why, "restart_needed": restart,
+            "v": 1, "written": now_rfc3339(), "ready": why.is_none(), "why_not": why, "restart_needed": restart || retry_waits,
+            "left_out": left_out.as_ref().map(|l| self.left_out_here(l)).unwrap_or_default(), "retry_waits": retry_waits,
             "this_start": if trial { "trial" } else { "normal" }, "drivers": drivers,
             "notice": s.notice, "notice_new": s.notice.is_some() && s.notice_session == s.session, "session": s.session,
             "builtin": left_out.as_ref().map(|l| self.builtin(s, l)).unwrap_or_default(),
@@ -707,6 +712,7 @@ impl<W: World> Engine<W> {
         if !self.list_is_current() && !todo.join_again {
             let _ = self.unpacked();
         }
+        self.list_left_out();
         let mut changes = None;
         if todo != Default::default() {
             // not "quiet": a system update that waits for its restart has nothing to do with these files

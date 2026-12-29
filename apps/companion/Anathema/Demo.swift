@@ -173,7 +173,11 @@ final class DemoSource: PCSource {
             // one that never ran needs no restart to be gone
             if driver.state == .waiting || driver.state == .leftOut { model.facts.addedDrivers.removeAll { $0.id == driver.id } } else { set(driver, .leaving, model) }
         case .readDriverNotice, .undoUpdate, .stopMaking, .placeUpdate, .sawUpdates, .automaticChanged, .retryGraphics, .setUpCards, .stopCards, .restartForCards: break
+        case .retryDrivers:
+            model.facts.turnedOffDrivers = []
+            model.facts.driverRetryWaits = true
         case .restartForDrivers:
+            model.facts.driverRetryWaits = false
             model.facts.addedDrivers.removeAll { $0.state == .leaving || $0.state == .trying }
             for i in model.facts.addedDrivers.indices where model.facts.addedDrivers[i].state == .waiting { model.facts.addedDrivers[i].state = .trying }
         case .checkAgain:

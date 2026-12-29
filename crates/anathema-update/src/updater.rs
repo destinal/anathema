@@ -156,6 +156,10 @@ pub fn remove_if(root: &Root, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[path = "again.rs"]
+mod again;
+pub use again::arm_retry;
+
 /// At the end of the `new-drivers=` line, which every loader copies into its marker.
 const SECOND_TRY: &str = " (second try)";
 /// Those of the new drivers that draw the screen (`screen` in anathema-core's kexts.json).
@@ -1310,6 +1314,10 @@ impl<'a> Updater<'a> {
             let marked = exists(&root, ROLLED_BACK)?;
             drop(root);
             return fs.unmount().map_err(fe).map(|_| (!marked).then_some(Outcome::Nothing));
+        }
+        if self.drop_unswapped(&root, &text)? {
+            drop(root);
+            return fs.unmount().map_err(fe).map(|_| Some(Outcome::Nothing));
         }
         let v = all("version=").concat();
         // with `loader=` lines the `target=` line of the loader does not say where it went
