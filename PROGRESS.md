@@ -80,6 +80,10 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-28
 
+- **In this branch, not yet good enough for a release:**
+  - Wi-Fi: unloading a driver by hand (`kextunload`) can be refused, or crash macOS. A restart is the safe way to change one. Joining, sleeping and restarting don't unload it.
+  - NVIDIA: one program's job may hold the card for 2 seconds (it was 1), and several programs with long jobs can still hold up the desktop. A fairer order of the jobs is being worked on and isn't in yet. **RELAXED with it, a guard of our own:** a long job that comes to its end no longer counts against its program; only a job the driver had to end, or one left behind by a program that quits, does. Until now nine runs of an honest test program shut it out until the next start.
+  - aiyan's review of #566 is still missing (see below).
 - The loader can reset just one xHCI by PCI address and ID. OVMF cleared its PCI command at ExitBootServices. The selected controller reset with temporary memory decoding (0x0000 → 0x0002 → 0x0000) in a two-controller test using the 0.1.4 backport. Off by default, untested on physical hardware. See [USB handoff](docs/usb-port-map.md#optional-controller-reset).
 - USB Bluetooth on a normal installation (AnathemaBTFirmware 1.5.9). In a virtual machine with a real TP-Link UB500 System Settings says On. Not tested: pairing, keyboards, sound, a real PC's sleep. After a sleep it can be dead for some seconds although it says On. **SECURITY:** our Bluetooth launcher (`anathema-btstub`) now starts as root, as Apple's bluetoothd does, because it becomes that program when an adapter is there; without one it gives up root before it answers. While an adapter is in, our kext tells bluetoothd, and no other program, the board name of a Mac with USB Bluetooth. Apple's BlueTool job is replaced by our stub.
 - NVIDIA (NVClean 0.2.2): a monitor swapped for another one gets its own modes. Simulated card only. Sleep of the card is there behind `nvc_sleep=1` or `2`, off by default.
