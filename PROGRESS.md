@@ -78,6 +78,10 @@ These were in the status table before. They have been tried in QEMU and on the m
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-29
+
+- The Mac build check now leaves AnathemaRadeon to Linux. Its build script requires Linux. The [Radeon host tests](https://github.com/destinal/anathema-drivers/blob/67ab8e4a759d62d4fe528beb3c1718660678082b/.github/workflows/radeon.yml) run separately.
+
 ### 2026-12-28
 
 - **In this branch, not yet good enough for a release:**
@@ -87,7 +91,9 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
   - For tests only: an installer path that copies ready translations instead of making them is in the tree (`ready-files` of anathema-core). It's switched off, and the scripts that pack the installer's bundle, its image and the update kit (`engine-bundle.sh`, `pack-from-bundle.sh`, `build.sh`, `make-kit.py`) refuse a build that has it.
 - Power button (AnathemaPlatform 1.3.18). A short press puts the PC to sleep; where sleep is switched off or impossible, macOS shows its dialog (Shut Down, Restart, Sleep, Cancel) instead of doing nothing. With the display dark the press lights it; before, a locked one could go dark again at once (2 of 5 presses, now 0 of 5). Seen in QEMU, lean and full macOS: desktop, full-screen program, two quick presses, during the start, at the login window, and as the press that wakes the PC (it stays awake). Buttons that are ACPI devices (`PNP0C0C`) work too, but only with `anacpi_events=1`, so a laptop that has no other kind still doesn't react by default. Not tried on a real PC. At a locked screen that is lit, macOS may only switch the display off.
 - The loader can reset just one xHCI by PCI address and ID. OVMF cleared its PCI command at ExitBootServices. The selected controller reset with temporary memory decoding (0x0000 → 0x0002 → 0x0000) in a two-controller test using the 0.1.4 backport. Off by default, untested on physical hardware. See [USB handoff](docs/usb-port-map.md#optional-controller-reset).
+- Added tests for [#8](https://github.com/destinal/anathema/pull/8). When the selected xHCI changes identity during reset, the loader reports the skipped command restore and leaves the replacement alone.
 - USB Bluetooth on a normal installation (AnathemaBTFirmware 1.5.9). In a virtual machine with a real TP-Link UB500 System Settings says On. Not tested: pairing, keyboards, sound, a real PC's sleep. After a sleep it can be dead for some seconds although it says On. **SECURITY:** our Bluetooth launcher (`anathema-btstub`) now starts as root, as Apple's bluetoothd does, because it becomes that program when an adapter is there; without one it gives up root before it answers. While an adapter is in, our kext tells bluetoothd, and no other program, the board name of a Mac with USB Bluetooth. Apple's BlueTool job is replaced by our stub.
+- USB map lookup now follows the PCI path through bridges. A local replay of 17 X870 firmware tables found 17, 4, 4, 4 and 1 ports on five controllers. Occupied ports come first. One USB 2 port can share a connector with either one or two USB 3 ports. Physical boot pending.
 - NVIDIA (NVClean 0.2.2): a monitor swapped for another one gets its own modes. Simulated card only. Sleep of the card is there behind `nvc_sleep=1` or `2`, off by default.
 - Radeon (AnathemaRadeon 0.1.7): sleep behind `radeonsleep=`, off by default. When graphics memory is full, a second try at a lock the driver already holds is refused; before, that stopped the driver until a restart.
 - VMware's display: Vulkan and Metal by the card behind `ansvga3d=1`, off by default. The variables its driver reads count for nothing in protected programs, like the other drivers'.

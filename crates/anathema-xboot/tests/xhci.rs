@@ -237,11 +237,14 @@ fn scoped_handoff_keeps_the_boot_controller_and_usb4_router_out_of_the_reset_lis
     assert_eq!(run(one, &ecam).bases(), &[bars[1].0.as_ptr() as u64]);
     assert!(run("anxusbreset=73:02.0@1b21:2425", &ecam).bases().is_empty());
     bars[1].0[4] = u32::MAX;
+    assert_eq!(run("anxusbreset=1", &ecam).bases(), &[bars[0].0.as_ptr() as u64]);
     assert!(run(one, &ecam).bases().is_empty());
     bars[1].0[4] = 0;
     bars[1].0[0] = 0x0120_0001;
     assert!(run(one, &ecam).bases().is_empty());
     bars[1].0[0] = 0x0120_0040;
+    assert_eq!(run(one, &ecam).bases(), &[bars[1].0.as_ptr() as u64]);
+    assert_eq!(bars[1].0[0], 0x0120_0040);
     ecam[(1 << 13) + 1] = 0;
     assert!(run(one, &ecam).bases().is_empty());
 }
@@ -287,6 +290,19 @@ fn firmware_disables_decode_on_exit_and_we_restore_its_exact_command() {
         assert_eq!(trace.borrow().len(), if saved & 2 == 0 { 6 } else { 5 });
     }
 
+    // A changed identity must block even a temporary command write.
+    // Exercise this with decoding off. With it on, a later identity
+    // check could mask a missing check before the first write.
+    cfg[1] = 0x0010_0000;
+    for index in [0, 2, 4, 5] {
+        let old = cfg[index];
+        cfg[index] ^= 0x100;
+        let result = unsafe { handoff.reset_at(base, &|_| panic!(), &|_, _| panic!("reached command access")) };
+        assert_eq!(result, Stopped::Gone);
+        assert_eq!(cfg[1], 0x0010_0000);
+        cfg[index] = old;
+    }
+    cfg[1] = 0x0010_0006;
     // No reset on changed identity/class/BAR, unexpected bus mastering,
     // device loss, reset already underway or Controller Not Ready.
     for (index, value) in [(0, 0x000e_1b36), (1, 4), (1, 0xffff), (2, 0x0c03_4001), (4, 4), (5, cfg[5] ^ 1)] {
@@ -307,5 +323,52 @@ fn firmware_disables_decode_on_exit_and_we_restore_its_exact_command() {
         assert_eq!(cfg[1], 0x0010_0000);
         assert_eq!(bar.0[index], value);
         bar.0[index] = old;
+    }
+}
+
+#[test]
+fn a_selected_controller_must_still_belong_to_the_os() {
+    use anathema_xboot::xhci::usb_handoff;
+    const BIOS: u32 = 1 << 16;
+    const OS: u32 = 1 << 24;
+    #[repr(align(4096))]
+    struct Bar([u32; 1024]);
+    let mut bar = Bar([0; 1024]);
+    let base = bar.0.as_mut_ptr() as u64;
+    bar.0[0] = 0x0120_0040;
+    bar.0[4] = 0x0020_7001; // xECP 0x20 dwords, legacy capability at 0x80
+    bar.0[16] = 1;
+    bar.0[17] = 1;
+    let mut cfg = vec![u32::MAX; 1 << 18];
+    cfg[..6].copy_from_slice(&[0x2426_1b21, 0x0010_0006, 0x0c03_3001, 0, base as u32 | 4, (base >> 32) as u32]);
+    let request = reset_request("anxusbreset=73:00.0@1b21:2426");
+    let ecam = cfg.as_mut_ptr() as u64;
+    for flags in [0, BIOS, BIOS | OS, u32::MAX] {
+        bar.0[32] = 1;
+        cfg[1] = 0x0010_0006;
+        // Simulate firmware retaking the semaphore between the final
+        // handoff readback and the choice of controller.
+        let lost = unsafe {
+            usb_handoff(ecam, 0x73, 0x73, request, &|_| panic!(), &mut |line| {
+                if line.contains("after: legacy support") {
+                    core::ptr::write_volatile((base + 0x80) as *mut u32, flags | 1);
+                }
+            })
+        };
+        assert_eq!(bar.0[32], flags | 1);
+        assert!(lost.bases().is_empty(), "ownership {flags:#010x} before selection");
+
+        bar.0[32] = 1;
+        let good = unsafe { usb_handoff(ecam, 0x73, 0x73, request, &|_| panic!(), &mut |_| {}) };
+        assert_eq!(good.bases(), &[base]);
+        assert_eq!(bar.0[32], OS | 1);
+        // This time ownership changes after the controller has been chosen.
+        bar.0[32] = flags | 1;
+        cfg[1] = 0x0010_0000;
+        let result = unsafe { good.reset_at(base, &|_| panic!("unexpected reset"), &|_, _| {}) };
+        assert_eq!(result, Stopped::Gone);
+        assert_eq!(cfg[1], 0x0010_0000);
+        assert_eq!(bar.0[16], 1);
+        assert_eq!(bar.0[32], flags | 1);
     }
 }

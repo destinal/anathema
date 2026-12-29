@@ -921,10 +921,15 @@ mod uefi_app {
     }
 
     fn pci_location(pio: &mut PciIoLocation) -> Option<(u8, u8, u8)> {
+        let (_, bus, dev, func) = pci_location_and_segment(pio)?;
+        Some((bus as u8, dev as u8, func as u8))
+    }
+
+    fn pci_location_and_segment(pio: &mut PciIoLocation) -> Option<(usize, usize, usize, usize)> {
         let (mut seg, mut bus, mut dev, mut func) = (0usize, 0usize, 0usize, 0usize);
         let me: *mut PciIoLocation = pio;
         let st = unsafe { ((*me).get_location)(me, &mut seg, &mut bus, &mut dev, &mut func) };
-        st.is_success().then_some((bus as u8, dev as u8, func as u8))
+        st.is_success().then_some((seg, bus, dev, func))
     }
 
     // a look at a protocol the firmware's own drivers keep using
@@ -3179,6 +3184,13 @@ mod uefi_app {
             usb_log.push(String::from("usb map: skipped by marker"));
         } else if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
             let tables: Vec<&[u8]> = fw_aml.iter().map(|t| t.1).collect();
+            let usb_namespace = usbmap::UsbNamespace::new(&tables);
+            let pci_handles: Vec<_> = boot::find_handles::<PciIoLocation>().unwrap_or_default().into_iter()
+                .filter_map(|h| {
+                    let (seg, bus, dev, func) = pci_location_and_segment(&mut *protocol::<PciIoLocation>(h)?)?;
+                    (seg == 0 && bus <= 255 && dev <= 31 && func <= 7)
+                        .then_some(((bus as u8, dev as u8, func as u8), h))
+                }).collect();
             let keep_text: Option<String> = fs.read(cstr16!("\\anathema\\usbmap.txt")).ok().and_then(|v| String::from_utf8(v).ok());
             for (b, d, f, cfg) in unsafe { xhci::functions(ecam, first, last) } {
                 let pre = alloc::format!("usb map {:02x}:{:02x}.{}: ", b, d, f);
@@ -3219,7 +3231,15 @@ mod uefi_app {
                         vendor, device, r(0xd0), r(0xd4), r(0xd8), r(0xdc)
                     ));
                 }
-                let acpi = if b == first { usbmap::acpi_ports(&tables, (d as u32) << 16 | f as u32) } else { Vec::new() };
+                let acpi = if b == first {
+                    usb_namespace.root_ports((d as u32) << 16 | f as u32)
+                } else {
+                    let mut found = pci_handles.iter().filter(|(at, _)| *at == (b, d, f));
+                    match (found.next(), found.next()) {
+                        (Some((_, h)), None) => usb_namespace.bridged_ports(&path_bytes(*h), d, f),
+                        _ => Vec::new(),
+                    }
+                };
                 say(&alloc::format!("{} ACPI port node(s)", acpi.len()));
                 let keep = keep_text.as_deref().and_then(|t| usbmap::parse_keep_list(t, b, d, f, vendor, device));
                 if let Some(k) = keep.as_ref() {

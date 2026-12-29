@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! Boot-time USB port map. AppleUSBXHCI creates at most 15 root ports per controller, in xHCI supported-protocol
 //! order, and drops the rest. The loader picks the ports to keep per xHCI from the ACPI _UPC/_PLD objects and the
 //! controller's protocol capabilities, and hands them to the kernel as a device-tree node (see `dt::usb_map_node`).
@@ -219,7 +220,7 @@ fn record_object(nodes: &mut Nodes, full: Vec<Seg>, kind: &Seg, data: &[u8], val
         b"_ADR" if is_code => n.adr_is_code = true,
         b"_ADR" => {
             if let Some(v) = value {
-                n.adr_clash |= set(&mut n.adr, v as u32);
+                n.adr_clash |= v > u32::MAX as u64 || set(&mut n.adr, v as u32);
             }
         }
         b"_UPC" => {
@@ -254,6 +255,8 @@ fn step(b: &[u8], p: usize, scope: &[Seg], depth: u32, nodes: &mut Nodes) -> Opt
             let flags_end = next + 1;
             if let Some(last) = name.segs.last().filter(|s| matches!(*s, b"_ADR" | b"_UPC" | b"_PLD")) {
                 record_object(nodes, resolve(scope, &name), last, b.get(flags_end..end)?, None, true);
+            } else if name.segs.last().is_some_and(|s| matches!(s, b"_HID" | b"_UID" | b"_SEG")) {
+                nodes.entry(resolve(scope, &name)).or_default().clash = true;
             }
             Some(end)
         }
@@ -266,6 +269,8 @@ fn step(b: &[u8], p: usize, scope: &[Seg], depth: u32, nodes: &mut Nodes) -> Opt
             } else if let Some(v) = value {
                 let n = nodes.entry(resolve(scope, &name)).or_default();
                 n.clash |= set(&mut n.value, v);
+            } else if name.segs.last().is_some_and(|s| matches!(s, b"_HID" | b"_UID" | b"_SEG")) {
+                nodes.entry(resolve(scope, &name)).or_default().clash = true;
             }
             Some(end)
         }
@@ -419,18 +424,93 @@ fn parse_pld(d: &[u8]) -> (Option<bool>, Option<(u8, u8)>) {
 /// The root hub ports of every device in `tables` (full SDTs, DSDT and SSDTs) whose _ADR is `pci_adr`
 /// ((pci device << 16) | function)
 pub fn acpi_ports(tables: &[&[u8]], pci_adr: u32) -> Vec<AcpiPort> {
-    let mut nodes = Nodes::new();
-    for t in tables {
-        let Some(len) = t.get(4..8).map(|l| u32::from_le_bytes(l.try_into().unwrap()) as usize) else { continue };
-        let Some(body) = t.get(36..len.min(t.len())) else { continue };
-        walk(body, &[], 0, &mut nodes);
-        if len > t.len() {
-            nodes.entry(Vec::new()).or_default().partial = true;
+    UsbNamespace::new(tables).root_ports(pci_adr)
+}
+
+/// Walk AML once, even on boards with multiple USB controllers behind bridges.
+pub struct UsbNamespace<'a> {
+    tables: &'a [&'a [u8]],
+    nodes: Nodes,
+}
+
+impl<'a> UsbNamespace<'a> {
+    pub fn new(tables: &'a [&'a [u8]]) -> Self {
+        let mut nodes = Nodes::new();
+        for t in tables {
+            let Some(len) = t.get(4..8).map(|l| u32::from_le_bytes(l.try_into().unwrap()) as usize) else { continue };
+            let Some(body) = t.get(36..len.min(t.len())) else { continue };
+            walk(body, &[], 0, &mut nodes);
+            if len > t.len() {
+                nodes.entry(Vec::new()).or_default().partial = true;
+            }
+        }
+        Self { tables, nodes }
+    }
+
+    pub fn root_ports(&self, pci_adr: u32) -> Vec<AcpiPort> {
+        let controllers: Vec<_> = self.nodes.iter()
+            .filter(|(_, n)| n.is_device && n.adr == Some(pci_adr))
+            .map(|(p, _)| p).collect();
+        ports_for(self.tables, &self.nodes, &controllers)
+    }
+
+    /// UEFI PCI I/O handle path, excluding its End node. A downstream device
+    /// address such as 00.0 alone would also find unrelated controllers, hubs
+    /// and bridges. Require a unique PCI root and a single complete route.
+    pub fn bridged_ports(&self, path: &[u8], dev: u8, func: u8) -> Vec<AcpiPort> {
+        match self.controller(path, dev, func) {
+            Some(found) => ports_for(self.tables, &self.nodes, &[found]),
+            None => Vec::new(),
         }
     }
+
+    fn controller(&self, raw: &[u8], dev: u8, func: u8) -> Option<&Vec<Seg>> {
+        // ACPI root (12 bytes), then at least a bridge and the controller.
+        // Reject a prefix followed by a messaging node or another path.
+        if !(24..=12 + 6 * (MAX_DEPTH as usize - 2)).contains(&raw.len())
+            || crate::dt::display_pci_path(raw)?.len() != raw.len() + 4
+            || raw[raw.len() - 2..] != [func, dev]
+        {
+            return None;
+        }
+        let uid = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+        let mut roots = self.nodes.iter().filter_map(|(p, n)| {
+            if !n.is_device || p.len() != 2 || &p[0] != b"_SB_" || n.partial {
+                return None;
+            }
+            let value = |name: Seg| self.nodes.get(&[p[0], p[1], name][..]);
+            let number = |name| value(name).filter(|v| !v.clash).and_then(|v| v.value);
+            // Compressed EISA IDs PNP0A03 and PNP0A08 in AML byte order.
+            let pci = matches!(number(*b"_HID"), Some(0x030a_d041 | 0x080a_d041));
+            let seg0 = value(*b"_SEG").is_none() || number(*b"_SEG") == Some(0);
+            (pci && seg0 && number(*b"_UID") == Some(uid as u64)).then_some(p)
+        });
+        let root = roots.next()?;
+        let hops = raw[12..].chunks_exact(6);
+        if roots.next().is_some() || hops.clone().any(|h| h[5] > 31 || h[4] > 7) {
+            return None;
+        }
+        // Some boards declare both a possible endpoint and a switch at
+        // 00.0. Only the switch continues through the remaining PCI hops.
+        let mut paths = self.nodes.keys().filter(|p| {
+            p.len() == root.len() + hops.len() && p.starts_with(root) && hops.clone().enumerate().all(|(i, h)| {
+                let adr = (h[5] as u32) << 16 | h[4] as u32;
+                self.nodes.get(&p[..root.len() + i + 1]).is_some_and(|n| n.is_device && n.adr == Some(adr))
+            })
+        });
+        let p = paths.next()?;
+        if paths.next().is_some() || (root.len() + 1..=p.len()).any(|depth| {
+            let n = &self.nodes[&p[..depth]];
+            n.adr_clash || n.adr_is_code || n.partial
+        }) {
+            return None;
+        }
+        Some(p)
+    }
+}
+
+fn ports_for(tables: &[&[u8]], nodes: &Nodes, controllers: &[&Vec<Seg>]) -> Vec<AcpiPort> {
     let is_dev = |path: &[Seg]| nodes.get(path).is_some_and(|n| n.is_device);
-    let controllers: Vec<&Vec<Seg>> =
-        nodes.iter().filter(|(_, n)| n.is_device && n.adr == Some(pci_adr)).map(|(p, _)| p).collect();
     // unreadable parts elsewhere, in the embedded controller's device for one, do not matter
     let partial = nodes.iter().any(|(s, n)| n.partial && controllers.iter().any(|c| c.starts_with(s) || s.starts_with(c)));
     let mut out = Vec::new();
@@ -448,7 +528,7 @@ pub fn acpi_ports(tables: &[&[u8]], pci_adr: u32) -> Vec<AcpiPort> {
         let upc = n.upc.as_deref().filter(|_| !n.clash);
         let (mut connectable, conn_type) = upc.map(|d| parse_upc(d, n.upc_is_code)).unwrap_or((None, None));
         if connectable.is_none() {
-            connectable = upc.and_then(|d| upc_by_name(tables, &nodes, path, d));
+            connectable = upc.and_then(|d| upc_by_name(tables, nodes, path, d));
         }
         let pld = n.pld.as_deref().filter(|_| !n.clash).map(parse_pld).unwrap_or((None, None));
         out.push(AcpiPort {
@@ -578,10 +658,20 @@ pub fn select_ports(
     let info = |port: u8| nodes(port).max_by_key(|a| a.adr != 0);
     // a port goes only if every node that could be its own says so, and one of them for certain
     let dead = |port: u8| nodes(port).all(|a| a.connectable == Some(false)) && nodes(port).any(|a| a.adr != 0);
+    // Some boards use GPLD(index, 1) for every port. The second argument
+    // then names no particular connector. Only trust a group that identifies
+    // one USB 2 port and one or two USB 3 ports. USB-C without a switch
+    // can use one USB 3 port per plug orientation.
+    let mut groups = BTreeMap::new();
+    for (&p, &usb3) in &cand {
+        if let Some(g) = info(p).and_then(|a| a.group).filter(|g| *g != (0, 0)) {
+            groups.entry(g).or_insert([0usize; 2])[usb3 as usize] += 1;
+        }
+    }
     // the other half of a connector: the same _PLD group, or Intel's names, HSxx and SSxx with the same xx
     let paired = |a: u8, b: u8| {
         let (Some(x), Some(y)) = (info(a), info(b)) else { return false };
-        let group = x.group.filter(|g| *g != (0, 0)).is_some_and(|g| y.group == Some(g));
+        let group = x.group.is_some_and(|g| y.group == Some(g) && matches!(groups.get(&g), Some([1, 1 | 2])));
         let half = |n: &[u8; 4], p: u8| &n[..2] == if cand[&p] { b"SS" } else { b"HS" };
         group || (x.name[2..] == y.name[2..] && half(&x.name, a) && half(&y.name, b))
     };
@@ -617,7 +707,9 @@ pub fn select_ports(
         while kept.len() > MAX_PORTS {
             let rank = |p: u8| {
                 let a = info(p);
-                if held.contains(&p) {
+                if in_use.contains(&p) {
+                    7
+                } else if held.contains(&p) {
                     6
                 } else if a.is_none() && any_acpi {
                     0
@@ -643,6 +735,7 @@ pub fn select_ports(
                 "USB2 only",
                 "USB2 half of a USB3 connector",
                 "USB3",
+                "companion of a port in use",
                 "in use",
             ][rank(victim)];
             log(&format!("port {} dropped: {}, more than {} ports", victim, why, MAX_PORTS));
