@@ -1370,3 +1370,70 @@ fn over_the_socket() {
     assert_eq!((c["ok"].clone(), c["maker"]["anathema"].clone()), (json!(true), json!(true)), "{c}");
     assert_eq!(ask("check-of-tomorrow")["code"], "bad-request");
 }
+
+/// A drive that is really full, not one that only refuses writes: a small volume of its own for the driver manager.
+#[cfg(target_os = "macos")]
+struct FullDrive(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl FullDrive {
+    fn new(s: &mut Sys) -> FullDrive {
+        let run = |program: &str, args: &[&std::ffi::OsStr]| assert!(std::process::Command::new(program).args(args).status().unwrap().success(), "{program} {args:?}");
+        let (image, at) = (s.d.join("small.dmg"), s.d.join("small"));
+        run("/usr/bin/hdiutil", &["create".as_ref(), "-quiet".as_ref(), "-size".as_ref(), "8m".as_ref(), "-fs".as_ref(), "HFS+".as_ref(), "-volname".as_ref(), "full".as_ref(), image.as_ref()]);
+        run("/usr/bin/hdiutil", &["attach".as_ref(), "-quiet".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), at.as_ref(), image.as_ref()]);
+        let drive = FullDrive(at.clone());
+        run("/bin/cp", &["-R".as_ref(), s.e.dir.as_ref(), at.join("Drivers").as_ref()]);
+        s.e.dir = at.join("Drivers");
+        let mut fill = fs::File::create(at.join("fill")).unwrap();
+        let mut piece = 1 << 20;
+        while piece > 0 {
+            if fill.write_all(&vec![1; piece]).is_err() {
+                piece /= 2;
+            }
+        }
+        drive
+    }
+    fn free(&self) {
+        fs::remove_file(self.0.join("fill")).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FullDrive {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/usr/bin/hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.0).status();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn keep_on_a_full_drive() {
+    let mut s = system("reallyfull");
+    s.try_it(&s.mine("1.0"));
+    s.restart(false);
+    let drive = FullDrive::new(&mut s);
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}));
+    assert_eq!(r["code"], "disk-full", "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    drive.free();
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.0 trial-over false"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn keep_of_a_set_aside_driver_on_a_full_drive() {
+    let mut s = with_kit("reallyfull-aside", false);
+    update_to(&s, "1.2");
+    assert_eq!(s.restart(false), None);
+    let drive = FullDrive::new(&mut s);
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.keep(&ADMIN, "AnathemaRE", &pw(), &mut |_| {}));
+    assert_eq!(r["code"], "disk-full", "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    drive.free();
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.1 set-aside false"]);
+}
