@@ -389,6 +389,26 @@ public struct UpdateChecker: Sendable {
         return signed
     }
 
+    /// The newest published version above what is here, whatever it carries: for saying that one is out when nothing
+    /// can be installed from it. Nothing of it is downloaded, so without the list of withdrawn updates it is still said.
+    /// Throws when the releases can't be read: that is no "nothing newer".
+    public func newerListed(_ floors: [(flavor: UpdateFlavor, than: SemVer)]) async throws -> (version: SemVer, page: URL)? {
+        guard let all = await releases() else { throw RevocationError.unavailable("could not reach the releases") }
+        let list = try? await revocations(in: all).list
+        var best: (version: SemVer, page: URL)?
+        for floor in floors {
+            // an installer brings the system, so what is withdrawn there counts for it too
+            let channel = floor.flavor.channel ?? .system
+            let left = all.filter { r in
+                SemVer(tag: r.tag, prefix: floor.flavor.tagPrefix).map { list?.withdraws($0, on: channel) != true } ?? false
+            }
+            guard let found = UpdateLogic.newest(left, prefix: floor.flavor.tagPrefix), found.version > floor.than,
+                  found.version > (best?.version ?? floor.than), let page = trusted(found.release.page) else { continue }
+            best = (found.version, page)
+        }
+        return best
+    }
+
     public enum Outcome: Equatable, Sendable {
         case available(AvailableUpdate)
         case upToDate

@@ -265,6 +265,16 @@ def runs(a, b):
             at += len(x)
 
 
+def union(each):
+    """One patch for every released cache of one size: each byte that differs in any of them is written, so all become the new one."""
+    byte = {r["at"] + i: v for l in each for r in l for i, v in enumerate(bytes.fromhex(r["new"]))}
+    out = []
+    for at in sorted(byte):
+        if out and out[-1][0] + len(out[-1][1]) == at: out[-1][1].append(byte[at])
+        else: out.append((at, bytearray([byte[at]])))
+    return [{"at": at, "new": v.hex()} for at, v in out]
+
+
 def insertion(a, b):
     """b is a with one piece more: where, and what."""
     if len(b) <= len(a): return None
@@ -357,8 +367,8 @@ def main():
             if o or not all(PROGRESS + ".off" in d.files for d in before_all) or PROGRESS + ".off" in new.files or START not in new.files: unknown.append(q)
             continue
         if q.startswith(CACHES):
-            if not o or o[2] != n[2] or len(e["old"]) > 1: unknown.append(q); continue
-            patch[q] = runs(old.get(q, tmp[0]), new.get(q, tmp[1]))
+            if not o or any(x[2] != n[2] for x in was): unknown.append(q); continue
+            patch[q] = union([runs(d.get(q, tmp[0]), new.get(q, tmp[1])) for d in {d.files[q][3]: d for d in before_all}.values()])
         elif mine: own.append(q)
         elif len(e["old"]) > 1 and open(new.get(q, tmp[1]), "rb").read(4) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"): unknown.append(q + " (another one in each version before)")
         elif n[3] in there and old.files[there[n[3]]][2] and all((d.files.get(there[n[3]]) or [0] * 4)[3] == n[3] for d in also): copy[q] = there[n[3]]

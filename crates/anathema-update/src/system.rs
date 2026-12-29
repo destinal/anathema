@@ -319,6 +319,13 @@ pub fn meet(known: &[u32], apps: &[PathBuf]) -> Result<Option<u32>, String> {
     Ok(Some(uid))
 }
 
+/// See [`System::found`].
+struct Found {
+    old: Option<fs::Metadata>,
+    here: PathBuf,
+    was: Option<String>,
+}
+
 pub struct System<'a> {
     pub paths: Paths,
     /// this start's id
@@ -619,6 +626,62 @@ impl System<'_> {
         progress::find(&self.paths.system("/"), off, new).err()
     }
 
+    /// What is on the Mac where the update has `p`, if the list knows it; only looks. None: something of ours that is gone already.
+    fn found(&self, p: &Part, root: &Path) -> Result<Option<Found>, String> {
+        let at = self.paths.system(&p.path);
+        let why = |w: &str| format!("{}: {w}", p.path);
+        // a folder on the way that is a link would lead somewhere the list does not name
+        let folder = at.parent().unwrap();
+        if fs::canonicalize(folder).ok() != Some(root.join(p.path[1..].rsplit_once('/').map_or("", |x| x.0))) {
+            return Err(why("its folder is not where it should be"));
+        }
+        let mut old = plain(&at)?;
+        let (mut here, mut was) = (at.clone(), None);
+        if let Some(w) = &p.was {
+            here = self.paths.system(w);
+            if fs::canonicalize(here.parent().unwrap()).ok() != Some(root.join(&OLD_JOBS[1..OLD_JOBS.len() - 1])) {
+                return Err(why("the folder it was in is not where it should be"));
+            }
+            match (plain(&here)?, &old) {
+                (Some(_), Some(_)) => return Err(why("there twice, in the old place too")),
+                // in the new place already
+                (None, _) => here = at.clone(),
+                (m, None) => (old, was) = (m, Some(w.clone())),
+            }
+        }
+        // the helper has written some of our own files before the update did (battery.rs, helpers.rs): the very file
+        // that comes is as good as an old one, and what should go may be gone
+        let known = |h: &String| p.old.contains(h) || p.new.as_ref() == Some(h);
+        match &old {
+            None if !p.old.is_empty() && p.new.is_none() && (our_leftover(&p.path) || p.path == progress::OFF) => {
+                return Ok(None);
+            }
+            None if !p.old.is_empty() => return Err(why("not on this Mac")),
+            Some(m) if m.nlink() != 1 => return Err(why("the same file has another name too")),
+            Some(_) if !known(&sha256(File::open(&here).map_err(fe)?).map_err(fe)?) => {
+                return Err(why(if p.old.is_empty() { "there already" } else { "not the file of a released version" }));
+            }
+            _ => {}
+        }
+        Ok(Some(Found { old, here, was }))
+    }
+
+    /// The part of [`System::ready_saying`] that needs nothing prepared: every file on the Mac is one the list knows. It
+    /// changes nothing, so an update this Mac can't take is refused before an hour of work, and looked at again at the end.
+    pub(crate) fn old_files_fit(&self, parts: &Parts) -> Result<(), String> {
+        let root = fs::canonicalize(self.paths.system("/")).map_err(fe)?;
+        let left_out = self.progress_left_out(parts);
+        for p in &parts.files {
+            // a file that only comes, into a folder that only comes
+            let missing = p.old.is_empty() && self.paths.system(&p.path).parent().is_some_and(|f| fs::symlink_metadata(f).is_err());
+            if missing || left_out.is_some() && progress::TOGETHER.contains(&p.path.as_str()) {
+                continue;
+            }
+            self.found(p, &root)?;
+        }
+        Ok(())
+    }
+
     /// `say`: how much is done, 0 to 1. It reads all of both systems, which takes minutes.
     pub fn ready_saying(&self, parts: &Parts, say: &dyn Fn(f64)) -> Result<(), String> {
         if let Some(j) = self.journal()?.filter(|j| !matches!(j.stage, Stage::Ready | Stage::Confirmed | Stage::Old)) {
@@ -644,44 +707,14 @@ impl System<'_> {
             if left_out.is_some() && progress::TOGETHER.contains(&p.path.as_str()) {
                 continue;
             }
-            let (at, new) = (self.paths.system(&p.path), dir.join(&p.path[1..]));
+            let new = dir.join(&p.path[1..]);
             let why = |w: &str| format!("{}: {w}", p.path);
-            // a folder on the way that is a link would lead somewhere the list does not name
-            let folder = at.parent().unwrap();
-            if fs::canonicalize(folder).ok() != Some(root.join(p.path[1..].rsplit_once('/').map_or("", |x| x.0))) {
-                return Err(why("its folder is not where it should be"));
-            }
-            let mut old = plain(&at)?;
-            let (mut here, mut was) = (at.clone(), None);
-            if let Some(w) = &p.was {
-                here = self.paths.system(w);
-                if fs::canonicalize(here.parent().unwrap()).ok() != Some(root.join(&OLD_JOBS[1..OLD_JOBS.len() - 1])) {
-                    return Err(why("the folder it was in is not where it should be"));
+            let Some(Found { old, here, was }) = self.found(p, &root)? else {
+                if plain(&new)?.is_some() {
+                    return Err(why("prepared, but it should go away"));
                 }
-                match (plain(&here)?, &old) {
-                    (Some(_), Some(_)) => return Err(why("there twice, in the old place too")),
-                    // in the new place already
-                    (None, _) => here = at.clone(),
-                    (m, None) => (old, was) = (m, Some(w.clone())),
-                }
-            }
-            // the helper has written some of our own files before the update did (battery.rs, helpers.rs): the very file
-            // that comes is as good as an old one, and what should go may be gone
-            let known = |h: &String| p.old.contains(h) || p.new.as_ref() == Some(h);
-            match &old {
-                None if !p.old.is_empty() && p.new.is_none() && (our_leftover(&p.path) || p.path == progress::OFF) => {
-                    if plain(&new)?.is_some() {
-                        return Err(why("prepared, but it should go away"));
-                    }
-                    continue;
-                }
-                None if !p.old.is_empty() => return Err(why("not on this Mac")),
-                Some(m) if m.nlink() != 1 => return Err(why("the same file has another name too")),
-                Some(_) if !known(&sha256(File::open(&here).map_err(fe)?).map_err(fe)?) => {
-                    return Err(why(if p.old.is_empty() { "there already" } else { "not the file of a released version" }));
-                }
-                _ => {}
-            }
+                continue;
+            };
             let laid = plain(&new)?;
             if let Some(want) = &p.new {
                 let f = laid.as_ref().ok_or_else(|| why("not prepared")).and_then(|_| File::open(&new).map_err(fe))?;
