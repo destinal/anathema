@@ -57,7 +57,7 @@ struct Image(PathBuf, Arc<AtomicI64>);
 impl EspOpener for Image {
     fn open(&self) -> Result<Box<dyn Dev>, String> {
         if MOUNTED.load(SeqCst) && self.0.parent().is_some_and(|p| p.to_string_lossy().contains("mounted")) {
-            return Err("Could not open the boot partition: Resource busy (os error 16)".into());
+            return Err(anathema_update::esp::MOUNTED.into());
         }
         while SLOW.load(SeqCst) && self.0.to_string_lossy().contains("slow-look") {
             std::thread::sleep(std::time::Duration::from_millis(5));
