@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #![cfg_attr(target_os = "uefi", no_std)]
 #![cfg_attr(target_os = "uefi", no_main)]
 
@@ -3725,13 +3726,16 @@ mod uefi_app {
                 hw.push_str(s);
                 hw.push('\n');
             };
-            xhcis = unsafe { xhci::usb_handoff(ecam, first, last, &|us| boot::stall(core::time::Duration::from_micros(us as u64)), &mut note) };
-            if xhci::reset_wanted(&args) {
-                note("reset after boot services: on (anxusbreset=1)");
-            } else {
-                note("reset after boot services: off");
-                xhcis = xhci::Xhcis::default();
-            }
+            let reset = xhci::reset_request(&args);
+            xhcis = unsafe {
+                xhci::usb_handoff(ecam, first, last, reset, &|us| boot::stall(core::time::Duration::from_micros(us as u64)), &mut note)
+            };
+            note(match reset {
+                xhci::Reset::All => "reset after boot services: on (anxusbreset=1)",
+                xhci::Reset::One(_) if xhcis.bases().is_empty() => "reset after boot services: no matching xHCI, skipped",
+                xhci::Reset::One(_) => "reset after boot services: selected xHCI only",
+                xhci::Reset::Off => "reset after boot services: off",
+            });
             let t1 = unsafe { core::arch::x86_64::_rdtsc() };
             let line = alloc::format!("done in about {} ms", (t1 - t0) / (tsc_100ms / 100));
             note(&line);
@@ -3892,11 +3896,17 @@ mod uefi_app {
             // not from tsc_ratio: that counts in steps of the apic timer's speed, 1 GHz in QEMU
             let ticks_per_us = tsc_100ms / 100_000;
             let state = unsafe {
-                xhci::stop_and_reset_at(base, &|us| {
+                xhcis.reset_at(base, &|us| {
                     let t0 = core::arch::x86_64::_rdtsc();
                     while core::arch::x86_64::_rdtsc().wrapping_sub(t0) < us as u64 * ticks_per_us {
                         core::hint::spin_loop();
                     }
+                }, &|name, value| {
+                    com1("anathema-xboot: xhci after EBS ");
+                    com1(name);
+                    com1("=");
+                    com1_hex(value as u64);
+                    com1("\n");
                 })
             };
             com1("anathema-xboot: xhci at ");
