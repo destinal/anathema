@@ -79,6 +79,7 @@ UEFI path. Duplicate complete routes, missing handles and nonconstant root
 identifiers fall back to selection without ACPI hints. This lookup reads
 the tables and does not evaluate firmware methods.
 
+Port selection is independent of the [optional reset experiment](https://github.com/destinal/anathema/pull/8).
 Ports carrying a device take priority over idle companion ports. If the
 firmware supplies the same group for many connectors, the loader will
 only infer a pair from a group identifying one USB 2 and one USB 3 port.

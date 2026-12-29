@@ -79,7 +79,6 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-28
 
-
 - Loader: it can reset the USB 3 controllers once the firmware has let go of them (`anxusbreset=1`), off by default, because no real PC has started with it yet. Without it a QEMU guest with USB devices and 2 GB of memory can panic: QEMU's controller goes on writing into memory that is the kernel's by then. Give such a guest 3 GB or the switch.
 - USB map lookup now follows the PCI path through bridges. A local replay of 17 X870 firmware tables found 17, 4, 4, 4 and 1 ports on five controllers. Repeated connector groups no longer cause an idle companion to evict an occupied port. Physical boot pending.
 - **Everything we have been working on for 0.2.0 is on `main` now, with the drivers in [anathema-drivers](https://github.com/summythq/anathema-drivers): about 1,200 commits, the graphics drivers among them.** This is the development state, not a release. No finished 0.2.0 image has been made from this commit; what was tested, and where, is in the lines below and in the "tested" column of [kexts.json](crates/anathema-core/data/kexts.json) (`pc`: somebody's PC, `card`: a real card lent to a virtual machine, `model`: a simulated device only).
