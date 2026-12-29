@@ -23,7 +23,7 @@ pub struct Driver {
     pub version: String,
     pub file: String,
     pub sha256: String,
-    /// in a signed list of ours; there is none yet
+    /// in a signed list of ours (listed.rs)
     pub anathema: bool,
     pub signer: Option<String>,
     pub copyright: Option<String>,

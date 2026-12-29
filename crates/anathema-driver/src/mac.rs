@@ -3,6 +3,7 @@
 use crate::cli::SOCKET;
 use crate::engine::{private, Device, Engine, Peer, Proof, World};
 use crate::files::{Files, No};
+use crate::listed::{Hardware, Pci};
 use crate::{login, serve, words};
 use anathema_kc::drvcov::{catalog::Personality, inventory::{PciDev, UsbDev}, matching};
 use anathema_update::esp::{Discovering, EspOpener};
@@ -207,6 +208,51 @@ fn number(v: &str) -> Option<u32> {
     }
 }
 
+/// One property of an object as a number.
+fn prop(o: &[(&str, &str)], k: &str) -> Option<u32> {
+    o.iter().find(|(n, _)| *n == k).and_then(|(_, v)| number(v))
+}
+
+fn pci_devices(text: &str) -> Vec<PciDev> {
+    let one = |o: Vec<(&str, &str)>| {
+        let get = |k: &str| prop(&o, k);
+        Some(PciDev {
+            vendor: get("vendor-id")? as u16, device: get("device-id")? as u16, class: get("class-code")?, prog_if_known: true, revision: get("revision-id").unwrap_or(0) as u8,
+            subsystem: get("subsystem-vendor-id").zip(get("subsystem-id")).map(|(v, d)| (v as u16, d as u16)), ..Default::default()
+        })
+    };
+    objects(text).into_iter().filter_map(one).collect()
+}
+
+fn usb_devices(text: &str) -> Vec<UsbDev> {
+    let one = |o: Vec<(&str, &str)>| {
+        let get = |k: &str| prop(&o, k);
+        Some(UsbDev {
+            vendor: get("idVendor")? as u16, product: get("idProduct")? as u16, bcd_device: get("bcdDevice").map(|b| b as u16), class: get("bDeviceClass").unwrap_or(0) as u8,
+            subclass: get("bDeviceSubClass").unwrap_or(0) as u8, protocol: get("bDeviceProtocol").unwrap_or(0) as u8, ..Default::default()
+        })
+    };
+    objects(text).into_iter().filter_map(one).collect()
+}
+
+/// The ids of the parts of the board: `<"PNP0C50">`, and the same with more names behind it.
+fn acpi_names(text: &str) -> Vec<String> {
+    let named = objects(text).into_iter().flatten().filter(|(k, _)| *k == "name" || *k == "compatible");
+    named.flat_map(|(_, v)| v.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>()).collect()
+}
+
+fn hardware() -> Hardware {
+    let ask = |class| ioreg(&["-r", "-d", "1", "-c", class]).unwrap_or_default();
+    let features = [c"machdep.cpu.features", c"machdep.cpu.leaf7_features", c"machdep.cpu.extfeatures"];
+    Hardware {
+        pci: pci_devices(&ask("IOPCIDevice")).into_iter().map(|d| Pci { vendor: d.vendor, device: d.device, subsystem: d.subsystem }).collect(),
+        usb: usb_devices(&ask("IOUSBHostDevice")).into_iter().map(|d| (d.vendor, d.product)).collect(),
+        acpi: acpi_names(&ask("IOACPIPlatformDevice")),
+        cpu_vendor: sysctl_text(c"machdep.cpu.vendor"),
+        cpu_features: features.iter().flat_map(|n| sysctl_text(n).split_whitespace().map(str::to_lowercase).collect::<Vec<_>>()).collect(),
+    }
+}
+
 fn device(kext: &Path, ours: &[(String, PathBuf)]) -> Device {
     let ps = anathema_kc::add::personalities(kext);
     let yes = |name: String, same: &dyn Fn(&Personality) -> bool| Device {
@@ -214,25 +260,13 @@ fn device(kext: &Path, ours: &[(String, PathBuf)]) -> Device {
     };
     let ask = |class| ioreg(&["-r", "-d", "1", "-c", class]);
     let (Some(pci), Some(usb)) = (ask("IOPCIDevice"), ask("IOUSBHostDevice")) else { return Device { fits: "unknown", ..Default::default() } };
-    for o in objects(&pci) {
-        let get = |k: &str| o.iter().find(|(n, _)| *n == k).and_then(|(_, v)| number(v));
-        let (Some(vendor), Some(id), Some(class)) = (get("vendor-id"), get("device-id"), get("class-code")) else { continue };
-        let d = PciDev {
-            vendor: vendor as u16, device: id as u16, class, prog_if_known: true, revision: get("revision-id").unwrap_or(0) as u8,
-            subsystem: get("subsystem-vendor-id").zip(get("subsystem-id")).map(|(v, d)| (v as u16, d as u16)), ..Default::default()
-        };
+    for d in pci_devices(&pci) {
         let same = |p: &Personality| matching::match_pci(0, p, &d).is_some();
         if ps.iter().any(same) {
             return yes(format!("PCI {:04x}:{:04x}", d.vendor, d.device), &same);
         }
     }
-    for o in objects(&usb) {
-        let get = |k: &str| o.iter().find(|(n, _)| *n == k).and_then(|(_, v)| number(v));
-        let (Some(vendor), Some(product)) = (get("idVendor"), get("idProduct")) else { continue };
-        let d = UsbDev {
-            vendor: vendor as u16, product: product as u16, bcd_device: get("bcdDevice").map(|b| b as u16), class: get("bDeviceClass").unwrap_or(0) as u8,
-            subclass: get("bDeviceSubClass").unwrap_or(0) as u8, protocol: get("bDeviceProtocol").unwrap_or(0) as u8, ..Default::default()
-        };
+    for d in usb_devices(&usb) {
         let same = |p: &Personality| matching::match_usb(0, p, &d, None).is_some();
         if ps.iter().any(same) {
             return yes(format!("USB {:04x}:{:04x}", d.vendor, d.product), &same);
@@ -302,6 +336,12 @@ impl World for Pc {
     }
     fn device(&self, kext: &Path, ours: &[(String, PathBuf)]) -> Device {
         device(kext, ours)
+    }
+    fn hardware(&self) -> Hardware {
+        hardware()
+    }
+    fn build(&self) -> String {
+        sysctl_text(c"kern.osversion")
     }
     fn in_use(&self) -> Option<Vec<String>> {
         let mut u = self.used.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,4 +625,15 @@ pub fn notice() -> i32 {
     }
     let _ = SOCKET;
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_names_of_the_boards_parts() {
+        let text = "+-o A@0 <class IOACPIPlatformDevice>\n  | {\n  |   \"name\" = <\"PNP0C50\">\n  |   \"compatible\" = <\"ACPI0C50\",\"PNP0C51\">\n  | }\n";
+        assert_eq!(acpi_names(text), ["PNP0C50", "ACPI0C50", "PNP0C51"]);
+    }
 }

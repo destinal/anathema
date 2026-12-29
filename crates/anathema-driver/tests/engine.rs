@@ -6,6 +6,9 @@ mod support;
 use anathema_driver::engine::{line, Device, Engine, Peer, Proof, World};
 use anathema_driver::files::{from_folder, Files, No};
 use anathema_driver::{boot::Boot, unpack};
+use anathema_driver::listed::{Hardware, Pci};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use base64::Engine as _;
 use anathema_kc::{parts, Config};
 use anathema_media::trustcache as tc;
 use anathema_update::blockdev::{Aligned, Dev};
@@ -80,6 +83,7 @@ struct Fake {
     /// set: who asks which drivers run gets no answer, and says here that it asked
     stuck: AtomicBool,
     asking: AtomicBool,
+    hardware: Mutex<Hardware>,
 }
 
 impl World for Fake {
@@ -117,6 +121,20 @@ impl World for Fake {
     fn login_window(&self, on: bool) {
         self.window.store(on, SeqCst);
     }
+    fn hardware(&self) -> Hardware {
+        self.hardware.lock().unwrap().clone()
+    }
+    fn build(&self) -> String {
+        "26C62".into()
+    }
+    fn release_key(&self) -> VerifyingKey {
+        release_key().verifying_key()
+    }
+}
+
+/// The tests' own release key.
+fn release_key() -> SigningKey {
+    SigningKey::from_bytes(&[5; 32])
 }
 
 fn kext(root: &Path, name: &str, id: &str, version: &str, class: &'static str, data: Vec<u8>, import: &'static str) -> PathBuf {
@@ -205,7 +223,7 @@ fn system(tag: &str) -> Sys {
     fatfs::FileSystem::new(f, fatfs::FsOptions::new()).unwrap().root_dir().create_dir("anathema").unwrap();
     put_file(&img, USUAL, &xkc);
     let power = Arc::new(AtomicI64::new(i64::MAX));
-    let world = Fake { esp: Image(img, power.clone()), session: AtomicU32::new(1), args: Mutex::new(String::new()), accepts: AtomicBool::new(true), asked: AtomicU32::new(0), window: AtomicBool::new(false), shared: Mutex::default(), used: Mutex::new(vec!["net.summyt.anathema.re".into()]), stuck: AtomicBool::new(false), asking: AtomicBool::new(false) };
+    let world = Fake { esp: Image(img, power.clone()), session: AtomicU32::new(1), args: Mutex::new(String::new()), accepts: AtomicBool::new(true), asked: AtomicU32::new(0), window: AtomicBool::new(false), shared: Mutex::default(), used: Mutex::new(vec!["net.summyt.anathema.re".into()]), stuck: AtomicBool::new(false), asking: AtomicBool::new(false), hardware: Mutex::new(Hardware { pci: vec![Pci { vendor: 0x10ec, device: 0x8125, subsystem: None }], ..Default::default() }) };
     let e = Engine { dir: d.join("Drivers"), update_pending: d.join("none"), world, work: Mutex::new(()), changes: Mutex::new(()) };
     e.new_start().unwrap();
     Sys { d, e, power }
@@ -383,7 +401,7 @@ fn a_sandboxed_program_gets_nothing() {
             t.spawn(|| anathema_driver::serve::one(&s.e, &Peer { sandboxed, ..ADMIN }, theirs));
             let list: Vec<Value> = files.iter().map(|(p, d)| json!({"path": p, "size": d.len()})).collect();
             writeln!(mine, "{}", json!({"v": 1, "do": what, "id": "x", "sha256": "y", "name": name, "files": list})).unwrap();
-            if what == "check" {
+            if what.starts_with("check") {
                 // the service may stop listening half way
                 let _ = files.iter().try_for_each(|(_, d)| mine.write_all(d));
             }
@@ -393,7 +411,7 @@ fn a_sandboxed_program_gets_nothing() {
             serde_json::from_str::<Value>(all.lines().last().unwrap()).unwrap()
         })
     };
-    for what in ["state", "list", "check", "try", "keep", "remove", "cancel", "report"] {
+    for what in ["state", "list", "check", "check-listed", "try", "keep", "remove", "cancel", "report"] {
         assert_eq!(ask(true, what)["code"], "sandboxed", "{what}");
     }
     assert!(!s.d.join("Drivers/work/staged").exists(), "the upload was taken");
@@ -468,6 +486,9 @@ fn too_big_for_the_collection() {
     let k = kext(&s.d.join("big"), "Big", "org.example.big", "1.0", "", vec![0; (64 << 20) - 0x10000], "_kernel_fn");
     let c = s.check(&k);
     assert_eq!(c["refused"]["code"], "too-big", "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert_eq!(t["refused"]["code"], "too-big", "{t}");
+    assert_eq!(s.e.world.asked.load(SeqCst), 0, "somebody typed the password for nothing");
 }
 
 #[test]
@@ -1169,4 +1190,162 @@ mod firmware {
         names.dedup();
         assert_eq!(names.len(), n);
     }
+}
+
+// ------------------------------------------------------------- drivers of a signed release
+
+fn tar_of(kext: &Path) -> (String, Vec<u8>) {
+    let name = kext.file_name().unwrap().to_str().unwrap().to_string();
+    let mut t = tar::Builder::new(Vec::new());
+    for (path, data) in from_folder(kext).unwrap().iter() {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        t.append_data(&mut h, format!("{name}/{path}"), &data[..]).unwrap();
+    }
+    (format!("{name}.tar"), t.into_inner().unwrap())
+}
+
+/// A release as `drivers-update.sh` makes it, with one driver, and the list of withdrawn updates.
+struct Release {
+    version: &'static str,
+    serial: u64,
+    withdrawn: &'static str,
+    /// more fields of the driver's entry
+    more: Value,
+}
+
+const RELEASE: Release = Release { version: "1.0.0", serial: 1, withdrawn: "[]", more: Value::Null };
+
+fn signed(data: &[u8], key: &SigningKey) -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD.encode(key.sign(data).to_bytes()).into_bytes()
+}
+
+fn release(r: &Release, kext: &Path, key: &SigningKey) -> Vec<(String, Vec<u8>)> {
+    let (file, tar) = tar_of(kext);
+    let mut entry = json!({"name": file, "target": format!("esp:anathema/drivers/{file}"), "component": "kexts",
+        "sha256": anathema_media::hash::sha256(&tar), "size": tar.len(), "match": {"pci": [{"vendor": "10ec", "device": "8125"}]}});
+    for (k, v) in r.more.as_object().into_iter().flatten() {
+        entry[k] = v.clone();
+    }
+    let manifest = serde_json::to_vec(&json!({"format": 1, "kind": "drivers", "version": r.version, "files": [entry]})).unwrap();
+    let list = format!(r#"{{"format":1,"kind":"revoked","serial":{},"revoked":{{"system":[],"app":[],"drivers":{}}}}}"#, r.serial, r.withdrawn).into_bytes();
+    vec![
+        ("manifest.json.sig".into(), signed(&manifest, key)),
+        ("manifest.json".into(), manifest),
+        ("revoked.json.sig".into(), signed(&list, key)),
+        ("revoked.json".into(), list),
+        (file, tar),
+    ]
+}
+
+impl Sys {
+    /// The same driver as `mine`, under a name a release can have.
+    fn released(&self) -> PathBuf {
+        kext(&self.d.join("released"), "Mine", "org.example.mine", "1.0", "__ZN4Mine10gMetaClassE", vec![0; 0x200], "_kernel_fn")
+    }
+    fn listed(&self, files: &[(String, Vec<u8>)]) -> Value {
+        let mut sent = Files::default();
+        files.iter().for_each(|(n, d)| sent.add(n, d.clone()).unwrap());
+        line(self.e.check_listed(&ADMIN, sent))
+    }
+}
+
+#[test]
+fn only_a_signed_release_makes_a_driver_one_of_ours() {
+    let s = system("listed");
+    let k = s.released();
+    let c = s.listed(&release(&RELEASE, &k, &release_key()));
+    assert!(c["ok"] == true && c["refused"].is_null(), "{c}");
+    assert_eq!((c["maker"]["anathema"].clone(), c["warnings"].clone()), (json!(true), json!(["private-functions"])), "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert_eq!((t["state"]["drivers"][0]["maker"]["anathema"].clone(), t["state"]["drivers"][0]["file"].clone()), (json!(true), json!("Mine.kext.tar")), "{t}");
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+    s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    assert_eq!(s.state()["drivers"][0]["maker"]["anathema"], true);
+    // the same bytes chosen as a file are anybody's again
+    let again = s.check(&k);
+    assert_eq!((again["maker"]["anathema"].clone(), again["warnings"][0].clone()), (json!(false), json!("not-from-anathema")));
+}
+
+#[test]
+fn a_file_after_a_release_keeps_its_warning() {
+    let s = system("after");
+    let k = s.released();
+    assert_eq!(s.listed(&release(&RELEASE, &k, &release_key()))["ok"], true);
+    let t = s.try_it(&k);
+    assert_eq!(t["state"]["drivers"][0]["maker"]["anathema"], false, "{t}");
+}
+
+#[test]
+fn what_is_not_proven_is_refused() {
+    let s = system("unproven");
+    let k = s.released();
+    let good = || release(&RELEASE, &k, &release_key());
+    let changed = |name: &str, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut all = good();
+        f(&mut all.iter_mut().find(|(n, _)| n == name).unwrap().1);
+        s.listed(&all)["code"].clone()
+    };
+    assert_eq!(s.listed(&release(&RELEASE, &k, &SigningKey::from_bytes(&[6; 32])))["code"], "list-bad");
+    for name in ["manifest.json", "revoked.json"] {
+        assert_eq!(changed(name, &|d| d.push(b' ')), "list-bad", "{name}");
+    }
+    assert_eq!(changed("Mine.kext.tar", &|d| d[600] ^= 1), "list-mismatch");
+    let without: Vec<_> = good().into_iter().filter(|(n, _)| n != "revoked.json").collect();
+    assert_eq!(s.listed(&without)["code"], "list-bad");
+    // a driver the list doesn't name, and a second one
+    let mut two = good();
+    two.push(("Other.kext.tar".into(), b"x".to_vec()));
+    assert_eq!(s.listed(&two)["code"], "list-bad");
+    let mut other = good();
+    other.last_mut().unwrap().0 = "Other.kext.tar".into();
+    assert_eq!(s.listed(&other)["code"], "list-mismatch");
+    for (r, code) in [
+        (Release { withdrawn: r#"["1.0.0"]"#, ..RELEASE }, "list-withdrawn"),
+        (Release { more: json!({"macos": ["27A1"]}), ..RELEASE }, "list-other-macos"),
+    ] {
+        assert_eq!(s.listed(&release(&r, &k, &release_key()))["code"], code);
+    }
+    *s.e.world.hardware.lock().unwrap() = Hardware::default();
+    assert_eq!(s.listed(&good())["code"], "list-other-pc");
+    assert!(fs::read_dir(s.d.join("Drivers/work/staged")).into_iter().flatten().next().is_none(), "nothing waits for a try");
+}
+
+#[test]
+fn an_older_release_or_list_does_not_come_back() {
+    let s = system("back");
+    let k = s.released();
+    let ask = |version, serial| s.listed(&release(&Release { version, serial, ..RELEASE }, &k, &release_key()));
+    assert_eq!(ask("1.2.0", 3)["ok"], true);
+    assert_eq!(ask("1.1.9", 3)["code"], "list-old");
+    assert_eq!(ask("1.2.0", 2)["code"], "list-old");
+    assert_eq!(ask("1.2.0", 3)["ok"], true);
+    assert_eq!(ask("1.10.0", 4)["ok"], true);
+}
+
+/// The app's own word for a driver is not asked for, and a service that is older says it doesn't know the request.
+#[cfg(unix)]
+#[test]
+fn over_the_socket() {
+    use std::os::unix::net::UnixStream;
+    let s = system("socket-listed");
+    let k = s.released();
+    let ask = |what: &str| {
+        let files = release(&RELEASE, &k, &release_key());
+        let (mut mine, theirs) = UnixStream::pair().unwrap();
+        std::thread::scope(|t| {
+            t.spawn(|| anathema_driver::serve::one(&s.e, &ADMIN, theirs));
+            let list: Vec<Value> = files.iter().map(|(p, d)| json!({"path": p, "size": d.len()})).collect();
+            writeln!(mine, "{}", json!({"v": 1, "do": what, "files": list, "anathema": true})).unwrap();
+            let _ = files.iter().try_for_each(|(_, d)| mine.write_all(d));
+            let mut all = String::new();
+            mine.shutdown(std::net::Shutdown::Write).ok();
+            mine.read_to_string(&mut all).ok();
+            serde_json::from_str::<Value>(all.lines().last().unwrap()).unwrap()
+        })
+    };
+    let c = ask("check-listed");
+    assert_eq!((c["ok"].clone(), c["maker"]["anathema"].clone()), (json!(true), json!(true)), "{c}");
+    assert_eq!(ask("check-of-tomorrow")["code"], "bad-request");
 }

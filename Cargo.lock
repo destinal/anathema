@@ -118,10 +118,12 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "core-foundation 0.10.1",
+ "ed25519-dalek",
  "fatfs",
  "libc",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
 ]
 

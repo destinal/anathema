@@ -3,12 +3,14 @@
 
 use crate::boot::{Boot, Fault, USUAL};
 use crate::files::{Files, No};
+use crate::listed::{self, Hardware};
 use crate::store::{self, Driver, Start, Store};
 use anathema_kc::{add, bundles::Bundle, parts};
 use anathema_media::{hash::sha256, plist::Value as Plist, trustcache};
 use anathema_update::esp::EspOpener;
 use anathema_update::state::{now_rfc3339, write_atomic};
 use anathema_xboot::added::{self, KEPT, TRIAL};
+use ed25519_dalek::VerifyingKey;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use std::time::{Duration, SystemTime};
 
 /// Next to builtin.json: which parts it was made from.
 const LIST_OF: &str = "builtin.of";
+/// Beside checked bytes: the signed list of ours names them.
+const FROM_US: &str = "listed";
 /// The loader puts the collection below its log.
 const MOST_COLLECTION: usize = (0x600_0000 - 0x200_0000) as usize;
 /// How long checked bytes wait for their `try`.
@@ -54,6 +58,14 @@ pub trait World: Send + Sync {
     fn in_use(&self) -> Option<Vec<String>>;
     /// Runs the window after login (or not any more).
     fn login_window(&self, on: bool);
+    /// What a drivers release is matched against.
+    fn hardware(&self) -> Hardware;
+    /// "26C62"
+    fn build(&self) -> String;
+    /// Who signs what counts as from Anathema.
+    fn release_key(&self) -> VerifyingKey {
+        anathema_update::embedded_key()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -340,15 +352,32 @@ impl<W: World> Engine<W> {
             Err(n) => return Ok(json!({"sha256": null, "drivers": [], "refused": {"code": n.code, "count": n.names.len(), "names": n.names}})),
         };
         let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        self.look_at(peer, &file, &name, files, false)
+    }
+
+    /// "check" for a driver of a signed release. Only this makes one count as from Anathema.
+    pub fn check_listed(&self, peer: &Peer, sent: Files) -> Answer {
+        let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        private(&self.dir).map_err(internal)?;
+        let l = listed::verify(&self.world.release_key(), &self.dir, &sent, &self.world.hardware(), &self.world.build())?;
+        self.look_at(peer, &l.file, &l.name, l.files, true)
+    }
+
+    /// What a driver is and whether it fits, and its bytes kept for "try". Under the lock `work`.
+    fn look_at(&self, peer: &Peer, file: &str, name: &str, files: Files, ours: bool) -> Answer {
         let p = self.unpacked()?;
         let sha = files.digest();
         let dir = self.staged(peer.uid, &sha);
         let _ = fs::remove_dir_all(&dir);
         self.few_staged(peer.uid);
         private(&dir).map_err(internal)?;
-        let kext = dir.join(&name);
+        let kext = dir.join(name);
         files.write(&kext).map_err(|e| if e.kind() == std::io::ErrorKind::StorageFull { Bad("disk-full", json!({})) } else { internal(e) })?;
-        fs::write(dir.join("file"), file.rsplit('/').next().unwrap_or(&file)).map_err(internal)?;
+        fs::write(dir.join("file"), file.rsplit('/').next().unwrap_or(file)).map_err(internal)?;
+        if ours {
+            fs::write(dir.join(FROM_US), "").map_err(internal)?;
+        }
+        let warnings: &[&str] = if ours { &[] } else { &["not-from-anathema"] };
         let s = self.load();
         let kexts = add::kexts_of(&kext);
         let main = kexts.first().map(|(_, b)| b.info.clone());
@@ -357,13 +386,13 @@ impl<W: World> Engine<W> {
         let role = |i: usize| if i == 0 { "main" } else { "plugin" };
         let drivers: Vec<Value> = kexts.iter().enumerate().map(|(i, (id, b))| { let k = add::describe(id, b); json!({"id": k.id, "name": k.name, "version": k.version, "role": role(i)}) }).collect();
         let mut out = json!({
-            "sha256": sha, "size": files.size(), "drivers": drivers, "refused": null, "replaces": [], "instead_of": [], "warnings": ["not-from-anathema"],
-            "maker": {"anathema": false, "signer": signer, "copyright": copyright, "verified": false},
+            "sha256": sha, "size": files.size(), "drivers": drivers, "refused": null, "replaces": [], "instead_of": [], "warnings": warnings,
+            "maker": {"anathema": ours, "signer": signer, "copyright": copyright, "verified": false},
         });
         match add::check(&p.dir, &self.kept_kexts(&s, None)?, &kext).map_err(|e| internal(format!("{e:#}")))? {
             Err(r) => out["refused"] = json!({"code": r.code, "count": r.count, "names": r.names}),
             Ok(f) => {
-                let mut warn = vec!["not-from-anathema"];
+                let mut warn = warnings.to_vec();
                 let has = [(f.replaces.iter().any(|r| r.older), "older-than-builtin"), (!f.replaces.is_empty(), "replaces-builtin"), (!f.private.is_empty(), "private-functions"), (!f.versions.is_empty(), "other-version")];
                 warn.extend(has.iter().filter(|(h, _)| *h).map(|(_, w)| w));
                 // a name is what people type and read: the same one with another id is another driver
@@ -456,6 +485,8 @@ impl<W: World> Engine<W> {
         tell("building");
         let p = self.unpacked()?;
         let kext = Self::kext_in(&dir)?;
+        // only check_listed leaves it, and every check begins with an empty folder
+        let ours = dir.join(FROM_US).exists();
         let kexts = add::kexts_of(&kext);
         let main = kexts.first().map(|(id, b)| add::describe(id, b)).ok_or_else(|| internal("the driver is gone"))?;
         let fits = match add::check(&p.dir, &self.kept_kexts(&s, None)?, &kext).map_err(|e| internal(format!("{e:#}")))? {
@@ -497,7 +528,7 @@ impl<W: World> Engine<W> {
         s.drivers.retain(|d| d.state != store::WAITING && !(d.id == main.id && ![store::KEPT, store::REMOVING].contains(&d.state.as_str())));
         let info = kexts[0].1.info.get("NSHumanReadableCopyright").and_then(Plist::as_str).map(short);
         s.drivers.push(Driver {
-            id: main.id, name: main.name, version: main.version, file: fs::read_to_string(to.join("file")).unwrap_or_default(), sha256: sha.into(), anathema: false,
+            id: main.id, name: main.name, version: main.version, file: fs::read_to_string(to.join("file")).unwrap_or_default(), sha256: sha.into(), anathema: ours,
             signer: signer_of(&files), copyright: info, replaces, instead_of, state: store::WAITING.into(), reason: None, since: now_rfc3339(), running: false, aside: false, removed_from: None,
         });
         s.trial = Some(sha256(&xkc));
