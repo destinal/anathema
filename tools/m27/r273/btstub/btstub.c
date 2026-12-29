@@ -251,6 +251,11 @@ extern char **environ;
 void dispatch_after_f(uint64_t, struct dispatch_queue_s *, void *, void (*)(void *));
 uint64_t dispatch_time(uint64_t, int64_t);
 
+static void rested(void *ctx) {
+	(void)ctx;
+	if (adapters()) exit(0); // as above: one more try
+}
+
 static _Bool looking;
 static void look(void *ctx) {
 	(void)ctx;
@@ -298,7 +303,8 @@ int main(int argc, char **argv) {
 	int f = open("/private/var/run/anathema-bluetooth", RDWR_CREAT_NOFOLLOW_CLOEXEC_NONBLOCK, 0600); // empty after each start of macOS
 	_Bool ours = f >= 0 && roots_file(f);
 	if (ours && read(f, &was, sizeof was) != sizeof was) was = (struct btpick){ 0 };
-	_Bool go = btpick_start(&was, a, clock_gettime_nsec_np(MONOTONIC_RAW) / 1000000000);
+	uint64_t now = clock_gettime_nsec_np(MONOTONIC_RAW) / 1000000000;
+	_Bool go = btpick_start(&was, a, now);
 	// without a place to count, a bluetoothd that keeps ending would do so for good
 	if (!ours || pwrite(f, &was, sizeof was, 0) != sizeof was) go = 0;
 	if (go) {
@@ -309,6 +315,8 @@ int main(int argc, char **argv) {
 	}
 	if (f >= 0) close(f);
 	given_up_with = a;
+	uint64_t left = ours && a ? btpick_left(&was, now) : 0; // awake time below: a sleep only makes it later
+	if (left) dispatch_after_f(dispatch_time(0, (int64_t)(left + 1) * 1000000000ll), &_dispatch_main_q, 0, rested);
 	if (!give_up_root()) return 1;
 
 	serve_first();
