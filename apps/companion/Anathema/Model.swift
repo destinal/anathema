@@ -62,8 +62,9 @@ struct PCFacts {
     /// Nil until the list was downloaded and its signature checked.
     var driverList: DriverList?
     var driverListFailed = false
-    /// Why this installation can't add drivers, in words. Nil when it can.
-    var driversNotReady: String?
+    /// Why this installation can't add drivers: the service's code, and in words. Nil when it can.
+    var driversNotReadyCode: String?
+    var driversNotReady: String? { driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) } }
     var driverRestartNeeded = false
     var driverNotice: DriverNotice?
     var administrator = true

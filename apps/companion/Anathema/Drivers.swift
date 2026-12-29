@@ -37,7 +37,7 @@ struct DriverRefusal: Equatable, Hashable {
 
 /// Why something couldn't be done, when the reason is this PC or this moment and not the file.
 enum DriverTrouble {
-    static func sentence(_ code: String, neededMB: Int? = nil, freeMB: Int? = nil) -> String {
+    static func sentence(_ code: String, neededMB: Int? = nil, freeMB: Int? = nil, canGoBack: Bool = false) -> String {
         switch code {
         case "descriptions-full": "There is no room for another driver. Remove one first."
         case "password": "The password wasn't accepted. Try again."
@@ -45,7 +45,9 @@ enum DriverTrouble {
         case "check-first": "Too much time has passed since the file was looked at. Add it again."
         case "trial-running": "Another driver is on trial. Keep or remove that one first."
         case "no-parts": "This installation can't add drivers. A new installation of Anathema can, but installing erases the drive, so save your files first."
-        case "parts-other": "Drivers can't be added to this installation right now. Nothing was changed. Tell us in Report."
+        case "parts-other": canGoBack
+            ? "The last update came without the files for adding drivers. To add one, go back to before the update, under Updates."
+            : "The files for adding drivers are missing from this version of Anathema. Tell us in Report."
         case "no-room":
             if let neededMB, let freeMB { "There isn't enough room on the startup partition: it takes \(neededMB) MB, and \(freeMB) MB are free." }
             else { "There isn't enough room on the startup partition." }
@@ -76,7 +78,7 @@ struct DriverNotice: Equatable {
         case "trial-failed": "This PC didn't start with \(name), so the driver is off."
         case "off-bad-starts": "This PC had trouble starting twice, so \(names) \(one ? "is" : "are") off."
         case "off-after-update":
-            reason == "parts-other" ? "The update turned off \(names)." : "The update turned off \(names), because \(one ? "it doesn't" : "they don't") fit the new version."
+            reason == "parts-other" ? "The update turned off \(names), because it came without the files for adding drivers." : "The update turned off \(names), because \(one ? "it doesn't" : "they don't") fit the new version."
         case "set-aside":
             one ? "Anathema now comes with its own driver in place of \(names), so the one you added is off."
                 : "Anathema now comes with its own drivers in place of \(names), so the ones you added are off."
@@ -200,7 +202,8 @@ struct AddedDriver: Identifiable, Equatable {
         case .trialOver: "Off, because nobody chose to keep it. To try it again, add the file again."
         case .trialFailed: "Off, because this PC didn't start with it."
         case .offAfterUpdate:
-            if let reason, let why = DriverRefusal.sentences[reason] { "Off since the last update. \(why)" }
+            if reason == "parts-other" { "Off since the last update. Once drivers can be added again, add the file again." }
+            else if let reason, let why = DriverRefusal.sentences[reason] { "Off since the last update. \(why)" }
             else { "Off since the last update. To try it again, add the file again." }
         case .setAside: "Off, because Anathema now comes with its own driver for this."
         case .off: "Off."
