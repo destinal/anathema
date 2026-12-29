@@ -287,6 +287,13 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(model.otherOffers(withTest: false).map(\.driver.name) == ["Wireless"])
     }
 
+    @Test func checkNowFindsTheDrivers() async {
+        let model = offering(FakeService(answer: nil).service, release: released)
+        model.checkAgain()
+        await until("the offers") { model.facts.driverOffers != nil }
+        #expect(model.offers(withTest: false).map(\.driver.name) == ["Wireless"] && model.can(.tryListed))
+    }
+
     @Test func withoutATrustedListNothingIsOffered() async {
         let model = offering(FakeService(answer: nil).service, release: nil)
         #expect(model.facts.driverOffers == nil && !model.facts.driverListFailed)

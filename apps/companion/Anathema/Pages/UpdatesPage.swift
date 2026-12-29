@@ -6,6 +6,7 @@ struct UpdatesPage: View {
     @AppStorage("tellAboutUpdates") private var tellAboutUpdates = true
     @AppStorage("checkForUpdates") private var automatic = true
     @AppStorage("early") private var early = false
+    @AppStorage("showTestDrivers") private var withTest = false
 
     var body: some View {
         Form {
@@ -26,6 +27,13 @@ struct UpdatesPage: View {
             } header: { Text("Everything Anathema Updates") } footer: {
                 if !model.can(.checkForUpdates) { Text("Anathema can't look for updates from here yet.") }
                 else if model.updatesTop == .available && !model.facts.systemChecked { Text("macOS, the boot loader and drivers were not checked.") }
+            }
+
+            let offers = model.offers(withTest: withTest)
+            if model.can(.tryListed), !offers.isEmpty {
+                Section { ForEach(offers) { OfferRow(offer: $0) } } header: { Text("Drivers for This PC") } footer: {
+                    Text("A driver is tried for one start. Then you keep it or remove it.")
+                }
             }
 
             if model.can(.checkForUpdates) {
