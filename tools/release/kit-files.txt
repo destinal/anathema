@@ -28,6 +28,7 @@ files/Library/Anathema/Firmware/macos.firmware.zst	data firmware
 files/Library/Anathema/Firmware/macos.firmware.txt.zst	data firmware
 files/usr/lib/libIconQueue.dylib	repo tools/m27/r273/pipeline/guest/libIconQueue.dylib
 files/usr/libexec/init_featureflags	repo crates/anathema-rootapply/data/init_featureflags.sh
+files/usr/libexec/mantashutdownhelper	repo tools/m27/r273/pipeline/guest/anathema-unmount-fat.sh
 files/System/iOSSupport/System/Library/Frameworks/OpenCL.framework/Libraries/libxldcpuengine.dylib	repo tools/m27/r273/pipeline/guest/libxldcpuengine.dylib
 files/System/Library/LaunchDaemons/com.anathema.bootfix.plist	repo tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist
 files/System/Library/LaunchDaemons/com.anathema.btstub.plist	repo tools/m27/r273/pipeline/guest/com.anathema.btstub.plist
