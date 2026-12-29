@@ -230,6 +230,13 @@ pub struct Fetched {
     pub needs: Needs,
 }
 
+const THROWN_AWAY: &str = "the download does not match the signed checksum, so it was thrown away. Try again";
+
+/// Whether `error` is from a download that was deleted, so that nothing of it is left to continue.
+pub fn was_thrown_away(error: &str) -> bool {
+    error == THROWN_AWAY
+}
+
 /// Signed sums, then the image into `cache` (reused when its hash already matches), then the check against the sums.
 pub fn fetch(src: &Source, cache: &Path, out: &mut dyn Sink) -> Result<Fetched, String> {
     fetch_with_key(src, cache, out, &sums::embedded_key())
@@ -271,7 +278,7 @@ pub fn fetch_with_key(src: &Source, cache: &Path, out: &mut dyn Sink, key: &ed25
     })?;
     if have != want {
         let _ = fs::remove_file(&part);
-        return Err("the download does not match the signed checksum, so it was thrown away. Try again".into());
+        return Err(THROWN_AWAY.into());
     }
     fs::rename(&part, &target).map_err(|e| format!("saving the image: {e}"))?;
     Ok(Fetched { path: target, sha256: want, version: src.version.clone(), needs: Needs::default() })

@@ -246,7 +246,7 @@ pub fn fetch(version: Option<&str>, base: Option<&str>, cache: &Path, out: &mut 
     if !needs.allows(download::OWN_VERSION) {
         return Err(texts::app_too_old());
     }
-    let mut f = download::fetch(&src, cache, out).map_err(|e| texts::download("fetch").details(e))?;
+    let mut f = download::fetch(&src, cache, out).map_err(texts::not_fetched)?;
     f.needs = needs;
     out.emit(Event::Fetched { path: f.path.display().to_string(), sha256: f.sha256.clone(), version: f.version.clone() });
     Ok(f)
