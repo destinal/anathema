@@ -102,6 +102,7 @@ export CC_x86_64_unknown_linux_musl=$gcc AR_x86_64_unknown_linux_musl=$out/host/
 t=x86_64-unknown-linux-musl
 (cd "$repo/tools/m27/gui" && CARGO_TARGET_DIR=$work/target-gui nice -n 15 cargo build -j"$jobs" --release --target $t)
 (cd "$repo" && CARGO_TARGET_DIR=$work/target-core nice -n 15 cargo build -j"$jobs" --release --target $t -p anathema-core)
+"$here/no-ready-files.sh" "$work/target-core/$t/release/anathema-core"
 # (M27AOT_SOURCE_DIR: no folder of this machine in the translator that goes into the image)
 (cd "$repo/tools/m27/aot" && M27AOT_SOURCE_DIR=/anathema/tools/m27/aot CARGO_TARGET_DIR=$work/target-aot nice -n 15 cargo build -j"$jobs" --release --features cranelift --target $t)
 # the same translator for this host, to build its runtime objects with (they are Mach-O objects for macOS, made by

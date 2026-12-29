@@ -157,6 +157,9 @@ def main():
     a.key = a.key and os.path.abspath(a.key); a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums); a.tags = a.tags and os.path.abspath(a.tags)
     o = lambda n: os.path.join(a.out, n)
     a.set = o("set"); media, core = (os.path.join(a.tools, n) for n in ("anathema-media", "anathema-core"))
+    # both cores: --bin's goes to users, --tools' makes the trial
+    r = subprocess.run([os.path.join(REPO, "tools/m27/gui/image/no-ready-files.sh"), os.path.join(a.bin, "anathema-core"), core], stderr=subprocess.PIPE, text=True)
+    if r.returncode: no(r.stderr.strip())
     os.makedirs(o("tmp"), exist_ok=True)
 
     # what a stopped run left counts only for the same input
