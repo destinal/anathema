@@ -21,11 +21,12 @@ const START_ENV: i64 = 0x300;
 const FP: u8 = 29;
 
 /// What `code`, one function's instructions in order, does with the interpreter: the places of handshake keys, and of
-/// accesses that may be to a field at or behind `start_env`. `table`: where a jump goes that a table decides. `call`:
+/// accesses that may be to a field at or behind `start_env`. `also`: where a jump goes that a table decides, and
+/// the landing pad an exception thrown in a call goes to. `call`:
 /// the instruction there calls something; Some(true) = Perl_xs_handshake.
-fn look(code: &[(u64, Insn)], entries: &[u64], table: &dyn Fn(u64) -> Vec<u64>, call: &dyn Fn(u64) -> Option<bool>) -> (Vec<u64>, Vec<u64>) {
+fn look(code: &[(u64, Insn)], entries: &[u64], also: &dyn Fn(u64) -> Vec<u64>, call: &dyn Fn(u64) -> Option<bool>) -> (Vec<u64>, Vec<u64>) {
     let (mut keys, mut behind) = (vec![], vec![]);
-    let before = ways_in(code, entries, table);
+    let before = ways_in(code, entries, also);
     for (n, &(a, i)) in code.iter().enumerate() {
         let (base, off) = match i {
             Insn::MovW { rd: 0, imm16: SIZE_ARM, hw: 1, .. } => {
@@ -58,13 +59,13 @@ fn look(code: &[(u64, Insn)], entries: &[u64], table: &dyn Fn(u64) -> Vec<u64>, 
 }
 
 /// Per instruction, those that may run right before it; `usize::MAX`: it is one of the function's `entries`.
-fn ways_in(code: &[(u64, Insn)], entries: &[u64], table: &dyn Fn(u64) -> Vec<u64>) -> Vec<Vec<usize>> {
+fn ways_in(code: &[(u64, Insn)], entries: &[u64], also: &dyn Fn(u64) -> Vec<u64>) -> Vec<Vec<usize>> {
     let at: HashMap<u64, usize> = code.iter().enumerate().map(|(n, x)| (x.0, n)).collect();
     let mut v: Vec<Vec<usize>> = code.iter().map(|x| if entries.contains(&x.0) { vec![usize::MAX] } else { vec![] }).collect();
     for (n, &(a, i)) in code.iter().enumerate() {
         let mut to = match i {
             Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => vec![(a as i64 + off) as u64],
-            Insn::Br { .. } => table(a),
+            Insn::Br { .. } | Insn::Bl { .. } | Insn::Blr { .. } => also(a),
             _ => vec![],
         };
         if !matches!(i, Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret | Insn::Exc { .. }) {
@@ -107,11 +108,12 @@ pub fn apply(ident: Option<&str>, m: &mut Macho) -> Result<Option<usize>, String
     for u in &p.units {
         let code: Vec<(u64, Insn)> = u.addrs.iter().map(|a| (*a, p.insns[a].1)).collect();
         let call = |a: u64| matches!(p.insns[&a].1, Insn::Bl { .. } | Insn::Blr { .. }).then(|| callee(&p, a) == Some(shake));
-        let table = |a: u64| match p.resolved.get(&a) {
-            Some(Resolved::Table(t)) => t.clone(),
+        let also = |a: u64| match (p.resolved.get(&a), p.insns[&a].1) {
+            (Some(Resolved::Table(t)), _) => t.clone(),
+            (_, Insn::Bl { .. } | Insn::Blr { .. }) => p.eh.site(a).pad.into_iter().collect(),
             _ => vec![],
         };
-        let (k, b) = look(&code, &u.entries, &table, &call);
+        let (k, b) = look(&code, &u.entries, &also, &call);
         keys.extend(k);
         behind.extend(b);
     }
@@ -145,8 +147,13 @@ mod tests {
     const NOP: u32 = 0xd503_201f;
 
     fn run(words: &[u32], shake: bool) -> (Vec<u64>, Vec<u64>) {
+        run_with(words, shake, None)
+    }
+
+    /// `pad`: a call's place and its landing pad
+    fn run_with(words: &[u32], shake: bool, pad: Option<(u64, u64)>) -> (Vec<u64>, Vec<u64>) {
         let code: Vec<(u64, Insn)> = words.iter().enumerate().map(|(i, w)| (i as u64 * 4, decode(*w))).collect();
-        look(&code, &[0], &|_| vec![], &|a| (words[a as usize / 4] == BL).then_some(shake))
+        look(&code, &[0], &|a| pad.filter(|p| p.0 == a).map(|p| p.1).into_iter().collect(), &|a| (words[a as usize / 4] == BL).then_some(shake))
     }
 
     #[test]
@@ -174,6 +181,11 @@ mod tests {
         assert_eq!(run(&[adrp, 0xaa00_03f3, add], true).1, [8]);
         assert_eq!(run(&[adrp, 0xb400_0041, 0xaa00_03f3, add], true).1, [12]);
         assert_eq!(run(&[adrp, 0xb400_0041, NOP, add], true).1, []);
+        // the same behind a ret, where only an exception from the call leads: x19 is kept, x0 is the exception
+        let ret = 0xd65f_03c0;
+        assert_eq!(run_with(&[adrp, BL, ret, add], true, Some((4, 12))).1, []);
+        assert_eq!(run_with(&[adrp, BL, ret, add], true, None).1, [12]);
+        assert_eq!(run_with(&[0x9000_0000, BL, ret, 0x9110_0009], true, Some((4, 12))).1, [12]);
         // adrp x0, page; bl: x0 is the call's result, perhaps the interpreter; add x9, x0, #0x400
         assert_eq!(run(&[0x9000_0000, BL, 0x9110_0009], true).1, [8]);
     }
