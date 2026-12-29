@@ -1081,7 +1081,7 @@ mod tests {
             let why = nothing_missing(&map.replace(&line(id), ""), ours).unwrap_err().to_string();
             assert!(why.contains(&format!("lacks {id} (")), "{why}");
         }
-        for id in ["com.apple.security.quarantine", "com.apple.driver.DiskImages"] {
+        for id in ["com.apple.security.quarantine", "com.apple.driver.DiskImages", "com.apple.iokit.IOBluetoothFamily", "com.apple.driver.IOBluetoothHIDDriver"] {
             assert!(KC_ROOTS.lines().any(|l| l.trim() == id) || EXTRA_ROOTS.contains(&id), "{id} is a root");
         }
         // Apple's own Sandbox.kext, should a KDK have one for x86 again

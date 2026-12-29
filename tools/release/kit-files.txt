@@ -30,6 +30,7 @@ files/usr/lib/libIconQueue.dylib	repo tools/m27/r273/pipeline/guest/libIconQueue
 files/usr/libexec/init_featureflags	repo crates/anathema-rootapply/data/init_featureflags.sh
 files/System/iOSSupport/System/Library/Frameworks/OpenCL.framework/Libraries/libxldcpuengine.dylib	repo tools/m27/r273/pipeline/guest/libxldcpuengine.dylib
 files/System/Library/LaunchDaemons/com.anathema.bootfix.plist	repo tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist
+files/System/Library/LaunchDaemons/com.anathema.bluetool.plist	repo tools/m27/r273/pipeline/guest/com.anathema.bluetool.plist
 files/System/Library/LaunchDaemons/com.anathema.btstub.plist	repo tools/m27/r273/pipeline/guest/com.anathema.btstub.plist
 files/System/Library/LaunchDaemons/com.anathema.necp.plist	repo crates/anathema-rootapply/data/necp.plist
 files/System/Library/LaunchDaemons/com.anathema.netdetect.plist	repo crates/anathema-rootapply/data/netdetect.plist

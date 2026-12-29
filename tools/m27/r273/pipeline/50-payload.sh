@@ -38,7 +38,7 @@ cp "$P/guest/anathema-wifi-return" "$P/guest/net.summyt.anathema.wifi-return.pli
 cp "$P/guest/anathema-brightness" "$P/guest/net.summyt.anathema.brightness.plist" "$D/"
 cp "$P/guest/anathema-login-audio.pl" "$P/guest/net.summyt.anathema.login-audio.plist" "$D/"
 cp "$P/guest/libxldcpuengine.dylib" "$D/"
-cp "$P/guest/anathema-btstub" "$P/guest/com.anathema.btstub.plist" "$D/"
+cp "$P/guest/anathema-btstub" "$P/guest/com.anathema.btstub.plist" "$P/guest/com.anathema.bluetool.plist" "$D/"
 cp "$P/guest/anathema-nosound" "$P/guest/anathema-nosoundd" "$P/guest/anathema-nosound-Info.plist" "$P/guest/com.anathema.nosound.plist" "$D/"
 cp "$P/guest/anathema-sustub" "$P/guest/com.anathema.sustub.plist" "$D/"
 cp "$P/guest/anathema-cltnote" "$P/guest/com.anathema.cltnote.plist" "$D/"

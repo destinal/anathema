@@ -56,6 +56,8 @@ const CLCAT: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/libx
 // Holds bluetoothd's service name while bluetoothd is off (tools/m27/r273/btstub has the source and the build).
 const BTSTUB: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-btstub");
 const BTSTUB_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.btstub.plist");
+// The same program in the place of Apple's BlueTool, whose answer bluetoothd waits for.
+const BLUETOOL_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bluetool.plist");
 // A silent sound output and the watcher that shows it only while there is no other one (tools/m27/r273/nosound).
 pub const NOSOUND: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-nosound");
 pub const NOSOUND_INFO: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-nosound-Info.plist");
@@ -526,11 +528,13 @@ impl Applier {
 
         say("== inst.sh: no Bluetooth controller in QEMU (bluetoothd hangs the session)");
         self.off(&format!("{ld}/com.apple.bluetoothd.plist"))?;
+        self.off(&format!("{ld}/com.apple.BlueTool.plist"))?;
         // With nobody behind its name, ContextStoreAgent and sharingd look it up thousands of times a second, for good.
         // In /System, so that the name is there before WindowServer first asks.
         say("== a stub that answers \"nothing here\" in bluetoothd's place");
         for (p, b, mode) in [
             ("/Library/Anathema/anathema-btstub".to_string(), BTSTUB, 0o755),
+            (format!("{ld}/com.anathema.bluetool.plist"), BLUETOOL_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
             (format!("{ld}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
         ] {
             self.t.write_bytes(&p, b, mode, 0, Some(0))?;

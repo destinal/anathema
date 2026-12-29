@@ -1031,7 +1031,8 @@ mod firmware {
             "dir": DIR,
             "licences": [{"name": "LICENCE.a", "sha256": sha(b"terms a"), "notices": [{"path": "a/b/Notice.txt", "sha256": sha(b"notice")}]},
                          {"name": "LICENCE.n", "sha256": sha(b"terms n"), "dir": "/private/var/db/nvclean"}],
-            "files": [{"file": "a.bin", "sha256": sha(b"aaa"), "licence": "LICENCE.a"}, {"file": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"}],
+            "files": [{"file": "a.bin", "sha256": sha(b"aaa"), "licence": "LICENCE.a"}, {"file": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"},
+                      {"file": "twin-1.bin", "sha256": sha(b"twin"), "licence": "LICENCE.a"}, {"file": "twin-2.bin", "sha256": sha(b"twin"), "licence": "LICENCE.a"}],
             "cards": [{"kexts": ["AnathemaWiFi"], "files": ["a.bin"]}, {"kexts": ["NVClean"], "files": ["n.bin"]}],
         }))
     }
@@ -1068,6 +1069,28 @@ mod firmware {
         assert_eq!((f.mode() & 0o7777, f.uid()), (0o644, me().0));
         // the same again changes nothing and is no error
         assert_eq!(put(&s, true, &[("a", b"aaa"), ("b", b"terms a")])["ok"], true);
+    }
+
+    /// Two chips may want the same bytes under two names (rtl8761bu_config.bin is rtl8922au_config.bin): each finds its own.
+    #[test]
+    fn one_content_gets_all_its_names() {
+        let s = system("fw-twins");
+        let a = put(&s, true, &[("1", b"twin"), ("2", b"terms a")]);
+        assert_eq!((a["ok"].as_bool(), a["files"].as_u64()), (Some(true), Some(3)), "{a}");
+        assert_eq!(there(&s, DIR), ["LICENCE.a", "twin-1.bin", "twin-2.bin"]);
+        // sent under both names it is still one content
+        assert_eq!(put(&s, true, &[("1", b"twin"), ("2", b"terms a"), ("3", b"twin")])["files"], 3);
+    }
+
+    /// Every name the real list has can be reached by the bytes it stands for.
+    #[test]
+    fn the_real_list_loses_no_name() {
+        let l: Value = serde_json::from_str(include_str!("../../anathema-core/data/firmware.json")).unwrap();
+        let ours = List::ours();
+        for f in l["files"].as_array().unwrap() {
+            let (sha, name) = (f["sha256"].as_str().unwrap(), f["file"].as_str().unwrap());
+            assert!(ours.names(sha).any(|n| n == name), "{name}");
+        }
     }
 
     #[test]
