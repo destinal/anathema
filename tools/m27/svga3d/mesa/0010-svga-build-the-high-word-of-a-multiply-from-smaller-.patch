@@ -1,0 +1,44 @@
+From 640e36350810cb0c059439c012829fb9d4859dbd Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:39:45 -0700
+Subject: [PATCH 10/13] svga: build the high word of a multiply from smaller
+ ones, not every renderer has umul/imul with two results
+
+---
+ src/gallium/drivers/svga/svga_screen.c     | 1 +
+ src/gallium/drivers/svga/svga_shader_nir.c | 7 +++++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/gallium/drivers/svga/svga_screen.c b/src/gallium/drivers/svga/svga_screen.c
+index 44a5b45..4ca7d64 100644
+--- a/src/gallium/drivers/svga/svga_screen.c
++++ b/src/gallium/drivers/svga/svga_screen.c
+@@ -146,6 +146,7 @@ get_bool_cap(struct svga_winsys_screen *sws, SVGA3dDevCapIndex cap,
+    .max_unroll_iterations = 32
+ 
+ #define VGPU10_OPTIONS                                                        \
++   .lower_mul_high = true,                                                    \
+    .float_mul_add64 = nir_float_muladd_support_keep_weak_ffma,                \
+    .lower_doubles_options = nir_lower_dfloor | nir_lower_dsign | nir_lower_dceil | nir_lower_dtrunc | nir_lower_dround_even, \
+    .lower_fmod = true,                                                        \
+diff --git a/src/gallium/drivers/svga/svga_shader_nir.c b/src/gallium/drivers/svga/svga_shader_nir.c
+index b9360da..558fbda 100644
+--- a/src/gallium/drivers/svga/svga_shader_nir.c
++++ b/src/gallium/drivers/svga/svga_shader_nir.c
+@@ -773,6 +773,13 @@ svga_nir_compile_shader(struct svga_context *svga,
+    if (int64_progress)
+       NIR_PASS(_, nir, nir_opt_constant_folding);
+ 
++   /* UMUL and IMUL with a destination for the high word are part of VGPU10,
++    * but translators on the host leave them out: DXVK drops the instruction
++    * with only a warning, vkd3d refuses the shader.  Build the high word from
++    * 16-bit halves instead (options->lower_mul_high).
++    */
++   NIR_PASS(_, nir, nir_lower_alu);
++
+    NIR_PASS(_, nir, svga_nir_lower_64bit_to_vec2);
+ 
+    if (!screen->caps.load_constbuf)
+-- 
+2.98.0
+

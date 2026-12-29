@@ -102,6 +102,7 @@ export CC_x86_64_unknown_linux_musl=$gcc AR_x86_64_unknown_linux_musl=$out/host/
 t=x86_64-unknown-linux-musl
 (cd "$repo/tools/m27/gui" && CARGO_TARGET_DIR=$work/target-gui nice -n 15 cargo build -j"$jobs" --release --target $t)
 (cd "$repo" && CARGO_TARGET_DIR=$work/target-core nice -n 15 cargo build -j"$jobs" --release --target $t -p anathema-core)
+"$here/no-ready-files.sh" "$work/target-core/$t/release/anathema-core"
 # (M27AOT_SOURCE_DIR: no folder of this machine in the translator that goes into the image)
 (cd "$repo/tools/m27/aot" && M27AOT_SOURCE_DIR=/anathema/tools/m27/aot CARGO_TARGET_DIR=$work/target-aot nice -n 15 cargo build -j"$jobs" --release --features cranelift --target $t)
 # the same translator for this host, to build its runtime objects with (they are Mach-O objects for macOS, made by
@@ -218,9 +219,11 @@ say "the USB stick image"
 # start-up does it): for PCs that freeze or show nothing with the usual kernel arguments.
 python3 "$here/mkefi.py" --in "$dist/anathema-installer.efi" --out "$dist/anathema-installer-safe.efi" \
 	--add-cmdline "i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0 anathema.safe"
-cp "$here"/licenses/*.txt "$stage/pack/lib/firmware/LICENSES/"
+say "the firmware macOS needs for Wi-Fi, Bluetooth and NVIDIA cards, for every drive"
+python3 "$here/firmware-file.py" "$dist/macos.firmware" ${ANATHEMA_FIRMWARE_HAVE:+--have "$ANATHEMA_FIRMWARE_HAVE"} ${ANATHEMA_NVIDIA_PACKAGE:+--package "$ANATHEMA_NVIDIA_PACKAGE"} --texts "$dist/macos-firmware-licences"
+cp "$here"/licenses/*.txt "$dist"/macos-firmware-licences/* "$stage/pack/lib/firmware/LICENSES/"
 python3 "$here/mkimage.py" --efi "$dist/anathema-installer.efi" --pack "$dist/wifi.sqfs" --id "$id" \
-	--licenses "$stage/pack/lib/firmware/LICENSES" --out "$dist/anathema-installer.img"
+	--licenses "$stage/pack/lib/firmware/LICENSES" --macos-firmware "$dist/macos.firmware" --out "$dist/anathema-installer.img"
 
 say "sizes"
 (cd "$dist" && ls -l vmlinuz initramfs.img wifi.sqfs anathema-installer.efi anathema-installer.img | awk '{printf "%10.1f MiB  %s\n", $5 / 1048576, $9}')

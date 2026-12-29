@@ -801,11 +801,16 @@ pub const BTSTUB: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest
 
 pub const BTSTUB_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.btstub.plist");
 
+/// The stub again, in the place of Apple's BlueTool: bluetoothd waits for its answer, and Apple's has no scripts for a PC.
+pub const BLUETOOL_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bluetool.plist");
+
 /// bluetoothd off, [`BTSTUB`] in its place. In /System, so that the name is there before WindowServer first asks.
 pub fn bluetooth_off(t: &mut Tree) -> Result<()> {
     t.say("== inst.sh: no Bluetooth controller in QEMU");
     t.off(&format!("{LD}/com.apple.bluetoothd.plist"))?;
+    t.off(&format!("{LD}/com.apple.BlueTool.plist"))?;
     t.put("Library/Anathema/anathema-btstub", BTSTUB, 0o755)?;
+    t.put(&format!("{LD}/com.anathema.bluetool.plist"), BLUETOOL_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.put(&format!("{LD}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
 
@@ -901,6 +906,9 @@ pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
     t.say("== Wi-Fi joins again when a card comes back");
     t.put("Library/Anathema/anathema-wifi-return", anathema_rootapply::WIFI_RETURN, 0o755)?;
     t.put(&format!("{LD}/net.summyt.anathema.wifi-return.plist"), anathema_rootapply::WIFI_RETURN_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
+    t.say("== a laptop keeps its brightness over a restart");
+    t.put("Library/Anathema/anathema-brightness", anathema_rootapply::BRIGHTNESS, 0o755)?;
+    t.put(&format!("{LD}/net.summyt.anathema.brightness.plist"), anathema_rootapply::BRIGHTNESS_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.say("== a quiet login window: audiomxd spins while nobody is logged in");
     t.put("Library/Anathema/anathema-login-audio", LOGIN_AUDIO_PL.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist", LOGIN_AUDIO_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
@@ -1945,10 +1953,14 @@ mod tests {
         let tmp = Tmp::new("btstub");
         let mut t = Tree::new(&tmp.0.join("root"));
         let bt = format!("{LD}/com.apple.bluetoothd.plist");
+        let tool = format!("{LD}/com.apple.BlueTool.plist");
         t.put(&bt, b"x", 0o644).unwrap();
+        t.put(&tool, b"x", 0o644).unwrap();
         for _ in 0..2 {
             bluetooth_off(&mut t).unwrap();
             assert!(!t.exists(&bt) && t.exists(&format!("{bt}.off")));
+            assert!(!t.exists(&tool) && t.exists(&format!("{tool}.off")));
+            assert_eq!(t.mode_of(&format!("{LD}/com.anathema.bluetool.plist")).unwrap(), 0o644);
             assert_eq!(fs::read(t.p("Library/Anathema/anathema-btstub")).unwrap(), BTSTUB);
             assert_eq!(t.mode_of("Library/Anathema/anathema-btstub").unwrap(), 0o755);
             assert_eq!(t.mode_of(&format!("{LD}/com.anathema.btstub.plist")).unwrap(), 0o644);
@@ -2074,6 +2086,16 @@ mod tests {
         assert!(text.contains("<string>/Library/Anathema/anathema-wifi-return</string>"));
         assert_eq!(fs::read(r.join("Library/Anathema/anathema-wifi-return")).unwrap(), anathema_rootapply::WIFI_RETURN);
         assert_eq!(t.mode_of("Library/Anathema/anathema-wifi-return").unwrap(), 0o755);
+        assert_eq!(t.mode_of(f).unwrap(), 0o644);
+        // the kept brightness: started by our panel driver alone, so never on a PC without one
+        let f = "System/Library/LaunchDaemons/net.summyt.anathema.brightness.plist";
+        let b = pl(f);
+        assert!(b.get("RunAtLoad").is_none() && b.get("StartInterval").is_none() && b.get("KeepAlive").is_none());
+        let text = fs::read_to_string(r.join(f)).unwrap();
+        assert!(text.contains("com.apple.iokit.matching") && text.contains("<string>AnathemaBacklight</string>"));
+        assert!(text.contains("<string>/Library/Anathema/anathema-brightness</string>"));
+        assert_eq!(fs::read(r.join("Library/Anathema/anathema-brightness")).unwrap(), anathema_rootapply::BRIGHTNESS);
+        assert_eq!(t.mode_of("Library/Anathema/anathema-brightness").unwrap(), 0o755);
         assert_eq!(t.mode_of(f).unwrap(), 0o644);
         let l = pl("System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist");
         assert!(l.get("RunAtLoad").is_some() && l.get("KeepAlive").is_some() && l.get("AbandonProcessGroup").is_some());

@@ -116,6 +116,7 @@ Id SpvBuilder::tFloat(unsigned w)
 Id SpvBuilder::tVec(Id comp, unsigned n)
 {
 	Id id = typeKey("v" + std::to_string(comp) + "x" + std::to_string(n), {comp, n}, spv::OpTypeVector);
+	vecSize[id] = n;
 	auto it = typeInfo.find(comp);
 	if (it != typeInfo.end())
 		typeInfo[id] = {it->second.first == 'f' ? 'F' : 'I', it->second.second};
@@ -350,7 +351,7 @@ Id SpvBuilder::op(spv::Op o, Id type, const std::vector<uint32_t> &operands)
 		if (typeInfo[type].second == 64)
 			doubles.insert(next);
 		else if (!doubles.count(operands[0]))
-			o = spv::OpQuantizeToF16;
+			return roundToHalf(type, operands[0]);
 	} else if (softHalf && typeInfo.count(type) && typeInfo[type].second == 64)
 		doubles.insert(next);
 	Id id = newId();
@@ -358,6 +359,38 @@ Id SpvBuilder::op(spv::Op o, Id type, const std::vector<uint32_t> &operands)
 	ops.insert(ops.end(), operands.begin(), operands.end());
 	emit(fnBody, o, ops);
 	return id;
+}
+
+// OpQuantizeToF16 makes 0 of everything below 2^-14, the smallest normal half. MSL wants the subnormal halves kept by a
+// conversion, so those are made here: they are the multiples of 2^-24. Both multiplications are by powers of two and
+// exact there and roundEven has only one right result, so nothing depends on how the device rounds (packHalf2x16 does:
+// lavapipe without F16C cuts off). A device that flushes 32-bit subnormals changes nothing either, they are far below
+// half of 2^-24. Zeros keep their sign; infinity and NaN fail the comparison and are OpQuantizeToF16's.
+Id SpvBuilder::roundToHalf(Id type, Id x, From from)
+{
+	Id id = newId();
+	emit(fnBody, spv::OpQuantizeToF16, {type, id, x});
+	if (from == From::Integer) // 0 or at least 1
+		return id;
+	auto it = vecSize.find(type);
+	const unsigned n = it == vecSize.end() ? 1 : it->second;
+	auto all = [&](float f) {
+		uint32_t bits;
+		memcpy(&bits, &f, 4);
+		Id c = cFloatBits(tFloat(32), bits);
+		return n == 1 ? c : cComposite(type, std::vector<Id>(n, c));
+	};
+	Id small = op(spv::OpFOrdLessThan, n == 1 ? tBool() : tVec(tBool(), n), {op(spv::OpExtInst, type, {glsl450(), 4 /* FAbs */, x}), all(0x1p-14f)});
+	Id sub = x;
+	if (from != From::Sum) { // a sum that small is a multiple of 2^-24 already, and exact
+		auto times = [&](Id v, float f) {
+			Id r = op(spv::OpFMul, type, {v, all(f)});
+			decorate(r, spv::DecorationNoContraction); // nor joined with x's own calculation
+			return r;
+		};
+		sub = times(op(spv::OpExtInst, type, {glsl450(), 2 /* RoundEven */, times(x, 0x1p24f)}), 0x1p-24f);
+	}
+	return op(spv::OpSelect, type, {small, sub, id});
 }
 
 size_t SpvBuilder::opDeferred(spv::Op o, Id type, Id result, size_t n)

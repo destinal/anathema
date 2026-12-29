@@ -9,16 +9,41 @@ public class NameMatchTests
         new() { Id = id, Model = model, Size = 16_000_000_000, Ok = ok, Serial = "SN0C41", Identity = "aa", Confirm = (model.Trim() + " 0C41").Trim() };
 
     [Fact]
-    public void Model_must_match_exactly()
+    public void Model_and_serial_end_must_both_be_typed()
     {
         var d = D("2", "SanDisk Ultra");
-        Assert.True(NameMatch.Matches(d, "SanDisk Ultra 0C41"));
-        Assert.True(NameMatch.Matches(d, "  SanDisk Ultra 0C41  "));
-        Assert.False(NameMatch.Matches(d, "sandisk ultra 0c41"));
-        Assert.False(NameMatch.Matches(d, "SanDisk Ultra"));
-        Assert.False(NameMatch.Matches(d, "2"));
-        Assert.False(NameMatch.Matches(d, ""));
-        Assert.False(NameMatch.Matches(d, null));
+        Assert.True(NameMatch.Matches(d, "SanDisk Ultra 0C41", new[] { d }));
+        Assert.True(NameMatch.Matches(d, "  SanDisk Ultra 0C41  ", new[] { d }));
+        Assert.True(NameMatch.Matches(d, "sandisk ultra 0c41", new[] { d }));
+        Assert.False(NameMatch.Matches(d, "SanDisk Ultra", new[] { d }));
+        Assert.False(NameMatch.Matches(d, "2", new[] { d }));
+        Assert.False(NameMatch.Matches(d, "", new[] { d }));
+        Assert.False(NameMatch.Matches(d, null, new[] { d }));
+    }
+
+    private sealed record Item(string Id, string Model, string Serial, string Confirm);
+    private sealed record Case(string Name, Item[] Drives, int Selected, string Typed, string Result);
+    private sealed record Table(Case[] Cases);
+
+    /// <summary>The table the Mac tests run too.</summary>
+    [Fact]
+    public void Typed_confirmation_cases()
+    {
+        var json = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "confirm-cases.json"));
+        var table = System.Text.Json.JsonSerializer.Deserialize<Table>(json,
+            new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        Assert.True(table.Cases.Length > 30);
+        var wrong = new List<string>();
+        foreach (var c in table.Cases)
+        {
+            var drives = c.Drives.Select(d => new Drive { Id = d.Id, Model = d.Model, Serial = d.Serial, Confirm = d.Confirm, Ok = true }).ToArray();
+            var got = NameMatch.Check(drives[c.Selected], c.Typed, drives).ToString().ToLowerInvariant();
+            if (got != c.Result)
+            {
+                wrong.Add(c.Name + ": " + got + ", wanted " + c.Result);
+            }
+        }
+        Assert.Empty(wrong);
     }
 
     [Fact]
@@ -35,8 +60,8 @@ public class NameMatchTests
     public void A_helper_that_does_not_say_what_to_type_confirms_nothing()
     {
         var d = new Drive { Id = "2", Model = "Stick", Ok = true };
-        Assert.False(NameMatch.Matches(d, ""));
-        Assert.False(NameMatch.Matches(d, "Stick"));
+        Assert.False(NameMatch.Matches(d, "", new[] { d }));
+        Assert.False(NameMatch.Matches(d, "Stick", new[] { d }));
     }
 
     [Fact]

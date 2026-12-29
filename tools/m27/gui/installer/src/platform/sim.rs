@@ -52,6 +52,8 @@ pub struct Scenario {
     pub weak_pc: bool,
     /// an AX200 and an RTX 3070: two makers' firmware licences
     pub firmware: bool,
+    /// what the USB drive holds of that firmware: "full" (the default), "none" or "damaged"
+    pub stick: String,
     /// a PC whose Intel processor the macOS kernel does not know (12th generation and later)
     pub new_cpu: bool,
     /// the fake core writes the account password into its log (to prove the scrubbing)
@@ -104,7 +106,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, slow_scan: false, room: false, unfinished: false, tight: false, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false }
+        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, slow_scan: false, room: false, unfinished: false, tight: false, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false, stick: String::new() }
     }
 }
 
@@ -139,6 +141,7 @@ impl Scenario {
                 "slowjoin" => sc.slow_join = true,
                 "weak" => sc.weak_pc = true,
                 "firmware" => sc.firmware = true,
+                "stick" => sc.stick = v.to_string(),
                 "newcpu" => sc.new_cpu = true,
                 "leak" => sc.leak = true,
                 "logdir" => sc.log_dir = Some(v.into()),
@@ -666,6 +669,9 @@ impl Platform for Sim {
         if self.sc.firmware {
             env.push(("FAKE_CORE_FIRMWARE".into(), "1".into()));
         }
+        if !self.sc.stick.is_empty() {
+            env.push(("FAKE_CORE_STICK".into(), self.sc.stick.clone()));
+        }
         if self.sc.new_cpu {
             env.push(("FAKE_CORE_PC".into(), "newcpu".into()));
         }
@@ -734,6 +740,12 @@ impl Platform for Sim {
     }
     fn media(&self) -> Option<PathBuf> {
         self.sc.media.then(|| "/dev/sim-usb".into())
+    }
+    fn firmware_file(&self) -> Option<PathBuf> {
+        (self.sc.stick != "absent").then(|| "/run/sim/macos.firmware".into())
+    }
+    fn firmware_texts(&self) -> Option<String> {
+        self.firmware_file().map(|_| "The made-up firmware licences.\n\n===== LICENSES/LICENCE.made_up =====\n\nRedistribution and use in binary form, without modification, are permitted.".into())
     }
 
     fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {

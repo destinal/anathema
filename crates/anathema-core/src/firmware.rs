@@ -1,10 +1,10 @@
-//! `firmware`: the files a Wi-Fi card, a Bluetooth controller or an NVIDIA card needs and we don't hand out: this PC fetches them from linux-firmware or
-//! out of the maker's own driver package, after the person has read and accepted the licence of each maker. data/firmware.json has
+//! `firmware`: the files a Wi-Fi card, a Bluetooth controller or an NVIDIA card needs from its maker. data/firmware.json has
 //! names, sizes, hashes and cards; the kexts are built with the same list (tools/m27/kext/shared) and take nothing else.
 //!
-//! Wi-Fi firmware cannot be fetched over the Wi-Fi it is for, so a front end calls this while it has another network:
-//! when the stick is made, or in the installer before the volume is written. `build` then puts what lies in
-//! CACHE/firmware onto the volume.
+//! Every installer drive carries them in one file, unchanged and with the makers' licences (tools/m27/gui/image/firmware-file.py):
+//! Wi-Fi firmware can't be fetched over the Wi-Fi it is for. `--from` takes them from there, and asks a server only for what the
+//! file can't give (`--offline`: asks none): linux-firmware's, or for NVIDIA's the maker's driver package. `build` then puts what
+//! lies in CACHE/firmware onto the volume, and the whole file too ([`KEPT`]), for a card that is put in later.
 
 use crate::{default_cache, ev, kexts, package, Args};
 use anathema_media::{download, hash, http};
@@ -16,7 +16,19 @@ use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const LIST: &str = include_str!("../data/firmware.json");
-/// Shown before the package it is in is fetched; the package's own has to be the same, byte for byte.
+/// Where an installation keeps the drive's firmware file, and the file's name there and on the drive.
+pub const KEPT: &str = "/Library/Anathema/Firmware";
+pub const FILE: &str = "macos.firmware";
+/// Beside [`FILE`]: the licences and notices of everything in it, as one text for a person to read.
+pub const TEXTS: &str = "macos.firmware.txt";
+
+fn open_file(path: &Path) -> std::io::Result<anathema_mediapack::firmware::Files<fs::File>> {
+    let f = fs::File::open(path)?;
+    let room = f.metadata()?.len();
+    anathema_mediapack::firmware::Files::open(f, 0, room)
+}
+
+/// Goes with the files; the one in the package has to be the same, byte for byte.
 const NVIDIA_LICENCE: &str = include_str!("../data/NVIDIA-Driver-License.txt");
 
 struct List(Value);
@@ -102,12 +114,11 @@ fn wanted<'a>(l: &'a List, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool) -> Ve
         .collect()
 }
 
-/// Does the native Wi-Fi driver go into the kernel collection, and the line for the log? Only for a PC with one of its
-/// cards: everybody else's collection stays free of it and of the three Apple families it needs. Cards nobody could read
-/// (None, or none at all: the `collection` command makes one for another computer) keep it.
-pub fn wifi_driver(pci: Option<&[(u16, u16)]>) -> (bool, String) {
+/// The PC's Wi-Fi cards, for the log. The native driver goes into every collection, also without a card: one that is put in
+/// later has a driver then, and the app offers its firmware (it asks only for drivers macOS came with).
+pub fn wifi_cards(pci: Option<&[(u16, u16)]>) -> String {
     let Some(pci) = pci.filter(|p| !p.is_empty()) else {
-        return (true, "Wi-Fi: the cards of the PC this is for are not known here, driver included".into());
+        return "Wi-Fi: driver included, the cards of the PC this is for are not known here".into();
     };
     // by the cards, not by the files to fetch: Atheros's need none
     let l = List::ours();
@@ -118,40 +129,69 @@ pub fn wifi_driver(pci: Option<&[(u16, u16)]>) -> (bool, String) {
         .collect();
     let cards: Vec<String> = pci.iter().filter(|(v, d)| ids.iter().any(|i| takes(i, *v, *d))).map(|(v, d)| format!("{v:04x}:{d:04x}")).collect();
     if cards.is_empty() {
-        return (false, "Wi-Fi: no supported card, driver left out".into());
+        return "Wi-Fi: driver included, no supported card in this PC now".into();
     }
-    (true, format!("Wi-Fi: card {}, driver included", cards.join(", ")))
+    format!("Wi-Fi: driver included, for card {}", cards.join(", "))
 }
 
-/// The server these files come from, for the person who is asked: the maker's own for a package, else linux-firmware's.
-fn official(l: &List, packages: &[&Value]) -> String {
-    let url = match packages.first() {
-        Some(p) => p["sources"][0].as_str(),
-        None => l.0["sources"][0].as_str(),
-    };
-    url.and_then(|u| u.split('/').nth(2)).unwrap_or_default().to_string()
+/// The makers' packages some of these files are in.
+fn packages_of<'a>(l: &'a List, files: &[&Value]) -> Vec<&'a Value> {
+    l.rows("packages").filter(|p| files.iter().any(|f| f["package"] == p["name"])).collect()
 }
 
 pub fn dir(cache: &Path) -> PathBuf {
     cache.join("firmware")
 }
 
+/// Bytes by their SHA-256, from the firmware file.
+#[derive(Clone, Copy)]
+struct Stick<'a> {
+    read: &'a dyn Fn(&str) -> Result<Vec<u8>>,
+    /// no server is asked for what the file can't give
+    offline: bool,
+}
+
+/// The first file of `w` this drive can't give. None of them is of use without its licence.
+fn not_on_stick(w: &Want, stick: Stick) -> Option<anyhow::Error> {
+    let texts = Some(w.licence).filter(|l| l["embedded"] != true).into_iter().chain(notices(w));
+    texts.chain(w.files.iter().copied()).find_map(|f| (stick.read)(s(f, "sha256")).with_context(|| place(f).to_string()).err())
+}
+
+/// The path at linux-firmware, or the name of a file out of a package.
+fn place(f: &Value) -> &str {
+    f["path"].as_str().unwrap_or(s(f, "file"))
+}
+
+/// The notice of a chip lies beside its files.
+fn notices<'a>(w: &'a Want) -> impl Iterator<Item = &'a Value> {
+    let folder = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string());
+    w.licence["notices"].as_array().into_iter().flatten().filter(move |n| w.files.iter().any(|f| folder(s(f, "path")) == folder(s(n, "path"))))
+}
+
+fn save(target: &Path, b: &[u8]) -> Result<()> {
+    let part = target.with_extension("part");
+    fs::write(&part, b).and_then(|()| fs::rename(&part, target)).with_context(|| target.display().to_string())
+}
+
 /// linux-firmware's file `path`, from the first place that has it with the right hash. The largest is 7.5 MB: whole or not
 /// at all, no part files.
-fn get(l: &List, path: &str, target: &Path, sha256: &str) -> Result<()> {
+fn get(l: &List, path: &str, target: &Path, sha256: &str, stick: Option<Stick>) -> Result<()> {
     if target.is_file() && hash::sha256(&fs::read(target)?) == sha256 {
         return Ok(());
+    }
+    if let Some(stick) = stick {
+        match (stick.read)(sha256) {
+            Ok(b) => return save(target, &b),
+            Err(e) if stick.offline => return Err(e),
+            Err(e) => ev::warn(format!("{path} is not taken from the firmware file ({e:#}): downloading it")),
+        }
     }
     let client = http::client()?;
     let mut last = anyhow!("no source in the list");
     for base in l.rows("sources").filter_map(Value::as_str) {
         let url = base.replace("%s", path);
         match http::get_bytes(&client, &url) {
-            Ok(b) if hash::sha256(&b) == sha256 => {
-                let part = target.with_extension("part");
-                fs::write(&part, b).and_then(|()| fs::rename(&part, target)).with_context(|| target.display().to_string())?;
-                return Ok(());
-            }
+            Ok(b) if hash::sha256(&b) == sha256 => return save(target, &b),
             Ok(_) => last = anyhow!("{url} is not the file this version was made with"),
             Err(e) => last = e,
         }
@@ -196,13 +236,13 @@ fn take_out(run: &Path, p: &Value, licence: &Value, files: &[&Value], d: &Path) 
     let text = fs::metadata(d.join(s(licence, "name")))?.len();
     let mut want: Vec<(&str, u64)> = files.iter().map(|f| (s(f, "member"), f["size"].as_u64().unwrap_or(0))).collect();
     want.push(("LICENSE", text));
-    // nothing gets its name before the licence inside the package was found to be the accepted one
+    // nothing gets its name before the licence inside the package was found to be the pinned one
     let mut parts = Vec::new();
     let mut same = false;
     let r = package::members(BufReader::with_capacity(1 << 20, f), &want, |member, b| {
         if member == "LICENSE" {
             same = hash::sha256(&b) == s(licence, "sha256");
-            ensure!(same, "the licence in the package is not the one that was shown");
+            ensure!(same, "the licence in the package is not the pinned one");
             return Ok(());
         }
         let f = files.iter().find(|f| f["member"] == member).context("not asked for")?;
@@ -224,10 +264,6 @@ fn take_out(run: &Path, p: &Value, licence: &Value, files: &[&Value], d: &Path) 
     Ok(())
 }
 
-fn accepted_mark(d: &Path, licence: &Value) -> PathBuf {
-    d.join(format!("accepted-{}.txt", s(licence, "name")))
-}
-
 pub fn run(a: &Args) -> Result<i32> {
     let d = dir(&a.path("cache").unwrap_or_else(default_cache));
     let pc = if a.flag("all") {
@@ -236,79 +272,208 @@ pub fn run(a: &Args) -> Result<i32> {
         let pci = crate::check::pci().context("this system can't list its PCI cards: --all takes the firmware of every card")?;
         Some(Pc { pci, usb: crate::check::usb() })
     };
-    let accepted: Vec<&str> = a.opt("accept-licence").map(|v| v.split(',').collect()).unwrap_or_default();
     let assets = crate::build::assets_dir(a)?;
     let there = |k: &str| kexts::linkable().any(|x| x.name == k) && kexts::has(&assets, k);
-    fetch(&List::ours(), &d, pc.as_ref(), &there, &accepted)
+    let Some(from) = a.path("from") else {
+        return fetch(&List::ours(), &d, pc.as_ref(), &there, None);
+    };
+    let files = open_file(&from);
+    keep(&d, &from, files.is_ok());
+    let read = |sha: &str| -> Result<Vec<u8>> {
+        let f = files.as_ref().map_err(|e| anyhow!("{e}"))?;
+        Ok(f.read(&anathema_mediapack::unhex(sha).context("a bad SHA-256 in the list")?)?)
+    };
+    fetch(&List::ours(), &d, pc.as_ref(), &there, Some(Stick { read: &read, offline: a.flag("offline") }))
 }
 
-fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, accepted: &[&str]) -> Result<i32> {
-    let want = wanted(l, pc, driver);
+/// The whole file goes along to the volume, whatever this PC's cards are. It never fails the run.
+fn keep(d: &Path, from: &Path, good: bool) {
+    let to = d.join(FILE);
+    let r = fs::create_dir_all(d).and_then(|()| match good {
+        true => fs::copy(from, to.with_extension("part")).and_then(|_| fs::rename(to.with_extension("part"), &to)),
+        false => Ok(()),
+    });
+    let texts = from.with_file_name(TEXTS);
+    if good && texts.is_file() {
+        if let Err(e) = fs::copy(&texts, d.join(TEXTS)) {
+            ev::warn(format!("the licences of the firmware file are not kept: {e}"));
+        }
+    }
+    match r {
+        Ok(()) if good => ev::log(format!("the firmware file is kept for the installed system, in {KEPT}")),
+        Ok(()) => ev::warn(format!("{}: no firmware files can be read here", from.display())),
+        Err(e) => ev::warn(format!("the firmware file is not kept for the installed system: {e}")),
+    }
+}
+
+/// `stick`: the firmware file. Offline, what it can't give is said in a `firmware-missing` event and is no failure.
+fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, stick: Option<Stick>) -> Result<i32> {
+    let mut want = wanted(l, pc, driver);
+    if let Some(stick) = stick.filter(|s| s.offline) {
+        want.retain(|w| {
+            let why = not_on_stick(w, stick);
+            if let Some(e) = &why {
+                let package = w.files.iter().any(|f| !f["package"].is_null());
+                ev::log(format!("the firmware for {} is not in the firmware file: {e:#}", w.cards.join(", ")));
+                ev::emit(json!({"event": "firmware-missing", "name": s(w.licence, "name"), "cards": w.cards, "package": package}));
+            }
+            why.is_none()
+        });
+    }
     if want.is_empty() {
         ev::log("no card of this PC needs a firmware file");
         return Ok(0);
     }
+    take(l, d, &want, stick)?;
+    Ok(0)
+}
+
+/// Puts the files of `want` into `d`, each maker's licence first.
+fn take(l: &List, d: &Path, want: &[Want], stick: Option<Stick>) -> Result<()> {
     fs::create_dir_all(d)?;
-    let mut left = 0;
-    for w in &want {
+    for w in want {
         let (name, sha) = (s(w.licence, "name"), s(w.licence, "sha256"));
         let file = d.join(name);
         if w.licence["embedded"] == true {
-            fs::write(&file, NVIDIA_LICENCE)?;
             ensure!(hash::sha256(NVIDIA_LICENCE.as_bytes()) == sha, "{name} in this program is not the pinned text");
+            fs::write(&file, NVIDIA_LICENCE)?;
         } else {
-            get(l, s(w.licence, "path"), &file, sha).with_context(|| format!("the licence {name}"))?;
+            get(l, s(w.licence, "path"), &file, sha, stick).with_context(|| format!("the licence {name}"))?;
         }
-        // what comes over the network: a package counts whole
-        let packages: Vec<&Value> = l.rows("packages").filter(|p| w.files.iter().any(|f| f["package"] == p["name"])).collect();
-        let sizes = |v: &[&Value]| v.iter().filter_map(|f| f["size"].as_u64()).sum::<u64>();
-        let bytes: u64 = sizes(&packages) + w.files.iter().filter(|f| f["package"].is_null()).filter_map(|f| f["size"].as_u64()).sum::<u64>();
-        let names: Vec<&str> = w.files.iter().map(|f| s(f, "file")).collect();
-        ev::emit(json!({"event": "firmware-licence", "name": name, "sha256": sha, "text": fs::read_to_string(&file)?, "files": names, "bytes": bytes, "from": official(l, &packages), "cards": w.cards}));
-        if !accepted.contains(&sha) {
-            left += 1;
-            continue;
+        for n in notices(w) {
+            get(l, s(n, "path"), &d.join(s(n, "path").replace('/', "-")), s(n, "sha256"), stick)?;
         }
-        fs::write(accepted_mark(d, w.licence), format!("sha256 {sha}\n"))?;
-        for n in w.licence["notices"].as_array().into_iter().flatten() {
-            // the notice of a chip lies beside its files
-            let folder = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string());
-            if w.files.iter().any(|f| folder(s(f, "path")) == folder(s(n, "path"))) {
-                let t = d.join(s(n, "path").replace('/', "-"));
-                get(l, s(n, "path"), &t, s(n, "sha256"))?;
+        // a maker's package is large: only for what the firmware file doesn't have
+        let mut left = Vec::new();
+        for f in w.files.iter().copied().filter(|f| !f["package"].is_null() && !whole(d, f)) {
+            match stick.and_then(|k| (k.read)(s(f, "sha256")).ok()) {
+                Some(b) => save(&d.join(s(f, "file")), &b)?,
+                None => left.push(f),
             }
         }
-        for p in packages {
-            let files: Vec<&Value> = w.files.iter().copied().filter(|f| f["package"] == p["name"]).collect();
+        ensure!(left.is_empty() || !stick.is_some_and(|k| k.offline), "{} is not in the firmware file", left.first().map_or("", |f| place(f)));
+        for p in packages_of(l, &left) {
+            let files: Vec<&Value> = left.iter().copied().filter(|f| f["package"] == p["name"]).collect();
             unpack(p, w.licence, &files, d)?;
         }
+        let single = || w.files.iter().filter(|f| f["package"].is_null());
+        let bytes: u64 = single().filter_map(|f| f["size"].as_u64()).sum();
         let (mut prog, mut done) = (ev::Progress::new("bytes"), 0);
-        for f in w.files.iter().filter(|f| f["package"].is_null()) {
-            get(l, s(f, "path"), &d.join(s(f, "file")), s(f, "sha256")).with_context(|| format!("the firmware {}", s(f, "file")))?;
+        for f in single() {
+            get(l, s(f, "path"), &d.join(s(f, "file")), s(f, "sha256"), stick).with_context(|| format!("the firmware {}", s(f, "file")))?;
             done += f["size"].as_u64().unwrap_or(0);
             prog.at(done, bytes);
         }
         ev::log(format!("{} firmware files of {name} are here", w.files.len()));
     }
-    if left > 0 {
-        ev::error("licence", &format!("{left} of {} firmware licences not accepted: those cards stay without their firmware", want.len()), "show each text, then run again with --accept-licence and the sha256 of the accepted ones, with commas between them");
-        // as `fetch`: 3 is "here are the texts", not a failure
-        return Ok(3);
-    }
-    Ok(0)
+    Ok(())
 }
 
-/// The files in CACHE/firmware that go onto the volume, with their folder there: right by hash, and under a licence that
-/// was accepted. The licence and notices go along.
+/// A macOS that runs already, and the cards of its PC. Installed without a connection, it can lack their firmware.
+pub struct Installed<'a> {
+    list: List,
+    pc: Pc,
+    /// Whether this macOS has the kext of that name: firmware for a driver that isn't there helps nobody.
+    driver: &'a dyn Fn(&str) -> bool,
+    root: PathBuf,
+    /// the firmware file the installation kept
+    from: Option<PathBuf>,
+}
+
+/// What the cards of one licence lack.
+pub struct Lack {
+    /// SHA-256 of the licence and of each missing file
+    pub licence: String,
+    pub files: Vec<String>,
+    /// what is downloaded, and the room it needs: the package, its files taken out, and the same files in their folder
+    pub bytes: u64,
+    pub room: u64,
+}
+
+impl<'a> Installed<'a> {
+    /// `usb`: with whether it is a Bluetooth controller.
+    pub fn new(pci: Vec<(u16, u16)>, usb: Vec<(u16, u16, bool)>, driver: &'a dyn Fn(&str) -> bool) -> Self {
+        Installed { list: List::ours(), pc: Pc { pci, usb }, driver, root: "/".into(), from: None }
+    }
+
+    /// For tests: another list, another volume.
+    pub fn with(mut self, list: Value, root: &Path) -> Self {
+        (self.list, self.root) = (List(list), root.into());
+        self
+    }
+
+    /// Take what is in this file from there; only the rest is downloaded.
+    pub fn from_file(mut self, path: PathBuf) -> Self {
+        self.from = path.is_file().then_some(path);
+        self
+    }
+
+    /// The wanted files that are not in their folder as the list has them. One nobody here may read counts as there.
+    fn want(&self) -> Vec<Want<'_>> {
+        let mut want = wanted(&self.list, Some(&self.pc), self.driver);
+        for w in &mut want {
+            let dir = self.root.join(self.list.dir(w.licence).trim_start_matches('/'));
+            w.files.retain(|f| match fs::read(dir.join(s(f, "file"))) {
+                Ok(b) => hash::sha256(&b) != s(f, "sha256"),
+                Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
+            });
+        }
+        want.retain(|w| !w.files.is_empty());
+        want
+    }
+
+    pub fn lacks(&self) -> Vec<Lack> {
+        let file = self.from.as_deref().and_then(|p| open_file(p).ok());
+        let here: BTreeSet<[u8; 32]> = file.iter().flat_map(|f| f.list().copied()).collect();
+        let of = |w: Want| {
+            let size = |f: &Value| f["size"].as_u64().unwrap_or(0);
+            let files: u64 = w.files.iter().map(|f| size(f)).sum();
+            let not_here: Vec<&Value> = w.files.iter().copied().filter(|f| !anathema_mediapack::unhex(s(f, "sha256")).is_some_and(|h| here.contains(&h))).collect();
+            let packages: u64 = packages_of(&self.list, &not_here).into_iter().map(size).sum();
+            let single: u64 = not_here.iter().filter(|f| f["package"].is_null()).map(|f| size(f)).sum();
+            let files_of = w.files.iter().map(|f| s(f, "sha256").to_string()).collect();
+            Lack { licence: s(w.licence, "sha256").into(), files: files_of, bytes: packages + single, room: packages + 2 * files }
+        };
+        self.want().into_iter().map(of).collect()
+    }
+
+    /// Gets what is missing under the licences `of` (their SHA-256): the files to add, with the licence and notices of each
+    /// maker. `offline`: no server is asked.
+    pub fn fetch(&self, cache: &Path, of: &[&str], offline: bool) -> Result<Vec<PathBuf>> {
+        let (d, mut want) = (dir(cache), self.want());
+        want.retain(|w| of.contains(&s(w.licence, "sha256")));
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        let file = self.from.as_deref().map(open_file);
+        let read = |sha: &str| -> Result<Vec<u8>> {
+            let f = file.as_ref().context("no file")?.as_ref().map_err(|e| anyhow!("{e}"))?;
+            Ok(f.read(&anathema_mediapack::unhex(sha).context("a bad SHA-256 in the list")?)?)
+        };
+        let stick = file.is_some().then_some(Stick { read: &read, offline });
+        ensure!(stick.is_some() || !offline, "no firmware file to take them from");
+        take(&self.list, &d, &want, stick)?;
+        let mut out = Vec::new();
+        for w in &want {
+            out.push(d.join(s(w.licence, "name")));
+            out.extend(notices(w).map(|n| d.join(s(n, "path").replace('/', "-"))));
+            out.extend(w.files.iter().map(|f| d.join(s(f, "file"))));
+        }
+        Ok(out)
+    }
+}
+
+/// The files in CACHE/firmware that go onto the volume, with their folder there: right by hash, and only with their
+/// licence. The notices go along.
 fn ready(l: &List, d: &Path) -> Vec<(String, Vec<PathBuf>)> {
     let mut out: Vec<(String, Vec<PathBuf>)> = Vec::new();
-    for licence in l.rows("licences").filter(|x| accepted_mark(d, x).is_file()) {
+    for licence in l.rows("licences").filter(|x| fs::read(d.join(s(x, "name"))).is_ok_and(|b| hash::sha256(&b) == s(x, "sha256"))) {
         let mut files: Vec<PathBuf> = l.rows("files").filter(|f| f["licence"] == licence["name"] && whole(d, f)).map(|f| d.join(s(f, "file"))).collect();
         if files.is_empty() {
             continue;
         }
         let good = |p: PathBuf, sha: &str| fs::read(&p).is_ok_and(|b| hash::sha256(&b) == sha).then_some(p);
-        files.extend(good(d.join(s(licence, "name")), s(licence, "sha256")));
+        files.push(d.join(s(licence, "name")));
         for n in licence["notices"].as_array().into_iter().flatten() {
             files.extend(good(d.join(s(n, "path").replace('/', "-")), s(n, "sha256")));
         }
@@ -322,12 +487,21 @@ fn ready(l: &List, d: &Path) -> Vec<(String, Vec<PathBuf>)> {
 
 /// For the stamp of the step that makes the volume's files.
 pub fn stamp(cache: &Path) -> String {
-    ready(&List::ours(), &dir(cache)).iter().flat_map(|(_, f)| f).filter_map(|p| p.file_name()).map(|n| format!(" {}", n.to_string_lossy())).collect()
+    all(cache).iter().flat_map(|(_, f)| f).filter_map(|p| p.file_name()).map(|n| format!(" {}", n.to_string_lossy())).collect()
 }
 
 /// For root-apply: PAY/firmware/N/files, and the folder they go to in PAY/firmware/N/dir.
 pub fn payload(pay: &Path, cache: &Path) -> Result<()> {
-    put(pay, &ready(&List::ours(), &dir(cache)))
+    put(pay, &all(cache))
+}
+
+/// [`ready`], and the kept firmware file.
+fn all(cache: &Path) -> Vec<(String, Vec<PathBuf>)> {
+    let d = dir(cache);
+    let mut out = ready(&List::ours(), &d);
+    let kept: Vec<PathBuf> = [FILE, TEXTS].iter().map(|n| d.join(n)).filter(|f| f.is_file()).collect();
+    out.extend(Some(kept).filter(|f| !f.is_empty()).map(|f| (KEPT.to_string(), f)));
+    out
 }
 
 fn put(pay: &Path, ready: &[(String, Vec<PathBuf>)]) -> Result<()> {
@@ -386,21 +560,19 @@ mod tests {
         let w = wanted(&l, Some(&pci(&[(0x8086, 0x15bc), (0x8086, 0x2723)])), &|_| true);
         assert_eq!(names(&w), ["iwlwifi-cc-a0-77.ucode"]);
         assert_eq!((s(w[0].licence, "name"), w[0].cards.as_slice()), ("LICENCE.iwlwifi_firmware", &["8086:2723".to_string()][..]));
-        assert!(wanted(&l, Some(&pci(&[(0x8086, 0x2723)])), &|k| k == "NVClean").is_empty(), "no Wi-Fi driver, no question");
+        assert!(wanted(&l, Some(&pci(&[(0x8086, 0x2723)])), &|k| k == "NVClean").is_empty(), "no Wi-Fi driver, no files");
         let two = wanted(&l, Some(&pci(&[(0x14c3, 0x0616), (0x8086, 0x2723)])), &|_| true);
         assert_eq!(two.len(), 2, "two makers, two licences");
         assert_eq!(names(&wanted(&l, Some(&pci(&[(0x17cb, 0x1103)])), &|_| true)).len(), 4, "Qualcomm's: image, board data, rules");
-        // the person who is asked reads whose server it is
-        assert_eq!((official(&l, &[]).as_str(), official(&l, &[l.rows("packages").next().unwrap()]).as_str()), ("gitlab.com", "download.nvidia.com"));
-        // Realtek's RTL8852CE and RTL8852AE, and their sisters, which no driver of ours takes: nobody is asked about a licence for nothing
+        // Realtek's RTL8852CE and RTL8852AE, and their sisters, which no driver of ours takes: nothing is fetched for nothing
         let rtl = wanted(&l, Some(&pci(&[(0x10ec, 0xc852)])), &|_| true);
         assert_eq!((names(&rtl), s(rtl[0].licence, "name")), (vec!["rtw8852c_fw-2.bin".to_string()], "LICENCE.rtlwifi_firmware.txt"));
         for id in [0x8852, 0xa85a] {
             assert_eq!(names(&wanted(&l, Some(&pci(&[(0x10ec, id)])), &|_| true)), vec!["rtw8852a_fw-1.bin".to_string()], "{id:x}");
         }
         assert!(wanted(&l, Some(&pci(&[(0x10ec, 0xb852), (0x10ec, 0xb851), (0x10ec, 0x8922)])), &|_| true).is_empty());
-        // the older ones have a file each and the same licence; Atheros's cards need none, so there is no question
-        for (id, file) in [(0xb821, "rtw8821c_fw.bin"), (0xc821, "rtw8821c_fw.bin"), (0xb822, "rtw8822b_fw.bin"), (0xc822, "rtw8822c_fw.bin"), (0xc82f, "rtw8822c_fw.bin"), (0xd723, "rtw8723d_fw.bin")] {
+        // the older ones have a file each and the same licence; Atheros's cards need none
+        for (id, file) in [(0xb821, "rtw8821c_fw.bin"), (0xc821, "rtw8821c_fw.bin"), (0xb822, "rtw8822b_fw.bin"), (0xc822, "rtw8822c_fw.bin"), (0xc82f, "rtw8822c_fw.bin"), (0xd723, "rtw8723d_fw.bin"), (0xb723, "rtl8723befw_36.bin")] {
             let rtl = wanted(&l, Some(&pci(&[(0x10ec, id)])), &|_| true);
             assert_eq!((names(&rtl), s(rtl[0].licence, "name")), (vec![file.to_string()], "LICENCE.rtlwifi_firmware.txt"), "{id:x}");
         }
@@ -415,15 +587,44 @@ mod tests {
     }
 
     #[test]
-    fn only_a_pc_with_a_wifi_card_gets_the_driver() {
+    fn the_7000_family_gets_its_files() {
+        let l = List::ours();
+        for (id, file) in [(0x08b1, "7260"), (0x08b2, "7260"), (0x08b3, "3160"), (0x08b4, "3160")] {
+            let w = wanted(&l, Some(&pci(&[(0x8086, id)])), &|_| true);
+            assert_eq!(names(&w), [format!("iwlwifi-{file}-17.ucode")], "8086:{id:04x}");
+        }
+        // the 7265D has the 7265's ids and only the driver can tell them apart: both files, on every way they get to a PC
+        for id in [0x095a, 0x095b] {
+            let w = wanted(&l, Some(&pci(&[(0x8086, id)])), &|_| true);
+            assert_eq!(names(&w), ["iwlwifi-7265-17.ucode", "iwlwifi-7265D-29.ucode"], "8086:{id:04x}");
+        }
+    }
+
+    #[test]
+    fn the_8000_family_and_wifi_7_get_their_files() {
+        let l = List::ours();
+        for (id, files) in [
+            (0x24fd, &["8265-36.ucode"][..]),
+            (0x24f3, &["8000C-36.ucode"]),
+            (0x24f4, &["8000C-36.ucode"]),
+            (0x24f5, &["8000C-36.ucode"]),
+            (0x24f6, &["8000C-36.ucode"]),
+            (0x272b, &["gl-c0-fm-c0-92.ucode", "gl-c0-fm-c0.pnvm"]),
+            (0xa840, &["bz-b0-fm-c0-93.ucode", "bz-b0-fm-c0.pnvm"]),
+        ] {
+            let w = wanted(&l, Some(&pci(&[(0x8086, id)])), &|_| true);
+            assert_eq!(names(&w), files.iter().map(|f| format!("iwlwifi-{f}")).collect::<Vec<_>>(), "8086:{id:04x}");
+        }
+    }
+
+    #[test]
+    fn the_log_names_the_wifi_cards() {
         for id in [(0x8086, 0x2723), (0x14c3, 0x0616), (0x17cb, 0x1103), (0x10ec, 0xc852), (0x10ec, 0xc821), (0x168c, 0x0032)] {
-            let (on, line) = wifi_driver(Some(&[(0x8086, 0x15bc), id]));
-            assert_eq!((on, line), (true, format!("Wi-Fi: card {:04x}:{:04x}, driver included", id.0, id.1)));
+            assert_eq!(wifi_cards(Some(&[(0x8086, 0x15bc), id])), format!("Wi-Fi: driver included, for card {:04x}:{:04x}", id.0, id.1));
         }
         // Ethernet of the same makers, and a Realtek Wi-Fi card that no driver of ours takes
-        let without = [(0x8086, 0x15bc), (0x10ec, 0x8168), (0x10ec, 0xb852)];
-        assert_eq!(wifi_driver(Some(&without)), (false, "Wi-Fi: no supported card, driver left out".to_string()));
-        assert!(wifi_driver(None).0 && wifi_driver(Some(&[])).0, "an unknown PC keeps it");
+        assert!(wifi_cards(Some(&[(0x8086, 0x15bc), (0x10ec, 0x8168), (0x10ec, 0xb852)])).ends_with("no supported card in this PC now"));
+        assert!(wifi_cards(None).ends_with("not known here") && wifi_cards(Some(&[])).ends_with("not known here"));
     }
 
     #[test]
@@ -477,26 +678,70 @@ mod tests {
         }
     }
 
-    /// Nothing gets onto the volume without the accepted licence, and nothing with a wrong byte.
+    /// The chips NVClean takes only with nvc_untested=1. The ids: supported-GPU list of NVIDIA's open-gpu-kernel-modules
+    /// 620.70.06 (README.md, src/nvidia/generated/g_nv_name_released.h).
     #[test]
-    fn only_accepted_and_whole_files_reach_the_volume() {
+    fn untried_nvidia_cards_have_rows_that_are_off() {
+        let untried = [
+            ("RTX 30 (GA102", vec![0x2203, 0x2204, 0x2206, 0x2238, 0x2414, 0x2460, 0x2503, 0x2504, 0x2560, 0x2571]),
+            ("RTX 40", vec![0x2684, 0x26ba, 0x2704, 0x2770, 0x2782, 0x27fb, 0x2803, 0x2860, 0x2882, 0x28f8]),
+        ];
+        // the sound function of an RTX 40, a data centre card of each neighbouring generation, a GA100
+        let never = [0x22bb, 0x2330, 0x2348, 0x20b0, 0x2901, 0x2941];
+        let of = |l: &List, id| names(&wanted(l, Some(&pci(&[(0x10de, id)])), &|_| true));
+        let ours = List::ours();
+        for id in untried.iter().flat_map(|(_, ids)| ids).chain(&never) {
+            assert!(of(&ours, *id).is_empty(), "{id:04x} as shipped");
+        }
+        for (row, ids) in &untried {
+            let mut l = List::ours();
+            let rows = l.0["cards"].as_array_mut().unwrap();
+            rows.retain(|c| c["cards"].as_str().is_some_and(|n| n.starts_with(row)));
+            assert_eq!((rows.len(), &rows[0]["on"]), (1, &json!(false)), "{row}");
+            rows[0]["on"] = json!(true);
+            for id in ids {
+                assert_eq!(of(&l, *id), ["gsp_ga10x.bin", "ucodes_ga10x.bin"], "{id:04x}");
+            }
+            // not the chips that have run either: their row is another one, and it is on
+            for id in never.iter().chain(&[0x2484, 0x24ff, 0x2582, 0x25a0, 0x2c02, 0x2d04]) {
+                assert!(of(&l, *id).is_empty(), "{id:04x} with {row}");
+            }
+        }
+        // no id has two rows
+        let ranges: Vec<(u16, u16)> = ours.rows("cards").flat_map(|c| rules(c, "pci")).filter_map(|r| r.strip_prefix("10de:")).map(|r| r.split_once('-').unwrap_or((r, r))).map(|(a, b)| (u16::from_str_radix(a, 16).unwrap(), u16::from_str_radix(b, 16).unwrap())).collect();
+        for (i, a) in ranges.iter().enumerate() {
+            assert!(ranges[i + 1..].iter().all(|b| a.1 < b.0 || b.1 < a.0), "{:04x}-{:04x} overlaps", a.0, a.1);
+        }
+    }
+
+    /// Nothing gets onto the volume without its licence, and nothing with a wrong byte.
+    #[test]
+    fn only_whole_files_reach_the_volume_and_only_with_their_licence() {
         let cache = std::env::temp_dir().join(format!("anathema-fw-{}", std::process::id()));
         let d = dir(&cache);
         fs::create_dir_all(&d).unwrap();
-        let l = List::ours();
-        let licence = l.rows("licences").next().unwrap();
-        fs::write(d.join("iwlwifi-cc-a0-77.ucode"), b"not Intel's file").unwrap();
-        assert!(ready(&l, &d).is_empty(), "no licence accepted");
-        fs::write(accepted_mark(&d, licence), "").unwrap();
+        let sha = |b: &[u8]| hash::sha256(b);
+        let l = List(json!({
+            "dir": "/private/var/x",
+            "licences": [{"name": "A", "sha256": sha(b"words")}],
+            "files": [{"file": "one.bin", "sha256": sha(b"bytes"), "licence": "A"}]
+        }));
+        fs::write(d.join("one.bin"), b"bytes").unwrap();
+        assert!(ready(&l, &d).is_empty(), "no licence beside it");
+        fs::write(d.join("A"), b"other words").unwrap();
+        assert!(ready(&l, &d).is_empty(), "another licence");
+        fs::write(d.join("A"), b"words").unwrap();
+        assert_eq!(ready(&l, &d), [("/private/var/x".to_string(), vec![d.join("one.bin"), d.join("A")])]);
+        fs::write(d.join("one.bin"), b"not the maker's file").unwrap();
         assert!(ready(&l, &d).is_empty(), "the file is not the pinned one");
         payload(&cache.join("pay"), &cache).unwrap();
         assert!(!cache.join("pay/firmware").exists());
         fs::remove_dir_all(&cache).unwrap();
     }
 
-    /// Two makers' files from a server of our own: only the accepted licence's come, and a changed file is not taken.
+    /// Two makers' files from a server of our own: each with its licence, and a changed file is not taken.
     #[test]
-    fn fetches_only_under_an_accepted_licence_and_only_the_pinned_bytes() {
+    fn fetches_the_pinned_bytes_and_each_licence() {
         use std::io::{BufRead, BufReader, Write};
         use std::sync::{Arc, Mutex};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -530,21 +775,17 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         let pc = pci(&[(0x8086, 1), (0x17cb, 2)]);
         let bins = || asked.lock().unwrap().iter().filter(|p| p.ends_with(".bin")).cloned().collect::<Vec<_>>();
-        // the texts only
-        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[]).unwrap(), 3);
-        assert!(bins().is_empty() && ready(&l, &d).is_empty(), "{:?}", bins());
-        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt")]).unwrap(), 3, "one of two");
-        assert_eq!(bins(), ["one.bin"]);
+        assert_eq!(fetch(&l, &d, Some(&pci(&[(0x8086, 1)])), &|_| true, None).unwrap(), 0);
         assert_eq!(ready(&l, &d), [("/private/var/x".to_string(), vec![d.join("one.bin"), d.join("A")])]);
-        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, &[&sha("a.txt"), &sha("b.txt")]).unwrap(), 0);
+        assert_eq!(fetch(&l, &d, Some(&pc), &|_| true, None).unwrap(), 0);
         assert_eq!(bins(), ["one.bin", "two.bin"], "what is there already is not fetched again");
         assert_eq!(ready(&l, &d)[0].1.len(), 4);
-        assert!(fetch(&l, &d, Some(&pci(&[(0x17cb, 3)])), &|_| true, &[&sha("b.txt")]).is_err(), "the wrong bytes");
+        assert!(fetch(&l, &d, Some(&pci(&[(0x17cb, 3)])), &|_| true, None).is_err(), "the wrong bytes");
         assert!(!d.join("bad.bin").exists());
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A package with another licence in it than the one that was shown gives nothing.
+    /// A package with another licence in it than the pinned one gives nothing.
     #[test]
     fn a_package_with_another_licence_gives_nothing() {
         let d = std::env::temp_dir().join(format!("anathema-fwpkg-{}", std::process::id()));
@@ -565,14 +806,66 @@ mod tests {
         fs::write(d.join("p.run"), run).unwrap();
         let p = json!({"name": "p", "file": "p.run", "payload": 10});
         let f = json!({"file": "x.bin", "member": "firmware/x.bin", "size": 5, "sha256": hash::sha256(b"image")});
-        let out = |shown: &[u8]| {
-            fs::write(d.join("L"), shown).unwrap();
-            take_out(&d.join("p.run"), &p, &json!({"name": "L", "sha256": hash::sha256(shown)}), &[&f], &d)
+        let out = |pinned: &[u8]| {
+            fs::write(d.join("L"), pinned).unwrap();
+            take_out(&d.join("p.run"), &p, &json!({"name": "L", "sha256": hash::sha256(pinned)}), &[&f], &d)
         };
-        assert!(out(b"shown words").unwrap_err().to_string().contains("not the one that was shown"));
+        assert!(out(b"our words..").unwrap_err().to_string().contains("not the pinned one"));
         assert!(!d.join("x.bin").exists() && !d.join("x.bin.part").exists());
         out(b"other words").unwrap();
         assert_eq!(fs::read(d.join("x.bin")).unwrap(), b"image");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// No network and the drive's files, a maker's package among them: whatever is missing or wrong costs that maker's cards
+    /// their firmware and nothing else. Every server of the list would be an error here.
+    #[test]
+    fn from_the_stick_without_a_network() {
+        use std::cell::RefCell;
+        let b = |p: &str| if p == "nvidia" { NVIDIA_LICENCE.as_bytes().to_vec() } else { format!("bytes of {p}").into_bytes() };
+        let sha = |p: &str| hash::sha256(&b(p));
+        let file = |p: &str, l: &str| json!({"file": p, "path": format!("x/{p}"), "size": b(p).len(), "sha256": sha(p), "licence": l});
+        let packed = |p: &str| json!({"file": p, "package": "p", "member": p, "size": b(p).len(), "sha256": sha(p), "licence": "N"});
+        let l = List(json!({
+            "dir": "/private/var/x", "sources": ["http://127.0.0.1:1/%s"],
+            "licences": [{"name": "A", "path": "a.txt", "sha256": sha("a.txt"), "notices": [{"path": "x/note.txt", "sha256": sha("note")}]}, {"name": "B", "path": "b.txt", "sha256": sha("b.txt")}, {"name": "N", "embedded": true, "sha256": sha("nvidia"), "dir": "/private/var/n"}],
+            "packages": [{"name": "p", "file": "p.run", "size": 5, "sources": []}],
+            "files": [file("one.bin", "A"), file("two.bin", "B"), packed("gsp.bin"), packed("ucodes.bin")],
+            "cards": [{"kexts": ["K"], "pci": ["8086:0001"], "files": ["one.bin"]}, {"kexts": ["K"], "pci": ["17cb:0002"], "files": ["two.bin"]}, {"kexts": ["K"], "pci": ["10de:0003"], "files": ["gsp.bin", "ucodes.bin"]}],
+        }));
+        let all = ["a.txt", "note", "one.bin", "b.txt", "two.bin", "gsp.bin", "ucodes.bin"];
+        let there = RefCell::new(all.to_vec());
+        let stick = |want: &str| there.borrow().iter().find(|p| sha(p) == want).map(|p| b(p)).ok_or_else(|| anyhow!("not here"));
+        let d = std::env::temp_dir().join(format!("anathema-fwstick-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let pc = pci(&[(0x8086, 1), (0x17cb, 2), (0x10de, 3)]);
+        let run = |offline: bool| fetch(&l, &d, Some(&pc), &|_| true, Some(Stick { read: &stick, offline }));
+        let of = |folder: &str, names: &[&str]| (folder.to_string(), names.iter().map(|n| d.join(n)).collect::<Vec<_>>());
+        let n = || of("/private/var/n", &["gsp.bin", "ucodes.bin", "N"]);
+        for offline in [true, false] {
+            assert_eq!(run(offline).unwrap(), 0, "with a network nothing is asked for either");
+            assert_eq!(ready(&l, &d), [of("/private/var/x", &["one.bin", "A", "x-note.txt", "two.bin", "B"]), n()]);
+            fs::remove_dir_all(&d).unwrap();
+        }
+        // NVIDIA's cards need both files; the rest is there all the same
+        for gone in ["gsp.bin", "ucodes.bin"] {
+            *there.borrow_mut() = all.into_iter().filter(|p| *p != gone).collect();
+            assert_eq!(run(true).unwrap(), 0);
+            assert_eq!(ready(&l, &d), [of("/private/var/x", &["one.bin", "A", "x-note.txt", "two.bin", "B"])], "without {gone}");
+            assert!(!d.join("N").exists());
+            fs::remove_dir_all(&d).unwrap();
+        }
+        for gone in ["a.txt", "note", "one.bin"] {
+            *there.borrow_mut() = ["a.txt", "note", "one.bin"].into_iter().filter(|p| *p != gone).collect();
+            assert_eq!(run(true).unwrap(), 0, "without {gone}");
+            assert!(ready(&l, &d).is_empty(), "without {gone}");
+        }
+        // listed in the file but not readable from it: no download is tried
+        for (id, gone) in [((0x8086, 1), "one.bin"), ((0x10de, 3), "gsp.bin")] {
+            *there.borrow_mut() = all.into_iter().filter(|p| *p != gone).collect();
+            let e = take(&l, &d, &wanted(&l, Some(&pci(&[id])), &|_| true), Some(Stick { read: &stick, offline: true })).unwrap_err();
+            assert!(["not here", "gsp.bin is not in the firmware file"].iter().any(|t| format!("{e:#}").ends_with(t)), "{e:#}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 }

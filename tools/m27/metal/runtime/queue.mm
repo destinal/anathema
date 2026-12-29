@@ -952,6 +952,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	[self prologueCb];
 	__unsafe_unretained AnaCommandBuffer *me = self;
 	[t uploadSurfaceIn:_prologue staging:^uint8_t *(size_t n, VkBuffer *vb, uint64_t *off) {
+		if (me->_vk->wantsStaging && n > AnaVk::kSubMax) {
+			AnaAlloc a;
+			if (!me->_vk->takeRecycled(n, a, true)) return nullptr;
+			me->_uploads.insert(me->_uploads.begin(), a); // not at the end: nothing else may go into it
+			if (me->_uploads.size() == 1) me->_uploadUsed = a.size; // full
+			*vb = a.buf, *off = 0;
+			return (uint8_t *)a.map;
+		}
 		uint64_t a = [me upload:nullptr length:n buffer:vb offset:off];
 		return a ? (uint8_t *)[me uploadPointerFor:a] : nullptr;
 	}];
@@ -1548,6 +1556,9 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		for (auto &s : _segs) // waiters on its events must not hang (R4.14.2)
 			for (auto &sig : s.signalsAfter)
 				[sig.first raiseTo:sig.second];
+	} else if (uint32_t n = _vk->dropped ? _vk->dropped() : 0; n && _vk->droppedSeen.exchange(n) != n) {
+		// the card was full and part of the work is missing: the program must not take the result for a good one
+		_error = anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorOutOfMemory, @"the graphics card's memory is full");
 	}
 	for (AnaBuffer *b in _noCopyOut)
 		[b copyOut];

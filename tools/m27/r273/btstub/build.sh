@@ -7,7 +7,7 @@ out=../pipeline/guest/anathema-btstub
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "${CC:-clang}" -target x86_64-apple-macos15 -fblocks -Os -Wall -Werror -c btstub.c -o "$tmp/btstub.o"
-"${LD64_LLD:-ld64.lld}" -arch x86_64 -platform_version macos 15.0 15.0 -adhoc_codesign -o "$tmp/anathema-btstub" "$tmp/btstub.o" libSystem.tbd
+"${LD64_LLD:-ld64.lld}" -arch x86_64 -platform_version macos 15.0 15.0 -adhoc_codesign -o "$tmp/anathema-btstub" "$tmp/btstub.o" libSystem.tbd IOKit.tbd CoreFoundation.tbd
 if [ "$1" = --check ]; then
 	cmp "$tmp/anathema-btstub" "$out" && echo "anathema-btstub matches btstub.c"
 else

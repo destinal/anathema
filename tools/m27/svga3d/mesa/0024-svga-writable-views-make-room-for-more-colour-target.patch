@@ -1,0 +1,99 @@
+From 510648a17172564f9d6ed0f029ccc96130db4df5 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:09:05 -0700
+Subject: [PATCH 24/29] svga: writable views make room for more colour targets,
+ and fewer targets free their slots
+
+---
+ src/gallium/drivers/svga/svga_state.h         |  2 ++
+ .../drivers/svga/svga_state_framebuffer.c     | 15 +++++++--
+ src/gallium/drivers/svga/svga_state_uav.c     | 32 +++++++++++++++++++
+ 3 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_state.h b/src/gallium/drivers/svga/svga_state.h
+index ca8e831..6fd357d 100644
+--- a/src/gallium/drivers/svga/svga_state.h
++++ b/src/gallium/drivers/svga/svga_state.h
+@@ -72,6 +72,8 @@ extern struct svga_tracked_state svga_hw_uav;
+ extern struct svga_tracked_state svga_hw_cs;
+ extern struct svga_tracked_state svga_hw_cs_uav;
+ void svga_forget_read_bindings(struct svga_context *svga);
++enum pipe_error svga_make_room_for_targets(struct svga_context *svga,
++                                           unsigned num_targets);
+ extern struct svga_tracked_state svga_hw_cs_sampler;
+ extern struct svga_tracked_state svga_hw_cs_sampler_bindings;
+ 
+diff --git a/src/gallium/drivers/svga/svga_state_framebuffer.c b/src/gallium/drivers/svga/svga_state_framebuffer.c
+index 7a51d2c..706f847 100644
+--- a/src/gallium/drivers/svga/svga_state_framebuffer.c
++++ b/src/gallium/drivers/svga/svga_state_framebuffer.c
+@@ -227,10 +227,21 @@ emit_fb_vgpu10(struct svga_context *svga)
+        (dsv != svga->state.hw_clear.dsv) ||
+        memcmp(rtv, svga->state.hw_clear.rtv, num_color * sizeof(rtv[0]))) {
+ 
+-      enum pipe_error ret =
+-         SVGA3D_vgpu10_SetRenderTargets(svga->swc, num_color, rtv, dsv);
++      enum pipe_error ret = svga_make_room_for_targets(svga, num_color);
+       if (ret != PIPE_OK)
+          return ret;
++      ret = SVGA3D_vgpu10_SetRenderTargets(svga->swc, num_color, rtv, dsv);
++      if (ret != PIPE_OK)
++         return ret;
++      /* The empty slots at the end have done their work.  They still count
++       * as targets, and update_uav() puts writable views right after the
++       * last real one, so say the true number as well.
++       */
++      if (svga_have_sm5(svga) && (int) num_color > last_rtv + 1) {
++         ret = SVGA3D_vgpu10_SetRenderTargets(svga->swc, last_rtv + 1, rtv, dsv);
++         if (ret != PIPE_OK)
++            return ret;
++      }
+ 
+       /* number of render targets sent to the device, not including trailing
+        * unbound render targets.
+diff --git a/src/gallium/drivers/svga/svga_state_uav.c b/src/gallium/drivers/svga/svga_state_uav.c
+index 12f10a4..e6c79dd 100644
+--- a/src/gallium/drivers/svga/svga_state_uav.c
++++ b/src/gallium/drivers/svga/svga_state_uav.c
+@@ -750,6 +750,38 @@ svga_forget_read_bindings(struct svga_context *svga)
+ }
+ 
+ 
++/**
++ * Writable views sit in the slots after the colour targets.  Before more
++ * targets are set than there were, the views in their way have to go: the
++ * device refuses a target and a view in one slot.  update_uav() binds them
++ * again, further back.
++ */
++enum pipe_error
++svga_make_room_for_targets(struct svga_context *svga, unsigned num_targets)
++{
++   if (!svga->state.hw_draw.num_uavs ||
++       (int) num_targets <= svga->state.hw_draw.uavSpliceIndex)
++      return PIPE_OK;
++
++   SVGA3dUAViewId ids[SVGA_MAX_UAVIEWS];
++   struct svga_winsys_surface *views[SVGA_MAX_UAVIEWS] = { NULL };
++   for (unsigned i = 0; i < ARRAY_SIZE(ids); i++)
++      ids[i] = SVGA3D_INVALID_ID;
++
++   enum pipe_error ret =
++      SVGA3D_sm5_SetUAViews(svga->swc, num_targets, SVGA_MAX_UAVIEWS,
++                            ids, views);
++   if (ret != PIPE_OK)
++      return ret;
++
++   memcpy(svga->state.hw_draw.uaViewIds, ids, sizeof(ids));
++   memcpy(svga->state.hw_draw.uaViews, views, sizeof(views));
++   svga->state.hw_draw.num_uavs = 0;
++   svga->state.hw_draw.uavSpliceIndex = num_targets;
++   return PIPE_OK;
++}
++
++
+ /**
+  * Update ua views in the HW for the draw pipeline by sending the
+  * SetUAViews command.
+-- 
+2.98.0
+

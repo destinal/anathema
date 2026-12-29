@@ -1,0 +1,321 @@
+From cacb6b8bc2b1daffe346f89c6f98fdce8511b64f Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:57:33 -0700
+Subject: [PATCH 30/32] svga, lavapipe: texel buffers are unpacked by the
+ shader from the heap; double square roots and fractions without vmware's own
+ instructions; stored pictures have one sample
+
+---
+ src/gallium/drivers/svga/svga_screen.c     |   2 +-
+ src/gallium/frontends/lavapipe/asv_bind.c  |  23 +++
+ src/gallium/frontends/lavapipe/asv_nir.c   | 170 ++++++++++++++++++++-
+ src/gallium/frontends/lavapipe/asv_nir.h   |   4 +
+ src/gallium/frontends/lavapipe/lvp_image.c |   8 +-
+ 5 files changed, 199 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_screen.c b/src/gallium/drivers/svga/svga_screen.c
+index 4ca7d64..b6b094f 100644
+--- a/src/gallium/drivers/svga/svga_screen.c
++++ b/src/gallium/drivers/svga/svga_screen.c
+@@ -148,7 +148,7 @@ get_bool_cap(struct svga_winsys_screen *sws, SVGA3dDevCapIndex cap,
+ #define VGPU10_OPTIONS                                                        \
+    .lower_mul_high = true,                                                    \
+    .float_mul_add64 = nir_float_muladd_support_keep_weak_ffma,                \
+-   .lower_doubles_options = nir_lower_dfloor | nir_lower_dsign | nir_lower_dceil | nir_lower_dtrunc | nir_lower_dround_even, \
++   .lower_doubles_options = nir_lower_dsqrt | nir_lower_drsq | nir_lower_dfract | nir_lower_dfloor | nir_lower_dsign | nir_lower_dceil | nir_lower_dtrunc | nir_lower_dround_even, \
+    .lower_fmod = true,                                                        \
+    .lower_fpow = true,                                                        \
+    .lower_pack_snorm_2x16 = true,                                             \
+diff --git a/src/gallium/frontends/lavapipe/asv_bind.c b/src/gallium/frontends/lavapipe/asv_bind.c
+index efbaf3d..c41db85 100644
+--- a/src/gallium/frontends/lavapipe/asv_bind.c
++++ b/src/gallium/frontends/lavapipe/asv_bind.c
+@@ -120,6 +120,16 @@ static struct pipe_resource *readable(struct asv_binder *b, const struct pipe_sa
+    return c->copy;
+ }
+ 
++static uint32_t texel_format(enum pipe_format f)
++{
++   const struct util_format_description *d = util_format_description(f);
++   const struct util_format_channel_description *c = &d->channel[0];
++   if (!d->is_array || (c->size != 8 && c->size != 16 && c->size != 32) || d->colorspace != UTIL_FORMAT_COLORSPACE_RGB) return 0;
++   unsigned type = c->type == UTIL_FORMAT_TYPE_FLOAT ? ASV_TEXEL_FLOAT : c->pure_integer ? ASV_TEXEL_INT :
++                   c->type == UTIL_FORMAT_TYPE_SIGNED ? ASV_TEXEL_SNORM : ASV_TEXEL_UNORM;
++   return ASV_TEXEL(d->block.bits / 8, c->size, d->nr_channels, type, d->nr_channels == 4 && d->swizzle[0] == PIPE_SWIZZLE_Z);
++}
++
+ void asv_bind_constants(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets,
+                         const void *push, const uint32_t sys[4])
+ {
+@@ -138,6 +148,19 @@ void asv_bind_constants(struct asv_binder *b, mesa_shader_stage stage, const str
+             const struct lvp_descriptor_set_binding_layout *l;
+             const struct lp_buffer_descriptor *d = (const void *)find(sets, &(struct asv_binding){ u->buffer[i].view.set, u->buffer[i].view.binding, 0 }, k, &l);
+             if (!d) continue;
++            if (u->buffer[i].texel) {
++               const struct lp_image_descriptor *t = (const void *)d;
++               bool image = l->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
++               if (!t->functions || (!image && l->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)) continue;
++               enum pipe_format f = image ? t->image.format : t->texture.format;
++               uint32_t *e = table + 2 * (u->buffer[i].first + 2 * k), offset = image ? t->image.u.buf.offset : t->texture.u.buf.offset;
++               if (offset >= b->heap->size || !util_format_get_blocksize(f)) continue;
++               e[0] = offset;
++               e[1] = MIN2(image ? t->image.u.buf.size : t->texture.u.buf.size, b->heap->size - offset);
++               e[2] = e[1] / util_format_get_blocksize(f);
++               e[3] = texel_format(f);
++               continue;
++            }
+             if (l->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+                static bool said;
+                if (!said) { said = true; fprintf(stderr, "anathema svga: an inline uniform block is missing\n"); }
+diff --git a/src/gallium/frontends/lavapipe/asv_nir.c b/src/gallium/frontends/lavapipe/asv_nir.c
+index d01087a..c7d478c 100644
+--- a/src/gallium/frontends/lavapipe/asv_nir.c
++++ b/src/gallium/frontends/lavapipe/asv_nir.c
+@@ -172,10 +172,173 @@ texture_place(struct state *s, nir_builder *b, nir_def *view, nir_def *sampler,
+    return u;
+ }
+ 
++/*
++ * Texel buffers. Their memory is the heap, which is bound as raw words (for writing too, and the card allows no other
++ * view beside that), so the shader unpacks the elements itself. The format is known when the descriptor is bound.
++ */
++static nir_def *half_to_float(nir_builder *b, nir_def *h);
++static nir_def *float_to_half(nir_builder *b, nir_def *f, bool to_zero);
++static nir_def *constant(nir_builder *b, unsigned comps, unsigned bits, nir_def *offset);
++
++struct texel { nir_def *index, *elements, *bytes, *bits, *channels, *type, *swap; enum glsl_base_type kind; };
++
++static bool
++texel_buffer(struct state *s, nir_builder *b, nir_def *view, struct texel *t)
++{
++   struct asv_binding at;
++   uint64_t h;
++   bool from_draw;
++   nir_variable *var;
++   unsigned k;
++   if (!descriptor(s, view, &at, &h, &from_draw, &var))
++      return false;
++   if (from_draw) {
++      refuse(s, "texel buffer chosen by the draw", NULL);
++      return false;
++   }
++   for (k = 0; k < s->u->num_buffers; k++)
++      if (s->u->buffer[k].texel && s->u->buffer[k].view.set == at.set && s->u->buffer[k].view.binding == at.binding)
++         break;
++   if (k == s->u->num_buffers) {
++      unsigned count = glsl_type_is_array(var->type) ? glsl_get_aoa_size(var->type) : 1;
++      if (!count || k == ASV_MAX_BINDINGS || s->buffers + 2 * count > ASV_MAX_BUFFERS) {
++         refuse(s, "too many texel buffers", NULL);
++         return false;
++      }
++      s->u->buffer[k] = (struct asv_buffer){ .view = { at.set, at.binding, 0 }, .first = s->buffers, .count = count, .texel = true };
++      s->u->num_buffers++;
++      s->buffers += 2 * count;
++   }
++   unsigned slot = s->u->buffer[k].first + 2 * at.index;
++   nir_def *i = nir_imm_int(b, slot);
++   nir_def *info = constant(b, 2, 32, nir_imm_int(b, s->u->buf_offset + 8 * (slot + 1))), *f = nir_channel(b, info, 1);
++   t->index = nir_vec3(b, i, i, nir_imm_int(b, 0));
++   t->elements = nir_channel(b, info, 0);
++   t->bytes = nir_iand_imm(b, f, 0xff);
++   t->bits = nir_iand_imm(b, nir_ushr_imm(b, f, 8), 0xff);
++   t->channels = nir_iand_imm(b, nir_ushr_imm(b, f, 16), 0xf);
++   t->type = nir_iand_imm(b, nir_ushr_imm(b, f, 20), 0xf);
++   t->swap = nir_ine_imm(b, nir_ushr_imm(b, f, 24), 0);
++   t->kind = glsl_get_sampler_result_type(glsl_without_array(var->type));
++   return true;
++}
++
++/* Where element i lies in the buffer; behind the last element: outside of any buffer. */
++static nir_def *
++texel_offset(nir_builder *b, const struct texel *t, nir_def *i)
++{
++   return nir_bcsel(b, nir_ult(b, i, t->elements), nir_imul(b, i, t->bytes), nir_imm_int(b, ASV_NOWHERE));
++}
++
++static nir_def *
++texel_load(nir_builder *b, const struct texel *t, nir_def *i, unsigned bits)
++{
++   nir_def *at = texel_offset(b, t, i), *in = nir_ult(b, i, t->elements), *c[4];
++   nir_def *unused = nir_isub_imm(b, 32, t->bits), *mask = nir_ushr(b, nir_imm_int(b, ~0), unused);
++   for (unsigned k = 0; k < 4; k++) {
++      nir_def *from = nir_imul_imm(b, t->bits, k);
++      nir_def *o = nir_iadd(b, at, nir_ushr_imm(b, from, 3));
++      nir_def *w = nir_load_ssbo(b, 1, 32, t->index, nir_iand_imm(b, o, ~3u), .align_mul = 4);
++      nir_def *v = nir_iand(b, nir_ushr(b, w, nir_ishl_imm(b, nir_iand_imm(b, o, 3), 3)), mask);
++      nir_def *wide = nir_ishr(b, nir_ishl(b, v, unused), unused);
++      if (t->kind == GLSL_TYPE_INT) {
++         v = wide;
++      } else if (t->kind == GLSL_TYPE_FLOAT) {
++         nir_def *un = nir_fdiv(b, nir_u2f32(b, v), nir_u2f32(b, mask));
++         nir_def *sn = nir_fmax(b, nir_fdiv(b, nir_i2f32(b, wide), nir_u2f32(b, nir_ushr_imm(b, mask, 1))), nir_imm_float(b, -1));
++         nir_def *fl = nir_bcsel(b, nir_ieq_imm(b, t->bits, 16), half_to_float(b, v), v);
++         v = nir_bcsel(b, nir_ieq_imm(b, t->type, ASV_TEXEL_UNORM), un, nir_bcsel(b, nir_ieq_imm(b, t->type, ASV_TEXEL_SNORM), sn, fl));
++      }
++      nir_def *none = k < 3 ? nir_imm_int(b, 0) : t->kind == GLSL_TYPE_FLOAT ? nir_imm_float(b, 1) : nir_imm_int(b, 1);
++      c[k] = nir_bcsel(b, in, nir_bcsel(b, nir_ugt_imm(b, t->channels, k), v, none), nir_imm_int(b, 0));
++   }
++   nir_def *r = nir_vec4(b, nir_bcsel(b, t->swap, c[2], c[0]), c[1], nir_bcsel(b, t->swap, c[0], c[2]), c[3]);
++   if (bits == 32)
++      return r;
++   return t->kind == GLSL_TYPE_FLOAT ? nir_f2fN(b, r, bits) : t->kind == GLSL_TYPE_INT ? nir_i2iN(b, r, bits) : nir_u2uN(b, r, bits);
++}
++
++static void
++texel_store(nir_builder *b, const struct texel *t, nir_def *i, nir_def *value)
++{
++   nir_def *at = texel_offset(b, t, i), *c[4], *word[4];
++   nir_def *mask = nir_ushr(b, nir_imm_int(b, ~0), nir_isub_imm(b, 32, t->bits));
++   nir_def *is8 = nir_ieq_imm(b, t->bits, 8), *is16 = nir_ieq_imm(b, t->bits, 16), *none = nir_imm_int(b, 0), *out = nir_imm_int(b, ASV_NOWHERE);
++   if (value->bit_size != 32)
++      value = t->kind == GLSL_TYPE_FLOAT ? nir_f2f32(b, value) : t->kind == GLSL_TYPE_INT ? nir_i2i32(b, value) : nir_u2u32(b, value);
++   value = nir_pad_vec4(b, value);
++   for (unsigned k = 0; k < 4; k++) {
++      nir_def *v = k == 1 || k == 3 ? nir_channel(b, value, k) : nir_bcsel(b, t->swap, nir_channel(b, value, 2 - k), nir_channel(b, value, k));
++      if (t->kind == GLSL_TYPE_FLOAT) {
++         nir_def *un = nir_f2u32(b, nir_fround_even(b, nir_fmul(b, nir_fsat(b, v), nir_u2f32(b, mask))));
++         nir_def *one = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -1)), nir_imm_float(b, 1));
++         nir_def *sn = nir_f2i32(b, nir_fround_even(b, nir_fmul(b, one, nir_u2f32(b, nir_ushr_imm(b, mask, 1)))));
++         nir_def *fl = nir_bcsel(b, is16, float_to_half(b, v, false), v);
++         v = nir_bcsel(b, nir_ieq_imm(b, t->type, ASV_TEXEL_UNORM), un, nir_bcsel(b, nir_ieq_imm(b, t->type, ASV_TEXEL_SNORM), sn, fl));
++      }
++      c[k] = nir_bcsel(b, nir_ugt_imm(b, t->channels, k), nir_iand(b, v, mask), none);
++   }
++   nir_def *h0 = nir_ior(b, c[0], nir_ishl_imm(b, c[1], 16)), *h1 = nir_ior(b, c[2], nir_ishl_imm(b, c[3], 16));
++   nir_def *b0 = nir_ior(b, nir_ior(b, c[0], nir_ishl_imm(b, c[1], 8)), nir_ior(b, nir_ishl_imm(b, c[2], 16), nir_ishl_imm(b, c[3], 24)));
++   word[0] = nir_bcsel(b, is8, b0, nir_bcsel(b, is16, h0, c[0]));
++   word[1] = nir_bcsel(b, is16, h1, c[1]);
++   word[2] = c[2];
++   word[3] = c[3];
++   for (unsigned k = 0; k < 4; k++)
++      nir_store_ssbo(b, word[k], t->index, nir_bcsel(b, nir_uge_imm(b, t->bytes, 4 * k + 4), nir_iadd_imm(b, at, 4 * k), out), .align_mul = 4);
++   /* one or two bytes: the neighbours in the word may be written at the same time */
++   nir_def *part = nir_bcsel(b, nir_ult_imm(b, t->bytes, 4), nir_iand_imm(b, at, ~3u), out), *shift = nir_ishl_imm(b, nir_iand_imm(b, at, 3), 3);
++   nir_def *covers = nir_ushr(b, nir_imm_int(b, ~0), nir_isub_imm(b, 32, nir_ishl_imm(b, t->bytes, 3)));
++   nir_ssbo_atomic(b, 32, t->index, part, nir_inot(b, nir_ishl(b, covers, shift)), .atomic_op = nir_atomic_op_iand);
++   nir_ssbo_atomic(b, 32, t->index, part, nir_ishl(b, word[0], shift), .atomic_op = nir_atomic_op_ior);
++}
++
++static bool
++texel_buffer_access(nir_builder *b, nir_instr *in, struct state *s)
++{
++   struct texel t;
++   if (in->type == nir_instr_type_tex) {
++      nir_tex_instr *x = nir_instr_as_tex(in);
++      int v = nir_tex_instr_src_index(x, nir_tex_src_texture_deref), c = nir_tex_instr_src_index(x, nir_tex_src_coord);
++      b->cursor = nir_before_instr(in);
++      if (v < 0 || !texel_buffer(s, b, x->src[v].src.ssa, &t))
++         return false;
++      if (x->op == nir_texop_txs) {
++         nir_def_replace(&x->def, t.elements);
++      } else if (x->op == nir_texop_txf && c >= 0) {
++         nir_def_replace(&x->def, nir_trim_vector(b, texel_load(b, &t, nir_channel(b, x->src[c].src.ssa, 0), x->def.bit_size), x->def.num_components));
++      } else {
++         refuse(s, "texel buffer instruction", NULL);
++         return false;
++      }
++      return true;
++   }
++   nir_intrinsic_instr *n = nir_instr_as_intrinsic(in);
++   if (!texel_buffer(s, b, n->src[0].ssa, &t))
++      return false;
++   switch (n->intrinsic) {
++   case nir_intrinsic_image_deref_size:
++      nir_def_replace(&n->def, t.elements);
++      return true;
++   case nir_intrinsic_image_deref_load:
++      nir_def_replace(&n->def, nir_trim_vector(b, texel_load(b, &t, nir_channel(b, n->src[1].ssa, 0), n->def.bit_size), n->def.num_components));
++      return true;
++   case nir_intrinsic_image_deref_store:
++      texel_store(b, &t, nir_channel(b, n->src[1].ssa, 0), n->src[3].ssa);
++      nir_instr_remove(in);
++      return true;
++   default:
++      refuse(s, "atomic operation on a texel buffer", NULL);
++      return false;
++   }
++}
++
+ static bool
+ texture_pass(nir_builder *b, nir_instr *in, void *data)
+ {
+    struct state *s = data;
++   if (in->type == nir_instr_type_tex && nir_instr_as_tex(in)->sampler_dim == GLSL_SAMPLER_DIM_BUF)
++      return texel_buffer_access(b, in, s);
+    if (in->type == nir_instr_type_tex) {
+       nir_tex_instr *t = nir_instr_as_tex(in);
+       int v = nir_tex_instr_src_index(t, nir_tex_src_texture_deref), m = nir_tex_instr_src_index(t, nir_tex_src_sampler_deref);
+@@ -226,8 +389,10 @@ texture_pass(nir_builder *b, nir_instr *in, void *data)
+       nir_def_replace(&n->def, nir_trim_vector(b, &t->def, n->def.num_components));
+       return true;
+    }
++   case nir_intrinsic_image_deref_samples: /* shaderStorageImageMultisample is off */
++      nir_def_replace(&n->def, nir_imm_intN_t(b, 1, n->def.bit_size));
++      return true;
+    case nir_intrinsic_image_deref_size:
+-   case nir_intrinsic_image_deref_samples:
+       reads = writes = false;
+       break;
+    case nir_intrinsic_image_deref_load:
+@@ -243,6 +408,9 @@ texture_pass(nir_builder *b, nir_instr *in, void *data)
+       return false;
+    }
+ 
++   if (nir_intrinsic_image_dim(n) == GLSL_SAMPLER_DIM_BUF)
++      return texel_buffer_access(b, in, s);
++
+    struct asv_image i = { .dim = nir_intrinsic_image_dim(n), .array = nir_intrinsic_image_array(n) };
+    nir_variable *var;
+    uint64_t h;
+diff --git a/src/gallium/frontends/lavapipe/asv_nir.h b/src/gallium/frontends/lavapipe/asv_nir.h
+index bcb9d1d..1f15ed2 100644
+--- a/src/gallium/frontends/lavapipe/asv_nir.h
++++ b/src/gallium/frontends/lavapipe/asv_nir.h
+@@ -12,6 +12,9 @@ struct nir_shader;
+ #define ASV_MAX_SAMPLERS 16
+ #define ASV_MAX_IMAGES   8           /* places for writing (Direct3D 11.0); the heap takes one of them when the shader stores */
+ #define ASV_MAX_BINDINGS 32
++/* how a texel buffer's elements are packed; 0 bits = nothing readable */
++#define ASV_TEXEL(bytes, bits, channels, type, swap) ((bytes) | (bits) << 8 | (channels) << 16 | (type) << 20 | (swap) << 24)
++enum asv_texel_type { ASV_TEXEL_INT, ASV_TEXEL_UNORM, ASV_TEXEL_SNORM, ASV_TEXEL_FLOAT };
+ #define ASV_MAX_BUFFERS  1024        /* array elements of all buffer bindings together */
+ 
+ struct asv_layout {
+@@ -45,6 +48,7 @@ struct asv_used {
+    struct asv_buffer {               /* `count` descriptors from array element 0 on, the first at buf_offset + 8 * first */
+       struct asv_binding view;
+       uint32_t first, count;
++      bool texel;                    /* two places each: { place, bytes }, { elements, ASV_TEXEL of the format } */
+    } buffer[ASV_MAX_BINDINGS];
+    uint32_t num_tex, num_samplers, num_images, num_buffers;
+    uint32_t sys_offset, buf_offset, cb_bytes;
+diff --git a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+index bdcbff1..3abfc66 100644
+--- a/src/gallium/frontends/lavapipe/lvp_image.c
++++ b/src/gallium/frontends/lavapipe/lvp_image.c
+@@ -776,20 +776,16 @@ lvp_CreateBufferView(VkDevice _device,
+ 
+    view->pformat = lvp_vk_format_to_pipe_format(pCreateInfo->format);
+ 
+-   if (buffer->bo->bind & PIPE_BIND_SAMPLER_VIEW) {
++   {
+       view->sv = lvp_create_samplerview_buffer(view);
+       view->texture_handle = llvmpipe_create_texture_handle(device->drv_pscreen, &view->sv, NULL);
+    }
+ 
+-   if (buffer->bo->bind & PIPE_BIND_SHADER_IMAGE) {
++   {
+       view->iv = lvp_create_imageview_buffer(view);
+       view->image_handle = llvmpipe_create_image_handle(device->drv_pscreen, &view->iv);
+    }
+ 
+-   /* svga: the heap takes no typed views yet, such a texture reads as if nothing were bound. */
+-   if (!view->texture_handle) view->texture_handle = device->null_texture_handle;
+-   if (!view->image_handle) view->image_handle = device->null_image_handle;
+-
+    *pView = lvp_buffer_view_to_handle(view);
+ 
+    return VK_SUCCESS;
+-- 
+2.98.0
+

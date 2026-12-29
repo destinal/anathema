@@ -240,11 +240,17 @@ struct ConfirmView: View {
                 }
                 Rule()
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(Texts.eraseType(name: drive.confirm, size: Safety.formatSize(drive.size))).voice(.body)
+                    Text(Texts.eraseType(size: Safety.formatSize(drive.size))).voice(.body)
                         .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 640, alignment: .leading)
-                    FieldBox(label: Texts.driveNameLabel, placeholder: Texts.exactDriveName, text: $controller.typedName)
+                    // machine type: a slashed zero, and 5 S, 1 I l, 8 B, 2 Z that can be told apart
+                    Text(drive.confirm).machine(20, color: Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 640, alignment: .leading)
+                    FieldBox(label: Texts.driveNameLabel, placeholder: Texts.exactDriveName, text: $controller.typedName,
+                             mono: true)
                         .frame(maxWidth: 420)
-                    Text(Texts.typeExactly).voice(.small, color: Theme.muted)
+                    // the line is always there, so nothing jumps
+                    Text(controller.typedProblem ?? " ").sys(.label, color: Theme.red)
+                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 640, alignment: .leading)
                 }
                 Text("\(Texts.adminPrompt) \(Texts.cantCancel)").voice(.small, color: Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)

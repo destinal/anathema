@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 11:46:28 -0700
+Subject: [PATCH] svga: a texture that was only cleared counts as written, or
+ copies from it are dropped
+
+---
+ src/gallium/drivers/svga/svga_pipe_clear.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_clear.c b/src/gallium/drivers/svga/svga_pipe_clear.c
+index 871c18d..d25a14d 100644
+--- a/src/gallium/drivers/svga/svga_pipe_clear.c
++++ b/src/gallium/drivers/svga/svga_pipe_clear.c
+@@ -14,6 +14,7 @@
+ 
+ #include "svga_context.h"
+ #include "svga_state.h"
++#include "svga_resource_texture.h"
+ #include "svga_surface.h"
+ 
+ 
+@@ -430,6 +431,10 @@ svga_clear_texture(struct pipe_context *pipe,
+          }
+       }
+    }
++   /* or a copy from a texture that was only ever cleared is dropped as undefined (is_texture_valid_to_copy) */
++   for (int z = 0; z < box->depth; z++)
++      svga_define_texture_level(svga_texture(res), res->target == PIPE_TEXTURE_3D ? 0 : box->z + z, level);
++   svga_set_texture_rendered_to(svga_texture(res));
+    svga_surface_destroy(pipe, surface);
+ }
+ 

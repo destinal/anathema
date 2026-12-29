@@ -18,5 +18,7 @@ struct AnaFormat {
 
 // nullptr for formats the layer does not map (yet); unknown values are logged by the caller (R4.4.21)
 const AnaFormat *anaFormat(MTLPixelFormat f);
+void anaStencil8In(VkFormat f); // the format Stencil8 is kept in on this card; S8_UINT unless told otherwise
+bool anaHasUnusedDepth(const AnaFormat *f); // stencil only, in a format that has depth too: layout changes must name both
 VkFormat anaVertexFormat(MTLVertexFormat f);
 VkFormat anaScaledFormat(VkFormat f); // an 8- or 16-bit integer format whose numbers a shader reads as floats; VK_FORMAT_UNDEFINED for others

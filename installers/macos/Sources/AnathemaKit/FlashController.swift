@@ -79,7 +79,17 @@ public final class FlashController {
     /// Enough typed to press "Erase and write".
     public var canErase: Bool {
         guard stage == .confirm, !checking, !writing, let selected else { return false }
-        return Safety.nameMatches(typed: typedName, drive: selected)
+        return Safety.nameMatches(typed: typedName, drive: selected, attached: drives + alike)
+    }
+
+    /// The line under the field when what was typed is long enough but does not count.
+    public var typedProblem: String? {
+        guard stage == .confirm, let selected else { return nil }
+        switch Safety.checkTyped(typedName, drive: selected, attached: drives + alike) {
+        case .wrong: return Texts.typedWrong
+        case .alike: return Texts.typedAlike
+        case .accepted, .incomplete: return nil
+        }
     }
 
     // MARK: summary of one child
@@ -304,13 +314,16 @@ public final class FlashController {
             stage = .drives
             return
         }
+        // a drive plugged in meanwhile may look like what was typed: runWrite asks again with this list
+        drives = Safety.listed(current)
+        alike = Safety.alike(current)
         await runWrite()
     }
 
     /// Also the way back after a declined administrator prompt: nothing was written, the confirmation still stands.
     public func runWrite() async {
         guard !writing, let runner, let picked = selected, let image,
-              Safety.nameMatches(typed: typedName, drive: picked) else { return }
+              Safety.nameMatches(typed: typedName, drive: picked, attached: drives + alike) else { return }
         stage = .write
         failure = nil
         adminRefused = false

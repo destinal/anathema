@@ -84,8 +84,8 @@ Copyright (C) 2005-2014, 2018-2025 Intel Corporation; (C) 2013-2015 Intel Mobile
 Intel's firmware (`iwlwifi-cc-a0-77.ucode`, `iwlwifi-Qu-b0-hr-b0-77.ucode`, `iwlwifi-Qu-c0-hr-b0-77.ucode`,
 `iwlwifi-QuZ-a0-hr-b0-77.ucode`, `iwlwifi-ty-a0-gf-a0-77.ucode`, `iwlwifi-so-a0-gf-a0-77.ucode`,
 `iwlwifi-so-a0-hr-b0-77.ucode`, `iwlwifi-ma-b0-gf-a0-89.ucode`, and the PNVM files `iwlwifi-{ty-a0,so-a0,ma-b0}-gf-a0.pnvm`;
-linux-firmware) is not in this repository. The build embeds it in the kext; a built
-kext or stick that is handed out must carry Intel's firmware licence (`LICENCE.iwlwifi_firmware`).
+linux-firmware) is not in this repository. A release brings it on the installer's drive: see the "Firmware for macOS" section below. A local build may embed it in the
+kext; a kext or stick handed out that way must carry Intel's firmware licence (`LICENCE.iwlwifi_firmware`).
 
 ### The 9000 family and the JF radio (Wireless-AC 9260, 9560, 9462, 9461)
 
@@ -128,7 +128,7 @@ file with its own header kept. The first commit of each is OpenBSD's text unmodi
 BSD-3-Clause-Clear is BSD-3-Clause with an explicit statement that no patent licence is granted.
 
 Qualcomm's firmware (`ath11k/WCN6855/hw2.0` and `ath11k/QCA6390/hw2.0` in linux-firmware 20261124) is not in this
-repository. A build with `M27_WIFI_QWX=1` embeds it in the kext; a built kext or stick that is handed out must carry
+repository. A release brings it on the installer's drive: see the "Firmware for macOS" section below. A build with `M27_WIFI_QWX=1` embeds it in the kext; a built kext or stick that is handed out must carry
 Qualcomm's licence (`LICENSE.QualcommAtheros_ath10k`, for use only with a Qualcomm Atheros chipset) and the `Notice.txt`
 of each chip.
 
@@ -142,8 +142,32 @@ Copyright (c) 2005-2011 Atheros Communications Inc., (c) 2011-2017 Qualcomm Athe
 (c) Qualcomm Innovation Center, Inc. and Qualcomm Technologies, Inc. A built kext contains this code, so a copy that is handed out must come with these notices.
 
 Qualcomm's firmware (`ath10k/QCA6174/hw2.1`, `ath10k/QCA6174/hw3.0` and `ath10k/QCA9377/hw1.0` in linux-firmware 20261124) is not in
-this repository and not in a release: the person's PC fetches it after Qualcomm's licence (`LICENSE.QualcommAtheros_ath10k`, for use
-only with a Qualcomm Atheros chipset) was shown and accepted, and the `notice_ath10k_firmware-*.txt` beside each firmware with it.
+this repository. A release brings it on the installer's drive, with Qualcomm's licence (`LICENSE.QualcommAtheros_ath10k`, for use
+only with a Qualcomm Atheros chipset) and the `notice_ath10k_firmware-*.txt` of each firmware: see the "Firmware for macOS" section below.
+
+## OpenBSD's iwn(4) (Wi-Fi drivers, Intel Centrino Wireless-N 105 and 2230, Advanced-N 6235)
+
+From OpenBSD src, `sys/dev/pci/`, in `tools/m27/kext/AnathemaWiFi/src/dvm/`, the notices kept. ISC, Copyright (c) 2007-2010 Damien Bergamini.
+
+- `if_iwnreg.h` (1.60, 2026/01/26): registers, commands, reports. Changed: the bus macros, and one table is static.
+- `dvm_hw.c`, `dvm_hw.h` (from `if_iwn.c` 1.264, 2025/02/04, and `if_iwnvar.h` 1.42): the hardware layer. Only the chip families of these cards are left; memory,
+  waiting, printing, interrupts and whatever touched net80211 are rewritten, and what the card says is checked before it is used.
+- `dvm_drv.c`: this project's driver over that layer; the contents and the order of the commands follow `if_iwn.c`, so it carries the same notice.
+
+The rest of the folder (`dvm_sta.c`, `dvm_ccmp.c`, `DvmBackend.cpp`, the small headers) is this project's, BSD-3-Clause. No code of Linux's iwlwifi (whose part for
+these cards is GPL only) was used or read.
+
+**Firmware**: `iwlwifi-105-6.ucode`, `iwlwifi-2030-6.ucode` and `iwlwifi-6000g2b-6.ucode` from linux-firmware (tag 20261124, folder `intel/iwlwifi`), Copyright (c) 2006-2021
+Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged. They aren't in this repository.
+
+**Firmware of the 7000 family** (Wireless-AC 7260, 3160, 7265, 7265D): `iwlwifi-7260-17.ucode`, `iwlwifi-3160-17.ucode`, `iwlwifi-7265-17.ucode` and `iwlwifi-7265D-29.ucode` from linux-firmware
+(tag 20261124, folder `intel/iwlwifi`), Copyright (c) 2006-2021 Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged. They aren't in this
+repository. The driver takes these cards with the boot argument `anxwifi_7000=1` only.
+
+**Firmware of the 8000 family** (Wireless-AC 8260, 8265) **and of Wi-Fi 7** (BE200, BE201): `iwlwifi-8265-36.ucode`, `iwlwifi-8000C-36.ucode`,
+`iwlwifi-gl-c0-fm-c0-92.ucode`, `iwlwifi-bz-b0-fm-c0-93.ucode` and the PNVM files `iwlwifi-{gl-c0,bz-b0}-fm-c0.pnvm` from linux-firmware (tag 20261124, folder
+`intel/iwlwifi`), Copyright (C) Intel Corporation, under `LICENCE.iwlwifi_firmware`: binary form only, unchanged. They aren't in this repository. The driver takes
+these cards with the boot argument `anxwifi_8000=1` or `anxwifi7=1` only.
 
 ## Linux mt76 (Wi-Fi drivers, MediaTek MT7921 and MT7922)
 
@@ -186,7 +210,7 @@ notice, its conditions and its disclaimer: step 70 writes them next to the stick
 
 MediaTek's firmware (`WIFI_MT7961_patch_mcu_1_2_hdr.bin`, `WIFI_RAM_CODE_MT7961_1.bin`,
 `WIFI_MT7922_patch_mcu_1_1_hdr.bin`, `WIFI_RAM_CODE_MT7922_1.bin` in linux-firmware 20261124) is not in this
-repository. A build with `M27_WIFI_MT76=1` embeds it in the kext; a built kext or stick that is handed out must carry
+repository. A release brings it on the installer's drive: see the "Firmware for macOS" section below. A build with `M27_WIFI_MT76=1` embeds it in the kext; a built kext or stick that is handed out must carry
 MediaTek's licence (`LICENCE.mediatek`, for use only with MediaTek chipsets).
 
 ## Linux rtw89 (Wi-Fi driver, Realtek RTL8852AE, RTL8852CE)
@@ -209,11 +233,11 @@ the notice, conditions and disclaimer. Nothing from mac80211, cfg80211 or any ot
 used: the names these files expect from there are declared in this project's own `src/rtw89` layer, after IEEE 802.11 and
 the way rtw89 uses them.
 
-Realtek's firmware (`rtw89/rtw8852a_fw-1.bin`, `rtw89/rtw8852c_fw-2.bin` in linux-firmware) is not in this repository and not in a release: the person's
-PC fetches it after Realtek's licence was shown and accepted. A build with `RTW89_FW_DIR` embeds it in the kext; a built kext
+Realtek's firmware (`rtw89/rtw8852a_fw-1.bin`, `rtw89/rtw8852c_fw-2.bin` in linux-firmware) is not in this repository. A release brings it on the
+installer's drive, with Realtek's licence: see the "Firmware for macOS" section below. A build with `RTW89_FW_DIR` embeds it in the kext; a built kext
 or stick that is handed out that way must carry the licence (`LICENCE.rtlwifi_firmware.txt`).
 
-## Linux rtw88 (Wi-Fi driver, Realtek RTL8821CE, RTL8822BE, RTL8822CE, RTL8723DE)
+## Linux rtw88 (Wi-Fi driver, Realtek RTL8821CE, RTL8822BE, RTL8822CE, RTL8723DE, RTL8723BE)
 
 `tools/m27/kext/AnathemaWiFi/src/rtw88/linux/` is Realtek's rtw88 from Linux v7.3.8 (`drivers/net/wireless/realtek/rtw88`). Every file says
 `SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause` and is used under **BSD-3-Clause**, with its own header kept; the full terms are in
@@ -223,8 +247,19 @@ Copyright (c) 2018-2025 Realtek Corporation; `rtw8723x.c` and `.h` (c) 2024 Fion
 Blumenstingl and Jernej Skrabec (each file says so itself). The same holds for it as for rtw89 above: a copy that is handed out comes with the notice,
 conditions and disclaimer, and nothing GPL-only was read or used.
 
-Realtek's firmware (`rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin` in linux-firmware) is not in this
-repository and not in a release either: fetched on the person's PC, under the same licence (`LICENCE.rtlwifi_firmware.txt`). A build with
+`rtw8723b.c`, `.h`, `rtw8723b_table.c` and `.h` came into Linux later and are from commit a79543c10b2022bbe6bc557a4c2f945f3b959e9e, under the same
+two licences and used under the same one.
+
+What the RTL8723BE needs on PCI Express is not in Linux's files. `src/rtw88/rtw88_linked.h` and the places marked "ANX" in `linux/pci.c` and `linux/rtw8723b.c` have
+its registers, descriptors and order of steps from FreeBSD's rtwn(4) (`sys/dev/rtwn`, commit d61163828ccb: `rtl8723b/pci/`, `pci/`, `rtl8192c/pci/`), BSD-2-Clause,
+Copyright (c) 2026 Mir Saheb Ali, (c) 2026 Ahmad Khalifa, (c) 2015-2016 Andriy Voskoboinyk. The code is ours. Nothing of Linux's rtlwifi was read.
+
+The card's table of linked send pages (`linux/mac.c`, marked "ANX") follows rtwn's `rtl8192c/r92c_init.c` and `r92c_llt.c`, which are under the ISC licence:
+Copyright (c) 2010 Damien Bergamini, (c) 2014 Kevin Lo, (c) 2015-2016 Andriy Voskoboinyk. Permission to use, copy, modify, and distribute this
+software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+Realtek's firmware (`rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin`, `rtlwifi/rtl8723befw_36.bin` in linux-firmware) is
+not in this repository. A release brings it on the installer's drive, under the same licence (`LICENCE.rtlwifi_firmware.txt`). A build with
 `RTW88_FW_DIR=dir` embeds it, and a kext or stick handed out that way must carry the licence.
 
 ## FreeBSD's Atheros hardware layer (Wi-Fi drivers, Atheros AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565)
@@ -476,6 +511,12 @@ interrupt; no code was copied from it.
 `tools/m27/kext/AnathemaVMD/vmd_chip.h` and `AnathemaVMD.cpp` follow FreeBSD's `sys/dev/vmd` (BSD-2-Clause, Copyright
 (c) 2021 Alexander Motin, 2019 Cisco Systems, Inc.). The notice and its conditions are in both files.
 
+## FreeBSD pvscsi(4) (AnathemaPVSCSI, disks of VMware's virtual machines)
+
+`tools/m27/kext/AnathemaPVSCSI/src/pvscsireg.h` is FreeBSD's `sys/dev/vmware/pvscsi/pvscsi.h`, and `src/pvscsi.cpp` and
+`src/pvscsi.h` follow its `pvscsi.c`. FreeBSD offers both as BSD-2-Clause or GPL-2.0; they are taken under BSD-2-Clause,
+Copyright (c) 2018 VMware, Inc. The notice and its conditions are in the files.
+
 ## OpenBSD amdgpio (AMD GPIO controller)
 
 `tools/m27/kext/AnathemaAMDGPIO/amdgpio.cpp` and `amdgpio.h` are a port of OpenBSD's `sys/dev/acpi/amdgpio.c`
@@ -705,8 +746,8 @@ with its list of USB ids. Its licence asks for more than BSD-2-Clause does; for 
 
 So whoever passes AnathemaBTFirmware.kext on passes this section on with it.
 MediaTek's USB ids are from usb.ids 2026.12.25 (GPL-2+ or BSD-3-Clause) and FreeBSD's `ng_ubt.c` (BSD-2-Clause, Copyright (c)
-2001-2009 Maksim Yevmenkin). The firmware files are in no build: the person's PC fetches
-them from linux-firmware after the question about their licence (`crates/anathema-core/data/firmware.json`).
+2001-2009 Maksim Yevmenkin). The firmware files are in no kext and not in this repository.
+A release brings them on the installer's drive: see the "Firmware for macOS" section below.
 
 ## Cranelift (m27aot's experimental backend)
 
@@ -866,11 +907,32 @@ the tag at build time.
 
 NVIDIA's GSP firmware (`gsp_tu10x.bin`, `ucodes_tu10x.bin`, `gsp_ga10x.bin`, `ucodes_ga10x.bin`) comes from NVIDIA's
 Linux driver package `NVIDIA-Linux-x86_64-620.70.06.run` under the **NVIDIA Driver License Agreement** (v. February 25,
-2025), which is not an open source licence. Its section 1.1(d) allows distribution only for use with operating system
-kernels distributed under an OSI-approved open source licence, with the binaries unmodified (except uncompressing) and
-the Agreement provided to each recipient. Owner policy for Anathema: **builds we distribute contain no NVIDIA firmware**
-(`NVC_NO_FIRMWARE=1`); the installer fetches it on the user's own machine at install time, pinned by SHA-256, and shows
-NVIDIA's licence, as it does for Apple's files. Local builds for one's own machines may embed it (the default).
+2025), which is not an open source licence. Its section 1.1(d) allows to "Distribute the SOFTWARE provided for use with operating
+system kernels distributed under the terms of an OSI-approved open source license", with the binaries unmodified (except
+uncompressing) and the Agreement provided to each recipient; section 2.7 rules out other distribution. Apple publishes the
+source of macOS's kernel (xnu) under the APSL 2.0, which is on OSI's list; the built kernel comes under Apple's own terms.
+Whether that meets the condition is not settled, and we don't claim that it does. The kexts we distribute contain none of it
+(`NVC_NO_FIRMWARE=1`); local builds for one's own machines may embed it (the default). The installer's drive carries
+`gsp_ga10x.bin` and `ucodes_ga10x.bin`, the two files of the cards that are switched on, taken from that package, checked by
+SHA-256, uncompressed and otherwise unmodified, together with the complete Agreement: see the "Firmware for macOS" section below.
+
+## Firmware for macOS (on the installer's drive)
+
+Cards need firmware from their makers at every start. None of it is in this repository. A release's installer image carries one file,
+`macos.firmware`, with the firmware for every card whose driver is switched on, and the installer copies it to
+`/Library/Anathema/Firmware/` of the installed macOS, so that a card added later needs no internet.
+
+- What is in it: `crates/anathema-core/data/firmware.json` lists each file with its source, version, SHA-256 and licence.
+  `tools/m27/gui/image/firmware-file.py` takes the files from there when the image is built and refuses one that differs.
+  They are the makers' files byte for byte; NVIDIA's are uncompressed out of its package, as its licence allows.
+- Wi-Fi and Bluetooth (Intel, Realtek, MediaTek, Qualcomm Atheros): from linux-firmware, binary redistribution without
+  modification, each under its maker's licence named in the driver sections above.
+- NVIDIA graphics: `gsp_ga10x.bin` and `ucodes_ga10x.bin` from `NVIDIA-Linux-x86_64-620.70.06.run`, under the NVIDIA Driver
+  License Agreement (v. February 25, 2025). The terms for passing them on are in its sections 1.1(d) and 2.7, quoted in the
+  NVClean section above.
+- The complete licence texts and notices are beside the file, as `macos.firmware.txt`, on the drive and in macOS. The
+  Anathema app opens them from its Finish Setting Up page, and the release's licence archive has them in `macos-firmware/`.
+- Not in it: firmware for Broadcom b43, which may not be redistributed (see Graphical installer).
 
 ## OpenCorePkg's macserial and GenSMBIOS (the generated Mac identity)
 
@@ -1058,3 +1120,9 @@ INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, B
 SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
 OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## OpenBSD urndis(4) (AnathemaRNDIS, internet from a phone on USB)
+
+`tools/m27/kext/AnathemaRNDIS/AnathemaRNDIS.cpp` follows OpenBSD's `sys/dev/usb/if_urndis.c` 1.75: the RNDIS messages
+and their order, the walk over received messages and the classes it matches. ISC, Copyright (c) 2010 Jonathan Armani,
+Fabien Romano and Michael Knudsen; the notice is at the top of the file.

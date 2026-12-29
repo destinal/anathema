@@ -70,6 +70,11 @@ for name in ("mozilla/certdata.txt", "debian/copyright"):
 for f in (folder / "licenses").iterdir():
     shutil.copyfile(f, tree / "stick-licenses" / f.name)
 
+# the macOS firmware on the stick (firmware-file.py): its licences and notices
+macfw = tree / "macos-firmware"
+shutil.rmtree(macfw, ignore_errors=True)
+shutil.copytree(dist / "macos-firmware-licences", macfw)
+
 # the notices that came with the engine, as this bundle ships them
 notices = tree / "engine-bundle-notices"
 shutil.rmtree(notices)
@@ -112,7 +117,7 @@ readme.write_text(text)
 # every text the stick carries is in the archive too
 listed = (dist / "stick-files.txt").read_text().splitlines()
 on_stick = {l.split("/LICENSES/")[1] for l in listed if "/LICENSES/" in l and not l.endswith("/")}
-here = {f.name for d in ("stick-licenses", "firmware/licenses") for f in (tree / d).rglob("*") if f.is_file()}
+here = {f.name for d in ("stick-licenses", "firmware/licenses", "macos-firmware") for f in (tree / d).rglob("*") if f.is_file()}
 need(on_stick and on_stick <= here, f"on the stick and not in the archive: {sorted(on_stick - here)}")
 need({f.name for f in (tree / "stick-licenses").iterdir()} <= on_stick, "a text of stick-licenses/ is not on the stick")
 

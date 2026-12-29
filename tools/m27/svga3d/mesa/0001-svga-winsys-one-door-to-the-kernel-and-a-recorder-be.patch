@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Sun, 27 Dec 2026 23:23:28 -0700
+Subject: [PATCH 1/5] svga winsys: one door to the kernel, and a recorder
+ behind it
+
+---
+ src/gallium/winsys/svga/drm/anasvga.h         |  43 ++
+ src/gallium/winsys/svga/drm/anasvga_record.c  | 377 ++++++++++++++++++
+ src/gallium/winsys/svga/drm/meson.build       |   3 +-
+ .../winsys/svga/drm/vmw_screen_ioctl.c        |  10 +-
+ 4 files changed, 427 insertions(+), 6 deletions(-)
+ create mode 100644 src/gallium/winsys/svga/drm/anasvga.h
+ create mode 100644 src/gallium/winsys/svga/drm/anasvga_record.c
+
+diff --git a/src/gallium/winsys/svga/drm/anasvga.h b/src/gallium/winsys/svga/drm/anasvga.h
+new file mode 100644
+index 0000000..6ae2759
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/anasvga.h
+@@ -0,0 +1,43 @@
++/*
++ * Copyright (c) 2026 The Anathema project
++ * SPDX-License-Identifier: MIT
++ *
++ * The one door between this winsys and "the kernel". Force-included into every file of the winsys (meson.build), so
++ * that its drmCommand calls stay as they are: on the host they reach the recorder (anasvga_record.c), in macOS
++ * AnathemaFB's connection.
++ */
++#ifndef ANASVGA_H
++#define ANASVGA_H
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++#if defined(__has_include)
++#if __has_include(<xf86drm.h>)
++#include <xf86drm.h> /* before the names below are taken over */
++#endif
++#endif
++
++typedef struct { int version_major, version_minor, version_patchlevel; } anasvga_version;
++
++int anasvga_open(void);      /* a number that stands for the connection, or -1 */
++int anasvga_command(int fd, unsigned long nr, void *data, unsigned long size);
++void *anasvga_map(int fd, uint64_t map_handle, size_t size);
++int anasvga_unmap(void *p, size_t size);
++anasvga_version *anasvga_get_version(int fd);
++
++#ifdef ANASVGA_WINSYS
++#define drmVersionPtr anasvga_version *
++#define drmGetVersion anasvga_get_version
++#define drmFreeVersion free
++#define drmCommandRead anasvga_command
++#define drmCommandWrite anasvga_command
++#define drmCommandWriteRead anasvga_command
++#define drmPrimeFDToHandle(fd, prime, handle) (-ENOSYS) /* nothing is shared by file number here */
++#define drmPrimeHandleToFD(fd, handle, flags, prime) (-ENOSYS)
++#endif
++
++/* for test programs: a picture the replay is to show after the last EXEC */
++void anasvga_expect(uint32_t mob, uint32_t offset, uint32_t bytes, uint32_t row, uint32_t w, uint32_t h, uint32_t format);
++
++#endif
+diff --git a/src/gallium/winsys/svga/drm/anasvga_record.c b/src/gallium/winsys/svga/drm/anasvga_record.c
+new file mode 100644
+index 0000000..0fb7ad0
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/anasvga_record.c
+@@ -0,0 +1,377 @@
++/*
++ * Copyright (c) 2026 The Anathema project
++ * SPDX-License-Identifier: MIT
++ *
++ * A stand-in for vmwgfx's kernel side: gives out numbers and memory, and writes what the card would get into a file
++ * (ANASVGA_RECORD) or to a model of the card (ANASVGA_MODEL, a unix socket), which then draws.
++ * Format: tools/m27/svga3d/FORMAT.md. No checks of the commands here: that is the kernel's (and the model's) work.
++ */
++#define _GNU_SOURCE
++#include "anasvga.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include "util/u_math.h"
++#include "vmwgfx_drm.h"
++#include "svga3d_reg.h"
++#include "svga3d_devcaps.h"
++#include "svga_reg.h"
++#include "vmw_surf_defs.h"
++
++enum { R_CAPS = 1, R_CONTEXT, R_CONTEXT_END, R_SURFACE, R_SURFACE_END, R_MOB, R_MOB_END, R_DATA, R_EXEC, R_EXPECT };
++
++#define PAGE 4096u
++#define MAX_OBJ 65536
++
++struct mob { int fd; uint32_t size, refs; uint8_t *map, *seen; };
++struct surf { bool used; uint32_t refs, mob; };
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static struct mob mobs[MAX_OBJ];
++static struct surf surfs[MAX_OBJ];
++static uint32_t next_mob = 1, next_surf = 1, next_ctx = 1, fence_no;
++static uint32_t caps[SVGA3D_DEVCAP_MAX];
++static int out = -1;
++static bool live;
++
++static void
++put(const void *p, size_t n)
++{
++   const char *c = p;
++   while (n) {
++      ssize_t k = live ? send(out, c, n, MSG_NOSIGNAL) : write(out, c, n);
++      if (k < 0 && errno == EINTR)
++         continue;
++      if (k <= 0) {
++         fprintf(stderr, "anasvga: the recording can't be written: %s\n", strerror(errno));
++         abort(); /* a recording with a hole would be taken for a fault of the driver */
++      }
++      c += k, n -= k;
++   }
++}
++
++static void
++record(uint32_t type, const void *a, uint32_t na, const void *b, uint32_t nb)
++{
++   static const char zero[8];
++   uint32_t head[2] = { type, na + nb };
++   if (out < 0)
++      return;
++   put(head, sizeof(head));
++   put(a, na);
++   if (nb)
++      put(b, nb);
++   put(zero, -(na + nb) & 7);
++}
++
++static void
++send_fd(int fd)
++{
++   char c = 0, buf[CMSG_SPACE(sizeof(int))] = { 0 };
++   struct iovec io = { &c, 1 };
++   struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = buf, .msg_controllen = sizeof(buf) };
++   struct cmsghdr *h = CMSG_FIRSTHDR(&m);
++   h->cmsg_level = SOL_SOCKET, h->cmsg_type = SCM_RIGHTS, h->cmsg_len = CMSG_LEN(sizeof(int));
++   memcpy(CMSG_DATA(h), &fd, sizeof(int));
++   if (sendmsg(out, &m, MSG_NOSIGNAL) != 1)
++      abort();
++}
++
++/* A card of the newest generation, but no more than what Direct3D 11 promises on every host. Not read from a real one. */
++static void
++make_caps(void)
++{
++   const uint32_t all = SVGA3D_DXFMT_SUPPORTED | SVGA3D_DXFMT_SHADER_SAMPLE | SVGA3D_DXFMT_COLOR_RENDERTARGET | SVGA3D_DXFMT_BLENDABLE |
++                        SVGA3D_DXFMT_MIPS | SVGA3D_DXFMT_ARRAY | SVGA3D_DXFMT_VOLUME | SVGA3D_DXFMT_DX_VERTEX_BUFFER | SVGA3D_DXFMT_MULTISAMPLE;
++   for (unsigned i = SVGA3D_DEVCAP_DXFMT_X8R8G8B8; i < SVGA3D_DEVCAP_MAX; i++)
++      caps[i] = all;
++   caps[SVGA3D_DEVCAP_3D] = 1;
++   caps[SVGA3D_DEVCAP_MAX_TEXTURE_WIDTH] = caps[SVGA3D_DEVCAP_MAX_TEXTURE_HEIGHT] = 16384;
++   caps[SVGA3D_DEVCAP_MAX_VOLUME_EXTENT] = 2048;
++   caps[SVGA3D_DEVCAP_MAX_TEXTURE_ANISOTROPY] = 16;
++   caps[SVGA3D_DEVCAP_DXCONTEXT] = 1;
++   caps[SVGA3D_DEVCAP_DX_MAX_VERTEXBUFFERS] = 32;
++   caps[SVGA3D_DEVCAP_DX_MAX_CONSTANT_BUFFERS] = 14;
++   caps[SVGA3D_DEVCAP_DX_PROVOKING_VERTEX] = 0;
++   caps[SVGA3D_DEVCAP_MULTISAMPLE_2X] = caps[SVGA3D_DEVCAP_MULTISAMPLE_4X] = caps[SVGA3D_DEVCAP_MULTISAMPLE_8X] = 1;
++   caps[SVGA3D_DEVCAP_SM41] = caps[SVGA3D_DEVCAP_SM5] = 1;
++   caps[SVGA3D_DEVCAP_GL43] = 1;
++   caps[SVGA3D_DEVCAP_MAX_FORCED_SAMPLE_COUNT] = 0;
++   caps[SVGA3D_DEVCAP_LOGIC_BLENDOPS] = 1;
++}
++
++int
++anasvga_open(void)
++{
++   const char *file = getenv("ANASVGA_RECORD"), *model = getenv("ANASVGA_MODEL");
++   pthread_mutex_lock(&lock);
++   if (out < 0 && (model || file)) {
++      if (model) {
++         struct sockaddr_un a = { .sun_family = AF_UNIX };
++         snprintf(a.sun_path, sizeof(a.sun_path), "%s", model);
++         out = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++         if (out >= 0 && connect(out, (struct sockaddr *)&a, sizeof(a))) {
++            close(out);
++            out = -1;
++         }
++         live = out >= 0;
++      } else {
++         out = open(file, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
++      }
++      if (out >= 0) {
++         uint32_t n = SVGA3D_DEVCAP_MAX;
++         make_caps();
++         put("ANASVGA1", 8);
++         record(R_CAPS, &n, 4, caps, sizeof(caps));
++      } else {
++         fprintf(stderr, "anasvga: %s: %s\n", model ? model : file, strerror(errno));
++      }
++   }
++   int r = out < 0 ? -1 : dup(out); /* the winsys closes its number itself */
++   pthread_mutex_unlock(&lock);
++   return r;
++}
++
++anasvga_version *
++anasvga_get_version(int fd)
++{
++   anasvga_version *v = calloc(1, sizeof(*v));
++   if (v)
++      v->version_major = 2, v->version_minor = 21;
++   return v;
++}
++
++static uint32_t
++new_mob(uint64_t size)
++{
++   size = align64(MAX2(size, 1), PAGE);
++   if (next_mob == MAX_OBJ || size > UINT32_MAX - PAGE)
++      return 0;
++   struct mob *m = &mobs[next_mob];
++   m->fd = memfd_create("anasvga", MFD_CLOEXEC);
++   if (m->fd < 0 || ftruncate(m->fd, size))
++      return 0;
++   m->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, m->fd, 0);
++   m->seen = live ? NULL : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++   if (m->map == MAP_FAILED || m->seen == MAP_FAILED)
++      return 0;
++   m->size = size, m->refs = 1;
++   uint32_t rec[2] = { next_mob, size / PAGE };
++   record(R_MOB, rec, sizeof(rec), NULL, 0);
++   if (live)
++      send_fd(m->fd);
++   return next_mob++;
++}
++
++static void
++unref_mob(uint32_t id)
++{
++   if (!id || id >= next_mob || !mobs[id].refs || --mobs[id].refs)
++      return;
++   record(R_MOB_END, &id, 4, NULL, 0);
++   munmap(mobs[id].map, mobs[id].size);
++   if (mobs[id].seen)
++      munmap(mobs[id].seen, mobs[id].size);
++   close(mobs[id].fd);
++}
++
++static int
++new_surface(const struct drm_vmw_gb_surface_create_ext_req *q, struct drm_vmw_gb_surface_create_rep *rep)
++{
++   const SVGA3dSize size = { q->base.base_size.width, q->base.base_size.height, q->base.base_size.depth };
++   const uint32_t need = vmw_surf_get_serialized_size_extended(q->base.format, size, q->base.mip_levels,
++                                                              MAX2(q->base.array_size, 1), MAX2(q->base.multisample_count, 1));
++   if (next_surf == MAX_OBJ)
++      return -ENOMEM;
++   struct surf *s = &surfs[next_surf];
++   *s = (struct surf){ .used = true, .refs = 1 };
++   if (q->base.drm_surface_flags & drm_vmw_surface_flag_coherent)
++      return -EINVAL; /* the kernel has no such surfaces */
++   if (q->base.buffer_handle != SVGA3D_INVALID_ID) {
++      s->mob = q->base.buffer_handle;
++      if (!s->mob || s->mob >= next_mob || !mobs[s->mob].refs || mobs[s->mob].size < need)
++         return -EINVAL;
++      mobs[s->mob].refs++;
++   } else if (!(s->mob = new_mob(need))) {
++      return -ENOMEM;
++   }
++   const uint32_t rec[] = { next_surf, q->base.svga3d_flags, q->svga3d_flags_upper_32_bits, q->base.format, q->base.mip_levels,
++                            q->base.multisample_count, q->multisample_pattern, q->quality_level, size.width, size.height, size.depth,
++                            q->base.array_size, q->buffer_byte_stride, s->mob, q->base.autogen_filter };
++   record(R_SURFACE, rec, sizeof(rec), NULL, 0);
++   *rep = (struct drm_vmw_gb_surface_create_rep){ .handle = next_surf++, .backup_size = need, .buffer_handle = SVGA3D_INVALID_ID };
++   if (q->base.drm_surface_flags & drm_vmw_surface_flag_create_buffer || q->base.buffer_handle != SVGA3D_INVALID_ID) {
++      mobs[s->mob].refs++; /* the caller's own */
++      rep->buffer_handle = s->mob, rep->buffer_size = mobs[s->mob].size, rep->buffer_map_handle = (uint64_t)s->mob << 32;
++   }
++   return 0;
++}
++
++/* what the processor wrote since the last time; the model sees it in the shared memory itself */
++static void
++changed(struct mob *m, uint32_t id)
++{
++   for (uint32_t at = 0; at < m->size; at += PAGE) {
++      if (!memcmp(m->map + at, m->seen + at, PAGE))
++         continue;
++      uint32_t end = at + PAGE;
++      while (end < m->size && memcmp(m->map + end, m->seen + end, PAGE))
++         end += PAGE;
++      memcpy(m->seen + at, m->map + at, end - at);
++      const uint32_t rec[2] = { id, at };
++      record(R_DATA, rec, sizeof(rec), m->seen + at, end - at);
++      at = end - PAGE;
++   }
++}
++
++static int
++run(uint32_t cid, const void *cmd, uint32_t size)
++{
++   const uint32_t rec[2] = { cid, ++fence_no };
++   record(R_EXEC, rec, sizeof(rec), cmd, size);
++   if (!live)
++      return 0;
++   uint32_t answer[2];
++   if (recv(out, answer, sizeof(answer), MSG_WAITALL) != sizeof(answer) || answer[0] != fence_no) {
++      fprintf(stderr, "anasvga: the model went away in EXEC %u\n", fence_no);
++      return -EIO;
++   }
++   if (answer[1])
++      fprintf(stderr, "anasvga: the model refused EXEC %u: %u\n", fence_no, answer[1]);
++   return answer[1] ? -EINVAL : 0;
++}
++
++static int
++exec_buffer(const struct drm_vmw_execbuf_arg *a)
++{
++   for (uint32_t i = 1; i < next_mob && !live; i++)
++      if (mobs[i].refs)
++         changed(&mobs[i], i);
++   int ret = a->command_size ? run(a->context_handle, (const void *)(uintptr_t)a->commands, a->command_size) : 0;
++   if (!ret && a->fence_rep)
++      *(struct drm_vmw_fence_rep *)(uintptr_t)a->fence_rep =
++         (struct drm_vmw_fence_rep){ .handle = fence_no, .mask = ~0u, .seqno = fence_no, .passed_seqno = fence_no, .fd = -1 };
++   return ret;
++}
++
++static int
++get_param(struct drm_vmw_getparam_arg *a)
++{
++   switch (a->param) {
++   case DRM_VMW_PARAM_3D: case DRM_VMW_PARAM_DX: case DRM_VMW_PARAM_SM4_1: case DRM_VMW_PARAM_SM5: case DRM_VMW_PARAM_GL43:
++   case DRM_VMW_PARAM_SCREEN_TARGET: a->value = 1; return 0;
++   case DRM_VMW_PARAM_HW_CAPS: a->value = SVGA_CAP_GBOBJECTS | SVGA_CAP_DX; return 0;
++   case DRM_VMW_PARAM_HW_CAPS2: a->value = SVGA_CAP2_INTRA_SURFACE_COPY | SVGA_CAP2_DX2 | SVGA_CAP2_DX3; return 0;
++   case DRM_VMW_PARAM_FIFO_HW_VERSION: a->value = SVGA3D_HWVERSION_WS8_B1; return 0;
++   case DRM_VMW_PARAM_MAX_MOB_MEMORY: a->value = 2ull << 30; return 0;
++   case DRM_VMW_PARAM_MAX_MOB_SIZE: a->value = 1ull << 30; return 0;
++   case DRM_VMW_PARAM_3D_CAPS_SIZE: a->value = sizeof(caps); return 0;
++   case DRM_VMW_PARAM_DEVICE_ID: a->value = 0x0405; return 0;
++   default: return -EINVAL;
++   }
++}
++
++static int
++command(unsigned long nr, void *data)
++{
++   switch (nr) {
++   case DRM_VMW_GET_PARAM: return get_param(data);
++   case DRM_VMW_GET_3D_CAP: {
++      struct drm_vmw_get_3d_cap_arg *a = data;
++      memcpy((void *)(uintptr_t)a->buffer, caps, MIN2(a->max_size, sizeof(caps)));
++      return 0;
++   }
++   case DRM_VMW_CREATE_CONTEXT:
++   case DRM_VMW_CREATE_EXTENDED_CONTEXT: {
++      struct drm_vmw_context_arg *a = data; /* the first word of both answers */
++      a->cid = next_ctx++;
++      record(R_CONTEXT, &a->cid, 4, NULL, 0);
++      return 0;
++   }
++   case DRM_VMW_UNREF_CONTEXT: record(R_CONTEXT_END, data, 4, NULL, 0); return 0;
++   case DRM_VMW_GB_SURFACE_CREATE: {
++      union drm_vmw_gb_surface_create_arg *a = data;
++      struct drm_vmw_gb_surface_create_ext_req q = { .base = a->req };
++      return new_surface(&q, &a->rep);
++   }
++   case DRM_VMW_GB_SURFACE_CREATE_EXT: {
++      union drm_vmw_gb_surface_create_ext_arg *a = data;
++      struct drm_vmw_gb_surface_create_ext_req q = a->req;
++      return new_surface(&q, &a->rep);
++   }
++   case DRM_VMW_UNREF_SURFACE: {
++      const uint32_t id = ((struct drm_vmw_surface_arg *)data)->sid;
++      if (!id || id >= next_surf || !surfs[id].used)
++         return -EINVAL;
++      if (--surfs[id].refs)
++         return 0;
++      surfs[id].used = false;
++      record(R_SURFACE_END, &id, 4, NULL, 0);
++      unref_mob(surfs[id].mob);
++      return 0;
++   }
++   case DRM_VMW_ALLOC_BO: {
++      union drm_vmw_alloc_bo_arg *a = data;
++      const uint32_t id = new_mob(a->req.size);
++      if (!id)
++         return -ENOMEM;
++      a->rep = (struct drm_vmw_bo_rep){ .map_handle = (uint64_t)id << 32, .handle = id, .cur_gmr_id = id };
++      return 0;
++   }
++   case DRM_VMW_HANDLE_CLOSE: unref_mob(((struct drm_vmw_handle_close_arg *)data)->handle); return 0;
++   case DRM_VMW_SYNCCPU: return 0; /* every EXEC is finished when it returns */
++   case DRM_VMW_EXECBUF: return exec_buffer(data);
++   case DRM_VMW_FENCE_SIGNALED: {
++      struct drm_vmw_fence_signaled_arg *a = data;
++      a->signaled = 1, a->passed_seqno = fence_no, a->signaled_flags = a->flags;
++      return 0;
++   }
++   case DRM_VMW_FENCE_WAIT:
++   case DRM_VMW_FENCE_UNREF: return 0;
++   default: return -ENOSYS;
++   }
++}
++
++int
++anasvga_command(int fd, unsigned long nr, void *data, unsigned long size)
++{
++   pthread_mutex_lock(&lock);
++   int ret = command(nr, data);
++   pthread_mutex_unlock(&lock);
++   return ret;
++}
++
++void *
++anasvga_map(int fd, uint64_t map_handle, size_t size)
++{
++   const uint64_t id = map_handle >> 32;
++   void *p = MAP_FAILED;
++   pthread_mutex_lock(&lock);
++   if (id && id < next_mob && mobs[id].refs && size <= mobs[id].size)
++      p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mobs[id].fd, 0);
++   pthread_mutex_unlock(&lock);
++   return p;
++}
++
++int
++anasvga_unmap(void *p, size_t size)
++{
++   return munmap(p, size);
++}
++
++void
++anasvga_expect(uint32_t mob, uint32_t offset, uint32_t bytes, uint32_t row, uint32_t w, uint32_t h, uint32_t format)
++{
++   const uint32_t rec[7] = { mob, offset, bytes, row, w, h, format };
++   pthread_mutex_lock(&lock);
++   record(R_EXPECT, rec, sizeof(rec), NULL, 0);
++   pthread_mutex_unlock(&lock);
++}
+diff --git a/src/gallium/winsys/svga/drm/meson.build b/src/gallium/winsys/svga/drm/meson.build
+index 8170c40..c2aadd3 100644
+--- a/src/gallium/winsys/svga/drm/meson.build
++++ b/src/gallium/winsys/svga/drm/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ files_svgadrm = files(
++  'anasvga_record.c',
+   'pb_buffer_simple_fenced.c',
+   'vmw_buffer.c',
+   'vmw_context.c',
+@@ -20,7 +21,7 @@ files_svgadrm = files(
+ libsvgadrm = static_library(
+   'svgadrm',
+   files_svgadrm,
+-  c_args : [c_msvc_compat_args],
++  c_args : [c_msvc_compat_args, '-DANASVGA_WINSYS', '-include', files('anasvga.h')],
+   gnu_symbol_visibility : 'hidden',
+   include_directories : [
+     inc_src, inc_include, inc_gallium, inc_gallium_aux,
+diff --git a/src/gallium/winsys/svga/drm/vmw_screen_ioctl.c b/src/gallium/winsys/svga/drm/vmw_screen_ioctl.c
+index dbeac6e..1892516 100644
+--- a/src/gallium/winsys/svga/drm/vmw_screen_ioctl.c
++++ b/src/gallium/winsys/svga/drm/vmw_screen_ioctl.c
+@@ -628,7 +628,7 @@ vmw_ioctl_region_destroy(struct vmw_region *region)
+    vmw_printf("%s: handle = %u\n", __func__, region->handle);
+ 
+    if (region->data) {
+-      os_munmap(region->data, region->size);
++      anasvga_unmap(region->data, region->size);
+       region->data = NULL;
+    }
+ 
+@@ -654,8 +654,7 @@ vmw_ioctl_region_map(struct vmw_region *region)
+    vmw_printf("%s: handle = %u\n", __func__, region->handle);
+ 
+    if (region->data == NULL) {
+-      map = os_mmap(NULL, region->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+-                 region->drm_fd, region->map_handle);
++      map = anasvga_map(region->drm_fd, region->map_handle, region->size);
+       if (map == MAP_FAILED) {
+          vmw_error("%s: Map failed.\n", __func__);
+          return NULL;
+@@ -679,7 +678,7 @@ vmw_ioctl_region_unmap(struct vmw_region *region)
+    vmw_printf("%s: handle = %u\n", __func__, region->handle);
+ 
+    --region->map_count;
+-   os_munmap(region->data, region->size);
++   anasvga_unmap(region->data, region->size);
+    region->data = NULL;
+ }
+ 
+@@ -1141,7 +1140,8 @@ vmw_ioctl_init(struct vmw_winsys_screen *vws)
+          vws->ioctl.num_cap_3d = SVGA3D_DEVCAP_MAX;
+ 
+       if (vws->ioctl.have_drm_2_16) {
+-         vws->base.have_coherent = true;
++         /* our kernel side doesn't watch pages: everything written is named by an UPDATE command */
++         vws->base.have_coherent = false;
+          getenv_val = os_get_option("SVGA_FORCE_COHERENT");
+          if (getenv_val && strcmp(getenv_val, "0") != 0)
+             vws->force_coherent = true;

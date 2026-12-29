@@ -227,6 +227,98 @@ mod tests {
         all.inspect(|(id, mask)| assert_eq!(*mask, u32::MAX, "{name}: {id:08x}: this test reads whole ids only")).map(|(id, _)| (id as u16, (id >> 16) as u16)).collect()
     }
 
+    /// The network drivers, and for the Ethernet ones why the installer brings no file for any of their cards.
+    const WIFI: [&str; 2] = ["AnathemaWiFi", "AnxWiFi80211"];
+    const NO_FILE: [(&str, &str); 11] = [
+        ("AnathemaEM", "needs none"),
+        ("AnathemaGbE", "needs none"),
+        ("AnathemaIGC", "needs none"),
+        ("AnathemaRE", "needs none"),
+        ("AnathemaRGE", "embedded: fetch_firmware.py builds Realtek's tables into the kext"),
+        ("AnathemaBGE", "needs none"),
+        ("AnathemaAQ", "needs none"),
+        ("AnathemaIX", "needs none"),
+        ("AnathemaMSK", "needs none"),
+        ("AnathemaVMX", "needs none"),
+        ("AnathemaAXEN", "needs none"),
+    ];
+
+    fn source_of(dir: &Path, out: &mut String) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                source_of(&p, out);
+            } else {
+                out.push_str(&String::from_utf8_lossy(&fs::read(p).unwrap()));
+            }
+        }
+    }
+
+    /// A card a shipped network driver takes, whose files firmware.json doesn't name, can't work from any installation.
+    #[test]
+    fn every_network_card_has_its_firmware() {
+        let fw: serde_json::Value = serde_json::from_str(include_str!("../data/firmware.json")).unwrap();
+        let cards = fw["cards"].as_array().unwrap();
+        let mut missing = Vec::new();
+        for k in WIFI {
+            for (v, d) in pci_ids(k) {
+                let listed = cards.iter().any(|c| {
+                    c["kexts"].as_array().unwrap().iter().any(|x| x == k)
+                        && c["pci"].as_array().into_iter().flatten().any(|r| crate::firmware::takes(r.as_str().unwrap(), v, d))
+                });
+                if !listed {
+                    missing.push(format!("{k} {v:04x}:{d:04x}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "matched, but data/firmware.json has no row (files, or [] for none): {missing:?}");
+        for (k, why) in NO_FILE {
+            let mut src = String::new();
+            source_of(&repo().join(k), &mut src);
+            assert!(!src.contains("anx_fw_get"), "{k} reads files from the disk now ({why} no more): give its cards rows in data/firmware.json");
+        }
+        let known: BTreeSet<&str> = NO_FILE.iter().map(|x| x.0).chain(WIFI).collect();
+        for c in cards {
+            for k in c["kexts"].as_array().unwrap() {
+                let k = k.as_str().unwrap();
+                assert!(k == "NVClean" || k == "AnathemaBTFirmware" || known.contains(k), "{k} has firmware rows: add it to this test");
+            }
+        }
+    }
+
+    /// The other direction: each file the Wi-Fi driver's source names is in a row of a card of that maker it matches.
+    #[test]
+    fn every_file_the_wifi_driver_names_is_listed() {
+        let fw: serde_json::Value = serde_json::from_str(include_str!("../data/firmware.json")).unwrap();
+        let src = repo().join("AnathemaWiFi/src");
+        let read = |f: &str| std::fs::read_to_string(src.join(f)).unwrap();
+        for (file, vendor) in [
+            ("iwl/fw_blob.py", 0x8086), ("dvm/DvmBackend.cpp", 0x8086), ("mt76/Mt76Backend.cpp", 0x14c3), ("qwx/QwxBackend.cpp", 0x17cb),
+            ("ath10k/Ath10kBackend.cpp", 0x168c), ("rtw88/Rtw88Backend.cpp", 0x10ec), ("rtw89/fw_blob.py", 0x10ec),
+        ] {
+            let ids: Vec<_> = pci_ids("AnathemaWiFi").into_iter().filter(|x| x.0 == vendor).collect();
+            let listed: BTreeSet<&str> = fw["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["pci"].as_array().into_iter().flatten().any(|r| ids.iter().any(|&(v, d)| crate::firmware::takes(r.as_str().unwrap(), v, d))))
+                .flat_map(|c| c["files"].as_array().unwrap())
+                .map(|f| f.as_str().unwrap())
+                .collect();
+            let text = read(file);
+            // the odd pieces of a split at the quotes are the strings
+            let named: BTreeSet<&str> = text
+                .lines()
+                .flat_map(|l| l.split('"').skip(1).step_by(2))
+                .filter(|n| (n.ends_with(".bin") || n.ends_with(".ucode") || n.ends_with(".pnvm")) && !n.contains(['%', '{']))
+                .map(|n| n.rsplit('/').next().unwrap())
+                .collect();
+            assert!(!named.is_empty(), "{file}: names no file any more, this test reads the wrong place");
+            let missing: Vec<_> = named.difference(&listed).collect();
+            assert!(missing.is_empty(), "{file} asks for files that no matched card's row in data/firmware.json has: {missing:?}");
+        }
+    }
+
     #[test]
     fn every_kext_of_the_repository_is_in_the_list() {
         let mut have = BTreeSet::new();
@@ -272,6 +364,9 @@ mod tests {
     /// so the hardware check may not promise them.
     const WIFI7: [u16; 4] = [0x272b, 0x4d40, 0x7740, 0xa840];
 
+    /// Intel's 7260, 3160, 7265, 8260 and 8265: off without anxwifi_7000=1 or anxwifi_8000=1 (gen1/IwlGen1.inc).
+    const OLD_INTEL: [u16; 11] = [0x08b1, 0x08b2, 0x08b3, 0x08b4, 0x095a, 0x095b, 0x24f3, 0x24f4, 0x24f5, 0x24f6, 0x24fd];
+
     /// What the hardware check tells people about a wired card is what the installation does.
     #[test]
     fn the_hardware_check_knows_every_shipped_network_card() {
@@ -279,7 +374,9 @@ mod tests {
             for (vendor, device) in pci_ids(&k.name) {
                 let (status, detail) = crate::check::network(vendor, device);
                 let named = detail.contains(&format!("({})", k.name));
-                if k.ship == Ship::Always && vendor == 0x8086 && WIFI7.contains(&device) {
+                if k.ship == Ship::Always && vendor == 0x8086 && OLD_INTEL.contains(&device) {
+                    assert!(named && status == "unsupported" && detail.contains("=1 is set"), "{vendor:04x}:{device:04x}: {status} {detail}");
+                } else if k.ship == Ship::Always && vendor == 0x8086 && WIFI7.contains(&device) {
                     assert!(named && status == "unsupported" && !detail.contains(": new, "), "{vendor:04x}:{device:04x}: {status} {detail}");
                 } else if k.ship == Ship::Always {
                     assert!(named && status != "unsupported", "{vendor:04x}:{device:04x} is {}'s, compat.json says {status}: {detail}", k.name);
@@ -418,7 +515,7 @@ mod tests {
     fn what_this_version_ships() {
         let of = |s: Ship| all().iter().filter(|k| k.ship == s).map(|k| k.name.trim_start_matches("Anathema")).collect::<Vec<_>>();
         assert_eq!(of(Ship::Required), ["AMFI", "Sandbox", "ACPIPlatform", "Accel"]);
-        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "Platform"]);
+        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "RNDIS", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "HSW", "Platform", "PVSCSI"]);
         assert_eq!(of(Ship::Carried), ["GbE", "WiFi", "BTFirmware"]);
     }
 
@@ -440,6 +537,19 @@ mod tests {
         }
     }
 
+    /// Intel's 4th generation: the driver knows more chips than it draws the desktop on by itself, which is the one it ran on.
+    #[test]
+    fn the_haswell_driver_is_on_by_itself_for_the_chip_it_ran_on_only() {
+        assert!(linkable().any(|k| k.name == "AnathemaHSW"), "not in the collection");
+        assert!(pci_ids("AnathemaHSW").contains(&(0x8086, 0x0412)));
+        let desk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/m27/kext/shared/intel_desk.h")).unwrap();
+        assert!(desk.contains("return device == 0x0412;"), "the driver is on by itself for other chips too");
+        assert!(crate::check::gpu(0x8086, 0x0412).1.contains("please report"));
+        for (_, other) in pci_ids("AnathemaHSW").into_iter().filter(|&(_, d)| d != 0x0412) {
+            assert!(crate::check::gpu(0x8086, other).1.contains("is off here"), "{other:04x}");
+        }
+    }
+
     /// The hardware check doesn't promise a driver that isn't there, and nobody is asked for its firmware.
     #[test]
     fn a_left_out_driver_is_not_mentioned() {
@@ -454,6 +564,15 @@ mod tests {
         if !linkable().any(|k| k.name == "AnxWiFi80211" || k.name == "AnathemaWiFi") {
             assert_eq!(crate::check::wifi(0x8086, 0x2723), ("unsupported".to_string(), "no Wi-Fi".to_string()));
         }
+    }
+
+    /// tools/release/check-kexts.py reads the files beside a kext from the list, the core from payload.rs.
+    #[test]
+    fn the_list_names_the_same_vulkan_halves() {
+        let v: serde_json::Value = serde_json::from_str(LIST).unwrap();
+        let beside: Vec<_> = v["kexts"].as_array().unwrap().iter().filter(|e| !e["beside"].is_null()).map(|e| (e["kext"].as_str().unwrap(), e["beside"].clone())).collect();
+        let want = [("NVClean", GPU_NVK), ("AnathemaRadeon", GPU_RADV), ("AnathemaHSW", GPU_HASVK)].map(|(k, half)| (k, serde_json::json!([half])));
+        assert_eq!(beside, want);
     }
 
     #[test]

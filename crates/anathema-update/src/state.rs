@@ -94,6 +94,10 @@ impl Paths {
     pub fn graphics_records(&self) -> [PathBuf; 2] {
         ["nvclean", "anathema-hsw"].map(|d| self.abs(&format!("/private/var/db/{d}.accel")))
     }
+    /// There while the start menu starts macOS first for an update's sake, though another system is first there (`menu`).
+    pub fn other_first(&self) -> PathBuf {
+        self.abs("/Library/Anathema/Updates/other-first")
+    }
     /// There once the home of the account `uid` has been looked at (`home`).
     pub fn home_repaired(&self, uid: u32) -> PathBuf {
         self.abs(&format!("/Library/Anathema/home-repaired-{uid}"))

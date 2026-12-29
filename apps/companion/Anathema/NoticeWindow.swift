@@ -68,9 +68,16 @@ struct ScreenState: Equatable {
 struct NoticeText: Equatable {
     var title: String
     var line = "Nothing is installed until you say so."
+    var button = "Show Update"
 
     init(versions: [String]) {
         title = versions.count == 1 ? "Anathema \(versions[0]) is ready." : "New versions of Anathema are ready."
+    }
+
+    init(cards: [String]) {
+        title = "Finish setting up your \(CardSetup.names(cards))"
+        line = "Files from the maker still have to be added. You can do that now."
+        button = "Open Anathema"
     }
 }
 
@@ -94,7 +101,7 @@ struct NoticeView: View {
                 Spacer()
                 Button("Later", action: later)
                 // the panel never becomes the key window, and a prominent button would look switched off there
-                Button("Show Update", action: open)
+                Button(text.button, action: open)
             }
         }
         .padding(14)
@@ -181,23 +188,27 @@ struct ShowsUpdates: ViewModifier {
     }
 }
 
-/// `Anathema --check-updates`: no Dock icon and no menu bar, and it ends as soon as there is nothing to say.
+/// `Anathema --check-updates`, which also says when a card lacks its maker's files: no Dock icon and no menu bar, and it ends as soon as there is nothing to say.
 final class CheckProgram: NSObject, NSApplicationDelegate {
     private var panel: NoticePanel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task {
+            let cards = CardNotice(.standard)
+            if let parts = cards.due(await CardProgram().needs(), online: CardNotice.online), await show(NoticeText(cards: parts), updates: false) {
+                cards.told(parts)
+                return
+            }
             let updates = PCUpdates(defaults: .standard)
             await DailyCheck(defaults: .standard, ask: { await updates.check(app: RealSource.appVersion, system: PCUpdates.installedSystem) },
-                             show: { await self.show($0) }).run()
+                             show: { await self.show(NoticeText(versions: $0), updates: true) }).run()
             if panel == nil { exit(0) }
         }
     }
 
-    private func show(_ versions: [String]) async -> Bool {
+    private func show(_ text: NoticeText, updates: Bool) async -> Bool {
         guard await ScreenState.quiet() else { return false }
-        let text = NoticeText(versions: versions)
-        let panel = NoticePanel(NoticeView(text: text, open: { Task { await self.finish(updates: true) } }, later: { exit(0) }))
+        let panel = NoticePanel(NoticeView(text: text, open: { Task { await self.finish(updates: updates) } }, later: { exit(0) }))
         panel.put()
         self.panel = panel
         AccessibilityNotification.Announcement("\(text.title) \(text.line)").post()

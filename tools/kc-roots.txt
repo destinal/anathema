@@ -81,3 +81,6 @@ com.apple.iokit.IOGameControllerFamily
 com.apple.driver.AppleGameControllerPersonality
 # the kernel side of clocksyncd: AirPlay speakers get their clock from it, without it every start of the sound fails after 4 s
 com.apple.plugin.IOgPTPPlugin
+# Bluetooth: bluetoothd's side of an adapter in the kernel, and keyboards, mice and game pads over Bluetooth
+com.apple.iokit.IOBluetoothFamily
+com.apple.driver.IOBluetoothHIDDriver

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Makes the USB stick image: a GPT disk with one FAT32 EFI system partition labelled ANATHEMA.
 
-    mkimage.py --efi installer.efi --pack wifi.sqfs --id IMAGE-ID [--licenses DIR] [--cmdline "..."] --out stick.img
+    mkimage.py --efi installer.efi --pack wifi.sqfs --id IMAGE-ID [--licenses DIR] [--macos-firmware FILE] [--cmdline "..."] --out stick.img
 
-On it: EFI/BOOT/BOOTX64.EFI (the installer), anathema/wifi.sqfs (the firmware pack), anathema/image-id (how the
+On it: EFI/BOOT/BOOTX64.EFI (the installer), anathema/wifi.sqfs (the firmware pack), anathema/macos.firmware
+(what Wi-Fi cards need under macOS), anathema/image-id (how the
 running installer recognises its own stick), anathema/cmdline.txt (kernel arguments, empty but for a note),
 LICENSES/ (the firmware licences). Needs mtools; no root, no loop device.
 """
@@ -53,10 +54,12 @@ def main():
     ap.add_argument("--pack")
     ap.add_argument("--id", required=True)
     ap.add_argument("--licenses")
+    ap.add_argument("--macos-firmware", help="firmware-file.py's OUT; OUT.txt goes along")
     ap.add_argument("--cmdline", default="")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    payload = os.path.getsize(a.efi) + (os.path.getsize(a.pack) if a.pack else 0)
+    fw = [(a.macos_firmware, "macos.firmware"), (a.macos_firmware + ".txt", "macos.firmware.txt")] if a.macos_firmware else []
+    payload = os.path.getsize(a.efi) + (os.path.getsize(a.pack) if a.pack else 0) + sum(os.path.getsize(f) for f, _ in fw)
     # the files, FAT's own tables and a little room for cmdline.txt edits; FAT32 needs at least about 33 MiB
     part = max(-(-(payload + payload // 50 + 6 * MIB) // MIB), 40) * MIB
     total = part + 2 * MIB
@@ -76,6 +79,8 @@ def main():
     run("mcopy", "-i", fat, a.efi, "::EFI/BOOT/BOOTX64.EFI")
     if a.pack:
         run("mcopy", "-i", fat, a.pack, "::anathema/wifi.sqfs")
+    for f, name in fw:
+        run("mcopy", "-i", fat, f, "::anathema/" + name)
     with tempfile.TemporaryDirectory() as tmp:
         idf, cmd = os.path.join(tmp, "image-id"), os.path.join(tmp, "cmdline.txt")
         open(idf, "w").write(a.id + "\n")

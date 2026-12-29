@@ -17,7 +17,7 @@ DIR gets parts.json (the signed list), recipe-part.json (how each file is made; 
 own.txt (those), boot/ (the boot files; the collection still has the installation's own list of programs),
 trustcache.bin (that list and the programs that are replaced, which have to run until the restart and again after an
 undo) and started.json, which system-update.sh --started holds the finished release against."""
-import argparse, hashlib, json, os, plistlib, re, struct, subprocess, sys
+import argparse, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
@@ -31,8 +31,12 @@ LAYER_JOB = "/System/Library/LaunchDaemons/net.summyt.anathema.metalshaders.plis
 # crates/anathema-update/src/system.rs, the only ones the updater moves; the tests hold the two lists against each other)
 OLD_JOBS, JOBS = "/Library/LaunchDaemons/", "/System/Library/LaunchDaemons/"
 OUR_JOBS = ("com.anathema.bootfix", "com.anathema.bootlog", "com.anathema.necp", "com.anathema.netdetect",
-            "net.summyt.anathema.battery-empty", "net.summyt.anathema.driver", "net.summyt.anathema.login-audio", "net.summyt.anathema.metalshaders", "net.summyt.anathema.sleep-switch", "net.summyt.anathema.updater",
+            "net.summyt.anathema.battery-empty", "net.summyt.anathema.brightness", "net.summyt.anathema.driver", "net.summyt.anathema.login-audio", "net.summyt.anathema.metalshaders", "net.summyt.anathema.sleep-switch", "net.summyt.anathema.updater",
             "net.summyt.anathema.wifi-return")
+# macOS's plugin for new accounts, which the installer put aside up to 0.1.3 and has left alone since. The updater moves this
+# one folder in one step and only with exactly these files in it (LAUNCHER_OFF and LAUNCHER in
+# crates/anathema-update/src/system.rs; the tests hold the names against each other)
+LAUNCHER_OFF, LAUNCHER = "/System/Library/CoreServices/UAUPlugins.off/MiniLauncherPlugin.bundle", "/System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle"
 # the one link of Apple's that is another one since 0.2.0. No update brings it: the helper sets it at each start, on every
 # system (login_picture in crates/anathema-update/src/wallpaper.rs; the names are anathema-rootapply's, the tests compare)
 LOGIN_PICTURE, LOGIN_HEIC, LOGIN_JPEG = "/System/Library/CoreServices/DefaultDesktop.heic", "/System/Library/Wallpapers/.default/DefaultAerial.heic", "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
@@ -47,8 +51,12 @@ PROGRESS, START = "/System/Library/LaunchDaemons/com.apple.InstallerProgress.pli
 NAMING = ("usr/libexec/init_featureflags", "Library/LaunchDaemons/com.anathema.bootfix.plist", "System/Library/LaunchDaemons/com.anathema.bootfix.plist",
           "System/Library/LaunchDaemons/com.anathema.btstub.plist", "System/Library/LaunchDaemons/com.anathema.sustub.plist")
 OLD_NAME, NEW_NAME = b"/usr/local/sbin/anathema-", b"/Library/Anathema/anathema-"
+# the cards' firmware and its licences: the update makes this folder too, and the files travel packed (make-kit.py)
+FIRMWARE = ("/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt")
 PARTS = ("/Library/Anathema/Drivers/parts/parts.tgz", RECORD)
-CACHE = "/System/Library/dyld/dyld_shared_cache_x86_64"
+WIFI = "AnxWiFi80211.kext"  # IO80211_DRIVER in crates/anathema-core/src/kc.rs
+# macOS's shared cache and the one of its drivers outside the kernel: our changes in both are a few instructions
+CACHES = ("/System/Library/dyld/dyld_shared_cache_x86_64", "/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64")
 STRINGS = "/System/Library/ExtensionKit/Extensions/SoftwareUpdateSettingsExtension.appex/Contents/Resources/Localizable.loctable"
 # Apple's programs the installer keeps under a name of its own
 PLACE = {"System/Library/CoreServices/KeyboardSetupAssistant.app/Contents/MacOS/KeyboardSetupAssistant": "System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema/Contents/MacOS/KeyboardSetupAssistant",
@@ -73,6 +81,11 @@ def renamed(text):
 def by_helper(q, was, n):
     """Is this change the link the helper sets? Only from Apple's to ours: any other change of it has nobody who makes it."""
     return q == LOGIN_PICTURE and all(x and x[0] == "l" for x in (n, *was)) and n[3] == LOGIN_JPEG and all(x[3] in (LOGIN_HEIC, LOGIN_JPEG) for x in was)
+
+
+def another_kind(was, n):
+    """Another kind of file or another mode. A link's own mode means nothing to macOS, and it is 755 or 644 by who made it."""
+    return was[0] != n[0] or (n[0] != "l" and was[1] != n[1])
 
 
 def listed(kc):
@@ -139,7 +152,7 @@ class Disk:
             if LAYER.match(f[0]):
                 if f[1] != "d": self.layer[f[0]] = f[4]
                 continue
-            if f[0] in PARTS or f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
+            if f[0] in PARTS + FIRMWARE or f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
 
     def get(self, path, tmp):
         subprocess.run([self.media, "apfs-edit", self.disk + "@p2", "--volume", "M27", "get", path, "--out", tmp], check=True, stdout=subprocess.DEVNULL)
@@ -188,10 +201,13 @@ def layer_wrong(started, files):
     return [f"{q} of the Metal layer is not the installation's" for q in sorted(set(have) | set(want)) if have.get(q) != want.get(q)]
 
 
-def parts_wrong(record, bare):
-    """What is wrong with the record beside the installation's parts: each updated Mac has to come out with the same one."""
+def parts_wrong(record, bare, kexts):
+    """What is wrong with the installation's parts: each updated Mac has to come out with the same ones. KEXTS: the paths in
+    the archive. An update has one collection for all PCs, so with the Wi-Fi driver, which an installation leaves out on a
+    PC that has no card for it."""
     if record.get("collection") != bare: return "belongs to another kernel collection, or half of the parts is missing"
     if record.get("without_new"): return "knows a second collection: make the installation on a PC without a card for a new driver"
+    if not any(f"/{WIFI}/" in k for k in kexts): return f"is of a collection without {WIFI}, an updated PC with a Wi-Fi card would lose its Wi-Fi: make the installation on a PC with a card for it"
 
 
 def settings(old, new, tmp, also=()):
@@ -267,6 +283,18 @@ def moved(files):
     return [one(e) if e["path"] in pairs else e for e in files if e["path"] not in pairs.values()]
 
 
+def launcher(before_all, new):
+    """The files of that plugin (place in it -> hash) when every version before has it aside and the new one the very same
+    in its place; they are then no files of the list any more. Anything else stays in both and is refused there."""
+    inside = lambda d, at: {q[len(at) + 1:]: f for q, f in d.files.items() if q.startswith(at + "/")}
+    want = inside(new, LAUNCHER)
+    if not want or inside(new, LAUNCHER_OFF) or any(f[0] != "f" for f in want.values()): return {}
+    if any(inside(d, LAUNCHER_OFF) != want or inside(d, LAUNCHER) for d in before_all): return {}
+    for d, at in ((new, LAUNCHER), *((d, LAUNCHER_OFF) for d in before_all)):
+        for r in want: del d.files[f"{at}/{r}"]
+    return {r: f[3] for r, f in sorted(want.items())}
+
+
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--media", required=True); p.add_argument("--version", required=True); p.add_argument("--out", required=True)
     p.add_argument("--old", nargs=2, required=True); p.add_argument("--new", nargs=2, required=True); p.add_argument("--absent", action="append", default=[])
@@ -281,7 +309,8 @@ def main():
     known = set(programs)
     if any(q in new.files for q in PARTS):
         rec = json.load(open(new.get(RECORD, os.path.join(a.out, "new.tmp")), "rb")) if all(q in new.files for q in PARTS) else {}
-        if why := parts_wrong(rec, bare): no(f"{RECORD} of {a.new[0]} {why}")
+        kexts = tarfile.open(new.get(PARTS[0], os.path.join(a.out, "new.tmp"))).getnames() if rec else []
+        if why := parts_wrong(rec, bare, kexts): no(f"{RECORD} of {a.new[0]} {why}")
     elif any(q in d.files for d in before_all for q in PARTS): no(f"{a.new[0]} has no {RECORD}, the version before has")
     ours = {}
     for l in open(os.path.join(HERE, "kit-files.txt"), encoding="utf-8"):
@@ -290,10 +319,11 @@ def main():
     there = {}
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
+    plugin = launcher(before_all, new)
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
-    unlike = [q for d in before_all for q in d.files if q in new.files and d.files[q][:2] != new.files[q][:2]]
+    unlike = [q for d in before_all for q in d.files if q in new.files and another_kind(d.files[q], new.files[q])]
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
-    homeless = [q for d in before_all for q in new.files if q not in d.files and q not in PARTS and os.path.dirname(q) not in d.folders]  # the update makes the parts' folders
+    homeless = [q for d in before_all for q in new.files if q not in d.files and q not in PARTS + FIRMWARE and os.path.dirname(q) not in d.folders]  # the update makes these folders
     if homeless: no("the version before has no folder for " + ", ".join(homeless[:20]))
     files, translate, patch, insert, copy, strings, link, own, unknown, replaced = [], {}, {}, {}, {}, [], [], [], [], set()
     tmp = [os.path.join(a.out, n) for n in ("old.tmp", "new.tmp")]
@@ -311,7 +341,7 @@ def main():
         mine = n and q in ours and sha(ours[q]) == n[3]
         # our own programs run in the installation without the rights that being on its list gives: here too, old and new
         if mine and any(cdhashes(ours[q])) and not on_it(ours[q]): e["own"] = True
-        if o and not q.startswith(CACHE) and "own" not in e:
+        if o and not q.startswith(CACHES) and "own" not in e:
             for d in before_all:
                 if d.files[q][2]: replaced |= set(cdhashes(open(d.get(q, tmp[0]), "rb").read()))
         if not n: continue
@@ -319,11 +349,14 @@ def main():
         if not o: e["mode"] = n[1] & 0o755
         if q == LAYER_JOB: continue
         if q in PARTS: link.append(q); continue
+        if q in FIRMWARE:
+            to = os.path.join(a.out, "firmware", os.path.basename(q)); os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copy(new.get(q, tmp[1]), to); continue
         if q == PROGRESS:
             # each Mac makes it from the one that was switched off, which goes (progress.rs in crates/anathema-rootapply)
             if o or not all(PROGRESS + ".off" in d.files for d in before_all) or PROGRESS + ".off" in new.files or START not in new.files: unknown.append(q)
             continue
-        if q.startswith(CACHE):
+        if q.startswith(CACHES):
             if not o or o[2] != n[2] or len(e["old"]) > 1: unknown.append(q); continue
             patch[q] = runs(old.get(q, tmp[0]), new.get(q, tmp[1]))
         elif mine: own.append(q)
@@ -357,11 +390,12 @@ def main():
             open(os.path.join(a.out, "trustcache.bin"), "wb").write(t)
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
     prefs = settings(old, new, tmp[0], also)
-    w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot, "settings": prefs})
+    w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot, "settings": prefs, **({"launcher": plugin} if plugin else {})})
     w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, link=link, absent=a.absent))
-    w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False), e.get("was")] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs, "layer": new.layer})
+    w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False), e.get("was")] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs, "launcher": plugin, "layer": new.layer})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
     for s in prefs: print(f"setting {s['key']} of {s['file']}: {' or '.join(map(str, s['old']))} -> {s['new']}")
+    if plugin: print(f"{LAUNCHER} comes back from {os.path.dirname(LAUNCHER_OFF)}")
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 

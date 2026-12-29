@@ -307,9 +307,12 @@
                                         <TextBlock x:Name="ConfirmVolumes" Style="{StaticResource VoiceSmall}" />
                                         <Rectangle Height="1" Fill="{StaticResource LineBrush}" />
                                         <TextBlock x:Name="ConfirmPrompt" Style="{StaticResource VoiceBody}" />
+                                        <!-- machine type: a slashed zero, and 5 S, 1 I l, 8 B, 2 Z that can be told apart -->
+                                        <TextBlock x:Name="ConfirmText" FontFamily="{StaticResource MonoFont}" FontSize="20"
+                                                   Foreground="{StaticResource InkBrush}" TextWrapping="Wrap" />
                                         <TextBox x:Name="TypedBox"
                                                  PlaceholderText="Name and end of serial number"
-                                                 FontFamily="{StaticResource SysFont}"
+                                                 FontFamily="{StaticResource MonoFont}"
                                                  FontSize="16"
                                                  Foreground="{StaticResource InkBrush}"
                                                  Background="{StaticResource PaperBrush}"
@@ -333,8 +336,10 @@
                                                 <Thickness x:Key="TextControlBorderThemeThicknessFocused">2</Thickness>
                                             </TextBox.Resources>
                                         </TextBox>
-                                        <TextBlock Style="{StaticResource VoiceSmall}"
-                                                   Text="Type it exactly, including capitals and spaces." />
+                                        <!-- always there, so nothing jumps -->
+                                        <TextBlock x:Name="TypedProblem" Style="{StaticResource VoiceSmall}" MinHeight="21"
+                                                   Foreground="{StaticResource RedBrush}" TextWrapping="Wrap"
+                                                   AutomationProperties.LiveSetting="Polite" />
                                         <TextBlock Style="{StaticResource VoiceSmall}"
                                                    Text="Windows will ask you to approve administrator access. You can’t cancel once writing starts." />
                                     </StackPanel>

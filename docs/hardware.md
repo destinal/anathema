@@ -4,9 +4,9 @@
 
 For the installer of 0.2.0. Problems and what to try are in [troubleshooting](troubleshooting.md).
 
-- **Processor:** Intel from the 4th to the 10th generation works best. AMD Ryzen is experimental. 11th to 14th generation Intel chips have new start code in 0.1.3, tried only with simulated processors in virtual machines, not on a real PC. Low-power Pentium, Celeron and Atom chips most likely stop while macOS starts.
+- **Processor:** Intel from the 4th to the 10th generation works best. AMD Ryzen is experimental. 11th to 14th generation Intel chips have new start code in 0.1.3, tried only with simulated processors in virtual machines, not on a real PC. Low-power Pentium, Celeron and Atom chips have new start code in 0.2.0, also tried only in virtual machines; before that macOS stopped while starting.
 - **BIOS:** if Windows on the PC uses BitLocker, save its recovery key first (Windows can ask for it afterwards). Then: UEFI, Secure Boot off, Resize BAR off.
-- **Graphics:** not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a new driver (NVClean). It needs NVIDIA's firmware: say yes when the installer offers to download it. A macOS that is already installed can't fetch it later.
+- **Graphics:** not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a new driver (NVClean), and so do the built-in Radeon of AMD's Ryzen 5000 laptop processors (AnathemaRadeon) and the HD 4600 of Intel's 4th generation desktop processors (AnathemaHSW). NVIDIA's firmware comes with the installer.
 - **Network:** a cable is the safe choice. Realtek 2.5 and 5 Gbit ports (RTL8125, RTL8126) have a driver now, and five more kinds of wired cards. Built-in Wi-Fi is new, slow and for [some cards](#wi-fi) only; earlier builds of the drivers have joined networks on real PCs, this one has not run on one.
 - **Laptops:** built-in keyboards and touchpads have drivers now. Keep a USB keyboard and mouse at hand.
 - **Drivers marked "New"** in the installer have not run on a real PC yet. If three starts in a row fail, the PC starts without them and says so.
@@ -38,11 +38,12 @@ This list is checked by a test against `crates/anathema-core/data/kexts.json`, t
 | Aquantia 2.5 to 10 gigabit | AnathemaAQ | Tried on a model only | Marked "New". |
 | Intel 10 gigabit: 82599, X540, X550 | AnathemaIX | Tried on a model only | Marked "New". |
 | Marvell Yukon 2 | AnathemaMSK | Tried on a model only | Marked "New". |
+| Phones on the USB cable that share their internet by RNDIS (Android before 14) | AnathemaRNDIS | Tried on a model only | Marked "New". No real phone yet. Not for iPhones. |
 | USB adapters with ASIX AX88178A or AX88179 | AnathemaAXEN | Not supported | It stopped macOS on 26C62 with the emulated adapter, so it is left out. |
 
 ### Wi-Fi
 
-Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware is not in the installer: it shows the maker's licence and downloads the files on your PC after a yes. After a no, macOS works and Wi-Fi stays off. A hidden network does not come back by itself after its access point was away for about a minute; opening the Wi-Fi settings brings it back.
+Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware these cards need comes with the installer, so Wi-Fi needs no other connection first; the makers' licenses are in macOS under `/Library/Anathema/Firmware`. WPA3 and protected management frames have joined simulated access points only. A hidden network does not come back by itself after its access point was away for about a minute; opening the Wi-Fi settings brings it back.
 
 | Cards | Driver | State | What we know |
 | --- | --- | --- | --- |
@@ -50,12 +51,14 @@ Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware is not in the 
 | MediaTek MT7921, MT7922 (AMD RZ608, RZ616) | AnxWiFi80211 | Tried on a model only | An earlier version joined a network on a real PC with an MT7921. |
 | Qualcomm WCN6855 | AnxWiFi80211 | Tried on a model only | |
 | Realtek RTL8852AE, RTL8852CE | AnxWiFi80211 | Tried on a model only | An earlier version joined a network on a real PC with an RTL8852CE. |
-| Realtek RTL8821CE, 8822BE, 8822CE, 8723DE | AnxWiFi80211 | Tried on a model only | Only with a simulated RTL8821CE. The 8822BE, 8822CE and 8723DE have not been tried in macOS at all. |
+| Realtek RTL8821CE, 8822BE, 8822CE, 8723DE, 8723BE | AnxWiFi80211 | Tried on a model only | In macOS only with simulated RTL8821CE, 8822CE (WPA2 and WPA3) and 8723BE (WPA2). The 8822BE and 8723DE have not been tried in macOS at all. |
 | Atheros AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565 | AnxWiFi80211 | Tried on a model only | The driver loads in macOS and was tested on a made-up card; it has not joined a network yet. No firmware needed. |
-| Bluetooth controllers on USB of Intel (8087:*), Realtek, MediaTek (MT7921, MT7922, MT7925) and Qualcomm Atheros (AR3012) | AnathemaBTFirmware | Tried on a model only | Only loads their firmware, no Bluetooth driver. |
-| Intel cards older than the AC 9260, Realtek RTL8851BE, 8852BE, 8922AE | none | Not supported | The hardware check says so. |
+| Bluetooth controllers on USB of Intel (8087:*), Realtek, MediaTek (MT7921, MT7922, MT7925) and Qualcomm Atheros (AR3012) | AnathemaBTFirmware | Tried on a model only | Only loads their firmware. Bluetooth is switched off in installations: no Bluetooth devices work. |
+| Other Intel cards older than the AC 9260, Realtek RTL8851BE, 8852BE, 8922AE | none | Not supported | The hardware check says so. A driver for Intel 7260, 3160, 7265 (the 7265D too), 8260 and 8265 is there but switched off: it has only met simulated cards. The boot argument `anxwifi_7000=1` (7260, 3160, 7265) or `anxwifi_8000=1` (8260, 8265) switches it on. Intel 3165, 3166 and 3168 have no driver. |
 
-AnxWiFi80211 also has a driver for Qualcomm Atheros QCA6174, QCA6164 and QCA9377. It is not in the table because it has not been tried on a real card, nor on an emulated one; only its code was tested.
+AnxWiFi80211 also has a driver for Qualcomm Atheros QCA6174, QCA6164 and QCA9377. It is not in the table because it has not been tried on a real card: in macOS it has only met an emulated QCA6174, with WPA2, and the QCA6164 and QCA9377 only in tests of the code.
+
+It also has one for Intel's Centrino Wireless-N 105 and 2230 and Advanced-N 6235. It is not in the table because no real card has run it: it was tried in macOS on simulated cards only. These cards can't join networks that take WPA3 only or that require protected management frames, and the driver has no 802.11n speeds and no power saving yet.
 
 ### Sound
 
@@ -65,7 +68,7 @@ AnxWiFi80211 also has a driver for Qualcomm Atheros QCA6174, QCA6164 and QCA9377
 
 ### Laptop keyboards and touchpads
 
-Keep a USB keyboard and mouse at hand. There are no gestures; two-finger scrolling depends on the touchpad.
+Keep a USB keyboard and mouse at hand. Gestures have been seen on a simulated touchpad only and may not work on a real one; two-finger scrolling depends on the touchpad.
 
 | Parts | Driver | State | What we know |
 | --- | --- | --- | --- |
@@ -83,10 +86,10 @@ Keep a USB keyboard and mouse at hand. There are no gestures; two-finger scrolli
 | Screens of virtual machines (virtio-gpu and others) | AnathemaFB | Tried on a model only | Virtual machines only. |
 | Screen of VMware's virtual machines (SVGA II) | AnathemaFB | Tried on a model only | But in VMware Workstation 26 version 1.1.3 drew the desktop, also after a restart, and took 6 sizes asked for from inside, up to 3840x2160 (22 are offered). macOS refuses to sleep in VMware, only the screen goes dark. Following the size of VMware's window was only seen on QEMU's copy of this card. The processor draws, there's no 3D. The desktop is meant to take the size of VMware's window; while it does, System Settings lists only that size. The boot argument `anvmtools=0` turns this off, `anfb=0` the driver. |
 | Network card of VMware's virtual machines (vmxnet3) | AnathemaVMX | Tried on a model only | Marked "New". In VMware Workstation 26 it got its address by itself, also after a restart, and moved 600 MB each way without a wrong byte. It was not faster than the e1000e card there. |
-| Disk controller of VMware's virtual machines (PVSCSI) | AnathemaPVSCSI | Not supported | In development. |
-| NVIDIA graphics cards: RTX 30 (GA104, GA107) and RTX 50 | NVClean | Tried on a real card in a virtual machine | It needs NVIDIA's firmware, which the installer offers to download. Without it, or if the card doesn't start, the processor draws the desktop. |
+| Disk controller of VMware's virtual machines (PVSCSI) | AnathemaPVSCSI | Tried on a model only | But in VMware Workstation 26 a second disk on it kept 600 MB without a wrong byte. Starting macOS from such a disk was only seen on QEMU's copy of this controller. `anx_off=pvscsi` turns the driver off: not on a Mac that starts from this disk. |
+| NVIDIA graphics cards: RTX 30 (GA104, GA107) and RTX 50 | NVClean | Tried on a real card in a virtual machine | The firmware comes with the installer. If the card doesn't start, the processor draws the desktop. |
 | Graphics and own screen of laptops with AMD's Ryzen 5000 processors (Cezanne, 1002:1638) | AnathemaRadeon | Tried on a real card in a virtual machine | Marked "New". One laptop's chip drew the desktop on its own screen. No other screens, no video decoding. If the screen stays black, start with `anx_off=radeon`: the processor draws, as before. |
-| Graphics of Intel's 4th generation Core processors (HD 4600) | AnathemaHSW | Not supported | In development. |
+| Intel HD 4600 of desktop processors (Core i3, i5 and i7, 4th generation; PCI id 8086:0412) | AnathemaHSW | Tried on a real card in a virtual machine | Desktop, Safari, films and Metal programs, on one i7-4790K. The PC can sleep, and the picture comes back after it: seen in a virtual machine only, never on a real PC. If it stays black there, please report it. A second and third screen worked with simulated monitors only. The boot argument `anhsw=0` turns the 3D side off: the processor draws then, and the PC can still sleep. `anfb=0` leaves the screen to macOS's own driver, without sleep. A few Metal programs draw wrong or are refused. The other graphics of this generation (HD 4400, HD 5000, laptops) are not supported. |
 | Other graphics cards: AMD, Intel, other NVIDIA | none | Not supported | The desktop is drawn by the processor. |
 | Drives in a firmware RAID (Intel RST and others) | AnathemaDriveGuard | Tried on a model only | It keeps macOS off them, so that nothing on them changes. |
 | A mirror or stripe of Intel RST, as one drive | AnathemaRAID | Tried on a model only | It can only be read. Every drive of it has to be there and healthy. |
@@ -208,7 +211,7 @@ Every installation carries the driver, and one user has reported sound on a Z390
 With `M27_NET=1`, choose `M27_WIFI=native` for a macOS Wi-Fi interface or `M27_WIFI=intel` for an Ethernet interface over the radio. The [drivers](../tools/m27/kext/AnxWiFi80211/README.md) share chip code. Firmware is embedded at build time. Keep real network passwords out of images and boot arguments.
 
 - Intel includes the AX200/201/101/203/210/211 and Wireless-AC 9260/9560/9462/9461 families.
-- Portable step 70 adds MediaTek MT7921/MT7922 with `M27_WIFI_MT76=1`, Qualcomm WCN6855/QCA6390 with `M27_WIFI_QWX=1`, Realtek RTL8852AE and RTL8852CE with `M27_WIFI_RTW89=1`, and Realtek RTL8821CE/8822BE/8822CE/8723DE with `M27_WIFI_RTW88=1`.
+- Portable step 70 adds MediaTek MT7921/MT7922 with `M27_WIFI_MT76=1`, Qualcomm WCN6855/QCA6390 with `M27_WIFI_QWX=1`, Realtek RTL8852AE and RTL8852CE with `M27_WIFI_RTW89=1`, and Realtek RTL8821CE/8822BE/8822CE/8723DE/8723BE with `M27_WIFI_RTW88=1`.
 
 The [reported tests](../PROGRESS.md#2026-12-15) used emulated cards. Physical radios, Bluetooth pairing and 6 GHz require separate verification.
 
