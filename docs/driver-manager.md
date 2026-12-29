@@ -103,7 +103,7 @@ Otherwise the codes below. A service from before 0.2.0 answers `bad-request`.
 | `refused` | + `refused` as above | as above |
 | `trial-running` | `try` while a driver is on trial in this start; before any password | Another driver is being tried right now. Keep or remove it first. |
 | `no-parts` | the parts are missing (an installation from before 0.1.3 has no service and no socket at all, see 2) | This installation can't add drivers yet. Update Anathema to 0.1.3 or newer first. |
-| `parts-other` | parts don't belong to this system (an update brought another collection) | This version of Anathema came without the files for adding drivers. Go back to the version before in the Anathema app, under Updates, then add the driver again. |
+| `parts-other` | parts don't belong to this system (an update brought another collection) | This version of Anathema came without the files for adding drivers. In the Anathema app, open General, then Software Update, and choose Go Back. Then add the driver again. |
 | `no-room` | + `needed_mb`, `free_mb` | Not enough room on the boot partition: N MB needed, N MB free. |
 | `disk-full` | macOS volume | The macOS drive is full. Free some space and try again. Nothing was changed. |
 | `update-waiting` | a system update is not finished | An update is waiting for a restart. Restart first, then try again. |

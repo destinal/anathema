@@ -51,7 +51,7 @@ pub fn fault(v: &Value) -> String {
         "check-first" => "Check the file again first.".into(),
         "refused" => refused(&v["refused"]),
         "no-parts" => "This installation can't add drivers yet. Update Anathema to 0.1.3 or newer first.".into(),
-        "parts-other" => "This version of Anathema came without the files for adding drivers. Go back to the version before in the Anathema app, under Updates, then add the driver again.".into(),
+        "parts-other" => "This version of Anathema came without the files for adding drivers. In the Anathema app, open General, then Software Update, and choose Go Back. Then add the driver again.".into(),
         "no-room" => format!("There is not enough room on the boot partition: {} MB needed, {} MB free.", v["needed_mb"], v["free_mb"]),
         "disk-full" => "The macOS drive is full. Free some space and try again. Nothing was changed.".into(),
         "update-waiting" => "An update is waiting for a restart. Restart first, then try again.".into(),
@@ -135,7 +135,7 @@ pub fn window(state: &Value) -> Option<(String, String, bool)> {
         "trial-over" => "You tried this driver and didn't keep it. It is not in use any more. To use it, add it again from its file.",
         // the driver may be fine: another version of it would be refused too
         "off-after-update" if all.iter().any(|d| d["id"] == n["id"] && d["reason"] == "parts-other") => {
-            "The update came without the files for adding drivers, so what you added was switched off. To use it again, go back to the version before in the Anathema app, under Updates."
+            "The update came without the files for adding drivers, so what you added was switched off. To use it again, open General, then Software Update, in the Anathema app and choose Go Back."
         }
         "off-after-update" if one => "It doesn't fit the updated system and was switched off. Look for a newer version of it.",
         "off-after-update" => "Together they don't fit the updated system and were switched off. Look for newer versions of them.",
@@ -185,7 +185,7 @@ mod tests {
             (window(&state).unwrap().1, super::state(&d))
         };
         let (long, short) = said("parts-other");
-        assert!(long.contains("go back") && !long.contains("newer version") && !short.contains("newer version"), "{long} {short}");
+        assert!(long.contains("Go Back") && !long.contains("newer version") && !short.contains("newer version"), "{long} {short}");
         let (long, short) = said("missing-functions");
         assert!(long.contains("newer version") && short.contains("newer version"), "{long} {short}");
     }

@@ -46,7 +46,7 @@ enum DriverTrouble {
         case "trial-running": "Another driver is on trial. Keep or remove that one first."
         case "no-parts": "This installation can't add drivers. A new installation of Anathema can, but installing erases the drive, so save your files first."
         case "parts-other": canGoBack
-            ? "The last update came without the files for adding drivers. To add one, go back to before the update, under Updates."
+            ? "The last update came without the files for adding drivers. To add one, open General, then Software Update, and choose Go Back."
             : "The files for adding drivers are missing from this version of Anathema. Tell us in Report."
         case "no-room":
             if let neededMB, let freeMB { "There isn't enough room on the startup partition: it takes \(neededMB) MB, and \(freeMB) MB are free." }
