@@ -123,10 +123,30 @@ static void aot_cons_write(const char *b, int n) {
 static char aot_note[320];
 static volatile int aot_in_crash;
 
+/* Does this process have more rights than whoever started it? Then nothing that person controls may steer the runtime:
+ * not the environment, not a file. The kernel's own answer: exec marks a set-id program (P_SUGID) while it changes the
+ * credentials, before the first instruction of the new image, and issetugid() is a bare system call that reads the mark, so
+ * it is right in the first constructor and before any library has set itself up. Nothing but another exec takes the mark away.
+ * That exec does: a program that a set-id program starts without giving up its rights has no mark, only different real
+ * and effective ids. Asked once per image, at start: a daemon that changes its user later gets the mark too. */
+static int aot_raised(void) {
+    static int known; /* 1 no, 2 yes */
+    int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (!k) {
+        k = issetugid() || getuid() != geteuid() || getgid() != getegid() ? 2 : 1;
+        __atomic_store_n(&known, k, __ATOMIC_RELAXED);
+    }
+    return k == 2;
+}
+/* the only getenv of the runtime (test the_environment_has_one_door) */
+const char *aot_env(const char *name) { return aot_raised() ? NULL : getenv(name); }
+
 /* Crash details are opt-in (boot-arg m27aot_crash_detail=1, or M27AOT_CRASH_DETAIL=1 in a process's environment;
  * read once at start): symbol names, exception and abort text, __crash_info messages, registers and memory, and
  * the /tmp/m27aot.log copy. Exception and abort text can hold paths and user data, so by default a crash prints
- * only the process, the signal, the pc and backtrace addresses, and nothing is written to disk. */
+ * only the process, the signal, the pc and backtrace addresses, and nothing is written to disk. A program with raised
+ * rights never gives them, whatever the boot arguments say: its stderr belongs to whoever started it, and so may a file
+ * at /tmp/m27aot.log. */
 static int aot_crash_detail;
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 static int aot_bootarg_on(const char *ba, const char *want) {
@@ -136,7 +156,8 @@ static int aot_bootarg_on(const char *ba, const char *want) {
     return 0;
 }
 static void aot_crash_detail_init(void) {
-    const char *e = getenv("M27AOT_CRASH_DETAIL");
+    if (aot_raised()) return;
+    const char *e = aot_env("M27AOT_CRASH_DETAIL");
     if (e && e[0] == '1') { aot_crash_detail = 1; return; }
     char ba[1024];
     size_t n = sizeof ba - 1;
@@ -594,6 +615,7 @@ static void *aot_watch(void *arg) {
     return NULL;
 }
 __attribute__((constructor)) static void aot_watch_init(void) {
+    if (aot_raised()) return;
     char p[256];
     snprintf(p, sizeof p, "/usr/local/aot/watch.%s", aot_name);
     int err = errno; /* main starts with 0 there */
@@ -676,7 +698,7 @@ __attribute__((constructor)) static void aot_unarchive_bools(void) {
  * every import and run the libraries' initializers, before main (safe for daemons and tools that
  * act with no arguments). */
 __attribute__((constructor)) static void aot_loadonly(void) {
-    if (!getenv("M27AOT_LOADONLY")) return;
+    if (!aot_env("M27AOT_LOADONLY")) return;
     char b[160];
     int n = snprintf(b, sizeof b, "m27aot-loadonly[%s] ok\n", aot_name);
     write(2, b, n);
@@ -1246,7 +1268,7 @@ static u64 trace_lo = 1, trace_hi = 0;
 static int trace_fd = -2;
 static int narrow_on; /* M27AOT_NARROW_LOG, see narrow_ret */
 static void trace_out(const char *b, int n) {
-    if (trace_fd == -2) trace_fd = getenv("M27AOT_TRACE_STDERR") ? 2 : open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (trace_fd == -2) trace_fd = aot_env("M27AOT_TRACE_STDERR") ? 2 : open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     if (trace_fd >= 0) write(trace_fd, b, n);
     else write(2, b, n);
 }
@@ -1293,8 +1315,9 @@ static void trace_init(void) {
     errno = err;
 }
 static void trace_init_(void) {
-    narrow_on = getenv("M27AOT_NARROW_LOG") != NULL;
-    const char *e = getenv("M27AOT_TRACE"); /* "lo hi": image offsets of the calling code to trace */
+    if (aot_raised()) return;
+    narrow_on = aot_env("M27AOT_NARROW_LOG") != NULL;
+    const char *e = aot_env("M27AOT_TRACE"); /* "lo hi": image offsets of the calling code to trace */
     if (e) {
         sscanf(e, "%llx %llx", &trace_lo, &trace_hi);
     } else {
@@ -2154,7 +2177,7 @@ static void go_env(cpu_t *c) {
     int gd = -1;
     for (int i = 0; i < nenv; i++)
         if (!strncmp(envp[i], "GODEBUG=", 8)) gd = i;
-    if (gd >= 0 && strstr(envp[gd], "asyncpreemptoff=")) return; /* the user's choice */
+    if (gd >= 0 && strstr(envp[gd], "asyncpreemptoff=") && !aot_raised()) return; /* the user's choice; else ours, the last one counts */
     char **nb = malloc(sizeof(char *) * (argc + 1 + nenv + 2 + napple + 1));
     if (!nb) return;
     memcpy(nb, argv, sizeof(char *) * (argc + 1));

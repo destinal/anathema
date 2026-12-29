@@ -105,6 +105,7 @@ static u8 mem[CPU_PRE + sizeof(cpu_t)] __attribute__((aligned(64)));
 static u64 armstack[4096] __attribute__((aligned(16)));
 cpu_t *aot_cpu(void) { return (cpu_t *)(mem + CPU_PRE); }
 void aot_err(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); }
+const char *aot_env(const char *n) { return getenv(n); }
 static int lifted_ok;
 static void lifted_block(cpu_t *c, u32 e) { lifted_ok = c->x[0] == (u64)block && c->x[1] == 0x5e1f && ((T *)c->x[2])->m[0] == 1; }
 int aot_find_fn(u64 pc, void (**fn)(cpu_t *, u32), u32 *entry) { if (pc != 0xa000) return 0; *fn = lifted_block; *entry = 0; return 1; }

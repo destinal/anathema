@@ -93,6 +93,7 @@ void aot_bad_resume(cpu_t *c);
 int aot_v8_after(cpu_t *c, u64 key, u64 ret, u64 fp);
 void aot_v8_throw(cpu_t *c, u64 handler);
 void aot_v8_stacksize(cpu_t *c, u64 target);
+const char *aot_env(const char *name); /* getenv, NULL in a set-id program */
 int aot_is_go(void);
 /* after an x86 -> arm entry's function returned: what is left to run (pending jumps, returns to frames that are gone) */
 void aot_go_leave(cpu_t *c);

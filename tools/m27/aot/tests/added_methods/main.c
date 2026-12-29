@@ -50,6 +50,7 @@ static u64 armstack[4096] __attribute__((aligned(16)));
 cpu_t *aot_cpu(void) { return (cpu_t *)(mem + CPU_PRE); }
 static char said[1024];
 void aot_err(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(said, sizeof said, f, a); va_end(a); fputs(said, stderr); }
+const char *aot_env(const char *n) { return getenv(n); }
 int aot_is_go(void) { return 0; }
 void aot_go_leave(cpu_t *c) {}
 void aot_icall(cpu_t *c, u64 target) { abort(); }

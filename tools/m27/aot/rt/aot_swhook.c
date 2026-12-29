@@ -222,7 +222,7 @@ static int whose_call_past(const u64 *fr, int tasks) { // tasks: also by way of 
 static int whose_call(const u64 *fr) { return whose_call_past(fr, 1); }
 
 static int off(void) {
-    const char *e = getenv("M27AOT_SWIFT_LAYOUT");
+    const char *e = aot_env("M27AOT_SWIFT_LAYOUT");
     if (e) { verbose = e[0] == 'v' ? 1 + (e[1] == 'v') : 0; if (strchr(e, 'c')) console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC); return e[0] == '0'; }
     char b[1024];
     size_t n = sizeof b - 1;
