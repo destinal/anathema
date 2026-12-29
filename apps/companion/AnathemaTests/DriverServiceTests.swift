@@ -325,6 +325,22 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(model.otherOffers(withTest: false).map(\.driver.name) == ["Wireless"])
     }
 
+    /// The app can be updated before the system is. Its driver manager can add nothing to an older one.
+    @Test func anOlderSystemIsOfferedNothingAndToldSo() async {
+        for (system, fine) in [("0.1.5", false), ("0.1", false), ("0.2", true), ("0.2.0", true), ("0.3.1", true)] {
+            let model = offering(FakeService(answer: nil).service, release: released)
+            model.facts.system = system
+            await model.openDrivers()
+            #expect((model.facts.driversNotReady == nil) == fine, "\(system)")
+            #expect(model.canAddDrivers == (fine && model.facts.administrator), "\(system)")
+            if !fine {
+                #expect(model.facts.driversNotReady == "Anathema has to be updated first. Then drivers can be added to this PC.")
+                model.look(at: model.offers(withTest: false)[0])
+                #expect(model.lookingAt == nil)
+            }
+        }
+    }
+
     @Test func checkNowFindsTheDrivers() async {
         let model = offering(FakeService(answer: nil).service, release: released)
         model.checkAgain()

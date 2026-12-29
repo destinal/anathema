@@ -217,9 +217,10 @@ struct OfferButton: View {
         HStack(spacing: 8) {
             if offer.driver.level == .test { TestTag() }
             Text(named ? "\(offer.driver.name) \(offer.driver.version)" : offer.driver.version).foregroundStyle(.secondary)
-            if model.can(.tryListed) {
+            // where nothing can be added there is no button; the page says why
+            if model.can(.tryListed), model.facts.driversNotReady == nil, model.facts.administrator {
                 Button("Try…") { model.look(at: offer) }
-                    .buttonStyle(.borderedProminent).disabled(!model.canAddDrivers || model.driverOnTrial != nil)
+                    .buttonStyle(.borderedProminent).disabled(model.driverOnTrial != nil)
                     .accessibilityLabel("Try \(offer.driver.name)")
             }
         }

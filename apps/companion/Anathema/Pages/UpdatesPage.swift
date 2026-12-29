@@ -32,7 +32,7 @@ struct UpdatesPage: View {
             let offers = model.offers(withTest: withTest)
             if model.can(.tryListed), !offers.isEmpty {
                 Section { ForEach(offers) { OfferRow(offer: $0) } } header: { Text("Drivers for This PC") } footer: {
-                    Text("A driver is tried for one start. Then you keep it or remove it.")
+                    Text(model.facts.driversNotReady ?? "A driver is tried for one start. Then you keep it or remove it.")
                 }
             }
 

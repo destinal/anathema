@@ -38,6 +38,7 @@ extension RealSource {
     private func show(on facts: inout PCFacts) {
         facts.driverOffers = offers
         facts.driverListFailed = listFailed
+        if let why = Self.systemTooOld(facts.system) { facts.driversNotReady = why }
     }
 
     /// What is added and what comes with Anathema, as the service left it in its state file. A file that can't be
@@ -51,7 +52,7 @@ extension RealSource {
     }
 
     func apply(_ state: DriverState, to facts: inout PCFacts) {
-        facts.driversNotReady = state.ready ? nil : DriverTrouble.sentence(state.whyNot ?? "")
+        facts.driversNotReady = Self.systemTooOld(facts.system) ?? (state.ready ? nil : DriverTrouble.sentence(state.whyNot ?? ""))
         facts.driverRestartNeeded = state.restartNeeded
         let dates = ISO8601DateFormatter()
         facts.addedDrivers = state.drivers.map { driver in
