@@ -1,7 +1,6 @@
 import AnathemaEngine
 import Foundation
 import Testing
-@testable import Anathema
 
 /// "Finish Setting Up" with a made-up `anathema-driver`: nothing here asks a server or for a password.
 @Suite struct CardSetupTests {
