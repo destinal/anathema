@@ -78,6 +78,10 @@ These were in the status table before. They have been tried in QEMU and on the m
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-29
+
+- The Mac build check now leaves AnathemaRadeon to Linux. Its build script requires Linux. The [Radeon host tests](https://github.com/destinal/anathema-drivers/blob/67ab8e4a759d62d4fe528beb3c1718660678082b/.github/workflows/radeon.yml) run separately.
+
 ### 2026-12-28
 
 - **In this branch, not yet good enough for a release:**

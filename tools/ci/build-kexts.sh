@@ -26,6 +26,7 @@ for script in "$K"/*/build.sh; do
 	dir=$(basename "$(dirname "$script")")
 	case $dir in
 	portable | NVClean | AnathemaMetalNub) ;;   # not a kext, or built on Linux (.github/workflows/kext-nvclean.yml)
+	AnathemaRadeon) echo "AnathemaRadeon builds on Linux only" ;;
 	thirdparty-net) build "$dir" bash "$script" "$T/thirdparty-net" ;;
 	*) build "$dir" bash "$script" ;;
 	esac
