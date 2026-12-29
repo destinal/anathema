@@ -4,7 +4,7 @@
 
 The interface is SwiftUI. `Engine/` reads the PC and checks and installs updates, with `AnathemaKit` from `installers/macos` by path. The [privileged update helper](../../crates/anathema-update/) is written in Rust.
 
-The Drivers page is switched off (`RealSource.driversOffered`).
+The Drivers page offers what fits this PC from the signed drivers release, on a system of 0.2.0 or newer.
 
 ## Build
 

@@ -58,7 +58,6 @@ nonisolated private final class Steps: @unchecked Sendable {
 @MainActor struct DriverServiceTests {
     private func source(_ service: DriverService = DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json"))) -> RealSource {
         let real = RealSource(defaults: UserDefaults(suiteName: "drivers-\(UUID().uuidString)")!, drivers: service) { _, _ in UpdateAnswer() }
-        real.driversOffered = true      // the page is switched off until it is offered
         return real
     }
 

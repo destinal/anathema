@@ -110,7 +110,6 @@ import Testing
     @Test func addingIsLeftOutWhenTheSourceCant() {
         // the page is there to read; adding takes the driver service, which this Mac hasn't
         let source = RealSource()
-        source.driversOffered = true
         let real = PCModel(source: source)
         #expect(real.allPages.contains(.drivers) && !real.can(.addDrivers) && !real.can(.tryListed))
     }

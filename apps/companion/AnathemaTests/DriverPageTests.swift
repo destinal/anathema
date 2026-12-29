@@ -6,7 +6,6 @@ import Testing
 @Suite struct DriverPageTests {
     private func source(_ service: DriverService) -> RealSource {
         let real = RealSource(defaults: UserDefaults(suiteName: "page-\(UUID().uuidString)")!, drivers: service) { _, _ in UpdateAnswer() }
-        real.driversOffered = true      // the page is switched off until it is offered
         return real
     }
 

@@ -14,9 +14,8 @@ final class RealSource: PCSource {
         return all
     }
 
-    /// The Drivers page and everything that adds, tries or removes one. Off: the driver service still has faults that
-    /// can cost a person their drivers, so the app doesn't offer it. An update of the app turns it on.
-    var driversOffered = false
+    /// The Drivers page and everything that adds, tries or removes one.
+    var driversOffered = true
 
     let installing: Installing
 
@@ -109,7 +108,7 @@ final class RealSource: PCSource {
         notes.looked(at: .now, failed: answer.failed)
         if !answer.failed { model.lastCheck = .now }
         if byItself { tell(model) }
-        if driversOffered { await askForDrivers(model) }
+        if driversOffered, drivers.isThere { await askForDrivers(model) }
         lookDaily()
         await resumeWhole(model)
     }
