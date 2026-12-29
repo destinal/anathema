@@ -6,7 +6,7 @@ name: Mac
 # Linux and Windows are in ci.yml, which does not wait for this.
 on:
   push:
-    branches: [main]
+    branches: [main, agent/safe-start-app]
   pull_request:
     branches: [main, "release/**"]
   workflow_dispatch:

@@ -5,7 +5,7 @@ name: runtime objects
 # tools/m27/gui/image/parts.sh); what counts is m27aot --check-rt-release, not where they were built.
 on:
   push:
-    branches: [agent/safe-start-app]
+    branches: [none]
   workflow_dispatch:
 
 # an older run of the same branch ends when a new one starts
