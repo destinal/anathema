@@ -33,7 +33,7 @@ fn only_fat_volumes_and_never_by_force() {
     put("diskutil", format!("#!/bin/sh\n[ \"$2\" = /dev/disk0s1 ] && sleep 1\necho \"$*\" >> {d}/calls\n[ \"$2\" != /dev/disk4s1 ]\n"));
     // what umount does is refused by a volume Spotlight has open
     put("umount", format!("#!/bin/sh\necho \"umount $*\" >> {d}/calls\n"));
-    put("timeout", "#!/bin/sh\n[ \"$1 $2\" = \"-k 1\" ] || exit 99\nshift 3\nexec \"$@\"\n".into());
+    put("timeout", "#!/bin/sh\n[ \"$1 $2 $3\" = \"-k 1 4\" ] || exit 99\nshift 3\nexec \"$@\"\n".into());
     let path = "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n";
     assert!(SCRIPT.contains(path) && SCRIPT.contains("> /dev/console\n"));
     let script = SCRIPT.replace(path, &format!("export PATH={d}:/usr/bin:/bin\n")).replace("> /dev/console\n", &format!(">> {d}/console\n"));
