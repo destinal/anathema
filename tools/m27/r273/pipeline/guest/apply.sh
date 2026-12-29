@@ -140,6 +140,7 @@ fi
 say "== boot-time fixes (anathema-bootfix)"
 inst $W/anathema-bootfix.sh $MP/Library/Anathema/anathema-bootfix 755 0:0
 inst $W/anathema-datavol.sh $MP/Library/Anathema/anathema-datavol 755 0:0
+inst $W/anathema-unmount-fat.sh $MP/usr/libexec/mantashutdownhelper 755 0:0
 inst $W/com.anathema.bootfix.plist $LD/com.anathema.bootfix.plist 644 0:0
 say "== shut down in order when a laptop battery is empty"
 # keep our helper in /Library/Anathema
