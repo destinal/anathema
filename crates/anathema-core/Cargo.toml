@@ -20,6 +20,7 @@ path = "src/main.rs"
 ready-files = []
 
 [dependencies]
+anathema-firmware = { path = "../anathema-firmware" }
 anathema-kc = { path = "../anathema-kc" }
 anathema-media = { path = "../anathema-media" }
 anathema-mediapack = { path = "../anathema-mediapack" }

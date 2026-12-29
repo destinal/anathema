@@ -4,6 +4,7 @@ members = [
     "crates/anathema-core",
     "crates/anathema-driver",
     "crates/anathema-bootlog",
+    "crates/anathema-firmware",
     "crates/anathema-flash",
     "crates/anathema-icondraw",
     "crates/anathema-iconservice",

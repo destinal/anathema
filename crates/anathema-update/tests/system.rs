@@ -2,6 +2,7 @@
 //! the next start must end on one whole version, the person's login keychain must be one that version can open, and
 //! nothing the person saved may be gone.
 #![cfg(unix)]
+use anathema_update::firmware::CardSide;
 use anathema_rootapply::progress;
 use anathema_update::settings::Setting;
 use anathema_update::state::Paths;
@@ -50,6 +51,9 @@ struct Mac {
     no_progress: bool,
     /// this test puts the plugin for new accounts where it wants
     no_plugin: bool,
+    /// its PCI cards
+    pci: Vec<(u16, u16)>,
+    free: Option<u64>,
 }
 
 fn settings() -> Vec<Setting> {
@@ -142,7 +146,7 @@ impl Mac {
         fs::write(r.join(KC), "kc old").unwrap();
         before_prefs().to_file_xml(r.join(PREFS[0])).unwrap();
         fs::set_permissions(r.join(PREFS[0]), fs::Permissions::from_mode(0o640)).unwrap();
-        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: launcher_list() }, no_progress: false, no_plugin: false }
+        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: launcher_list() }, no_progress: false, no_plugin: false, pci: Vec::new(), free: None }
     }
     fn pref(&self, i: usize) -> Option<plist::Dictionary> {
         fs::read(self.root().join(PREFS[i])).ok().map(|b| plist::from_bytes(&b).unwrap())
@@ -168,7 +172,7 @@ impl Mac {
         let s = System { paths: Paths::new(self.root()), session: session.into(), first_uid: uid, before_write: &step, forget_items: &|u, k| {
             assert_eq!(u, uid);
             fs::write(k, fs::read_to_string(k).unwrap().replace("old", "old, less")).unwrap();
-        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap(), pmset: &|a| self.pmset(a), apps: AppSide { boxed: &|| self.version_now() == "new", ..NO_BOXES } };
+        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap(), pmset: &|a| self.pmset(a), apps: AppSide { boxed: &|| self.version_now() == "new", ..NO_BOXES }, cards: CardSide { pci: &|| self.pci.clone(), free: &|_| self.free, list: &firmware::list } };
         let done = catch_unwind(AssertUnwindSafe(|| f(&s))).ok();
         self.each_job_once(before);
         (done, n.get())
@@ -922,4 +926,236 @@ fn the_list_of_the_plugin_stays_inside_it() {
     }
     assert!(!parse("Contents/Info.plist", "abc", "/usr/bin/a"));
     assert!(!parse("Contents/Info.plist", &a, &format!("{LAUNCHER}/Contents/Info.plist")));
+}
+
+/// The firmware of the Wi-Fi card, which the update adds by itself.
+mod firmware {
+    use super::*;
+
+    const DIR: &str = "private/var/db/anathema/firmware";
+    const CARD: (u16, u16) = (0x8086, 0x06f0);
+    const ALL: [&str; 4] = ["LICENCE.w", "chip-Notice.txt", "w.pnvm", "w.ucode"];
+
+    pub fn list() -> serde_json::Value {
+        json!({
+            "dir": format!("/{DIR}"),
+            "licences": [{"name": "LICENCE.w", "sha256": sha(b"terms"), "notices": [{"path": "chip/Notice.txt", "sha256": sha(b"notice")}, {"path": "other/Notice.txt", "sha256": sha(b"other notice")}]},
+                         {"name": "LICENCE.b", "sha256": sha(b"terms b")}, {"name": "LICENCE.n", "sha256": sha(b"terms n"), "dir": "/private/var/db/nvclean"}],
+            "files": [{"file": "w.ucode", "path": "chip/w.ucode", "sha256": sha(b"ucode"), "licence": "LICENCE.w"}, {"file": "w.pnvm", "path": "chip/w.pnvm", "sha256": sha(b"pnvm"), "licence": "LICENCE.w"},
+                      {"file": "other.ucode", "path": "other/w.ucode", "sha256": sha(b"other"), "licence": "LICENCE.w"},
+                      {"file": "b.sfi", "path": "b.sfi", "sha256": sha(b"pnvm"), "licence": "LICENCE.b"}, {"file": "n.bin", "path": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"}],
+            "cards": [{"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:06f0"], "files": ["w.ucode", "w.pnvm"]},
+                      {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:2723"], "files": ["other.ucode"]},
+                      {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:7000"], "on": false, "files": ["other.ucode"]},
+                      {"kexts": ["AnathemaBTFirmware"], "usb": ["8086:06f0"], "files": ["b.sfi"]}, {"kexts": ["NVClean"], "pci": ["10de:2480-24ff"], "files": ["n.bin"]}],
+        })
+    }
+
+    fn all() -> Vec<Vec<u8>> {
+        [&b"terms"[..], b"notice", b"other notice", b"terms b", b"terms n", b"ucode", b"pnvm", b"other", b"nnn"].map(<[u8]>::to_vec).to_vec()
+    }
+
+    /// A Mac with these cards whose update brings `pack`.
+    fn mac(pci: &[(u16, u16)], pack: Vec<u8>) -> Mac {
+        let mut m = Mac::new();
+        m.pci = pci.to_vec();
+        fs::create_dir_all(m.root().join("private/var/db")).unwrap();
+        fs::write(Paths::new(m.root()).whole_system().join("0.1.3/files").join(FIRMWARE), &pack).unwrap();
+        m.parts.files.iter_mut().find(|f| f.path == format!("/{FIRMWARE}")).unwrap().new = Some(sha(&pack));
+        m
+    }
+    fn good(pci: &[(u16, u16)]) -> Mac {
+        mac(pci, anathema_mediapack::firmware::build(&all()).unwrap())
+    }
+    fn there(m: &Mac) -> Vec<String> {
+        let mut n: Vec<String> = fs::read_dir(m.root().join(DIR)).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        n.sort();
+        n
+    }
+    fn forward(s: &System) {
+        s.begin(true).and_then(|_| s.exchange()).unwrap()
+    }
+    fn update(m: &Mac) {
+        m.ready();
+        m.run("a", None, forward).0.unwrap();
+        assert_eq!(m.version("updated"), "new");
+    }
+    fn undo(m: &Mac) {
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert_eq!(m.version("undone"), "old");
+    }
+    /// what the log says of it
+    fn log(m: &Mac) -> String {
+        let r = m.root();
+        let at = Paths::new(&r).log();
+        fs::read_to_string(at).unwrap().lines().filter(|l| l.contains("irmware")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_card_finds_its_firmware_at_the_first_start_and_going_back_leaves_nothing() {
+        let m = good(&[(0x1af4, 0x1000), CARD]);
+        update(&m);
+        assert_eq!(there(&m), ALL, "{}", log(&m));
+        assert_eq!(fs::read(m.root().join(DIR).join("w.ucode")).unwrap(), b"ucode");
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!((mode(m.root().join(DIR).join("w.ucode")), mode(m.root().join(DIR))), (0o644, 0o755));
+        undo(&m);
+        assert!(m.root().join("private/var/db").exists() && !m.root().join("private/var/db/anathema").exists());
+    }
+
+    /// No card, one the list doesn't have, one that is switched off there, a graphics card: those are not for this.
+    #[test]
+    fn no_wifi_card_of_ours_and_nothing_is_added() {
+        for pci in [&[][..], &[(0x8086, 0x1234)], &[(0x8086, 0x7000)], &[(0x10de, 0x2488)]] {
+            let m = good(pci);
+            update(&m);
+            assert!(!m.root().join("private/var/db/anathema").exists() && !m.root().join("private/var/db/nvclean").exists(), "{pci:x?}");
+            undo(&m);
+        }
+    }
+
+    /// Whatever is wrong, the update comes to its end, nothing of the firmware is there, and the log says why.
+    #[test]
+    fn a_fault_here_is_no_fault_of_the_update() {
+        let pack = || anathema_mediapack::firmware::build(&all()).unwrap();
+        let without = |gone: &[u8]| anathema_mediapack::firmware::build(&all().into_iter().filter(|f| f != gone).collect::<Vec<_>>()).unwrap();
+        let mut changed = pack();
+        let at = changed.windows(5).rposition(|w| w == b"ucode").unwrap();
+        changed[at] ^= 1;
+        let mut index = pack();
+        index[70] ^= 1;
+        for (what, pack) in [("a changed file", changed), ("a changed index", index), ("no licence", without(b"terms")), ("no notice", without(b"notice")), ("a file missing", without(b"pnvm")), ("cut off", pack()[..70_000].to_vec()), ("empty", Vec::new()), ("no pack", b"firmware".to_vec())] {
+            let m = mac(&[CARD], pack);
+            update(&m);
+            assert!(!m.root().join("private/var/db/anathema").exists(), "{what}: {:?}", there(&m));
+            assert!(log(&m).contains("no Wi-Fi firmware added"), "{what}: {}", log(&m));
+            undo(&m);
+        }
+        let mut m = good(&[CARD]);
+        m.free = Some(100 << 20);
+        update(&m);
+        assert!(!m.root().join("private/var/db/anathema").exists() && log(&m).contains("almost full"), "{}", log(&m));
+    }
+
+    #[test]
+    fn never_through_a_link_nor_into_a_folder_others_can_write() {
+        for (what, below) in [("the folder", "private/var/db/anathema/firmware"), ("the one above", "private/var/db/anathema")] {
+            let m = good(&[CARD]);
+            let (at, away) = (m.root().join(below), m.root().join("away"));
+            fs::create_dir_all(&away).unwrap();
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(&away, &at).unwrap();
+            update(&m);
+            assert_eq!(fs::read_dir(&away).unwrap().count(), 0, "{what}");
+            assert!(log(&m).contains("no Wi-Fi firmware added"), "{what}: {}", log(&m));
+            undo(&m);
+            assert!(fs::symlink_metadata(&at).unwrap().is_symlink());
+        }
+        let m = good(&[CARD]);
+        fs::create_dir_all(m.root().join(DIR)).unwrap();
+        fs::set_permissions(m.root().join(DIR), fs::Permissions::from_mode(0o777)).unwrap();
+        update(&m);
+        assert!(there(&m).is_empty(), "{:?}", there(&m));
+    }
+
+    /// What was there before stays as it was, on the way there and back.
+    #[test]
+    fn files_that_were_there_stay() {
+        let m = good(&[CARD]);
+        fs::create_dir_all(m.root().join(DIR)).unwrap();
+        for (n, b) in [("LICENCE.w", "terms"), ("w.ucode", "ucode"), ("mine", "mine")] {
+            fs::write(m.root().join(DIR).join(n), b).unwrap();
+        }
+        update(&m);
+        assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "mine", "w.pnvm", "w.ucode"]);
+        undo(&m);
+        // w.ucode was there without its notice; the texts stay as long as a file is under them
+        assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "mine", "w.ucode"]);
+
+        let m = good(&[CARD]);
+        fs::create_dir_all(m.root().join(DIR)).unwrap();
+        fs::write(m.root().join(DIR).join("w.ucode"), "another version").unwrap();
+        update(&m);
+        assert_eq!(there(&m), ["w.ucode"], "{}", log(&m));
+        assert_eq!(fs::read(m.root().join(DIR).join("w.ucode")).unwrap(), b"another version");
+    }
+
+    /// The button may add another card's files under the same licence later: going back leaves them, and the maker's texts.
+    #[test]
+    fn a_licence_stays_while_files_are_under_it() {
+        let m = good(&[CARD]);
+        update(&m);
+        fs::write(m.root().join(DIR).join("other.ucode"), "other").unwrap();
+        undo(&m);
+        assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "other.ucode"]);
+    }
+
+    #[test]
+    fn a_cut_at_every_change() {
+        let count = |ready: &dyn Fn(&Mac), f: &dyn Fn(&System)| {
+            let m = good(&[CARD]);
+            ready(&m);
+            m.run("b", None, |s| f(s)).1
+        };
+        let there_and_back: [(&dyn Fn(&Mac), &dyn Fn(&System)); 2] = [(&|m| m.ready(), &forward), (&update, &|s| s.undo().unwrap())];
+        for (way, (ready, f)) in there_and_back.into_iter().enumerate() {
+            let changes = count(ready, f);
+            assert!(changes > 20, "{changes}");
+            for n in 0..changes {
+                for boot in [BootFiles::New, BootFiles::Old] {
+                    let m = good(&[CARD]);
+                    ready(&m);
+                    assert!(m.run("b", Some(n), |s| f(s)).0.is_none());
+                    starts(&m, boot);
+                    let at = format!("way {way}, cut before change {n} of {changes}, {}", if boot == BootFiles::New { "new" } else { "old" });
+                    // all of it with the new system, nothing with the old one, no half-written file ever
+                    match m.version(&at) {
+                        "new" => assert_eq!(there(&m), ALL, "{at}: {}", log(&m)),
+                        _ => assert!(!m.root().join("private/var/db/anathema").exists(), "{at}: {:?}", there(&m)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// A step that ends the helper each time must not keep the Mac from its new system.
+    #[test]
+    fn a_step_that_never_ends_is_left_out() {
+        let m = good(&[CARD]);
+        m.ready();
+        m.run("a", None, |s| s.begin(true)).0.unwrap().unwrap();
+        for i in 0..2 {
+            let dies = || -> Vec<(u16, u16)> { std::panic::resume_unwind(Box::new("dies")) };
+            let r = m.run(&format!("d{i}"), None, |s| System { paths: s.paths.clone(), session: s.session.clone(), cards: CardSide { pci: &dies, ..s.cards }, ..*s }.exchange());
+            assert!(r.0.is_none());
+            assert_eq!(m.stage(), Stage::Exchanging);
+        }
+        starts(&m, BootFiles::New);
+        assert_eq!(m.version("after"), "new");
+        assert!(!m.root().join("private/var/db/anathema").exists() && log(&m).contains("never came to an end"), "{}", log(&m));
+    }
+
+    /// The list as it is shipped: each Wi-Fi card gets all its files, each with its licence, and nobody else's.
+    #[test]
+    fn every_wifi_card_of_the_real_list() {
+        let raw = anathema_firmware::ours();
+        let list = anathema_firmware::List::of(&raw);
+        let mut n = 0;
+        for c in raw["cards"].as_array().unwrap().iter().filter(|c| c["on"] != false && c["kexts"].as_array().unwrap().iter().any(|k| k == "AnxWiFi80211")) {
+            let id = c["pci"][0].as_str().unwrap();
+            let (v, d) = id.split_once(':').unwrap();
+            let hex = |t: &str| u16::from_str_radix(&t[..4], 16).unwrap();
+            let got = anathema_firmware::for_cards(&raw, "AnxWiFi80211", &[(hex(v), hex(d))]);
+            let places: Vec<_> = got.iter().flat_map(|s| list.get(s).unwrap().1).collect();
+            for f in c["files"].as_array().unwrap() {
+                assert!(places.iter().any(|p| p.name == f.as_str().unwrap()), "{id}: {f}");
+            }
+            for p in &places {
+                assert!(p.part.is_none_or(|x| x == "Wi-Fi card"), "{id}: {} is for a {:?}", p.name, p.part);
+                assert!(places.iter().any(|l| l.part.is_none() && l.name == p.licence), "{id}: {} without {}", p.name, p.licence);
+            }
+            n += 1;
+        }
+        assert!(n > 20, "{n}");
+    }
 }

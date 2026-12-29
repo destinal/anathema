@@ -21,6 +21,8 @@ extern "C" {
     fn IOObjectRelease(object: u32) -> i32;
     fn IOServiceMatching(name: *const c_char) -> *mut std::ffi::c_void;
     fn IOServiceGetMatchingService(main_port: u32, matching: *mut std::ffi::c_void) -> u32;
+    fn IOServiceGetMatchingServices(main_port: u32, matching: *mut std::ffi::c_void, all: *mut u32) -> i32;
+    fn IOIteratorNext(all: u32) -> u32;
 }
 
 /// For how long nobody has pressed a key or moved a mouse; since the start of macOS when nobody has yet.
@@ -39,6 +41,41 @@ pub fn idle() -> Option<std::time::Duration> {
         CFType::wrap_under_create_rule(raw)
     };
     u64::try_from(v.downcast::<CFNumber>()?.to_i64()?).ok().map(std::time::Duration::from_nanos)
+}
+
+/// (vendor, device) of every PCI card.
+pub fn pci_cards() -> Vec<(u16, u16)> {
+    let id = |entry: u32, key: &str| -> Option<u16> {
+        let key = CFString::new(key);
+        // SAFETY: an entry we hold; the property follows the create rule
+        let v = unsafe {
+            let raw = IORegistryEntryCreateCFProperty(entry, key.as_concrete_TypeRef(), kCFAllocatorDefault, 0);
+            if raw.is_null() {
+                return None;
+            }
+            CFType::wrap_under_create_rule(raw)
+        };
+        let d = v.downcast::<CFData>()?;
+        d.bytes().get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let mut all = Vec::new();
+    // SAFETY: plain IOKit calls; the lookup takes the matching dictionary, the list and each entry are released
+    unsafe {
+        let mut list = 0;
+        if IOServiceGetMatchingServices(0, IOServiceMatching(c"IOPCIDevice".as_ptr()), &mut list) != 0 {
+            return all;
+        }
+        loop {
+            let entry = IOIteratorNext(list);
+            if entry == 0 {
+                break;
+            }
+            all.extend(id(entry, "vendor-id").zip(id(entry, "device-id")));
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(list);
+    }
+    all
 }
 
 /// `boot-uuid` of IODeviceTree:/chosen (our loader sets it from xargs.txt).

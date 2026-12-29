@@ -60,13 +60,8 @@ struct Want<'a> {
     cards: Vec<String>,
 }
 
-/// "8086:2723", or "10de:2480-24ff" for a range of devices.
-pub fn takes(rule: &str, vendor: u16, device: u16) -> bool {
-    let hex = |t: &str| u16::from_str_radix(t, 16).ok();
-    let Some((v, d)) = rule.split_once(':') else { return false };
-    let (a, b) = d.split_once('-').unwrap_or((d, d));
-    hex(v) == Some(vendor) && hex(a).zip(hex(b)).is_some_and(|(a, b)| (a..=b).contains(&device))
-}
+pub use anathema_firmware::takes;
+use anathema_firmware::notices;
 
 /// What the PC has: (vendor, device) of its PCI cards; (vendor, product, a Bluetooth controller) of its USB devices.
 #[derive(Default)]
@@ -153,19 +148,13 @@ struct Stick<'a> {
 
 /// The first file of `w` this drive can't give. None of them is of use without its licence.
 fn not_on_stick(w: &Want, stick: Stick) -> Option<anyhow::Error> {
-    let texts = Some(w.licence).filter(|l| l["embedded"] != true).into_iter().chain(notices(w));
+    let texts = Some(w.licence).filter(|l| l["embedded"] != true).into_iter().chain(notices(w.licence, &w.files));
     texts.chain(w.files.iter().copied()).find_map(|f| (stick.read)(s(f, "sha256")).with_context(|| place(f).to_string()).err())
 }
 
 /// The path at linux-firmware, or the name of a file out of a package.
 fn place(f: &Value) -> &str {
     f["path"].as_str().unwrap_or(s(f, "file"))
-}
-
-/// The notice of a chip lies beside its files.
-fn notices<'a>(w: &'a Want) -> impl Iterator<Item = &'a Value> {
-    let folder = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string());
-    w.licence["notices"].as_array().into_iter().flatten().filter(move |n| w.files.iter().any(|f| folder(s(f, "path")) == folder(s(n, "path"))))
 }
 
 fn save(target: &Path, b: &[u8]) -> Result<()> {
@@ -340,7 +329,7 @@ fn take(l: &List, d: &Path, want: &[Want], stick: Option<Stick>) -> Result<()> {
         } else {
             get(l, s(w.licence, "path"), &file, sha, stick).with_context(|| format!("the licence {name}"))?;
         }
-        for n in notices(w) {
+        for n in notices(w.licence, &w.files) {
             get(l, s(n, "path"), &d.join(s(n, "path").replace('/', "-")), s(n, "sha256"), stick)?;
         }
         // a maker's package is large: only for what the firmware file doesn't have
@@ -456,7 +445,7 @@ impl<'a> Installed<'a> {
         let mut out = Vec::new();
         for w in &want {
             out.push(d.join(s(w.licence, "name")));
-            out.extend(notices(w).map(|n| d.join(s(n, "path").replace('/', "-"))));
+            out.extend(notices(w.licence, &w.files).map(|n| d.join(s(n, "path").replace('/', "-"))));
             out.extend(w.files.iter().map(|f| d.join(s(f, "file"))));
         }
         Ok(out)

@@ -233,7 +233,7 @@ impl Pc {
         self.helper("one", power, |u| u.apply(dir.to_str().unwrap())).0
     }
     fn stage_now(&self) -> Option<Stage> {
-        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| (), pmset: &|_| None, apps: anathema_update::system::NO_BOXES };
+        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| (), pmset: &|_| None, apps: anathema_update::system::NO_BOXES, cards: anathema_update::firmware::NO_CARDS };
         s.stage().unwrap().map(|x| x.1)
     }
     fn menu_changed(&self) -> bool {
