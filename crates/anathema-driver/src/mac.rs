@@ -632,6 +632,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_program_in_a_sandbox_is_told_apart() {
+        let at = std::env::temp_dir().join(format!("anathema-sb-{}", std::process::id()));
+        let _ = std::fs::remove_file(&at);
+        let l = UnixListener::bind(&at).unwrap();
+        let seen = |mut c: Command| {
+            let mut child = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let (s, _) = l.accept().unwrap();
+            let r = sandboxed(s.as_raw_fd());
+            let _ = child.kill();
+            let _ = child.wait();
+            r
+        };
+        let mut free = Command::new("/usr/bin/nc");
+        free.arg("-U").arg(&at);
+        let mut kept = Command::new("/usr/bin/sandbox-exec");
+        kept.args(["-p", "(version 1)(allow default)", "/usr/bin/nc", "-U"]).arg(&at);
+        let both = (seen(free), seen(kept));
+        let _ = std::fs::remove_file(&at);
+        assert_eq!(both, (false, true));
+    }
+
+    #[test]
     fn the_names_of_the_boards_parts() {
         let text = "+-o A@0 <class IOACPIPlatformDevice>\n  | {\n  |   \"name\" = <\"PNP0C50\">\n  |   \"compatible\" = <\"ACPI0C50\",\"PNP0C51\">\n  | }\n";
         assert_eq!(acpi_names(text), ["PNP0C50", "ACPI0C50", "PNP0C51"]);
