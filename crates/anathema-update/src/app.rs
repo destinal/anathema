@@ -539,7 +539,10 @@ impl Updater<'_> {
         for exe in ["Anathema", "anathema-update-helper", "anathema-driver"].into_iter().take(if has_driver { 3 } else { 2 }) {
             self.runner
                 .self_check(&unpacked.join("Contents/MacOS").join(exe), CHECK_TIMEOUT)
-                .map_err(|e| format!("The new app failed its self check ({exe}: {e})."))?;
+                .map_err(|e| {
+                    self.log(&format!("{exe} failed its self check: {e}"));
+                    "The new Anathema app doesn't start on this PC, so you keep the one you have. Try again when the next version is out.".to_string()
+                })?;
         }
 
         self.set("working", "apply-app", version, "swap", 0.8, "Switching to the new version.");
