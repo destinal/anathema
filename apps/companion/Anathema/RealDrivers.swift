@@ -71,11 +71,12 @@ extension RealSource {
                                   maker: driver.maker?.signer, bytes: 0, verdict: .unknown)
             file.fromAnathema = driver.maker?.anathema == true
             return AddedDriver(file: file, state: kind, added: driver.since.flatMap(dates.date) ?? .now,
-                               running: driver.running, reason: driver.reason)
+                               running: driver.running, reason: driver.reason, inUse: driver.inUse,
+                               instead: driver.deviceHas.flatMap { $0.id == driver.id ? nil : $0.name })
         }
         facts.builtInDrivers = (state.builtin ?? []).map { driver in
-            let by = state.drivers.first { $0.id == driver.replacedBy }?.name
-            let about = by.map { "\($0) runs in its place" }
+            let by = state.drivers.first { $0.id == driver.replacedBy }
+            let about = by.map { $0.inUse == false ? "\($0.name) replaces it, but isn't in use" : "\($0.name) runs in its place" }
                 ?? (driver.inUse == true ? "In use on this PC" : driver.inUse == false ? "Not used on this PC" : "Comes with Anathema")
             return BuiltInDriver(name: driver.name, about: about, version: driver.version, running: driver.inUse != false)
         }

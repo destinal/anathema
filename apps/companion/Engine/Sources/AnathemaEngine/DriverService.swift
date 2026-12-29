@@ -31,7 +31,12 @@ public struct DriverState: Decodable, Sendable, Equatable {
         public var reason: String?
         public var running: Bool
         public var since: String?
+        /// Whether a part of this PC is using it. Nil when that isn't known.
+        public var inUse: Bool?
+        /// Who runs the part in this start: this driver, or the one it was to stand in for.
+        public var deviceHas: Holder?
     }
+    public struct Holder: Decodable, Sendable, Equatable { public var id, name: String }
     public struct BuiltIn: Decodable, Sendable, Equatable {
         public var id, name, version: String
         public var inUse: Bool?
@@ -67,6 +72,8 @@ public struct DriverState: Decodable, Sendable, Equatable {
             var d = $0; d.name = shown(d.name); d.version = shown(d.version); d.file = shown(d.file)
             let signer = d.maker?.signer.map(shown)
             d.maker?.signer = signer
+            let holder = d.deviceHas.map { Holder(id: $0.id, name: shown($0.name)) }
+            d.deviceHas = holder
             return d
         }
         state.builtin = state.builtin?.map { var b = $0; b.name = shown(b.name); b.version = shown(b.version); return b }

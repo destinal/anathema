@@ -168,12 +168,21 @@ struct AddedDriver: Identifiable, Equatable {
     /// Whether it is in use in this start.
     var running = true
     var reason: String?
+    /// False: it was added for this start, but no part of this PC is using it, as when it didn't load.
+    var inUse: Bool?
+    /// The driver that runs the part in its place.
+    var instead: String?
+
+    var unused: Bool { running && inUse == false && (state == .kept || state == .trying) }
+    var unusedWhy: String {
+        instead.map { "\($0) runs the part instead." } ?? "It may not have started, or this PC has no part for it."
+    }
 
     var about: String {
         switch state {
         case .waiting: "Starts with the next restart"
         case .trying: "On trial, until you restart"
-        case .kept: running ? "On since \(added.formatted(date: .abbreviated, time: .omitted))" : "On from the next restart"
+        case .kept: unused ? "On, but not in use. \(unusedWhy)" : running ? "On since \(added.formatted(date: .abbreviated, time: .omitted))" : "On from the next restart"
         case .leaving: "Gone after the next restart"
         case .leftOut: "Left out, because this PC didn't start well with it"
         case .trialOver: "Off, because nobody chose to keep it. To try it again, add the file again."

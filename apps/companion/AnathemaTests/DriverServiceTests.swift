@@ -132,6 +132,29 @@ nonisolated private final class Steps: @unchecked Sendable {
         }
     }
 
+    /// Added to the next start is not the same as working: a driver that didn't load must not be shown as in use.
+    @Test func aDriverThatDidNotStartIsNotShownAsInUse() throws {
+        func facts(_ more: String, state: String = "kept", builtin: String = "") throws -> PCFacts {
+            let json = """
+            {"v":1,"ready":true,"restart_needed":false,"notice":null,
+             "drivers":[{"id":"org.a","name":"Mine","version":"1","file":"a.zip","state":"\(state)","running":true,\(more)}],"builtin":[\(builtin)]}
+            """
+            var facts = PCFacts()
+            source().apply(try #require(DriverState.parse(Data(json.utf8))), to: &facts)
+            return facts
+        }
+        let dead = try #require(try facts(#""in_use":false,"device_has":null"#).addedDrivers.first)
+        #expect(dead.unused && dead.about == "On, but not in use. It may not have started, or this PC has no part for it.")
+        let other = try facts(#""in_use":false,"device_has":{"id":"net.re","name":"AnathemaRE"}"#, state: "on-trial",
+                              builtin: #"{"id":"net.re","name":"AnathemaRE","version":"1","in_use":false,"replaced_by":"org.a"}"#)
+        #expect(other.addedDrivers.first?.unusedWhy == "AnathemaRE runs the part instead.")
+        #expect(other.builtInDrivers.first?.about == "Mine replaces it, but isn't in use")
+        for working in [#""in_use":true,"device_has":{"id":"org.a","name":"Mine"}"#, #""in_use":null"#] {
+            let driver = try #require(try facts(working).addedDrivers.first)
+            #expect(!driver.unused && driver.about.hasPrefix("On since"), "\(working)")
+        }
+    }
+
     @Test func everyCheckSample() throws {
         for name in try names("check-") {
             let check = try #require(DriverCheck.parse(sample(name)), "\(name)")

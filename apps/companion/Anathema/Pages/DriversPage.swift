@@ -74,7 +74,9 @@ struct DriversPage: View {
                         DriverTile(file: driver.file, size: 40)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(trying ? "Does “\(driver.file.name)” work?" : "“\(driver.file.name)” is ready to try").font(.headline)
-                            Text(trying ? "It's on for this start only. If you do nothing, it's gone after the next restart." : "Restart, and it's on for one start.")
+                            Text(!trying ? "Restart, and it's on for one start."
+                                 : driver.unused ? "It isn't in use. \(driver.unusedWhy) If you do nothing, it's gone after the next restart."
+                                 : "It's on for this start only. If you do nothing, it's gone after the next restart.")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
@@ -297,7 +299,7 @@ private struct AddedRow: View {
             DriverTile(file: driver.file, off: driver.state.isOff)
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(driver.file.name) \(driver.file.version)")
-                Text(driver.about).font(.subheadline).foregroundStyle(driver.state.isTrouble ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                Text(driver.about).font(.subheadline).foregroundStyle(driver.state.isTrouble || driver.unused ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
             }
             Spacer()
             if driver.state != .leaving, model.canChangeDrivers { Button("Remove…") { removing = driver } }
