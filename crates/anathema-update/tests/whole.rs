@@ -995,7 +995,6 @@ fn an_early_end_in_order() {
 /// get in still have their three starts.
 #[test]
 fn a_start_without_people_does_not_count() {
-    use anathema_update::trial::Trial;
     let pc = Pc::new();
     changed_over(&pc);
     let run = |n: usize, somebody: bool| {
