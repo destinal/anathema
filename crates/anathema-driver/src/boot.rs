@@ -5,9 +5,9 @@
 use anathema_media::hash::sha256;
 use anathema_update::blockdev::Dev;
 use anathema_update::esp::EspOpener;
-use anathema_update::updater::{open_fs, remove_if, whole};
+use anathema_update::updater::{open_fs, remove_if, whole, Root};
 use anathema_xboot::added::{self, Record, KEPT, PLACES, RECORD_LEN, TRIAL};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 pub const USUAL: &str = "anathema/xkc.bin";
 /// Left free for the loader's own notes.
@@ -53,6 +53,26 @@ impl Write for Unwritten {
     }
 }
 
+/// `whole`, but what the drive (not the file system on it) has against reading is an error.
+fn or_the_drive_failed(root: &Root, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let read = || -> std::io::Result<_> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        for e in root.open_dir(dir)?.iter() {
+            let e = e?;
+            if e.is_file() && e.file_name().eq_ignore_ascii_case(name) {
+                let mut b = Vec::new();
+                e.to_file().read_to_end(&mut b)?;
+                return Ok((b.len() as u64 == e.len()).then_some(b));
+            }
+        }
+        Ok(None)
+    };
+    match read() {
+        Err(e) if e.raw_os_error().is_none() => Ok(None),
+        r => r,
+    }
+}
+
 pub struct Boot<'a>(pub &'a dyn EspOpener);
 
 fn text<E: std::fmt::Display>(e: E) -> String {
@@ -66,8 +86,12 @@ impl Boot<'_> {
         Ok(data)
     }
 
+    /// The record in `path`. A drive that fails to read it is an error: `None` lets go of the collection it names. One that
+    /// is cut short or says nothing is `None`, for the loader too.
     pub fn record(&self, path: &str) -> Result<Option<Record>, String> {
-        Ok(self.read(path)?.and_then(|r| Record::parse(&r)))
+        let fs = open_fs(self.0)?;
+        let data = or_the_drive_failed(&fs.root_dir(), path).map_err(|e| format!("Could not read {path}: {e}"))?;
+        Ok(data.and_then(|r| Record::parse(&r)))
     }
 
     /// Writes over the record in place. A new file starts switched off, so that its first use is one sector too.
@@ -178,9 +202,10 @@ impl Boot<'_> {
 
     /// Takes away collections no record names.
     pub fn tidy(&self) -> Result<(), String> {
-        let used: Vec<String> = [TRIAL, KEPT].iter().filter_map(|p| self.record(p).ok().flatten()).map(|r| r.file).collect();
+        // a record that can't be read may name one of them: then nothing is taken away
+        let used = [self.record(TRIAL)?, self.record(KEPT)?].map(|r| r.map(|r| r.file));
         let fs = open_fs(self.0)?;
-        let r = PLACES.iter().filter(|p| !used.iter().any(|u| u == *p)).try_for_each(|p| remove_if(&fs.root_dir(), p));
+        let r = PLACES.iter().filter(|p| !used.iter().any(|u| u.as_deref() == Some(**p))).try_for_each(|p| remove_if(&fs.root_dir(), p));
         fs.unmount().map_err(text)?;
         r?;
         self.0.settle()

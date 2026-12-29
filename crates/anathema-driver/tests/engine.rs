@@ -22,11 +22,32 @@ use support::*;
 const KPI: &str = "com.apple.kpi.iokit";
 const USUAL: &str = "anathema/xkc.bin";
 
+thread_local! {
+    /// The drive fails to read a record that names a collection (not the folders around it).
+    static BAD_SECTOR: std::cell::Cell<Sector> = const { std::cell::Cell::new(Sector::Good) };
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sector {
+    Good,
+    Bad,
+    /// bad as soon as a record is written
+    BadOnceWritten,
+}
+
+fn names_a_collection(b: &[u8]) -> bool {
+    b.chunks(512).any(|s| s.starts_with(b"base="))
+}
+
 /// A disk whose power goes after so many writes: what comes later is not on it.
 struct Disk(fs::File, Arc<AtomicI64>);
 impl Read for Disk {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(b)
+        let n = self.0.read(b)?;
+        if BAD_SECTOR.get() == Sector::Bad && names_a_collection(&b[..n]) {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(n)
     }
 }
 impl Seek for Disk {
@@ -40,6 +61,9 @@ impl Write for Disk {
             return Err(std::io::Error::other("no power"));
         }
         self.0.write_all(b)?;
+        if BAD_SECTOR.get() == Sector::BadOnceWritten && names_a_collection(b) {
+            BAD_SECTOR.set(Sector::Bad);
+        }
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -511,6 +535,138 @@ fn what_the_report_and_the_list_say() {
     s.e.remove(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
     let d = s.state()["drivers"][0].clone();
     assert_eq!((d["state"].clone(), d["in_use"].clone(), anathema_driver::words::unused(&d)), (json!("removing"), json!(false), String::new()));
+}
+
+/// Something comes between the password and the write: the driver is still kept, and can be removed later.
+#[test]
+fn a_removal_that_fails_can_be_asked_for_again() {
+    let s = system("again");
+    let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+    for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+        assert_eq!(s.try_it(&k)["ok"], true);
+        s.restart(false);
+        s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+    }
+    s.restart(false);
+    let kept = ["1.0 kept true", "1.0 kept true"];
+    assert_eq!(s.states(), kept);
+    let usual = Boot(&s.e.world.esp).read(USUAL).unwrap().unwrap();
+    // an update brings another collection while the password is typed
+    let mut other = usual.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "password" { put_file(s.img(), USUAL, &other) }));
+    assert_eq!((r["code"].clone(), s.states()), (json!("update-waiting"), kept.map(String::from).to_vec()));
+    put_file(s.img(), USUAL, &usual);
+    // the boot partition takes no writes
+    let noted = || serde_json::from_slice::<Value>(&fs::read(s.d.join("Drivers/store.json")).unwrap()).unwrap()["drivers"].clone();
+    let before = noted();
+    let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { s.power.store(0, SeqCst) }));
+    s.power.store(i64::MAX, SeqCst);
+    assert_eq!((r["ok"].clone(), s.states()), (json!(false), kept.map(String::from).to_vec()), "{r}");
+    assert_eq!(noted(), before);
+    let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |_| {}));
+    assert_eq!((r["ok"].clone(), s.states()), (json!(true), vec!["1.0 kept true".to_string(), "1.0 removing true".to_string()]), "{r}");
+}
+
+/// The boot partition can't be opened for a moment: that is no reason to take a collection for one nobody needs.
+#[test]
+fn tidying_up_needs_to_read_the_records() {
+    struct Shy<'a>(&'a Image, AtomicU32);
+    impl EspOpener for Shy<'_> {
+        fn open(&self) -> Result<Box<dyn Dev>, String> {
+            if self.1.fetch_add(1, SeqCst) < 2 { Err("busy".into()) } else { self.0.open() }
+        }
+    }
+    let s = system("shy");
+    s.try_it(&s.mine("1.0"));
+    let file = Boot(&s.e.world.esp).record(added::TRIAL).unwrap().unwrap().file;
+    assert_eq!(Boot(&Shy(&s.e.world.esp, AtomicU32::new(0))).tidy(), Err("busy".into()));
+    assert!(Boot(&s.e.world.esp).read(&file).unwrap().is_some());
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+}
+
+/// The same when the drive fails under the record itself: nothing is taken away, and nothing written over it.
+#[test]
+fn a_record_the_drive_fails_to_read_is_not_an_empty_one() {
+    let s = system("sector");
+    s.try_it(&s.mine("1.0"));
+    s.restart(false);
+    s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    let boot = Boot(&s.e.world.esp);
+    let file = boot.record(added::KEPT).unwrap().unwrap().file;
+    let is = boot.read(&file).unwrap().unwrap();
+    BAD_SECTOR.set(Sector::Bad);
+    let (tidied, wrote) = (boot.tidy(), boot.put(added::KEPT, b"another", "base", "Another"));
+    BAD_SECTOR.set(Sector::Good);
+    assert!(tidied.is_err() && wrote.is_err(), "{tidied:?} {wrote:?}");
+    assert!(boot.read(&file).unwrap() == Some(is));
+    assert_eq!(s.restart(false), Some(added::Kind::Kept));
+    // a record that can be read and says nothing is no reason to stop
+    put_file(s.img(), added::KEPT, b"half a rec");
+    assert_eq!((boot.record(added::KEPT), boot.tidy()), (Ok(None), Ok(())));
+}
+
+/// Nobody can say which record is there after a removal that failed: the next start looks, and goes by it.
+#[test]
+fn after_a_removal_that_nobody_can_read_back_the_next_start_decides() {
+    for (sector, then) in [(Sector::Bad, vec!["1.0 kept true", "1.0 kept true"]), (Sector::BadOnceWritten, vec!["1.0 kept false"])] {
+        let s = system(if sector == Sector::Bad { "unread-old" } else { "unread-new" });
+        let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+        for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+            s.try_it(&k);
+            s.restart(false);
+            s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+        }
+        s.restart(false);
+        let r = s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { BAD_SECTOR.set(sector) });
+        BAD_SECTOR.set(Sector::Good);
+        assert!(r.is_err());
+        assert_eq!(s.states(), ["1.0 kept true", "1.0 removing true"]);
+        assert_eq!(s.restart(false), Some(added::Kind::Kept));
+        assert_eq!(s.states(), then);
+        s.e.good_start().unwrap();
+        // it joined the ones that stay anew, not knowing the collection that is there
+        assert_eq!(s.restart(false), Some(added::Kind::Kept));
+        assert_eq!(s.states(), then.iter().map(|_| "1.0 kept true").collect::<Vec<_>>());
+    }
+}
+
+/// The new record is written, only the tidying after it fails: what is noted has to be what is there.
+#[test]
+fn a_removal_whose_tidying_fails_is_still_noted() {
+    let s = system("untidy");
+    let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+    for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+        s.try_it(&k);
+        s.restart(false);
+        s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+    }
+    s.restart(false);
+    let on_disk = || Boot(&s.e.world.esp).record(added::KEPT).unwrap().unwrap().sha256;
+    let (old, before) = (on_disk(), fs::read(s.img()).unwrap());
+    let store = s.d.join("Drivers/store.json");
+    let noted = fs::read(&store).unwrap();
+    let remove_with = |writes: i64| {
+        let r = s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { s.power.store(writes, SeqCst) });
+        let used = writes - s.power.swap(i64::MAX, SeqCst);
+        let kept: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+        let now = (on_disk(), kept["kept"].clone());
+        fs::write(s.img(), &before).unwrap();
+        fs::write(&store, &noted).unwrap();
+        (r.is_ok(), used, now)
+    };
+    let (ok, all, _) = remove_with(i64::MAX);
+    assert!(ok);
+    let mut seen = false;
+    // the power goes before each of the last writes
+    for n in (all - 40).max(0)..all {
+        let (ok, _, (there, kept)) = remove_with(n);
+        if !ok && there != old {
+            assert_eq!(kept, json!(there), "{n} of {all}");
+            seen = true;
+        }
+    }
+    assert!(seen, "no failure after the new record left it noted");
 }
 
 #[test]

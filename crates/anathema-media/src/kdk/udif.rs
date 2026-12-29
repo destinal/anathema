@@ -48,7 +48,7 @@ fn parse_mish(d: &[u8], data_fork: u64) -> Result<(u64, Vec<Chunk>)> {
     let sectors = be64(d, 16)?;
     let data_offset = be64(d, 24)?;
     let n = be32(d, 200)? as usize;
-    let mut chunks = Vec::with_capacity(n);
+    let mut chunks = Vec::with_capacity(n.min(d.len() / 40)); // `n` is only what the file says
     for i in 0..n {
         let c = 204 + 40 * i;
         let kind = be32(d, c)?;
@@ -214,5 +214,21 @@ impl ReadAt for PartitionReader {
 
     fn len(&self) -> u64 {
         self.len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Room for as many chunks as a damaged table claims is more memory than a PC has, which ends the program.
+    #[test]
+    fn a_table_that_claims_more_than_it_has_is_an_error() {
+        let mut d = vec![0; 204 + 40];
+        d[..4].copy_from_slice(b"mish");
+        d[200..204].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(parse_mish(&d, 0).unwrap().1.len(), 1);
+        d[200..204].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_mish(&d, 0).is_err());
     }
 }

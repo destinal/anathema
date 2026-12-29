@@ -248,7 +248,13 @@ impl<'a> Pbzm<'a> {
     }
 }
 
+/// A decoder that panics is an error of its chunk: with one worker gone and the others alive, whoever waits for the chunk
+/// would wait for ever.
 fn decode_chunk(usize_: u64, data: Vec<u8>) -> Result<Vec<u8>> {
+    std::panic::catch_unwind(move || decode_any(usize_, data)).unwrap_or_else(|_| Err(anyhow!("pbzm chunk: the decoder crashed")))
+}
+
+fn decode_any(usize_: u64, data: Vec<u8>) -> Result<Vec<u8>> {
     if data.len() as u64 == usize_ {
         return Ok(data);
     }
@@ -1612,6 +1618,25 @@ mod tests {
         // after the fork stream the extent stays zero
         let csize = spec.forks[0].1 as usize;
         assert!(img[0x10000 + csize..0x30000].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_chunk_that_crashes_its_decoder_is_an_error_for_whoever_waits() {
+        // no memory has the size its header promises
+        let xz = [0xfd, b'7', b'z', b'X', b'Z', 0, 0, 0].to_vec();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let a = Readahead::new(2);
+            for (i, c) in [(u64::MAX, xz), (1, vec![7])].into_iter().enumerate() {
+                a.jobs.as_ref().unwrap().send((i, c.0, c.1)).unwrap();
+            }
+            let mut got: Vec<_> = (0..2).map(|_| a.results.recv().unwrap()).collect();
+            got.sort_by_key(|g| g.0);
+            let _ = tx.send(got.into_iter().map(|(_, r)| r.map_err(|e| e.to_string())).collect::<Vec<_>>());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it hangs");
+        assert!(got[0].as_ref().unwrap_err().contains("crashed"), "{got:?}");
+        assert_eq!(got[1], Ok(vec![7]));
     }
 
     #[test]
