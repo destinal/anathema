@@ -9,10 +9,56 @@ public enum Safety {
         return model.isEmpty ? d.id : model
     }
 
-    /// The text the helper asks for, exact and case sensitive. Only whitespace around the typed text is forgiven.
-    public static func nameMatches(typed: String, drive: Drive) -> Bool {
-        let asked = drive.confirm.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !asked.isEmpty && typed.trimmingCharacters(in: .whitespacesAndNewlines) == asked
+    public enum TypedResult: String, Sendable { case accepted, incomplete, wrong, alike }
+
+    /// What was typed against the text the helper asks for. Capitals, spaces at the ends and characters that look
+    /// alike (0 O, 1 I l, 2 Z, 5 S, 8 B) are forgiven while only the picked drive can be meant; the helper is still
+    /// given its own text. `attached` is every drive that is listed, the picked one may be among them.
+    /// The same rule as NameMatch.cs, with the cases of apps/shared/confirm-cases.json.
+    public static func checkTyped(_ typed: String, drive: Drive, attached: [Drive]) -> TypedResult {
+        let asked = tidy(drive.confirm)
+        let entry = tidy(typed)
+        if asked.isEmpty { return .incomplete }
+        if entry == asked { return .accepted }
+        let loose = fold(entry)
+        if loose == fold(asked) {
+            return attached.contains { $0.id != drive.id && couldMean(loose, $0) } ? .alike : .accepted
+        }
+        return entry.unicodeScalars.count < asked.unicodeScalars.count ? .incomplete : .wrong
+    }
+
+    public static func nameMatches(typed: String, drive: Drive, attached: [Drive]) -> Bool {
+        checkTyped(typed, drive: drive, attached: attached) == .accepted
+    }
+
+    private static func tidy(_ s: String) -> String {
+        s.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+    }
+
+    private static func fold(_ s: String) -> String {
+        var out = String.UnicodeScalarView()
+        for c in tidy(s).unicodeScalars {
+            let lower = c.properties.lowercaseMapping.unicodeScalars
+            switch lower.count == 1 ? lower.first! : c {
+            case "0": out.append("o")
+            case "1", "i": out.append("l")
+            case "2": out.append("z")
+            case "5": out.append("s")
+            case "8": out.append("b")
+            case let other: out.append(other)
+            }
+        }
+        return String(out)
+    }
+
+    /// Whether the folded entry also reads as `d`: its text, or its name and any end of its serial number.
+    private static func couldMean(_ loose: String, _ d: Drive) -> Bool {
+        if loose == fold(d.confirm) { return true }
+        let start = fold(name(for: d)) + " "
+        guard loose.hasPrefix(start) else { return false }
+        let rest = String(loose.dropFirst(start.count))
+        let serial = String(d.serial.filter { $0.isASCII && ($0.isLetter || $0.isNumber) })
+        return !rest.isEmpty && fold(serial).hasSuffix(rest)
     }
 
     /// Only drives the helper says may be written, in a steady order.

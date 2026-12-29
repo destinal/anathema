@@ -41,5 +41,7 @@ static inline bool anaDriverFits(const char *path)
 	}
 	if (!strcmp(name, "libvulkan_radeon.dylib")) // andrm_iokit.c
 		return anaService(IOServiceMatching("AnathemaRadeon"));
+	if (!strcmp(name, "libvulkan_svga3d.dylib")) // anasvga_iokit.c; the service is there only with the boot argument ansvga3d=1
+		return anaService(IOServiceMatching("AnathemaSVGA3D"));
 	return true;
 }

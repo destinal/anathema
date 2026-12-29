@@ -371,7 +371,7 @@ fi
 # M27_WIFI_RTW89=1 (with M27_WIFI) adds the Realtek backend: RTL8852AE (10ec:8852, 10ec:a85a) and RTL8852CE (10ec:c852). Tested only on an emulated card too.
 # Realtek's firmware (2.7 MB) is fetched and embedded the same way; its licence and the driver's go next to the stick.
 # M27_WIFI_RTW88=1 (with M27_WIFI) adds Realtek's Wi-Fi 5 cards: RTL8821CE (10ec:c821, b821), RTL8822BE (b822), RTL8822CE
-# (c822, c82f) and RTL8723DE (d723). Tested only on an emulated RTL8821CE. Their firmware (0.5 MB) comes the same way.
+# (c822, c82f), RTL8723DE (d723) and RTL8723BE (b723). Tested only on an emulated RTL8821CE. Their firmware (0.5 MB) comes the same way.
 [ "${M27_WIFI:-}" = 1 ] && M27_WIFI=intel   # as 70-stick.sh and the docs: 1 means intel
 case ${M27_WIFI:-} in
   "") ;;
@@ -410,7 +410,7 @@ case ${M27_WIFI:-} in
       cp "$M27T/kext/AnathemaWiFi/src/rtw89/linux/LICENSE.BSD-3-Clause" "$S/LICENSE.rtw89-BSD-3-Clause"
     fi
     if [ "${M27_WIFI_RTW88:-0}" = 1 ]; then
-      log "Realtek RTL8821CE/8822BE/8822CE/8723DE firmware (linux-firmware, pinned)"
+      log "Realtek RTL8821CE/8822BE/8822CE/8723DE/8723BE firmware (linux-firmware, pinned)"
       python3 -I "$M27T/drivers/wifi/fetch_firmware_rtw88.py" "$WORK/fw/rtw88" >&2 || die "Realtek Wi-Fi 5 firmware download failed"
       export RTW88_FW_DIR=$WORK/fw/rtw88
       cp "$RTW88_FW_DIR/LICENCE.rtlwifi_firmware.txt" "$S/LICENCE.rtlwifi_firmware.txt"

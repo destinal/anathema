@@ -1,0 +1,676 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 05:19:24 -0700
+Subject: [PATCH] svga, lavapipe: a heap that grows with what is allocated; a
+ full card is a message, not an abort
+
+---
+ src/gallium/drivers/svga/svga_context.c       | 13 ++-
+ src/gallium/drivers/svga/svga_context.h       | 19 ++++-
+ src/gallium/drivers/svga/svga_pipe_clear.c    |  4 +-
+ src/gallium/drivers/svga/svga_pipe_query.c    |  8 +-
+ .../drivers/svga/svga_resource_buffer.h       |  2 +-
+ .../svga/svga_resource_buffer_upload.c        |  3 -
+ .../drivers/svga/svga_resource_texture.c      |  2 +-
+ src/gallium/drivers/svga/svga_screen_cache.c  |  4 +-
+ src/gallium/drivers/svga/svga_state.c         |  2 +-
+ src/gallium/frontends/lavapipe/asv_bind.c     |  2 +-
+ src/gallium/frontends/lavapipe/asv_heap.c     | 85 ++++++++++++++-----
+ src/gallium/frontends/lavapipe/asv_heap.h     | 14 ++-
+ src/gallium/frontends/lavapipe/lvp_execute.c  | 32 +++----
+ src/gallium/frontends/lavapipe/lvp_image.c    |  3 +-
+ src/gallium/winsys/svga/drm/anasvga_iokit.c   | 22 +++++
+ src/gallium/winsys/svga/drm/vmw_context.c     |  3 +-
+ 16 files changed, 157 insertions(+), 61 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_context.c b/src/gallium/drivers/svga/svga_context.c
+index 897a619..f5f4afe 100644
+--- a/src/gallium/drivers/svga/svga_context.c
++++ b/src/gallium/drivers/svga/svga_context.c
+@@ -519,7 +519,18 @@ svga_hwtnl_flush_retry(struct svga_context *svga)
+    enum pipe_error ret = PIPE_OK;
+ 
+    SVGA_RETRY_OOM(svga, ret, svga_hwtnl_flush(svga->hwtnl));
+-   assert(ret == PIPE_OK);
++   svga_check_done(ret, "draw");
++}
++
++
++void
++svga_command_dropped(const char *where, enum pipe_error ret)
++{
++   static unsigned said;
++
++   if (p_atomic_inc_return(&said) <= 8)
++      fprintf(stderr, "anathema svga: %s left out, the card has no room (%d)\n",
++              where, ret);
+ }
+ 
+ 
+diff --git a/src/gallium/drivers/svga/svga_context.h b/src/gallium/drivers/svga/svga_context.h
+index 9b555e1..7d46615 100644
+--- a/src/gallium/drivers/svga/svga_context.h
++++ b/src/gallium/drivers/svga/svga_context.h
+@@ -1081,6 +1081,21 @@ svga_get_time(struct svga_context *svga)
+ /**
+  * Enter retry processing after hitting out-of-command space
+  */
++/**
++ * A command that could not be given even with an empty command buffer: the
++ * card's memory is full. All programs share it, so this happens to healthy
++ * ones as well; the command is left out and the program goes on.
++ */
++void
++svga_command_dropped(const char *where, enum pipe_error ret);
++
++static inline void
++svga_check_done(enum pipe_error ret, const char *where)
++{
++   if (unlikely(ret != PIPE_OK))
++      svga_command_dropped(where, ret);
++}
++
+ static inline void
+ svga_retry_enter(struct svga_context *svga)
+ {
+@@ -1104,7 +1119,7 @@ svga_retry_exit(struct svga_context *svga)
+ 
+ /**
+  * Perform a function call, and on failure flush the context and retry,
+- * asserting that the retry succeeded. On return, the boolean argument
++ * reporting when the retry failed too. On return, the boolean argument
+  * _retried indicates whether the function call was retried or not.
+  */
+ #define SVGA_RETRY_CHECK(_svga, _func, _retried)       \
+@@ -1117,7 +1132,7 @@ svga_retry_exit(struct svga_context *svga)
+          svga_retry_enter(_svga);                      \
+          svga_context_flush(_svga, NULL);              \
+          ret = (_func);                                \
+-         assert(ret == PIPE_OK);                       \
++         svga_check_done(ret, __func__);               \
+          svga_retry_exit(_svga);                       \
+       }                                                \
+    } while(0)
+diff --git a/src/gallium/drivers/svga/svga_pipe_clear.c b/src/gallium/drivers/svga/svga_pipe_clear.c
+index 915286d..871c18d 100644
+--- a/src/gallium/drivers/svga/svga_pipe_clear.c
++++ b/src/gallium/drivers/svga/svga_pipe_clear.c
+@@ -257,7 +257,7 @@ svga_clear(struct pipe_context *pipe,
+     */
+    svga_mark_surfaces_dirty(svga);
+ 
+-   assert (ret == PIPE_OK);
++   svga_check_done(ret, "clear");
+ }
+ 
+ 
+@@ -519,7 +519,7 @@ svga_clear_render_target(struct pipe_context *pipe,
+ 
+       SVGA_RETRY_OOM(svga, ret, svga_try_clear_render_target(svga, dst,
+                                                              color));
+-      assert (ret == PIPE_OK);
++      svga_check_done(ret, "clear");
+    }
+    svga_toggle_render_condition(svga, render_condition_enabled, true);
+ }
+diff --git a/src/gallium/drivers/svga/svga_pipe_query.c b/src/gallium/drivers/svga/svga_pipe_query.c
+index bb08e17..52798ef 100644
+--- a/src/gallium/drivers/svga/svga_pipe_query.c
++++ b/src/gallium/drivers/svga/svga_pipe_query.c
+@@ -853,14 +853,12 @@ svga_begin_query(struct pipe_context *pipe, struct pipe_query *q)
+          if (sq->predicate) {
+             enum pipe_error status;
+             status = begin_query_vgpu10(svga, svga_query(sq->predicate));
+-            assert(status == PIPE_OK);
+-            (void) status;
++            svga_check_done(status, "query");
+          }
+       } else {
+          begin_query_vgpu9(svga, sq);
+       }
+-      assert(ret == PIPE_OK);
+-      (void) ret;
++      svga_check_done(ret, "query");
+       break;
+    case PIPE_QUERY_PRIMITIVES_GENERATED:
+    case PIPE_QUERY_PRIMITIVES_EMITTED:
+@@ -869,7 +867,7 @@ svga_begin_query(struct pipe_context *pipe, struct pipe_query *q)
+    case PIPE_QUERY_PIPELINE_STATISTICS:
+       assert(svga_have_vgpu10(svga));
+       ret = begin_query_vgpu10(svga, sq);
+-      assert(ret == PIPE_OK);
++      svga_check_done(ret, "query");
+       break;
+    case SVGA_QUERY_NUM_DRAW_CALLS:
+       sq->begin_count = svga->hud.num_draw_calls;
+diff --git a/src/gallium/drivers/svga/svga_resource_buffer.h b/src/gallium/drivers/svga/svga_resource_buffer.h
+index 1feb42a..88dc1d2 100644
+--- a/src/gallium/drivers/svga/svga_resource_buffer.h
++++ b/src/gallium/drivers/svga/svga_resource_buffer.h
+@@ -289,7 +289,7 @@ svga_buffer_hw_storage_map(struct svga_context *svga,
+          if (ret != PIPE_OK) {
+             svga_context_flush(svga, NULL);
+             ret = SVGA3D_BindGBSurface(swc, sbuf->handle);
+-            assert(ret == PIPE_OK);
++            svga_check_done(ret, "bind");
+          }
+          svga_context_flush(svga, NULL);
+       }
+diff --git a/src/gallium/drivers/svga/svga_resource_buffer_upload.c b/src/gallium/drivers/svga/svga_resource_buffer_upload.c
+index ec8140e..9aba76e 100644
+--- a/src/gallium/drivers/svga/svga_resource_buffer_upload.c
++++ b/src/gallium/drivers/svga/svga_resource_buffer_upload.c
+@@ -864,8 +864,6 @@ svga_buffer_update_hw(struct svga_context *svga, struct svga_buffer *sbuf,
+ 
+       mtx_lock(&ss->swc_mutex);
+       map = svga_buffer_hw_storage_map(svga, sbuf, PIPE_MAP_WRITE, &retry);
+-      assert(map);
+-      assert(!retry);
+       if (!map) {
+          mtx_unlock(&ss->swc_mutex);
+          svga_buffer_destroy_hw_storage(ss, sbuf);
+@@ -951,7 +949,6 @@ svga_buffer_upload_piecewise(struct svga_screen *ss,
+          map = sws->buffer_map(sws, hwbuf,
+                                PIPE_MAP_WRITE |
+                                PIPE_MAP_DISCARD_RANGE);
+-         assert(map);
+          if (map) {
+             memcpy(map, (const char *) sbuf->swbuf + offset, size);
+             sws->buffer_unmap(sws, hwbuf);
+diff --git a/src/gallium/drivers/svga/svga_resource_texture.c b/src/gallium/drivers/svga/svga_resource_texture.c
+index a820706..99f849c 100644
+--- a/src/gallium/drivers/svga/svga_resource_texture.c
++++ b/src/gallium/drivers/svga/svga_resource_texture.c
+@@ -400,7 +400,7 @@ svga_texture_transfer_map_direct(struct svga_context *svga,
+          if (ret != PIPE_OK) {
+             svga_context_flush(svga, NULL);
+             ret = SVGA3D_BindGBSurface(swc, surf);
+-            assert(ret == PIPE_OK);
++            svga_check_done(ret, "bind");
+          }
+          svga_context_flush(svga, NULL);
+       }
+diff --git a/src/gallium/drivers/svga/svga_screen_cache.c b/src/gallium/drivers/svga/svga_screen_cache.c
+index cf0a5e7..ff0545d 100644
+--- a/src/gallium/drivers/svga/svga_screen_cache.c
++++ b/src/gallium/drivers/svga/svga_screen_cache.c
+@@ -364,7 +364,7 @@ svga_screen_cache_flush(struct svga_screen *svgascreen,
+           */
+          if (SVGA_TRY(SVGA3D_InvalidateGBSurface(svga->swc, entry->handle))
+              != PIPE_OK) {
+-            ASSERTED enum pipe_error ret;
++            enum pipe_error ret;
+ 
+             /* Even though surface invalidation here is done after the command
+              * buffer is flushed, it is still possible that it will
+@@ -379,7 +379,7 @@ svga_screen_cache_flush(struct svga_screen *svgascreen,
+             nsurf = 0;
+             ret = SVGA3D_InvalidateGBSurface(svga->swc, entry->handle);
+             svga_retry_exit(svga);
+-            assert(ret == PIPE_OK);
++            svga_check_done(ret, "invalidate");
+          }
+ 
+          /* add the entry to the invalidated list */
+diff --git a/src/gallium/drivers/svga/svga_state.c b/src/gallium/drivers/svga/svga_state.c
+index b9f9f5d..b7ad2d5 100644
+--- a/src/gallium/drivers/svga/svga_state.c
++++ b/src/gallium/drivers/svga/svga_state.c
+@@ -355,7 +355,7 @@ svga_emit_initial_state(struct svga_context *svga)
+                                              0); /* provokingVertexLast */
+ 
+ 
+-      assert(ret == PIPE_OK);
++      svga_check_done(ret, "state");
+ 
+       ret = SVGA3D_vgpu10_SetRasterizerState(svga->swc, id);
+       return ret;
+diff --git a/src/gallium/frontends/lavapipe/asv_bind.c b/src/gallium/frontends/lavapipe/asv_bind.c
+index c41db85..8e3a597 100644
+--- a/src/gallium/frontends/lavapipe/asv_bind.c
++++ b/src/gallium/frontends/lavapipe/asv_bind.c
+@@ -195,7 +195,7 @@ void asv_bind_places(struct asv_binder *b, mesa_shader_stage stage, const struct
+       return;
+    }
+    b->bound |= BITFIELD_BIT(stage);
+-   struct pipe_shader_buffer whole = { .buffer = b->heap->res, .buffer_size = b->heap->size };
++   struct pipe_shader_buffer whole = { .buffer = b->heap->res, .buffer_size = b->heap->res->width0 };
+    b->p->set_shader_buffers(b->p, stage, 0, 1, heap ? &whole : NULL, u->heap_written);
+ 
+    b->reads_target &= ~BITFIELD_BIT(stage);
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index d9604a9..b795610 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -20,29 +20,34 @@ static uint8_t *reserve(uint64_t size)
+    return p == MAP_FAILED ? NULL : p;
+ }
+ 
+-bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
++static struct pipe_resource *card_buffer(struct pipe_screen *s, uint64_t size)
+ {
+-   memset(h, 0, sizeof(*h));
+    struct pipe_resource t = {
+       .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .height0 = 1, .depth0 = 1, .array_size = 1,
+       .usage = PIPE_USAGE_DEFAULT,
+       .bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_BUFFER,
++      .width0 = size,
+    };
++   return s->resource_create(s, &t);
++}
++
++bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
++{
++   memset(h, 0, sizeof(*h));
++   h->screen = s;
+    /* VMware 26 with its default 256 MB of graphics memory took one buffer of 64 MB and not of 128 (measured 2026-12-27) */
+    const char *e = getenv("ANASVGA_HEAP_MB");
+-   /* wired memory out of one account for all programs (a quarter of the machine's): at 128 each, a dozen programs on the
+-    * desktop used it up and the next program got no heap at all. 64 still holds the largest buffer we promise */
++   /* wired memory out of one account for all programs (a quarter of the machine's): at 128 each from the start, a dozen
++    * programs on the desktop used it up and the next one got nothing. 64 still holds the largest buffer we promise */
+ #ifdef __APPLE__
+    const bool small = strcmp(getprogname(), "WindowServer");
+ #else
+    const bool small = false;
+ #endif
+    uint64_t mb = e ? strtoull(e, NULL, 0) : small ? 64 : 128;
+-   for (mb = CLAMP(mb, 16, 2047); !h->res && mb >= 16; mb /= 2) {
+-      h->size = mb << 20;
+-      t.width0 = h->size;
+-      h->res = s->resource_create(s, &t);
+-   }
++   h->size = CLAMP(mb, 16, 2047) << 20;
++   h->held = ASV_HEAP_START;
++   h->res = card_buffer(s, h->held);
+    if (h->res) {
+       h->map = reserve(h->size);
+       h->shadow = reserve(h->size);
+@@ -58,8 +63,10 @@ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
+    simple_mtx_init(&h->lock, mtx_plain);
+    /* the first 64 KiB stay zero: address 0 and small places behind it read as nothing */
+    util_vma_heap_init(&h->vma, 65536, h->size - 65536);
++   h->vma.alloc_high = false;
+    h->live = UTIL_DYNARRAY_INIT;
+    h->wrote = UTIL_DYNARRAY_INIT;
++   h->seen = UTIL_DYNARRAY_INIT;
+    return true;
+ }
+ 
+@@ -69,6 +76,7 @@ void asv_heap_fini(struct asv_heap *h)
+    if (getenv("ANASVGA_STATS"))
+       fprintf(stderr, "heap: %llu KiB compared, %llu up, %llu down\n", (unsigned long long)h->compared >> 10, (unsigned long long)h->up_bytes >> 10,
+               (unsigned long long)h->down_bytes >> 10);
++   pipe_resource_reference(&h->next, NULL);
+    pipe_resource_reference(&h->res, NULL);
+    munmap(h->map, h->size);
+    munmap(h->shadow, h->size);
+@@ -76,15 +84,45 @@ void asv_heap_fini(struct asv_heap *h)
+    util_vma_heap_finish(&h->vma);
+    util_dynarray_fini(&h->live);
+    util_dynarray_fini(&h->wrote);
++   util_dynarray_fini(&h->seen);
+    simple_mtx_destroy(&h->lock);
+ }
+ 
++/* Makes the card hold the places below `end`; under the lock, on any thread. Asked for at once, so that a full card is an
++ * error of this allocation and not a surprise in a later submit. */
++static bool hold(struct asv_heap *h, uint64_t end)
++{
++   if (end <= h->held) return true;
++   uint64_t want = h->held;
++   while (want < end) want *= 2;
++   want = MIN2(want, h->size);
++   struct pipe_resource *n = card_buffer(h->screen, want);
++   if (!n) return false;
++   pipe_resource_reference(&h->next, NULL);
++   h->next = n;
++   h->held = want;
++   return true;
++}
++
++/* The queue's thread takes the larger buffer over, with what the card has in the old one. */
++static void grow(struct asv_heap *h, struct pipe_context *p, struct pipe_resource *n)
++{
++   struct pipe_box b = { .width = h->res->width0, .height = 1, .depth = 1 };
++   p->resource_copy_region(p, n, 0, 0, 0, 0, h->res, 0, &b);
++   pipe_resource_reference(&h->res, NULL);
++   h->res = n;
++}
++
+ uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size, bool visible)
+ {
+    if (!size || size > h->size) return 0;
+    size = align64(size, ASV_BLOCK);
+    simple_mtx_lock(&h->lock);
+    uint64_t a = util_vma_heap_alloc(&h->vma, size, 65536);
++   if (a && !hold(h, a + size)) {
++      util_vma_heap_free(&h->vma, a, size);
++      a = 0;
++   }
+    if (a && visible)
+       util_dynarray_append(&h->live, ((struct asv_range){ a, size }));
+    simple_mtx_unlock(&h->lock);
+@@ -136,11 +174,14 @@ static void send(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr
+ /* Sends what the program changed. Called on the queue's thread before the commands of a submit. */
+ void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up)
+ {
+-   struct util_dynarray live = UTIL_DYNARRAY_INIT;
++   util_dynarray_clear(&h->seen);
+    simple_mtx_lock(&h->lock);
+-   util_dynarray_append_dynarray(&live, &h->live);
++   util_dynarray_append_dynarray(&h->seen, &h->live);
++   struct pipe_resource *n = h->next;
++   h->next = NULL;
+    simple_mtx_unlock(&h->lock);
+-   util_dynarray_foreach(&live, struct asv_range, r) {
++   if (n) grow(h, p, n);
++   util_dynarray_foreach(&h->seen, struct asv_range, r) {
+       uint32_t from = 0, n = 0;
+       for (uint32_t o = 0; o < r->size; o += ASV_BLOCK) {
+          uint8_t *unknown = &h->unknown[(r->off + o) / ASV_BLOCK];
+@@ -156,29 +197,31 @@ void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload
+       if (n) send(h, p, up, r->off + from, n);
+       h->compared += r->size;
+    }
+-   util_dynarray_fini(&live);
+    u_upload_unmap(up);
+ }
+ 
+ void asv_heap_wrote(struct asv_heap *h, uint64_t off, uint64_t size)
+ {
+-   if (off >= h->size) return;
+-   size = MIN2(size, h->size - off);
++   if (off >= h->res->width0) return;
++   size = MIN2(size, h->res->width0 - off);
+    if (size) util_dynarray_append(&h->wrote, ((struct asv_range){ off, size }));
+ }
+ 
+-/* A shader with an address may have written anywhere the program may look. */
++/* A shader with an address may have written anywhere this submit's program may look. Pieces that came later are not the
++ * submit's: the program may be filling them right now, and the card has some earlier owner's bytes there. */
+ void asv_heap_wrote_all(struct asv_heap *h)
+ {
+-   util_dynarray_clear(&h->wrote);
+-   simple_mtx_lock(&h->lock);
+-   util_dynarray_append_dynarray(&h->wrote, &h->live);
+-   simple_mtx_unlock(&h->lock);
++   h->wrote_all = true;
+ }
+ 
+ /* Fetches what the card wrote; waits for it. A byte the card did not change keeps what the program wrote meanwhile. */
+ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+ {
++   if (h->wrote_all) {
++      h->wrote_all = false;
++      util_dynarray_clear(&h->wrote);
++      util_dynarray_append_dynarray(&h->wrote, &h->seen);
++   }
+    util_dynarray_foreach(&h->wrote, struct asv_range, r) {
+       for (uint32_t done = 0; done < r->size;) {
+          uint32_t off = r->off + done, n = MIN2(r->size - done, 16u << 20);
+@@ -213,7 +256,7 @@ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+ void *asv_heap_cpu_begin(struct asv_heap *h, struct pipe_context *p, uint32_t off, uint32_t size, bool visible)
+ {
+    if (!visible) asv_heap_wrote(h, off, size);
+-   if (util_dynarray_num_elements(&h->wrote, struct asv_range)) asv_heap_download(h, p);
++   if (h->wrote_all || util_dynarray_num_elements(&h->wrote, struct asv_range)) asv_heap_download(h, p);
+    return h->map + off;
+ }
+ 
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.h b/src/gallium/frontends/lavapipe/asv_heap.h
+index 62e4d46..7a0f0eb 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.h
++++ b/src/gallium/frontends/lavapipe/asv_heap.h
+@@ -1,7 +1,9 @@
+ /* SPDX-License-Identifier: MIT
+  * One buffer on the card holds every VkDeviceMemory that buffers live in. A device address is ASV_VA_BASE + place, so its low
+  * 32 bits are the place itself and a shader needs no table. The program writes into `map`, plain memory of the process; at a
+- * submit what differs from `shadow` (what the card has) goes up, and what the card wrote comes back. */
++ * submit what differs from `shadow` (what the card has) goes up, and what the card wrote comes back.
++ * The places are fixed from the start (`size`); the buffer behind them starts small and grows with what is allocated, since
++ * all programs share the card's memory. Nobody may keep `res`: a submit can bring another one. */
+ #ifndef ASV_HEAP_H
+ #define ASV_HEAP_H
+ #include <stdint.h>
+@@ -15,16 +17,22 @@ struct pipe_resource;
+ struct u_upload_mgr;
+ #define ASV_VA_BASE (1ull << 32)
+ #define ASV_BLOCK 4096u
++#define ASV_HEAP_START (4u << 20)
+ struct asv_range { uint32_t off, size; };
+ struct asv_heap {
+-   struct pipe_resource *res;
++   struct pipe_screen *screen;
++   struct pipe_resource *res;  /* the queue's thread only; holds the places below res->width0 */
++   struct pipe_resource *next; /* under the lock: larger, taken by the next asv_heap_upload */
++   uint64_t held;              /* under the lock: what the larger of the two holds */
+    uint8_t *map, *shadow;
+    uint8_t *unknown;           /* a byte per block: 1 = the shadow may not be what the card has */
+-   uint64_t size;
++   uint64_t size;              /* where places end, not what the card holds */
+    simple_mtx_t lock;
+    struct util_vma_heap vma;
+    struct util_dynarray live;  /* struct asv_range: pieces the processor can see */
+    struct util_dynarray wrote; /* struct asv_range: written by the card since the last asv_heap_download; the queue's thread only */
++   struct util_dynarray seen;  /* struct asv_range: `live` when the submit began; the queue's thread only */
++   bool wrote_all;             /* the card may have written any of `seen` */
+    uint64_t up_bytes, down_bytes, compared;
+ };
+ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s);
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index 64d1860..c095cc4 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -324,7 +324,7 @@ get_buffer(struct rendering_state *state, const uint8_t *ptr, size_t *offset)
+ static struct pipe_resource *
+ get_bda_internal_resource(struct rendering_state *state, VkDeviceAddress addr, unsigned *offset)
+ {
+-   if (addr < ASV_VA_BASE || addr >= ASV_VA_BASE + state->heap->size) {
++   if (addr < ASV_VA_BASE || addr >= ASV_VA_BASE + state->heap->res->width0) {
+       *offset = 0;
+       return NULL;
+    }
+@@ -421,7 +421,7 @@ asv_draw_indirect(struct rendering_state *state, bool indexed, uint32_t place, u
+    if (!n) return;
+    if (n == 1) stride = size;
+    uint64_t bytes = (uint64_t)stride * (n - 1) + size;
+-   if (place + bytes > state->heap->size) return;
++   if (place + bytes > state->heap->res->width0) return;
+    uint8_t *args = malloc(bytes);
+    if (!args) return;
+    memcpy(args, asv_heap_cpu_begin(state->heap, state->pctx, place, bytes, false), bytes);
+@@ -1413,7 +1413,7 @@ static void handle_vertex_buffers2(struct vk_cmd_queue_entry *cmd,
+       int idx = i + vcb->first_binding;
+ 
+       state->vb[idx].buffer_offset = asv_place(vcb->buffers[i], vcb->offsets[i]);
+-      struct pipe_resource *pres = vcb->buffers[i] && (!vcb->sizes || vcb->sizes[i]) ? lvp_buffer_from_handle(vcb->buffers[i])->bo : NULL;
++      struct pipe_resource *pres = vcb->buffers[i] && (!vcb->sizes || vcb->sizes[i]) ? state->heap->res : NULL;
+       pipe_resource_reference(&state->vb[idx].buffer.resource, pres);
+       state->vb_sizes[idx] = vcb->sizes && vcb->sizes[i] != VK_WHOLE_SIZE ? MIN2(vcb->sizes[i], UINT32_MAX) : UINT32_MAX;
+ 
+@@ -3274,7 +3274,7 @@ static void handle_index_buffer(struct vk_cmd_queue_entry *cmd,
+ 
+    if (ib->buffer) {
+       state->index_offset = asv_place(ib->buffer, ib->offset);
+-      state->index_buffer = lvp_buffer_from_handle(ib->buffer)->bo;
++      state->index_buffer = state->heap->res;
+    } else {
+       state->index_offset = 0;
+       state->index_buffer = state->device->zero_buffer;
+@@ -3292,7 +3292,7 @@ static void handle_index_buffer2(struct vk_cmd_queue_entry *cmd,
+       state->index_size = vk_index_type_to_bytes(ib->index_type);
+       state->index_buffer_size = ib->size;
+       state->index_offset = asv_place(ib->buffer, ib->offset);
+-      state->index_buffer = lvp_buffer_from_handle(ib->buffer)->bo;
++      state->index_buffer = state->heap->res;
+    } else {
+       state->index_size = 4;
+       state->index_buffer_size = UINT32_MAX;
+@@ -3965,7 +3965,7 @@ static void handle_bind_transform_feedback_buffers(struct vk_cmd_queue_entry *cm
+          state->pctx->stream_output_target_destroy(state->pctx, state->so_targets[idx]);
+ 
+       state->so_targets[idx] = state->pctx->create_stream_output_target(state->pctx,
+-                                                                        lvp_buffer_from_handle(btfb->buffers[i])->bo,
++                                                                        state->heap->res,
+                                                                         btfb->offsets[i],
+                                                                         size);
+    }
+@@ -3989,7 +3989,7 @@ static void handle_bind_transform_feedback_buffers2(struct vk_cmd_queue_entry *c
+          state->pctx->stream_output_target_destroy(state->pctx, state->so_targets[idx]);
+ 
+       state->so_targets[idx] = state->pctx->create_stream_output_target(state->pctx,
+-                                                                        buf->bo,
++                                                                        state->heap->res,
+                                                                         offset,
+                                                                         size);
+    }
+@@ -4007,7 +4007,7 @@ static void handle_begin_transform_feedback(struct vk_cmd_queue_entry *cmd,
+          continue;
+ 
+       pipe_buffer_read(state->pctx,
+-                       btf->counter_buffers ? lvp_buffer_from_handle(btf->counter_buffers[i])->bo : NULL,
++                       btf->counter_buffers ? state->heap->res : NULL,
+                        btf->counter_buffer_offsets ? btf->counter_buffer_offsets[i] : 0,
+                        4,
+                        &offsets[i]);
+@@ -4052,7 +4052,7 @@ static void handle_end_transform_feedback(struct vk_cmd_queue_entry *cmd,
+          offset = state->pctx->stream_output_target_offset(state->so_targets[i]);
+ 
+          pipe_buffer_write(state->pctx,
+-                           etf->counter_buffers ? lvp_buffer_from_handle(etf->counter_buffers[i])->bo : NULL,
++                           etf->counter_buffers ? state->heap->res : NULL,
+                            etf->counter_buffer_offsets ? etf->counter_buffer_offsets[i] : 0,
+                            4,
+                            &offset);
+@@ -4093,7 +4093,7 @@ static void handle_draw_indirect_byte_count(struct vk_cmd_queue_entry *cmd,
+    struct pipe_draw_start_count_bias draw = {0};
+ 
+    pipe_buffer_read(state->pctx,
+-                    lvp_buffer_from_handle(dibc->counter_buffer)->bo,
++                    state->heap->res,
+                     dibc->counter_buffer_offset,
+                     4, &draw.count);
+ 
+@@ -4164,7 +4164,7 @@ static void handle_begin_conditional_rendering(struct vk_cmd_queue_entry *cmd,
+                                                struct rendering_state *state)
+ {
+    struct VkConditionalRenderingBeginInfoEXT *bcr = cmd->u.begin_conditional_rendering_ext.conditional_rendering_begin;
+-   state->conditional_rendering.buffer = lvp_buffer_from_handle(bcr->buffer)->bo;
++   state->conditional_rendering.buffer = state->heap->res;
+    state->conditional_rendering.offset = bcr->offset;
+    state->conditional_rendering.condition = bcr->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+    state->conditional_rendering.enabled = true;
+@@ -4681,7 +4681,7 @@ static void handle_draw_mesh_tasks_indirect(struct vk_cmd_queue_entry *cmd,
+                                             struct rendering_state *state)
+ {
+    memset(&state->dispatch_info, 0, sizeof(state->dispatch_info));
+-   state->dispatch_info.indirect = lvp_buffer_from_handle(cmd->u.draw_mesh_tasks_indirect_ext.buffer)->bo;
++   state->dispatch_info.indirect = state->heap->res;
+    state->dispatch_info.indirect_offset = cmd->u.draw_mesh_tasks_indirect_ext.offset;
+    state->dispatch_info.indirect_stride = cmd->u.draw_mesh_tasks_indirect_ext.stride;
+    state->dispatch_info.draw_count = cmd->u.draw_mesh_tasks_indirect_ext.draw_count;
+@@ -4702,12 +4702,12 @@ static void handle_draw_mesh_tasks_indirect_count(struct vk_cmd_queue_entry *cmd
+                                                   struct rendering_state *state)
+ {
+    memset(&state->dispatch_info, 0, sizeof(state->dispatch_info));
+-   state->dispatch_info.indirect = lvp_buffer_from_handle(cmd->u.draw_mesh_tasks_indirect_count_ext.buffer)->bo;
++   state->dispatch_info.indirect = state->heap->res;
+    state->dispatch_info.indirect_offset = cmd->u.draw_mesh_tasks_indirect_count_ext.offset;
+    state->dispatch_info.indirect_stride = cmd->u.draw_mesh_tasks_indirect_count_ext.stride;
+    state->dispatch_info.draw_count = cmd->u.draw_mesh_tasks_indirect_count_ext.max_draw_count;
+    state->dispatch_info.indirect_draw_count_offset = cmd->u.draw_mesh_tasks_indirect_count_ext.count_buffer_offset;
+-   state->dispatch_info.indirect_draw_count = lvp_buffer_from_handle(cmd->u.draw_mesh_tasks_indirect_count_ext.count_buffer)->bo;
++   state->dispatch_info.indirect_draw_count = state->heap->res;
+    state->pctx->draw_mesh_tasks(state->pctx, &state->dispatch_info);
+ }
+ 
+@@ -5397,7 +5397,7 @@ handle_trace_rays_indirect(struct vk_cmd_queue_entry *cmd, struct rendering_stat
+    VK_FROM_HANDLE(lvp_buffer, indirect, _indirect);
+ 
+    struct pipe_transfer *transfer;
+-   const uint8_t *map = pipe_buffer_map(state->pctx, indirect->bo, PIPE_MAP_READ, &transfer);
++   const uint8_t *map = pipe_buffer_map(state->pctx, state->heap->res, PIPE_MAP_READ, &transfer);
+    map += indirect_offset;
+    const VkTraceRaysIndirectCommandKHR *src = (const void *)map;
+ 
+@@ -5436,7 +5436,7 @@ handle_trace_rays_indirect2(struct vk_cmd_queue_entry *cmd, struct rendering_sta
+    VK_FROM_HANDLE(lvp_buffer, indirect, _indirect);
+ 
+    struct pipe_transfer *transfer;
+-   const uint8_t *map = pipe_buffer_map(state->pctx, indirect->bo, PIPE_MAP_READ, &transfer);
++   const uint8_t *map = pipe_buffer_map(state->pctx, state->heap->res, PIPE_MAP_READ, &transfer);
+    map += indirect_offset;
+    const VkTraceRaysIndirectCommand2KHR *src = (const void *)map;
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+index 3abfc66..6138231 100644
+--- a/src/gallium/frontends/lavapipe/lvp_image.c
++++ b/src/gallium/frontends/lavapipe/lvp_image.c
+@@ -662,7 +662,8 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateBuffer(
+ 
+    {
+       buffer->total_size = align64(buffer->vk.size, 64);
+-      pipe_resource_reference(&buffer->bo, device->heap.res);
++      /* its bytes are in the heap's buffer of the moment, which nobody may keep; this only says "a buffer" to the views */
++      pipe_resource_reference(&buffer->bo, device->zero_buffer);
+       if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+          vk_free2(&device->vk.alloc, pAllocator, buffer);
+          return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+diff --git a/src/gallium/winsys/svga/drm/anasvga_iokit.c b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+index d6b1f2c..f095ee6 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_iokit.c
++++ b/src/gallium/winsys/svga/drm/anasvga_iokit.c
+@@ -92,9 +92,29 @@ param(uint64_t which)
+    return call(ANSVGA_GETPARAM, &which, 1, &v, 1) == kIOReturnSuccess ? v : 0;
+ }
+ 
++/* for tests: ANASVGA_REFUSE="N M" refuses memory as a full account does, from the Nth request on every Mth */
++static bool
++refused(void)
++{
++   static int every = -1, from, n;
++   if (every < 0) {
++      const char *e = getenv("ANASVGA_REFUSE");
++      int f = 0, m = 0;
++      if (e && sscanf(e, "%d %d", &f, &m) == 2 && m > 0)
++         from = f;
++      every = m > 0 ? m : 0;
++   }
++   if (!every)
++      return false;
++   const int i = p_atomic_inc_return(&n);
++   return i >= from && (i - from) % every == 0;
++}
++
+ static IOReturn
+ make_surface(const struct ansvga_surface_create *q, struct ansvga_surface_created *made)
+ {
++   if (refused())
++      return kIOReturnNoResources;
+    size_t n = sizeof(*made);
+    return IOConnectCallStructMethod(port, ANSVGA_SURFACE_CREATE, q, sizeof(*q), made, &n);
+ }
+@@ -126,6 +146,8 @@ new_mob(uint64_t size, uint32_t *id)
+ {
+    if (anasvga_lost())
+       return own_mob(size, id);
++   if (refused())
++      return error(kIOReturnNoResources);
+    const uint64_t in[2] = { size, 0 };
+    uint64_t out[2];
+    const IOReturn r = call(ANSVGA_BO_CREATE, in, 2, out, 2);
+diff --git a/src/gallium/winsys/svga/drm/vmw_context.c b/src/gallium/winsys/svga/drm/vmw_context.c
+index 305d19f..7352537 100644
+--- a/src/gallium/winsys/svga/drm/vmw_context.c
++++ b/src/gallium/winsys/svga/drm/vmw_context.c
+@@ -199,7 +199,8 @@ vmw_swc_flush(struct svga_winsys_context *swc,
+       mtx_unlock(&vws->cs_mutex);
+    }
+ 
+-   assert(ret == PIPE_OK);
++   if (ret != PIPE_OK)
++      fprintf(stderr, "anathema svga: a buffer of commands left out (%d)\n", ret);
+    if (ret == PIPE_OK) {
+       /* Apply relocations */
+       for (i = 0; i < vswc->region.used; ++i) {

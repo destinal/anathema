@@ -155,9 +155,10 @@ fn make_parts(d: &Path, version: &str) -> Vec<u8> {
 }
 
 const NEW: &str = "net.summyt.anathema.new";
+const NEW_KEXT: (&str, &str) = ("AnathemaNew", NEW);
 
-/// The same with these drivers of ours that nobody has run yet (named by id), and the second collection, without them.
-fn collections(d: &Path, version: &str, new: &[String]) -> (Vec<u8>, Vec<u8>) {
+/// The same with these drivers of ours that nobody has run yet (name and id), and the second collection, without them.
+fn collections(d: &Path, version: &str, new: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>) {
     let s = d.join(format!("in-{version}"));
     fs::create_dir_all(&s).unwrap();
     let kernel = s.join("kernel");
@@ -169,17 +170,18 @@ fn collections(d: &Path, version: &str, new: &[String]) -> (Vec<u8>, Vec<u8>) {
     kext(&s, "AnathemaAMFI", "net.summyt.anathema.amfi", "1.0", "", slot, "_kernel_fn");
     kext(&s, "AnathemaRE", "net.summyt.anathema.re", version, "__ZN4Ours10gMetaClassE", vec![0; 0x200], "_kernel_fn");
     let mut roots: Vec<String> = vec!["net.summyt.anathema.re".into(), "net.summyt.anathema.amfi".into()];
-    for id in new {
-        kext(&s, "AnathemaNew", id, "1.0", "__ZN3New10gMetaClassE", vec![4; 0x200], "_kernel_fn");
-        roots.push(id.clone());
+    for (n, (name, id)) in new.iter().enumerate() {
+        kext(&s, name, id, "1.0", if n == 0 { "__ZN3New10gMetaClassE" } else { "" }, vec![4; 0x200], "_kernel_fn");
+        roots.push(id.to_string());
     }
+    let new: Vec<String> = new.iter().map(|k| k.1.to_string()).collect();
     let cfg = Config { kernel, ext: vec![s], base: 0xffff_ff80_0200_0000, roots, ..Default::default() };
     let to = d.join("Drivers/parts");
-    let (_, linked) = parts::pack_with_new(&cfg, new, &to).unwrap();
+    let (_, linked) = parts::pack_with_new(&cfg, &new, &to).unwrap();
     let list = tc::encode(&[7; 16], &[tc::Entry { cdhash: [9; 20], hash_type: tc::HASH_SHA256, flags: tc::FLAG_M27AOT }]).unwrap();
     let second = d.join("second");
     parts::unpack(&to, &second).unwrap();
-    parts::leave_out(&second, new).unwrap();
+    parts::leave_out(&second, &new).unwrap();
     let less = anathema_kc::link(&parts::config(&second).unwrap()).unwrap();
     fs::remove_dir_all(&second).unwrap();
     (parts::complete(linked, &list).unwrap(), parts::complete(less, &list).unwrap())
@@ -579,12 +581,44 @@ fn an_update_joins_them_again_or_says_so() {
     assert_eq!((s.check(&s.mine("2.0"))["code"].clone(), s.state()["why_not"].clone()), (json!("no-parts"), json!("no-parts")));
 }
 
+/// The app asks for a card's firmware only when the card's driver is in builtin.json, by its name. So every driver of ours
+/// that firmware.json has files for and that an installation can have is in there, also when an update brought it and
+/// nobody has added a driver.
+#[test]
+fn drivers_that_need_firmware_are_in_the_list_after_an_update_too() {
+    let data = |f: &str| -> Value { serde_json::from_slice(&fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../anathema-core/data").join(f)).unwrap()).unwrap() };
+    let (firmware, kexts) = (data("firmware.json"), data("kexts.json"));
+    let wanted: std::collections::BTreeSet<&str> = firmware["cards"].as_array().unwrap().iter()
+        .filter(|c| c["files"].as_array().is_some_and(|f| !f.is_empty())).flat_map(|c| c["kexts"].as_array().unwrap()).map(|k| k.as_str().unwrap()).collect();
+    let shipped: Vec<(&str, &str)> = wanted.iter()
+        .map(|w| kexts["kexts"].as_array().unwrap().iter().find(|k| k["kext"] == **w).unwrap_or_else(|| panic!("{w} is not in kexts.json")))
+        .filter(|k| k["ship"] != "no").map(|k| (k["kext"].as_str().unwrap(), k["id"].as_str().unwrap())).collect();
+    for name in ["AnxWiFi80211", "NVClean", "AnathemaBTFirmware"] {
+        assert!(shipped.iter().any(|k| k.0 == name), "{name} is shipped and needs firmware: {shipped:?}");
+    }
+    let s = system("firmware-names");
+    let list = || -> Vec<Value> { serde_json::from_slice(&fs::read(s.d.join("Drivers/builtin.json")).unwrap()).unwrap() };
+    assert!(!list().iter().any(|b| b["name"] == "AnxWiFi80211"), "the older system has no such driver");
+    put_file(s.img(), USUAL, &collections(&s.d, "1.3", &shipped).0);
+    s.restart(false);
+    let (file, state) = (list(), s.state()["builtin"].clone());
+    for (name, id) in &shipped {
+        assert!(file.iter().any(|b| b["name"] == *name && b["id"] == *id), "{name} is missing in builtin.json: {file:?}");
+        assert!(state.as_array().unwrap().iter().any(|b| b["name"] == *name), "{name} is missing in the state: {state}");
+    }
+    assert!(file.iter().any(|b| b["name"] == "AnathemaRE" && b["version"] == "1.3"), "{file:?}");
+    // the parts are unpacked once for it, not at every start
+    fs::write(s.d.join("Drivers/builtin.json"), "[]").unwrap();
+    s.restart(false);
+    assert!(list().is_empty(), "made again without a reason");
+}
+
 /// The loader went back to the collection without the new drivers: a kept driver is joined to that one, and the driver
 /// that stopped the start doesn't come back with it.
 #[test]
 fn after_the_loader_took_the_new_drivers_out() {
     let s = system("rolled-back");
-    let (all, less) = collections(&s.d, "1.2", &[NEW.into()]);
+    let (all, less) = collections(&s.d, "1.2", &[NEW_KEXT]);
     assert!(all != less);
     let has_new = |x: &[u8]| x.windows(NEW.len()).any(|w| w == NEW.as_bytes());
     assert!(has_new(&all) && !has_new(&less));
@@ -973,10 +1007,166 @@ fn a_notice_names_every_driver_set_aside() {
     s.restart(false);
     assert!(s.e.keep(&ADMIN, NEW, &pw(), &mut |_| {}).is_ok());
     s.restart(false);
-    put_file(s.img(), USUAL, &collections(&s.d, "1.2", &[NEW.into()]).0);
+    put_file(s.img(), USUAL, &collections(&s.d, "1.2", &[NEW_KEXT]).0);
     s.restart(false);
     let st = s.state();
     assert_eq!(s.states(), ["1.1 set-aside false", "1.0 set-aside false"]);
     assert_eq!((st["notice"]["name"].clone(), st["notice"]["more"].clone()), (json!("AnathemaRE"), json!(["AnathemaNew"])));
     assert_eq!(anathema_driver::words::window(&st).unwrap().0, "Drivers AnathemaRE and AnathemaNew");
+}
+
+mod firmware {
+    use super::*;
+    use anathema_driver::firmware::{add, List};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    const DIR: &str = "/private/var/db/anathema/firmware";
+
+    fn sha(b: &[u8]) -> String {
+        anathema_media::hash::sha256(b)
+    }
+
+    fn list() -> List {
+        List::of(&json!({
+            "dir": DIR,
+            "licences": [{"name": "LICENCE.a", "sha256": sha(b"terms a"), "notices": [{"path": "a/b/Notice.txt", "sha256": sha(b"notice")}]},
+                         {"name": "LICENCE.n", "sha256": sha(b"terms n"), "dir": "/private/var/db/nvclean"}],
+            "files": [{"file": "a.bin", "sha256": sha(b"aaa"), "licence": "LICENCE.a"}, {"file": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"},
+                      {"file": "twin-1.bin", "sha256": sha(b"twin"), "licence": "LICENCE.a"}, {"file": "twin-2.bin", "sha256": sha(b"twin"), "licence": "LICENCE.a"}],
+            "cards": [{"kexts": ["AnathemaWiFi"], "files": ["a.bin"]}, {"kexts": ["NVClean"], "files": ["n.bin"]}],
+        }))
+    }
+
+    fn me() -> (u32, u32) {
+        // SAFETY: no arguments, no failure
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    /// The volume of `s`, and what `add` says to these files under the names the caller gives them.
+    fn put(s: &Sys, admin: bool, files: &[(&str, &[u8])]) -> Value {
+        let root = s.d.join("volume");
+        fs::create_dir_all(root.join("private/var/db")).unwrap();
+        let mut sent = Files::default();
+        files.iter().for_each(|(n, b)| sent.add(n, b.to_vec()).unwrap());
+        let peer = Peer { uid: me().0, admin, sandboxed: false };
+        line(add(&s.e, &list(), &root, me(), &peer, &sent, &pw(), &mut |_| {}))
+    }
+
+    fn there(s: &Sys, dir: &str) -> Vec<String> {
+        let mut n: Vec<String> = fs::read_dir(s.d.join("volume").join(&dir[1..])).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn names_and_folders_come_from_the_list() {
+        let s = system("fw-names");
+        let a = put(&s, true, &[("private/etc/sudoers", b"aaa"), ("evil.kext", b"terms a"), ("n", b"notice"), ("1", b"nnn"), ("2", b"terms n")]);
+        assert_eq!((a["ok"].as_bool(), a["files"].as_u64()), (Some(true), Some(5)), "{a}");
+        assert_eq!(there(&s, DIR), ["LICENCE.a", "a-b-Notice.txt", "a.bin"]);
+        assert_eq!(there(&s, "/private/var/db/nvclean"), ["LICENCE.n", "n.bin"]);
+        let f = fs::metadata(s.d.join("volume/private/var/db/anathema/firmware/a.bin")).unwrap();
+        assert_eq!((f.mode() & 0o7777, f.uid()), (0o644, me().0));
+        // the same again changes nothing and is no error
+        assert_eq!(put(&s, true, &[("a", b"aaa"), ("b", b"terms a")])["ok"], true);
+    }
+
+    /// Two chips may want the same bytes under two names (rtl8761bu_config.bin is rtl8922au_config.bin): each finds its own.
+    #[test]
+    fn one_content_gets_all_its_names() {
+        let s = system("fw-twins");
+        let a = put(&s, true, &[("1", b"twin"), ("2", b"terms a")]);
+        assert_eq!((a["ok"].as_bool(), a["files"].as_u64()), (Some(true), Some(3)), "{a}");
+        assert_eq!(there(&s, DIR), ["LICENCE.a", "twin-1.bin", "twin-2.bin"]);
+        // sent under both names it is still one content
+        assert_eq!(put(&s, true, &[("1", b"twin"), ("2", b"terms a"), ("3", b"twin")])["files"], 3);
+    }
+
+    /// Every name the real list has can be reached by the bytes it stands for.
+    #[test]
+    fn the_real_list_loses_no_name() {
+        let l: Value = serde_json::from_str(include_str!("../../anathema-core/data/firmware.json")).unwrap();
+        let ours = List::ours();
+        for f in l["files"].as_array().unwrap() {
+            let (sha, name) = (f["sha256"].as_str().unwrap(), f["file"].as_str().unwrap());
+            assert!(ours.names(sha).any(|n| n == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_for_a_file_out_of_the_list() {
+        let s = system("fw-other");
+        for (files, why) in [
+            (&[("a.bin", &b"aab"[..]), ("LICENCE.a", b"terms a")][..], "list"),
+            (&[("a.bin", b"aaa"), ("LICENCE.a", b"terms a"), ("more", b"#!/bin/sh")], "list"),
+            (&[("a.bin", b"aaa")], "licence"),
+            (&[("a.bin", b"aaa"), ("LICENCE.n", b"terms n")], "licence"),
+            (&[("LICENCE.a", b"terms a")], "no firmware"),
+            (&[], "no firmware"),
+        ] {
+            let a = put(&s, true, files);
+            assert!(a["code"] == "not-firmware" && a["detail"].as_str().unwrap().contains(why), "{a}");
+        }
+        assert_eq!(s.e.world.asked.load(SeqCst), 0, "nobody types a password for that");
+        assert!(there(&s, "/private/var/db").is_empty());
+    }
+
+    #[test]
+    fn only_an_administrator_with_the_password() {
+        let s = system("fw-password");
+        let good: &[(&str, &[u8])] = &[("a", b"aaa"), ("b", b"terms a")];
+        assert_eq!(put(&s, false, good)["code"], "not-admin");
+        s.e.world.accepts.store(false, SeqCst);
+        assert_eq!(put(&s, true, good)["code"], "password");
+        assert!(there(&s, "/private/var/db").is_empty());
+    }
+
+    #[test]
+    fn links_and_open_folders_lead_nowhere() {
+        let good: &[(&str, &[u8])] = &[("a", b"aaa"), ("b", b"terms a")];
+        // a folder on the way is a link
+        let s = system("fw-link");
+        let (db, out) = (s.d.join("volume/private/var/db"), s.d.join("out"));
+        fs::create_dir_all(&db).unwrap();
+        fs::create_dir_all(out.join("firmware")).unwrap();
+        symlink(&out, db.join("anathema")).unwrap();
+        assert_eq!(put(&s, true, good)["code"], "internal");
+        assert_eq!(fs::read_dir(out.join("firmware")).unwrap().count(), 0);
+        // the file and its working name are links: replaced, and what they point at stays
+        let s = system("fw-link2");
+        let to = s.d.join("volume").join(&DIR[1..]);
+        fs::create_dir_all(&to).unwrap();
+        let victim = s.d.join("victim");
+        fs::write(&victim, "mine").unwrap();
+        symlink(&victim, to.join("a.bin")).unwrap();
+        symlink(&victim, to.join(".a.bin.new")).unwrap();
+        assert_eq!(put(&s, true, good)["ok"], true);
+        assert_eq!(fs::read(&victim).unwrap(), b"mine");
+        assert!(fs::symlink_metadata(to.join("a.bin")).unwrap().is_file());
+        // others could change the files afterwards
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(put(&s, true, good)["code"], "internal");
+    }
+
+    /// A folder has the name of the last file: what was written before it goes again.
+    #[test]
+    fn a_failure_leaves_no_half_files() {
+        let s = system("fw-half");
+        fs::create_dir_all(s.d.join("volume/private/var/db/anathema/firmware/.a.bin.new")).unwrap();
+        assert_eq!(put(&s, true, &[("1", b"terms a"), ("2", b"aaa")])["code"], "internal");
+        assert_eq!(there(&s, DIR), [".a.bin.new"]);
+    }
+
+    #[test]
+    fn the_real_list_stays_in_its_two_folders() {
+        let l: Value = serde_json::from_str(include_str!("../../anathema-core/data/firmware.json")).unwrap();
+        let dirs: Vec<&str> = l["licences"].as_array().unwrap().iter().filter_map(|x| x["dir"].as_str()).chain(l["dir"].as_str()).collect();
+        assert_eq!(dirs, ["/private/var/db/nvclean", DIR]);
+        let mut names: Vec<String> = l["files"].as_array().unwrap().iter().chain(l["licences"].as_array().unwrap()).map(|f| f["file"].as_str().or(f["name"].as_str()).unwrap().to_string()).collect();
+        assert!(names.iter().all(|n| !n.contains('/') && !n.starts_with('.')));
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), n);
+    }
 }

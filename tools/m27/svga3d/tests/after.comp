@@ -1,0 +1,6 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430) buffer T { float x[]; };
+layout(push_constant) uniform P { T t; float a; uint at; } p;
+layout(local_size_x = 16) in;
+void main() { p.t.x[p.at + gl_LocalInvocationID.x] = 2 * p.t.x[p.at - 16 + gl_LocalInvocationID.x]; }

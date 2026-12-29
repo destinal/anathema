@@ -64,7 +64,7 @@ The drive or space you chose has been erased at this point. Connect an Ethernet 
 2. Try once more. A crash during start has happened on a real PC where the next start was fine.
 3. Still restarting? Tell us what the screen said last. A phone video helps.
 
-PCs with low-power Pentium, Celeron and Atom processors most likely stop while macOS starts. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
+PCs with low-power Pentium, Celeron and Atom processors stopped while macOS starts up to 0.1.4. 0.2.0 has new start code for them that has only been tried in virtual machines. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
 
 ## Which system starts
 
@@ -153,7 +153,7 @@ Widgets don't show up yet on a PC without a graphics driver.
 
 ### Animations are slow
 
-Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, but only if NVIDIA's firmware was downloaded during the installation. Without it, install again and say yes to the download. Only one screen works on PCs without a graphics driver.
+Graphics are not accelerated on most PCs. Some NVIDIA RTX 30 and RTX 50 cards have a driver, and the installer brings the firmware they need. If the Anathema app shows **Finish Setting Up**, choose it and follow it, then restart. The Intel HD 4600 of 4th generation desktop processors has a new driver as well, and it needs nothing more. Only one screen works on PCs without a graphics driver.
 
 ### You unplugged a USB keyboard or mouse
 
@@ -175,7 +175,7 @@ Choose your time zone in System Settings, under General, then Date & Time.
 
 ### There is no network
 
-1. Use an Ethernet cable if you can. Built-in Wi-Fi is new and slow; earlier builds of the drivers have joined networks on real PCs, this one has not run on one. It needs the maker's firmware: say yes when the installer offers to download it. See [which cards have a driver](hardware.md#wi-fi).
+1. Use an Ethernet cable if you can. Built-in Wi-Fi is new and slow; earlier builds of the drivers have joined networks on real PCs, this one has not run on one. The firmware it needs comes with the installer. If you added the card later, open the Anathema app and choose **Finish Setting Up**; that works without internet. See [which cards have a driver](hardware.md#wi-fi).
 2. No network with a cable either? Realtek 2.5 Gbit Ethernet (RTL8125) has a driver since 0.1.3. We have seen it work on one real PC, at 1 Gbit. If yours doesn't work, use another network adapter and tell us.
 
 ### There is no sound

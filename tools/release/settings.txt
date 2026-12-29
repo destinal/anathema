@@ -32,7 +32,7 @@
 /Library/Preferences/com.apple.SoftwareUpdate.plist	CatalogURL	there
 /Library/Preferences/com.apple.commerce.plist	AutoUpdate	there
 /Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist	DADisableUnreadableNotification	there
-/Library/Preferences/com.apple.loginwindow.plist	MiniBuddyLaunch	there
+/Library/Preferences/com.apple.loginwindow.plist	MiniBuddyLaunch	bring
 /private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.softwareupdated	bring
 /private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.mobile.softwareupdated	bring
 /private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.softwareupdate_firstrun_tasks	bring

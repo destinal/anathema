@@ -1,0 +1,63 @@
+From 0fcdb896efa52d1aa9e6b54705fcd8a2aefecaf3 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:01:44 -0700
+Subject: [PATCH 22/29] svga: compare at level zero with sample_c_lz, so linear
+ filtering comes after the comparison
+
+---
+ src/gallium/drivers/svga/svga_nir_passes.c  | 11 ++++++++++-
+ src/gallium/drivers/svga/svga_nir_to_dxbc.c |  7 +++++--
+ 2 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_nir_passes.c b/src/gallium/drivers/svga/svga_nir_passes.c
+index 6d57459..0764d8c 100644
+--- a/src/gallium/drivers/svga/svga_nir_passes.c
++++ b/src/gallium/drivers/svga/svga_nir_passes.c
+@@ -1506,9 +1506,18 @@ do_shadow_compare(const nir_tex_instr *tex,
+    switch (tex->op) {
+    case nir_texop_tex:
+       return key->tex[tex->texture_index].compare_in_shader;
++   case nir_texop_txl: {
++      /* Level zero has an instruction of its own, sample_c_lz. It compares
++       * each texel before filtering; comparing here would come after it.
++       */
++      int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++      if (lod >= 0 && nir_src_is_const(tex->src[lod].src) &&
++          nir_src_as_float(tex->src[lod].src) == 0.0)
++         return key->tex[tex->texture_index].compare_in_shader;
++      return true;
++   }
+    case nir_texop_txb:
+    case nir_texop_txd:
+-   case nir_texop_txl:
+       return true;
+    default:
+       return false;
+diff --git a/src/gallium/drivers/svga/svga_nir_to_dxbc.c b/src/gallium/drivers/svga/svga_nir_to_dxbc.c
+index 0cffedb..856a1d0 100644
+--- a/src/gallium/drivers/svga/svga_nir_to_dxbc.c
++++ b/src/gallium/drivers/svga/svga_nir_to_dxbc.c
+@@ -7104,7 +7104,9 @@ emit_tex(struct svga_ntd_emitter *emit, nir_tex_instr *instr)
+       opcode = VGPU10_OPCODE_SAMPLE_B;
+       break;
+    case nir_texop_txl:
+-      opcode = VGPU10_OPCODE_SAMPLE_L;
++      /* a comparator is only left here for level zero, see svga_nir_lower_tex() */
++      opcode = nir_tex_instr_src_index(instr, nir_tex_src_comparator) >= 0
++               ? VGPU10_OPCODE_SAMPLE_C_LZ : VGPU10_OPCODE_SAMPLE_L;
+       break;
+    case nir_texop_txd:
+       opcode = VGPU10_OPCODE_SAMPLE_D;
+@@ -7145,7 +7147,8 @@ emit_tex(struct svga_ntd_emitter *emit, nir_tex_instr *instr)
+                           instr->coord_components);
+       pddx = &ddx;
+       pddy = &ddy;
+-   } else if (opcode == VGPU10_OPCODE_SAMPLE_C) {
++   } else if (opcode == VGPU10_OPCODE_SAMPLE_C ||
++              opcode == VGPU10_OPCODE_SAMPLE_C_LZ) {
+       extra = get_tex_src(emit, instr, nir_tex_src_comparator);
+       pextra = &extra;
+    } else if (opcode == VGPU10_OPCODE_SAMPLE_L) {
+-- 
+2.98.0
+

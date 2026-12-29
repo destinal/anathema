@@ -72,6 +72,9 @@ public:
 	// an instruction with a result (type, result id first) or without
 	bool softHalf = false; // no 16-bit floats: conversions to and from half become a rounding of the 32-bit value
 	Id op(spv::Op o, Id type, const std::vector<uint32_t> &operands);
+	// 32-bit floats (type: float or a vector of it) rounded to the values of a half, ties to even, the subnormal ones kept
+	enum class From { Any, Sum /* of two halves */, Integer };
+	Id roundToHalf(Id type, Id x, From from = From::Any);
 	void opNoResult(spv::Op o, const std::vector<uint32_t> &operands);
 	// position-addressed instructions, for operands only known later (OpPhi)
 	size_t opDeferred(spv::Op o, Id type, Id result, size_t nOperands);
@@ -95,6 +98,7 @@ private:
 	Words extImports, entries, modes, debug, annotations, globals, functions;
 	std::map<std::string, Id> typeCache, constCache;
 	std::map<Id, std::pair<char, unsigned>> typeInfo; // 'i','f','v' -> width (vector: of its component)
+	std::map<Id, unsigned> vecSize; // vector types -> components
 	std::set<Id> doubles; // with softHalf: values of 64-bit floats, whose conversion to 32 bits is a real one
 	Words fnHeader, fnVars, fnBody;
 	bool inFunction = false, firstLabelSeen = false;

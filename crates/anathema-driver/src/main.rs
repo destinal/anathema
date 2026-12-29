@@ -25,6 +25,8 @@ fn main() {
         Some("migrated") if args.len() == 1 => anathema_driver::mac::migrated(),
         #[cfg(target_os = "macos")]
         Some("notice") if args.len() == 1 => anathema_driver::mac::notice(),
+        // the companion app runs this as the person who uses it
+        Some("firmware") => anathema_driver::later::run(&args[1..]),
         _ => anathema_driver::cli::run(args),
     };
     std::process::exit(code);

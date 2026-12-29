@@ -1,0 +1,1953 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Sun, 27 Dec 2026 23:55:07 -0700
+Subject: [PATCH 4/5] lavapipe: run on the svga3d card, first triangle recorded
+
+---
+ src/gallium/drivers/svga/svga_pipe_blit.c     |   5 +-
+ src/gallium/drivers/svga/svga_pipe_clear.c    |  37 +++
+ src/gallium/frontends/lavapipe/asv_desc.h     |   8 +
+ src/gallium/frontends/lavapipe/asv_heap.c     |  77 ++++-
+ src/gallium/frontends/lavapipe/asv_heap.h     |   4 +
+ src/gallium/frontends/lavapipe/asv_screen.c   |  24 ++
+ .../frontends/lavapipe/lvp_descriptor_set.c   |  57 ++--
+ src/gallium/frontends/lavapipe/lvp_device.c   | 189 +++----------
+ src/gallium/frontends/lavapipe/lvp_execute.c  | 243 ++++++----------
+ src/gallium/frontends/lavapipe/lvp_formats.c  |   3 +-
+ src/gallium/frontends/lavapipe/lvp_image.c    |  58 +---
+ src/gallium/frontends/lavapipe/lvp_pipeline.c |   8 +-
+ src/gallium/frontends/lavapipe/lvp_private.h  |  14 +-
+ src/gallium/frontends/lavapipe/meson.build    |   2 +
+ src/gallium/targets/lavapipe/meson.build      |   2 +-
+ src/gallium/winsys/svga/drm/anasvga_caps.h    | 267 ++++++++++++++++++
+ src/gallium/winsys/svga/drm/anasvga_record.c  |  22 +-
+ 17 files changed, 602 insertions(+), 418 deletions(-)
+ create mode 100644 src/gallium/frontends/lavapipe/asv_screen.c
+ create mode 100644 src/gallium/winsys/svga/drm/anasvga_caps.h
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_blit.c b/src/gallium/drivers/svga/svga_pipe_blit.c
+index f84ed16..8857b9f 100644
+--- a/src/gallium/drivers/svga/svga_pipe_blit.c
++++ b/src/gallium/drivers/svga/svga_pipe_blit.c
+@@ -817,8 +817,9 @@ is_texture_valid_to_copy(struct svga_context *svga,
+          bufsurf = buf->bufsurf;
+       }
+ 
+-      return (bufsurf &&
+-              bufsurf->surface_state >= SVGA_SURFACE_STATE_UPDATED);
++      /* Not by its state: data written before the buffer had a surface leaves
++       * it at CREATED, and the copy was dropped without a word. */
++      return bufsurf != NULL;
+    } else {
+       struct svga_texture *tex = svga_texture(resource);
+       return ((tex->surface_state >= SVGA_SURFACE_STATE_UPDATED) ||
+diff --git a/src/gallium/drivers/svga/svga_pipe_clear.c b/src/gallium/drivers/svga/svga_pipe_clear.c
+index 05d9e9c..915286d 100644
+--- a/src/gallium/drivers/svga/svga_pipe_clear.c
++++ b/src/gallium/drivers/svga/svga_pipe_clear.c
+@@ -525,10 +525,47 @@ svga_clear_render_target(struct pipe_context *pipe,
+ }
+ 
+ 
++/**
++ * Clear depth and/or stencil of a surface that need not be bound: the whole
++ * view with one command, a part of it with a quad.
++ */
++static void
++svga_clear_depth_stencil(struct pipe_context *pipe,
++                         struct pipe_surface *dst,
++                         unsigned clear_flags,
++                         double depth, unsigned stencil,
++                         unsigned dstx, unsigned dsty,
++                         unsigned width, unsigned height,
++                         bool render_condition_enabled)
++{
++   struct svga_context *svga = svga_context(pipe);
++
++   svga_toggle_render_condition(svga, render_condition_enabled, false);
++   if (dstx == 0 && dsty == 0 && width == pipe_surface_width(dst) &&
++       height == pipe_surface_height(dst)) {
++      struct pipe_framebuffer_state old = { 0 }, fb = { 0 };
++      util_copy_framebuffer_state(&old, &svga->curr.framebuffer.base);
++      fb.width = width;
++      fb.height = height;
++      fb.zsbuf = *dst;
++      pipe->set_framebuffer_state(pipe, &fb);
++      pipe->clear(pipe, clear_flags, 0, 0xff, NULL, NULL, depth, stencil);
++      pipe->set_framebuffer_state(pipe, &old);
++      util_unreference_framebuffer_state(&old);
++   } else {
++      begin_blit(svga);
++      util_blitter_clear_depth_stencil(svga->blitter, dst, clear_flags, depth,
++                                       stencil, dstx, dsty, width, height);
++   }
++   svga_toggle_render_condition(svga, render_condition_enabled, true);
++}
++
++
+ void
+ svga_init_clear_functions(struct svga_context *svga)
+ {
+    svga->pipe.clear_render_target = svga_clear_render_target;
+    svga->pipe.clear_texture = svga_have_vgpu10(svga) ? svga_clear_texture : NULL;
++   svga->pipe.clear_depth_stencil = svga_clear_depth_stencil;
+    svga->pipe.clear = svga_clear;
+ }
+diff --git a/src/gallium/frontends/lavapipe/asv_desc.h b/src/gallium/frontends/lavapipe/asv_desc.h
+index 7756955..d2df318 100644
+--- a/src/gallium/frontends/lavapipe/asv_desc.h
++++ b/src/gallium/frontends/lavapipe/asv_desc.h
+@@ -4,6 +4,7 @@
+ #ifndef ASV_DESC_H
+ #define ASV_DESC_H
+ #include <stdint.h>
++#include <string.h>
+ #include "pipe/p_state.h"
+ #include "asv_heap.h"
+ /* `functions` tells what a descriptor holds; llvmpipe keeps compiled code there */
+@@ -30,4 +31,11 @@ static inline void lp_jit_image_from_pipe(struct pipe_image_view *d, const struc
+       (d)->address = (s)->buffer ? ASV_VA_BASE + (s)->buffer_offset : 0; \
+       (d)->size = (s)->buffer ? (s)->buffer_size : 0; \
+    } while (0)
++/* by address: a buffer is that already; textures and images over an address belong to descriptor buffers, which are not announced */
++#define lp_jit_buffer_from_bda(d, a, n) do { (d)->address = (uint64_t)(uintptr_t)(a); (d)->size = (n); } while (0)
++#define lp_jit_bindless_texture_buffer_from_bda(d, a) memset(d, 0, sizeof(*(d)))
++#define lp_jit_image_buffer_from_bda(d, a, n, f) memset(d, 0, sizeof(*(d)))
++#define lp_native_vector_width 128
++struct pipe_screen *asv_screen_create(void);
++#define llvmpipe_set_tess_ccw_flip(p, x) do { } while (0)
+ #endif
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index a2fcc7d..949cb5a 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -23,19 +23,26 @@ static uint8_t *reserve(uint64_t size)
+ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
+ {
+    memset(h, 0, sizeof(*h));
+-   const char *e = getenv("ANASVGA_HEAP_MB");
+-   uint64_t mb = e ? strtoull(e, NULL, 0) : 128; /* what Direct3D 11 promises for one buffer */
+-   h->size = CLAMP(mb, 16, 2047) << 20;
+    struct pipe_resource t = {
+-      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = h->size, .height0 = 1, .depth0 = 1, .array_size = 1,
++      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .height0 = 1, .depth0 = 1, .array_size = 1,
+       .usage = PIPE_USAGE_DEFAULT,
+       .bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_BUFFER,
+    };
+-   h->map = reserve(h->size);
+-   h->shadow = reserve(h->size);
+-   h->unknown = calloc(h->size / ASV_BLOCK, 1);
+-   h->res = h->map && h->shadow && h->unknown ? s->resource_create(s, &t) : NULL;
+-   if (!h->res) {
++   /* VMware 26 with its default 256 MB of graphics memory took one buffer of 64 MB and not of 128 (measured 2026-12-27) */
++   const char *e = getenv("ANASVGA_HEAP_MB");
++   uint64_t mb = e ? strtoull(e, NULL, 0) : 128;
++   for (mb = CLAMP(mb, 16, 2047); !h->res && mb >= 16; mb /= 2) {
++      h->size = mb << 20;
++      t.width0 = h->size;
++      h->res = s->resource_create(s, &t);
++   }
++   if (h->res) {
++      h->map = reserve(h->size);
++      h->shadow = reserve(h->size);
++      h->unknown = calloc(h->size / ASV_BLOCK, 1);
++   }
++   if (!h->map || !h->shadow || !h->unknown) {
++      pipe_resource_reference(&h->res, NULL);
+       free(h->unknown);
+       if (h->map) munmap(h->map, h->size);
+       if (h->shadow) munmap(h->shadow, h->size);
+@@ -91,10 +98,11 @@ void asv_heap_free(struct asv_heap *h, uint32_t off, uint64_t size, bool visible
+             (void)util_dynarray_pop(&h->live, struct asv_range);
+             break;
+          }
+-   } else {
+-      /* the card may have written here without us fetching it: the next owner's bytes go up even if they equal the shadow */
+-      memset(h->unknown + off / ASV_BLOCK, 1, size / ASV_BLOCK);
++      /* a piece nobody sees has map == shadow; what was never sent must not look sent */
++      memcpy(h->shadow + off, h->map + off, size);
+    }
++   /* the card may hold something else than the shadow: the next owner's bytes go up even if they equal it */
++   memset(h->unknown + off / ASV_BLOCK, 1, size / ASV_BLOCK);
+    util_vma_heap_free(&h->vma, off, size);
+    simple_mtx_unlock(&h->lock);
+ }
+@@ -109,6 +117,7 @@ static void send(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr
+       memcpy(h->shadow + off, h->map + off, n);
+       u_upload_data_ref(up, 0, n, 16, h->shadow + off, &at, &src);
+       if (!src) return;
++      u_upload_unmap(up);     /* svga sends to the card what was written when the mapping ends */
+       struct pipe_box b = { .x = at, .width = n, .height = 1, .depth = 1 };
+       p->resource_copy_region(p, h->res, 0, off, 0, 0, src, 0, &b);
+       pipe_resource_reference(&src, NULL);
+@@ -192,3 +201,47 @@ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+    }
+    util_dynarray_clear(&h->wrote);
+ }
++
++/* The processor works on a piece in the middle of a submit (copies between buffers and images). */
++void *asv_heap_cpu_begin(struct asv_heap *h, struct pipe_context *p, uint32_t off, uint32_t size, bool visible)
++{
++   if (!visible) asv_heap_wrote(h, off, size);
++   if (util_dynarray_num_elements(&h->wrote, struct asv_range)) asv_heap_download(h, p);
++   return h->map + off;
++}
++
++void asv_heap_cpu_end(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, uint32_t off, uint32_t size)
++{
++   send(h, p, up, off, size);
++   u_upload_unmap(up);
++}
++
++/* A write or copy in the order of the commands. */
++void asv_heap_write(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, uint32_t off, const void *data, uint32_t size)
++{
++   unsigned at = 0;
++   struct pipe_resource *src = NULL;
++   u_upload_data_ref(up, 0, size, 16, data, &at, &src);
++   u_upload_unmap(up);
++   if (!src) return;
++   struct pipe_box b = { .x = at, .width = size, .height = 1, .depth = 1 };
++   p->resource_copy_region(p, h->res, 0, off, 0, 0, src, 0, &b);
++   pipe_resource_reference(&src, NULL);
++   asv_heap_wrote(h, off, size);
++}
++
++void asv_heap_copy(struct asv_heap *h, struct pipe_context *p, uint32_t to, uint32_t from, uint32_t size)
++{
++   /* the card can't copy inside one buffer */
++   for (uint32_t done = 0, n; done < size; done += n) {
++      n = MIN2(size - done, 16u << 20);
++      struct pipe_resource *t = pipe_buffer_create(p->screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, n);
++      if (!t) return;
++      struct pipe_box b = { .x = from + done, .width = n, .height = 1, .depth = 1 };
++      p->resource_copy_region(p, t, 0, 0, 0, 0, h->res, 0, &b);
++      b.x = 0;
++      p->resource_copy_region(p, h->res, 0, to + done, 0, 0, t, 0, &b);
++      pipe_resource_reference(&t, NULL);
++   }
++   asv_heap_wrote(h, to, size);
++}
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.h b/src/gallium/frontends/lavapipe/asv_heap.h
+index a915220..62e4d46 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.h
++++ b/src/gallium/frontends/lavapipe/asv_heap.h
+@@ -35,4 +35,8 @@ void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload
+ void asv_heap_wrote(struct asv_heap *h, uint64_t off, uint64_t size);
+ void asv_heap_wrote_all(struct asv_heap *h);
+ void asv_heap_download(struct asv_heap *h, struct pipe_context *p);
++void *asv_heap_cpu_begin(struct asv_heap *h, struct pipe_context *p, uint32_t off, uint32_t size, bool visible);
++void asv_heap_cpu_end(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, uint32_t off, uint32_t size);
++void asv_heap_write(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up, uint32_t off, const void *data, uint32_t size);
++void asv_heap_copy(struct asv_heap *h, struct pipe_context *p, uint32_t to, uint32_t from, uint32_t size);
+ #endif
+diff --git a/src/gallium/frontends/lavapipe/asv_screen.c b/src/gallium/frontends/lavapipe/asv_screen.c
+new file mode 100644
+index 0000000..a53868f
+--- /dev/null
++++ b/src/gallium/frontends/lavapipe/asv_screen.c
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: MIT */
++#include <string.h>
++#include "pipe/p_screen.h"
++#include "asv_desc.h"
++struct svga_winsys_screen;
++int anasvga_open(void);
++struct svga_winsys_screen *svga_drm_winsys_screen_create(int fd);
++struct pipe_screen *svga_screen_create(struct svga_winsys_screen *sws);
++
++/* what lavapipe asks of its screen and svga has no answer for */
++static void device_uuid(struct pipe_screen *s, char *u) { memcpy(u, "anathema-svga3d", 16); }
++static void driver_uuid(struct pipe_screen *s, char *u) { memcpy(u, "anathema-svga-1", 16); }
++
++struct pipe_screen *asv_screen_create(void)
++{
++   int fd = anasvga_open();
++   struct svga_winsys_screen *ws = fd >= 0 ? svga_drm_winsys_screen_create(fd) : NULL;
++   struct pipe_screen *s = ws ? svga_screen_create(ws) : NULL;
++   if (s) {
++      s->get_device_uuid = device_uuid;
++      s->get_driver_uuid = driver_uuid;
++   }
++   return s;
++}
+diff --git a/src/gallium/frontends/lavapipe/lvp_descriptor_set.c b/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
+index 282f98c..e86f706 100644
+--- a/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
++++ b/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
+@@ -28,8 +28,6 @@
+ #include "vk_util.h"
+ #include "util/u_math.h"
+ #include "util/u_inlines.h"
+-#include "lp_texture.h"
+-#include "lp_texture_handle.h"
+ 
+ static bool
+ binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
+@@ -291,14 +289,9 @@ get_buffer_resource(struct pipe_screen *pscreen, VkDeviceAddress address, size_t
+    templ.flags = PIPE_RESOURCE_FLAG_DONT_OVER_ALLOCATE;
+ 
+    uint64_t size;
+-   struct pipe_resource *pres = pscreen->resource_create_unbacked(pscreen, &templ, &size);
++   struct pipe_resource *pres = NULL /* descriptor buffers only */;
+    assert(size == range);
+ 
+-   struct llvmpipe_memory_allocation alloc = {
+-      .cpu_addr = (void *)(uintptr_t)address,
+-   };
+-
+-   pscreen->resource_bind_backing(pscreen, pres, (void *)&alloc, 0, 0, 0);
+    return pres;
+ }
+ 
+@@ -371,25 +364,15 @@ lvp_descriptor_set_create(struct lvp_device *device,
+ 
+    bo_size = MAX2(bo_size, 64);
+ 
+-   struct pipe_resource template = {
+-      .bind = PIPE_BIND_CONSTANT_BUFFER,
+-      .screen = device->pscreen,
+-      .target = PIPE_BUFFER,
+-      .format = PIPE_FORMAT_R8_UNORM,
+-      .width0 = bo_size,
+-      .height0 = 1,
+-      .depth0 = 1,
+-      .array_size = 1,
+-      .flags = PIPE_RESOURCE_FLAG_DONT_OVER_ALLOCATE,
+-   };
+-
+-   set->bo = device->pscreen->resource_create_unbacked(device->pscreen, &template, &bo_size);
+-   set->pmem = device->pscreen->allocate_memory(device->pscreen, bo_size);
+-
+-   set->map = device->pscreen->map_memory(device->pscreen, set->pmem);
+-   memset(set->map, 0, bo_size);
+-
+-   device->pscreen->resource_bind_backing(device->pscreen, set->bo, set->pmem, 0, 0, 0);
++   /* the card never sees this: what a draw uses is bound to fixed places from here */
++   set->size = bo_size;
++   set->map = calloc(1, bo_size);
++   if (!set->map) {
++      vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
++      vk_object_base_finish(&set->base);
++      vk_free(&device->vk.alloc, set);
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
+ 
+    for (uint32_t binding_index = 0; binding_index < layout->binding_count; binding_index++) {
+       const struct lvp_descriptor_set_binding_layout *bind_layout = &set->layout->binding[binding_index];
+@@ -415,9 +398,7 @@ void
+ lvp_descriptor_set_destroy(struct lvp_device *device,
+                            struct lvp_descriptor_set *set)
+ {
+-   pipe_resource_reference(&set->bo, NULL);
+-   device->pscreen->unmap_memory(device->pscreen, set->pmem);
+-   device->pscreen->free_memory(device->pscreen, set->pmem);
++   free(set->map);
+ 
+    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
+    vk_object_base_finish(&set->base);
+@@ -618,12 +599,12 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
+             if (buffer) {
+                struct pipe_constant_buffer ubo = {
+                   .buffer = buffer->bo,
+-                  .buffer_offset = write->pBufferInfo[j].offset,
++                  .buffer_offset = buffer->place + write->pBufferInfo[j].offset,
+                   .buffer_size = write->pBufferInfo[j].range,
+                };
+ 
+                if (write->pBufferInfo[j].range == VK_WHOLE_SIZE)
+-                  ubo.buffer_size = buffer->bo->width0 - ubo.buffer_offset;
++                  ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe_const(&desc->jit, &ubo, device->pscreen);
+             } else {
+@@ -641,12 +622,12 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
+             if (buffer) {
+                struct pipe_shader_buffer ubo = {
+                   .buffer = buffer->bo,
+-                  .buffer_offset = write->pBufferInfo[j].offset,
++                  .buffer_offset = buffer->place + write->pBufferInfo[j].offset,
+                   .buffer_size = write->pBufferInfo[j].range,
+                };
+ 
+                if (write->pBufferInfo[j].range == VK_WHOLE_SIZE)
+-                  ubo.buffer_size = buffer->bo->width0 - ubo.buffer_offset;
++                  ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe(&desc->jit, &ubo);
+             } else {
+@@ -929,12 +910,12 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
+             if (buffer) {
+                struct pipe_constant_buffer ubo = {
+                   .buffer = buffer->bo,
+-                  .buffer_offset = info->offset,
++                  .buffer_offset = buffer->place + info->offset,
+                   .buffer_size = info->range,
+                };
+ 
+                if (info->range == VK_WHOLE_SIZE)
+-                  ubo.buffer_size = buffer->bo->width0 - ubo.buffer_offset;
++                  ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe_const(&buffer_desc->jit, &ubo, device->pscreen);
+             } else {
+@@ -951,12 +932,12 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
+             if (buffer) {
+                struct pipe_shader_buffer ubo = {
+                   .buffer = buffer->bo,
+-                  .buffer_offset = info->offset,
++                  .buffer_offset = buffer->place + info->offset,
+                   .buffer_size = info->range,
+                };
+ 
+                if (info->range == VK_WHOLE_SIZE)
+-                  ubo.buffer_size = buffer->bo->width0 - ubo.buffer_offset;
++                  ubo.buffer_size = buffer->place + buffer->vk.size - ubo.buffer_offset;
+ 
+                lp_jit_buffer_from_pipe(&buffer_desc->jit, &ubo);
+             } else {
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 8ec6a45..70a2a8a 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -22,7 +22,6 @@
+  */
+ 
+ #include "lvp_private.h"
+-#include "lp_texture_handle.h"
+ #include "lvp_conv.h"
+ #include "lvp_acceleration_structure.h"
+ 
+@@ -37,7 +36,6 @@
+ #include "pipe/p_context.h"
+ #include "draw/draw_context.h"
+ #include "frontend/drisw_api.h"
+-#include "lp_screen.h"
+ 
+ #include "util/u_inlines.h"
+ #include "util/os_file.h"
+@@ -84,7 +82,6 @@
+ static struct list_head instance_list = {&instance_list, &instance_list};
+ static simple_mtx_t instance_lock = SIMPLE_MTX_INITIALIZER;
+ 
+-extern unsigned lp_native_vector_width;
+ 
+ static bool has_cooperative_matrix(void) {
+    /* only support coopmat if we have 8 wide */
+@@ -996,7 +993,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .maxImageArrayLayers                      = device->pscreen->caps.max_texture_array_layers,
+       .maxTexelBufferElements                   = device->pscreen->caps.max_texel_buffer_elements,
+       .maxUniformBufferRange                    = MIN_SHADER_CAP(device->pscreen, max_const_buffer0_size),
+-      .maxStorageBufferRange                    = device->pscreen->caps.max_shader_buffer_size,
++      .maxStorageBufferRange                    = MIN2(device->pscreen->caps.max_shader_buffer_size, 64u << 20),
+       .maxPushConstantsSize                     = MAX_PUSH_CONSTANTS_SIZE,
+       .maxMemoryAllocationCount                 = UINT32_MAX,
+       .maxSamplerAllocationCount                = 32 * 1024,
+@@ -1018,8 +1015,8 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .maxDescriptorSetSampledImages            = MAX_DESCRIPTORS,
+       .maxDescriptorSetStorageImages            = MAX_DESCRIPTORS,
+       .maxDescriptorSetInputAttachments         = MAX_DESCRIPTORS,
+-      .maxVertexInputAttributes                 = 32,
+-      .maxVertexInputBindings                   = 32,
++      .maxVertexInputAttributes                 = MIN2(device->pscreen->shader_caps[MESA_SHADER_VERTEX].max_inputs, 32),
++      .maxVertexInputBindings                   = 16, /* the card's DX_MAX_VERTEXBUFFERS */
+       .maxVertexInputAttributeOffset            = 2047,
+       .maxVertexInputBindingStride              = 2048,
+       .maxVertexOutputComponents                = 128,
+@@ -1116,7 +1113,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .maxMultiviewInstanceIndex = INT_MAX,
+       .protectedNoFault = false,
+       .maxPerSetDescriptors = MAX_DESCRIPTORS,
+-      .maxMemoryAllocationSize = (1u << 31),
++      .maxMemoryAllocationSize = 64u << 20, /* one buffer of the card holds all; see asv_heap_init */
+ 
+       /* Vulkan 1.2 */
+       .driverID = VK_DRIVER_ID_MESA_LLVMPIPE,
+@@ -1198,7 +1195,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .storageTexelBufferOffsetSingleTexelAlignment = true,
+       .uniformTexelBufferOffsetAlignmentBytes = texel_buffer_alignment,
+       .uniformTexelBufferOffsetSingleTexelAlignment = true,
+-      .maxBufferSize = UINT32_MAX,
++      .maxBufferSize = 64u << 20,
+ 
+       /* Vulkan 1.4 */
+       .lineSubPixelPrecisionBits = device->pscreen->caps.rasterizer_subpixel_bits,
+@@ -1506,8 +1503,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+ 
+ static VkResult VKAPI_CALL
+ lvp_physical_device_init(struct lvp_physical_device *device,
+-                         struct lvp_instance *instance,
+-                         struct pipe_loader_device *pld)
++                         struct lvp_instance *instance)
+ {
+    VkResult result;
+ 
+@@ -1522,9 +1518,7 @@ lvp_physical_device_init(struct lvp_physical_device *device,
+       vk_error(instance, result);
+       goto fail;
+    }
+-   device->pld = pld;
+-
+-   device->pscreen = pipe_loader_create_screen_vk(device->pld, true, false);
++   device->pscreen = asv_screen_create();
+    if (!device->pscreen)
+       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    device->drv_pscreen = device->pscreen->get_driver_pipe_screen ?
+@@ -1657,7 +1651,6 @@ VKAPI_ATTR void VKAPI_CALL lvp_DestroyInstance(
+    if (!instance)
+       return;
+ 
+-   pipe_loader_release(&instance->devs, instance->num_devices);
+ 
+    driDestroyOptionCache(&instance->drirc.options);
+    driDestroyOptionInfo(&instance->drirc.available_options);
+@@ -1702,30 +1695,16 @@ static struct drisw_loader_funcs lvp_sw_lf = {
+ static VkResult
+ lvp_enumerate_physical_devices(struct vk_instance *vk_instance)
+ {
+-   if (!draw_get_option_use_llvm())
+-      return VK_SUCCESS;
+-
+    struct lvp_instance *instance =
+       container_of(vk_instance, struct lvp_instance, vk);
+ 
+-   /* sw only for now */
+-   instance->num_devices = pipe_loader_sw_probe(NULL, 0);
+-
+-   assert(instance->num_devices == 1);
+-
+-#if defined(HAVE_DRI)
+-   pipe_loader_sw_probe_dri(&instance->devs, &lvp_sw_lf);
+-#else
+-   pipe_loader_sw_probe_null(&instance->devs);
+-#endif
+-
+    struct lvp_physical_device *device =
+       vk_zalloc2(&instance->vk.alloc, NULL, sizeof(*device), 8,
+                  VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+    if (!device)
+       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   VkResult result = lvp_physical_device_init(device, instance, &instance->devs[0]);
++   VkResult result = lvp_physical_device_init(device, instance);
+    if (result == VK_SUCCESS)
+       list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
+    else
+@@ -1775,8 +1754,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceQueueFamilyProperties2(
+       p->queueFamilyProperties = (VkQueueFamilyProperties) {
+          .queueFlags = VK_QUEUE_GRAPHICS_BIT |
+          VK_QUEUE_COMPUTE_BIT |
+-         VK_QUEUE_TRANSFER_BIT |
+-         (DETECT_OS_LINUX ? VK_QUEUE_SPARSE_BINDING_BIT : 0),
++         VK_QUEUE_TRANSFER_BIT,
+          .queueCount = LVP_NUM_QUEUES,
+          .timestampValidBits = 64,
+          .minImageTransferGranularity = (VkExtent3D) { 1, 1, 1 },
+@@ -1788,13 +1766,12 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice                            physicalDevice,
+    VkPhysicalDeviceMemoryProperties*           pMemoryProperties)
+ {
+-   pMemoryProperties->memoryTypeCount = 1;
+-   pMemoryProperties->memoryTypes[0] = (VkMemoryType) {
+-      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+-      VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+-      .heapIndex = 0,
++   /* 0: buffers on the card only; 1: buffers the program sees; 2: images, which own their surfaces and take no place in the heap */
++   const VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++   pMemoryProperties->memoryTypeCount = 3;
++   pMemoryProperties->memoryTypes[0] = pMemoryProperties->memoryTypes[2] = (VkMemoryType) { .propertyFlags = local };
++   pMemoryProperties->memoryTypes[1] = (VkMemoryType) {
++      .propertyFlags = local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+    };
+ 
+    VkDeviceSize low_size = 3ULL*1024*1024*1024;
+@@ -1806,7 +1783,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties(
+       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+    };
+    if (sizeof(void*) > sizeof(uint32_t))
+-      pMemoryProperties->memoryHeaps[0].size = total_size;
++      pMemoryProperties->memoryHeaps[0].size = 256u << 20; /* buffers share asv_heap; the rest are images. The card does not say how much it has */
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties2(
+@@ -1832,8 +1809,6 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties2(
+       LIST_FOR_EACH_ENTRY(instance, &instance_list, link) {
+          struct lvp_physical_device *device;
+          LIST_FOR_EACH_ENTRY(device, &instance->vk.physical_devices.list, vk.link) {
+-            uint64_t mem_file_size = llvmpipe_get_mem_file_size(device->drv_pscreen);
+-            props->heapUsage[0] += mem_file_size;
+          }
+       }
+       simple_mtx_unlock(&instance_lock);
+@@ -1911,6 +1886,9 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+       lvp_image_bind_sparse(device, queue, bind);
+    }
+ 
++   if (submit->command_buffer_count > 0)
++      asv_heap_upload(&device->heap, queue->ctx, queue->copier);
++
+    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+       struct lvp_cmd_buffer *cmd_buffer =
+          container_of(submit->command_buffers[i], struct lvp_cmd_buffer, vk);
+@@ -1918,8 +1896,10 @@ lvp_queue_submit(struct vk_queue *vk_queue,
+       lvp_execute_cmds(device, queue, cmd_buffer);
+    }
+ 
+-   if (submit->command_buffer_count > 0)
++   if (submit->command_buffer_count > 0) {
++      asv_heap_download(&device->heap, queue->ctx);
+       queue->ctx->flush(queue->ctx, &queue->last_fence, 0);
++   }
+ 
+    for (uint32_t i = 0; i < submit->signal_count; i++) {
+       struct lvp_pipe_sync *sync =
+@@ -1950,6 +1930,7 @@ lvp_queue_init(struct lvp_device *device, struct lvp_queue *queue,
+    queue->ctx = device->pscreen->context_create(device->pscreen, NULL, PIPE_CONTEXT_ROBUST_BUFFER_ACCESS);
+    queue->cso = cso_create_context(queue->ctx, CSO_NO_VBUF);
+    queue->uploader = u_upload_create(queue->ctx, 1024 * 1024, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_STREAM, 0);
++   queue->copier = u_upload_create(queue->ctx, 1024 * 1024, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, 0);
+ 
+    queue->vk.driver_submit = lvp_queue_submit;
+ 
+@@ -1968,6 +1949,7 @@ lvp_queue_finish(struct lvp_queue *queue)
+       queue->ctx->screen->fence_reference(queue->ctx->screen, &queue->last_fence, NULL);
+ 
+    u_upload_destroy(queue->uploader);
++   u_upload_destroy(queue->copier);
+    cso_destroy_context(queue->cso);
+    queue->ctx->destroy(queue->ctx);
+ }
+@@ -2046,6 +2028,8 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDevice(
+       result = lvp_queue_init(device, &device->queue[0], &dummy_create_info, 0);
+    }
+ 
++   if (result == VK_SUCCESS && !asv_heap_init(&device->heap, device->pscreen))
++      result = vk_error(physical_device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    if (result != VK_SUCCESS)
+       goto fail_queue;
+ 
+@@ -2092,6 +2076,7 @@ fail_meta:
+    _mesa_hash_table_fini(&device->bda, NULL);
+    device->queue[0].ctx->delete_fs_state(device->queue[0].ctx, device->noop_fs);
+ fail_queue:
++   asv_heap_fini(&device->heap);
+    vk_foreach_queue_safe(iter, &device->vk) {
+       struct lvp_queue *queue = container_of(iter, struct lvp_queue, vk);
+       lvp_queue_finish(queue);
+@@ -2131,6 +2116,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_DestroyDevice(
+    _mesa_hash_table_fini(&device->bda, NULL);
+    simple_mtx_destroy(&device->bda_lock);
+    pipe_resource_reference(&device->zero_buffer, NULL);
++   asv_heap_fini(&device->heap);
+ 
+    for (uint32_t i = 0; i < device->queue_count; i++)
+       lvp_queue_finish(&device->queue[i]);
+@@ -2255,66 +2241,16 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
+    mem->memory_type = LVP_DEVICE_MEMORY_TYPE_DEFAULT;
+    mem->backed_fd = -1;
+ 
+-   if (mem->vk.host_ptr) {
+-      mem->mem_alloc = (struct llvmpipe_memory_allocation) {
+-         .cpu_addr = mem->vk.host_ptr,
+-      };
+-      mem->pmem = (void *)&mem->mem_alloc;
+-      mem->map = mem->vk.host_ptr;
+-      mem->memory_type = LVP_DEVICE_MEMORY_TYPE_USER_PTR;
+-   }
+-#ifdef VK_USE_PLATFORM_ANDROID_KHR
+-   else if (mem->vk.ahardware_buffer) {
+-      error = lvp_import_ahb_memory(device, pAllocateInfo, mem);
+-      if (error != VK_SUCCESS)
+-         goto fail;
+-   }
+-#endif
+-#ifdef PIPE_MEMORY_FD
+-   else if (mem->vk.import_handle_type) {
+-      assert(import_info &&
+-             import_info->handleType == mem->vk.import_handle_type);
+-      const enum lvp_device_memory_type memory_type =
+-         lvp_device_memory_type_for_handle_types(lvp_device_physical(device), mem->vk.import_handle_type);
+-      const bool dmabuf = memory_type == LVP_DEVICE_MEMORY_TYPE_DMA_BUF;
+-      uint64_t size;
+-      if(!device->pscreen->import_memory_fd(device->pscreen, import_info->fd, &mem->pmem, &size, dmabuf)) {
+-         error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         goto fail;
+-      }
+-      if(size < pAllocateInfo->allocationSize) {
+-         device->pscreen->free_memory_fd(device->pscreen, mem->pmem);
+-         error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         goto fail;
+-      }
+-
+-      mem->backed_fd = import_info->fd;
+-      mem->vk.size = size;
+-      mem->map = device->pscreen->map_memory(device->pscreen, mem->pmem);
+-      mem->memory_type = memory_type;
+-   }
+-   else if (mem->vk.export_handle_types) {
+-      const enum lvp_device_memory_type memory_type =
+-         lvp_device_memory_type_for_handle_types(lvp_device_physical(device), mem->vk.export_handle_types);
+-      const bool dmabuf = memory_type == LVP_DEVICE_MEMORY_TYPE_DMA_BUF;
+-      mem->pmem = device->pscreen->allocate_memory_fd(device->pscreen, pAllocateInfo->allocationSize, &mem->backed_fd, dmabuf);
+-      if (!mem->pmem || mem->backed_fd < 0) {
+-          goto fail;
+-      }
+-
+-      mem->map = device->pscreen->map_memory(device->pscreen, mem->pmem);
+-      mem->memory_type = memory_type;
+-      /* XXX: this should be memset_s or memset_explicit but they are not supported */
+-      if (mem_flags && mem_flags->flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
+-         memset(mem->map, 0, pAllocateInfo->allocationSize);
++   if (mem->vk.host_ptr || mem->vk.import_handle_type || mem->vk.export_handle_types) {
++      error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      goto fail;
+    }
+-#endif
+-   else {
+-      mem->pmem = device->pscreen->allocate_memory(device->pscreen, pAllocateInfo->allocationSize);
+-      if (!mem->pmem) {
++   if (pAllocateInfo->memoryTypeIndex != 2) {
++      mem->visible = pAllocateInfo->memoryTypeIndex == 1;
++      mem->place = asv_heap_alloc(&device->heap, pAllocateInfo->allocationSize, mem->visible);
++      if (!mem->place)
+          goto fail;
+-      }
+-      mem->map = device->pscreen->map_memory(device->pscreen, mem->pmem);
++      mem->map = device->heap.map + mem->place;
+       if (device->poison_mem) {
+          /* this is a value that will definitely break things */
+          memset(mem->map, UINT8_MAX / 2 + 1, pAllocateInfo->allocationSize);
+@@ -2345,25 +2281,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_FreeMemory(
+    if (mem == NULL)
+       return;
+ 
+-   if (mem->memory_type != LVP_DEVICE_MEMORY_TYPE_USER_PTR)
+-      device->pscreen->unmap_memory(device->pscreen, mem->pmem);
+-
+-   switch(mem->memory_type) {
+-   case LVP_DEVICE_MEMORY_TYPE_DEFAULT:
+-      device->pscreen->free_memory(device->pscreen, mem->pmem);
+-      break;
+-#ifdef PIPE_MEMORY_FD
+-   case LVP_DEVICE_MEMORY_TYPE_DMA_BUF:
+-   case LVP_DEVICE_MEMORY_TYPE_OPAQUE_FD:
+-      device->pscreen->free_memory_fd(device->pscreen, mem->pmem);
+-      if(mem->backed_fd >= 0)
+-         close(mem->backed_fd);
+-      break;
+-#endif
+-   case LVP_DEVICE_MEMORY_TYPE_USER_PTR:
+-   default:
+-      break;
+-   }
++   asv_heap_free(&device->heap, mem->place, mem->vk.size, mem->visible);
+ 
+    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+ }
+@@ -2412,7 +2330,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDeviceBufferMemoryRequirements(
+     const VkDeviceBufferMemoryRequirements*     pInfo,
+     VkMemoryRequirements2*                      pMemoryRequirements)
+ {
+-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 3;
+    pMemoryRequirements->memoryRequirements.alignment = 64;
+ 
+    if (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+@@ -2440,7 +2358,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDeviceImageMemoryRequirements(
+     const VkDeviceImageMemoryRequirements*     pInfo,
+     VkMemoryRequirements2*                      pMemoryRequirements)
+ {
+-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 4;
+    pMemoryRequirements->memoryRequirements.alignment = 0;
+    pMemoryRequirements->memoryRequirements.size = 0;
+ 
+@@ -2489,7 +2407,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetBufferMemoryRequirements(
+     *
+     * We support exactly one memory type.
+     */
+-   pMemoryRequirements->memoryTypeBits = 1;
++   pMemoryRequirements->memoryTypeBits = 3;
+ 
+    pMemoryRequirements->size = buffer->total_size;
+ }
+@@ -2522,7 +2440,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetImageMemoryRequirements(
+    VkMemoryRequirements*                       pMemoryRequirements)
+ {
+    VK_FROM_HANDLE(lvp_image, image, _image);
+-   pMemoryRequirements->memoryTypeBits = 1;
++   pMemoryRequirements->memoryTypeBits = 4;
+ 
+    pMemoryRequirements->size = image->size;
+    pMemoryRequirements->alignment = image->alignment;
+@@ -2572,13 +2490,10 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_BindBufferMemory2(VkDevice _device,
+       VK_FROM_HANDLE(lvp_buffer, buffer, pBindInfos[i].buffer);
+       VkBindMemoryStatusKHR *status = (void*)vk_find_struct_const(&pBindInfos[i], BIND_MEMORY_STATUS_KHR);
+ 
+-      buffer->map = (char*)mem->map + pBindInfos[i].memoryOffset;
+-      device->pscreen->resource_bind_backing(device->pscreen,
+-                                             buffer->bo,
+-                                             mem->pmem,
+-                                             0, 0,
+-                                             pBindInfos[i].memoryOffset);
+-      buffer->vk.device_address = (VkDeviceAddress)(uintptr_t)buffer->map;
++      buffer->place = mem->place + pBindInfos[i].memoryOffset;
++      buffer->visible = mem->visible;
++      buffer->map = device->heap.map + buffer->place;
++      buffer->vk.device_address = ASV_VA_BASE + buffer->place;
+       if (status)
+          *status->pResult = VK_SUCCESS;
+    }
+@@ -2591,17 +2506,7 @@ lvp_image_plane_bind(struct lvp_device *device,
+                      struct lvp_device_memory *mem,
+                      VkDeviceSize memory_offset)
+ {
+-   if (!device->pscreen->resource_bind_backing(device->pscreen,
+-                                               plane->bo,
+-                                               mem->pmem,
+-                                               0, 0,
+-                                               memory_offset + plane->offset)) {
+-      /* This is probably caused by the texture being too large, so let's
+-       * report this as the *closest* allowed error-code. It's not ideal,
+-       * but it's unlikely that anyone will care too much.
+-       */
+-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-   }
++   /* the plane owns its surface since lvp_image_create */
+    return VK_SUCCESS;
+ }
+ 
+@@ -2698,7 +2603,7 @@ lvp_GetMemoryFdPropertiesKHR(VkDevice _device,
+ 
+    if (assert_memhandle_type(handleType)) {
+       // There is only one memoryType so select this one
+-      pMemoryFdProperties->memoryTypeBits = 1;
++      pMemoryFdProperties->memoryTypeBits = 4;
+    }
+    else {
+       const struct lvp_physical_device *pdev = lvp_device_physical(device);
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index 5aa7e63..61d290d 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -29,10 +29,6 @@
+ #include "pipe/p_context.h"
+ #include "pipe/p_state.h"
+ #include "lvp_conv.h"
+-#include "lp_context.h"
+-#include "lp_query.h"
+-#include "lp_state.h"
+-#include "lp_texture.h"
+ 
+ 
+ #include "util/blend.h"
+@@ -93,7 +89,8 @@ struct lvp_conditional_rendering_state {
+ 
+ struct rendering_state {
+    struct pipe_context *pctx;
+-   struct pipe_context *drv_pctx;
++   struct u_upload_mgr *copier;
++   struct asv_heap *heap;
+    struct lvp_device *device;
+    struct u_upload_mgr *uploader;
+    struct cso_context *cso;
+@@ -265,34 +262,34 @@ handle_set_stage_buffer(struct rendering_state *state,
+       state->num_const_bufs[stage] = index + 1;
+ }
+ 
++/* what this driver does not announce or cannot do yet: said once, never silent */
++static void
++asv_todo(const char *what)
++{
++   static const char *last;
++   if (last != what) fprintf(stderr, "anathema svga: %s is missing\n", last = what);
++}
++
+ static struct pipe_resource *
+ get_buffer_resource(struct pipe_context *ctx, void *mem)
+ {
+-   struct pipe_screen *pscreen = ctx->screen;
+-   struct pipe_resource templ = {0};
+-
+-   if (!mem)
+-      return NULL;
++   asv_todo("a buffer over plain memory");
++   return NULL;
++}
+ 
+-   templ.screen = pscreen;
+-   templ.target = PIPE_BUFFER;
+-   templ.format = PIPE_FORMAT_R8_UNORM;
+-   templ.width0 = UINT32_MAX;
+-   templ.height0 = 1;
+-   templ.depth0 = 1;
+-   templ.array_size = 1;
+-   templ.bind |= PIPE_BIND_CONSTANT_BUFFER;
+-   templ.flags = PIPE_RESOURCE_FLAG_DONT_OVER_ALLOCATE;
+-
+-   uint64_t size;
+-   struct pipe_resource *pres = pscreen->resource_create_unbacked(pscreen, &templ, &size);
+-
+-   struct llvmpipe_memory_allocation alloc = {
+-      .cpu_addr = mem,
+-   };
++/* where a buffer's byte stands in the heap */
++static inline uint32_t
++asv_place(VkBuffer b, VkDeviceSize offset)
++{
++   return b ? lvp_buffer_from_handle(b)->place + offset : 0;
++}
+ 
+-   pscreen->resource_bind_backing(pscreen, pres, (void *)&alloc, 0, 0, 0);
+-   return pres;
++/* bytes from the first texel of a copy to its last */
++static uint32_t
++asv_copy_size(const struct lvp_buffer *b, const struct vk_image *image, const VkBufferImageCopy2 *r, uint32_t layers)
++{
++   const struct vk_image_buffer_layout l = vk_image_buffer_copy_layout(image, r);
++   return MIN2(l.image_stride_B * MAX2(layers, 1), b->vk.size - r->bufferOffset);
+ }
+ 
+ static VkBuffer
+@@ -321,10 +318,12 @@ get_buffer(struct rendering_state *state, const uint8_t *ptr, size_t *offset)
+ static struct pipe_resource *
+ get_bda_internal_resource(struct rendering_state *state, VkDeviceAddress addr, unsigned *offset)
+ {
+-   size_t o;
+-   VK_FROM_HANDLE(lvp_buffer, buffer, get_buffer(state, (void*)(uintptr_t)addr, &o));
+-   *offset = o;
+-   return buffer ? buffer->bo : NULL;
++   if (addr < ASV_VA_BASE || addr >= ASV_VA_BASE + state->heap->size) {
++      *offset = 0;
++      return NULL;
++   }
++   *offset = addr - ASV_VA_BASE;
++   return state->heap->res;
+ }
+ 
+ ALWAYS_INLINE static void
+@@ -702,7 +701,7 @@ static void emit_state(struct rendering_state *state)
+       state->scissor_dirty = false;
+    }
+ 
+-   if (state->sample_locations_dirty) {
++   if (state->sample_locations_dirty && state->pctx->set_sample_locations) {
+       state->pctx->set_sample_locations(state->pctx,
+                                         state->sample_locations_enable ? sizeof(state->sample_locations) : 0,
+                                         state->sample_locations);
+@@ -1300,23 +1299,10 @@ static void handle_vertex_buffers2(struct vk_cmd_queue_entry *cmd,
+    for (i = 0; i < vcb->binding_count; i++) {
+       int idx = i + vcb->first_binding;
+ 
+-      state->vb[idx].buffer_offset = vcb->offsets[i];
++      state->vb[idx].buffer_offset = asv_place(vcb->buffers[i], vcb->offsets[i]);
+       struct pipe_resource *pres = vcb->buffers[i] && (!vcb->sizes || vcb->sizes[i]) ? lvp_buffer_from_handle(vcb->buffers[i])->bo : NULL;
+       pipe_resource_reference(&state->vb[idx].buffer.resource, pres);
+-      if (state->vb[idx].buffer.resource && vcb->sizes) {
+-         if (vcb->sizes[i] == VK_WHOLE_SIZE || vcb->offsets[i] + vcb->sizes[i] >= state->vb[idx].buffer.resource->width0) {
+-            state->vb_sizes[idx] = UINT32_MAX;
+-         } else {
+-            struct pipe_transfer *xfer;
+-            uint8_t *mem = pipe_buffer_map(state->pctx, state->vb[idx].buffer.resource, 0, &xfer);
+-            state->pctx->buffer_unmap(state->pctx, xfer);
+-            state->vb[idx].buffer.resource = get_buffer_resource(state->pctx, mem);
+-            state->vb[idx].buffer.resource->width0 = MIN2(vcb->offsets[i] + vcb->sizes[i], state->vb[idx].buffer.resource->width0);
+-            state->vb_sizes[idx] = vcb->sizes[i];
+-         }
+-      } else {
+-         state->vb_sizes[idx] = UINT32_MAX;
+-      }
++      state->vb_sizes[idx] = vcb->sizes && vcb->sizes[i] != VK_WHOLE_SIZE ? MIN2(vcb->sizes[i], UINT32_MAX) : UINT32_MAX;
+ 
+       if (vcb->strides) {
+          state->vb_strides[idx] = vcb->strides[i];
+@@ -1338,14 +1324,11 @@ static void handle_vertex_buffers3(struct vk_cmd_queue_entry *cmd,
+    int i;
+    for (i = 0; i < vcb->binding_count; i++) {
+       int idx = i + vcb->first_binding;
+-      struct pipe_resource *pres = get_buffer_resource(state->pctx, (void *)(uintptr_t)vcb->binding_infos[i].addressRange.address);
+-      state->vb[idx].buffer_offset = 0;
++      struct pipe_resource *pres = get_bda_internal_resource(state, vcb->binding_infos[i].addressRange.address, &state->vb[idx].buffer_offset);
+       state->vb_sizes[idx] = 0;
+ 
+-      pipe_resource_reference(&state->vb[idx].buffer.resource, NULL);
+-      state->vb[idx].buffer.resource = pres;
++      pipe_resource_reference(&state->vb[idx].buffer.resource, pres);
+       if (pres) {
+-         state->vb[idx].buffer.resource->width0 = vcb->binding_infos[i].addressRange.size;
+          state->vb_sizes[idx] = MIN2(UINT32_MAX, vcb->binding_infos[i].addressRange.size);
+       }
+ 
+@@ -1368,7 +1351,6 @@ static void handle_set_stage(struct rendering_state *state,
+                              uint32_t index)
+ {
+    state->desc_sets[pipeline_type][index] = set;
+-   handle_set_stage_buffer(state, set->bo, 0, stage, index);
+ }
+ 
+ static void
+@@ -1385,7 +1367,7 @@ apply_dynamic_offsets(struct lvp_descriptor_set **out_set, const uint32_t *offse
+ 
+    util_dynarray_append(&state->push_desc_sets, set);
+ 
+-   memcpy(set->map, in_set->map, in_set->bo->width0);
++   memcpy(set->map, in_set->map, in_set->size);
+ 
+    *out_set = set;
+ 
+@@ -1400,7 +1382,7 @@ apply_dynamic_offsets(struct lvp_descriptor_set **out_set, const uint32_t *offse
+          if (offset_index >= offset_count)
+             return;
+ 
+-         desc[j].jit.u = (uint32_t *)((uint8_t *)desc[j].jit.u + offsets[offset_index]);
++         desc[j].jit.address += offsets[offset_index];
+       }
+    }
+ }
+@@ -2430,18 +2412,10 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
+                                            &box,
+                                            &src_t);
+ 
+-      dbox.x = region->bufferOffset;
+-      dbox.y = 0;
+-      dbox.z = 0;
+-      dbox.width = lvp_buffer_from_handle(copycmd->dstBuffer)->bo->width0 - region->bufferOffset;
+-      dbox.height = 1;
+-      dbox.depth = 1;
+-      dst_data = state->pctx->buffer_map(state->pctx,
+-                                           lvp_buffer_from_handle(copycmd->dstBuffer)->bo,
+-                                           0,
+-                                           PIPE_MAP_WRITE,
+-                                           &dbox,
+-                                           &dst_t);
++      struct lvp_buffer *dst_buf = lvp_buffer_from_handle(copycmd->dstBuffer);
++      uint32_t dst_place = dst_buf->place + region->bufferOffset;
++      uint32_t dst_size = asv_copy_size(dst_buf, &src_image->vk, region, box.depth);
++      dst_data = asv_heap_cpu_begin(state->heap, state->pctx, dst_place, dst_size, dst_buf->visible);
+ 
+       enum pipe_format src_format = src_image->planes[plane].bo->format;
+       enum pipe_format dst_format = src_format;
+@@ -2475,7 +2449,7 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
+                        src_data, src_t->stride, src_t->layer_stride, 0, 0, 0);
+       }
+       state->pctx->texture_unmap(state->pctx, src_t);
+-      state->pctx->buffer_unmap(state->pctx, dst_t);
++      asv_heap_cpu_end(state->heap, state->pctx, state->copier, dst_place, dst_size);
+    }
+ }
+ 
+@@ -2662,24 +2636,12 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
+ 
+    for (uint32_t i = 0; i < copycmd->regionCount; i++) {
+       const VkBufferImageCopy2 *region = &copycmd->pRegions[i];
+-      struct pipe_box box, sbox;
+-      struct pipe_transfer *src_t, *dst_t, *emu_t;
++      struct pipe_box box;
++      struct pipe_transfer *dst_t, *emu_t;
+       void *src_data, *dst_data;
+       const VkImageAspectFlagBits aspects = copycmd->pRegions[i].imageSubresource.aspectMask;
+       uint8_t plane = lvp_image_aspects_to_plane(dst_image, aspects);
+ 
+-      sbox.x = region->bufferOffset;
+-      sbox.y = 0;
+-      sbox.z = 0;
+-      sbox.width = lvp_buffer_from_handle(copycmd->srcBuffer)->bo->width0;
+-      sbox.height = 1;
+-      sbox.depth = 1;
+-      src_data = state->pctx->buffer_map(state->pctx,
+-                                           lvp_buffer_from_handle(copycmd->srcBuffer)->bo,
+-                                           0,
+-                                           PIPE_MAP_READ,
+-                                           &sbox,
+-                                           &src_t);
+ 
+ 
+       box.x = region->imageOffset.x;
+@@ -2688,6 +2650,9 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
+       box.width = region->imageExtent.width;
+       box.height = region->imageExtent.height;
+       box.depth = dst_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageExtent.depth : subresource_layercount(dst_image, &region->imageSubresource);
++      struct lvp_buffer *src_buf = lvp_buffer_from_handle(copycmd->srcBuffer);
++      src_data = asv_heap_cpu_begin(state->heap, state->pctx, src_buf->place + region->bufferOffset,
++                                    asv_copy_size(src_buf, &dst_image->vk, region, box.depth), src_buf->visible);
+ 
+       dst_data = state->pctx->texture_map(state->pctx,
+                                            dst_image->planes[plane].bo,
+@@ -2760,7 +2725,6 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
+          state->pctx->texture_unmap(state->pctx, emu_t);
+       }
+ 
+-      state->pctx->buffer_unmap(state->pctx, src_t);
+       state->pctx->texture_unmap(state->pctx, dst_t);
+    }
+ }
+@@ -2844,16 +2808,17 @@ static void handle_copy_image(struct vk_cmd_queue_entry *cmd,
+          for (unsigned s = 0; s < samples; s++) {
+             struct pipe_transfer *src_t, *dst_t;
+             void *src_data, *dst_data;
+-            src_data = llvmpipe_transfer_map_ms(state->drv_pctx,
++            asv_todo("a copy between depth and colour");
++            src_data = state->pctx->texture_map(state->pctx,
+                                                 src_image->planes[src_plane].bo,
+                                                 region->srcSubresource.mipLevel,
+-                                                PIPE_MAP_READ, s,
++                                                PIPE_MAP_READ,
+                                                 &src_box,
+                                                 &src_t);
+-            dst_data = llvmpipe_transfer_map_ms(state->drv_pctx,
++            dst_data = state->pctx->texture_map(state->pctx,
+                                                 dst_image->planes[dst_plane].bo,
+                                                 region->dstSubresource.mipLevel,
+-                                                PIPE_MAP_WRITE, s,
++                                                PIPE_MAP_WRITE,
+                                                 &dst_box,
+                                                 &dst_t);
+             lvp_image_copy_depth_box(dst_data, dst_format,
+@@ -2865,8 +2830,8 @@ static void handle_copy_image(struct vk_cmd_queue_entry *cmd,
+                            src_data, src_format,
+                            src_t->stride, src_t->layer_stride,
+                            0, 0, 0);
+-            state->drv_pctx->texture_unmap(state->drv_pctx, src_t);
+-            state->drv_pctx->texture_unmap(state->drv_pctx, dst_t);
++            state->pctx->texture_unmap(state->pctx, src_t);
++            state->pctx->texture_unmap(state->pctx, dst_t);
+          }
+       } else {
+          state->pctx->resource_copy_region(state->pctx, dst_image->planes[dst_plane].bo,
+@@ -2933,11 +2898,7 @@ static void handle_copy_buffer(struct vk_cmd_queue_entry *cmd,
+ 
+    for (uint32_t i = 0; i < copycmd->regionCount; i++) {
+       const VkBufferCopy2 *region = &copycmd->pRegions[i];
+-      struct pipe_box box = { 0 };
+-      u_box_1d(region->srcOffset, region->size, &box);
+-      state->pctx->resource_copy_region(state->pctx, lvp_buffer_from_handle(copycmd->dstBuffer)->bo, 0,
+-                                        region->dstOffset, 0, 0,
+-                                        lvp_buffer_from_handle(copycmd->srcBuffer)->bo, 0, &box);
++      asv_heap_copy(state->heap, state->pctx, asv_place(copycmd->dstBuffer, region->dstOffset), asv_place(copycmd->srcBuffer, region->srcOffset), region->size);
+    }
+ }
+ 
+@@ -2948,14 +2909,9 @@ static void handle_copy_memory(struct vk_cmd_queue_entry *cmd,
+ 
+    for (uint32_t i = 0; i < copycmd->regionCount; i++) {
+       const VkDeviceMemoryCopyKHR *region = &copycmd->pRegions[i];
+-      struct pipe_box box = { 0 };
+-      unsigned src_offset, dst_offset;
+-      struct pipe_resource *src = get_bda_internal_resource(state, region->srcRange.address, &src_offset);
+-      struct pipe_resource *dst = get_bda_internal_resource(state, region->dstRange.address, &dst_offset);
+-      u_box_1d(src_offset, region->srcRange.size, &box);
+-      state->pctx->resource_copy_region(state->pctx, dst, 0,
+-                                        dst_offset, 0, 0,
+-                                        src, 0, &box);
++      unsigned src, dst;
++      if (get_bda_internal_resource(state, region->srcRange.address, &src) && get_bda_internal_resource(state, region->dstRange.address, &dst))
++         asv_heap_copy(state->heap, state->pctx, dst, src, region->srcRange.size);
+    }
+ }
+ 
+@@ -3064,6 +3020,16 @@ static void handle_blit_image(struct vk_cmd_queue_entry *cmd,
+    }
+ }
+ 
++static void
++asv_fill(struct rendering_state *state, uint32_t place, uint64_t size, uint32_t value)
++{
++   uint32_t some[16384];
++   for (unsigned i = 0; i < MIN2(ARRAY_SIZE(some), DIV_ROUND_UP(size, 4)); i++)
++      some[i] = value;
++   for (uint64_t done = 0; done < size; done += sizeof(some))
++      asv_heap_write(state->heap, state->pctx, state->copier, place + done, some, MIN2(sizeof(some), size - done));
++}
++
+ static void handle_fill_buffer(struct vk_cmd_queue_entry *cmd,
+                                struct rendering_state *state)
+ {
+@@ -3075,12 +3041,7 @@ static void handle_fill_buffer(struct vk_cmd_queue_entry *cmd,
+    if (fillcmd->size == VK_WHOLE_SIZE)
+       size = ROUND_DOWN_TO(size, 4);
+ 
+-   state->pctx->clear_buffer(state->pctx,
+-                             dst->bo,
+-                             fillcmd->dst_offset,
+-                             size,
+-                             &fillcmd->data,
+-                             4);
++   asv_fill(state, dst->place + fillcmd->dst_offset, size, fillcmd->data);
+ }
+ 
+ static void handle_fill_memory(struct vk_cmd_queue_entry *cmd,
+@@ -3092,32 +3053,14 @@ static void handle_fill_memory(struct vk_cmd_queue_entry *cmd,
+    VK_FROM_HANDLE(lvp_buffer, dst, get_buffer(state, (void*)(uintptr_t)fillcmd->dst_range->address, &dst_offset));
+ 
+    size = vk_buffer_range(&dst->vk, dst_offset, size);
+-   state->pctx->clear_buffer(state->pctx,
+-                             dst->bo,
+-                             dst_offset,
+-                             size,
+-                             &fillcmd->data,
+-                             4);
++   asv_fill(state, dst->place + dst_offset, size, fillcmd->data);
+ }
+ 
+ static void handle_update_buffer(struct vk_cmd_queue_entry *cmd,
+                                  struct rendering_state *state)
+ {
+    struct vk_cmd_update_buffer *updcmd = &cmd->u.update_buffer;
+-   uint32_t *dst;
+-   struct pipe_transfer *dst_t;
+-   struct pipe_box box;
+-
+-   u_box_1d(updcmd->dst_offset, updcmd->data_size, &box);
+-   dst = state->pctx->buffer_map(state->pctx,
+-                                   lvp_buffer_from_handle(updcmd->dst_buffer)->bo,
+-                                   0,
+-                                   PIPE_MAP_WRITE,
+-                                   &box,
+-                                   &dst_t);
+-
+-   memcpy(dst, updcmd->data, updcmd->data_size);
+-   state->pctx->buffer_unmap(state->pctx, dst_t);
++   asv_heap_write(state->heap, state->pctx, state->copier, asv_place(updcmd->dst_buffer, updcmd->dst_offset), updcmd->data, updcmd->data_size);
+ }
+ 
+ static void handle_update_memory(struct vk_cmd_queue_entry *cmd,
+@@ -3126,20 +3069,7 @@ static void handle_update_memory(struct vk_cmd_queue_entry *cmd,
+    struct vk_cmd_update_memory_khr *updcmd = &cmd->u.update_memory_khr;
+    size_t dst_offset;
+    VK_FROM_HANDLE(lvp_buffer, dst_buffer, get_buffer(state, (void*)(uintptr_t)updcmd->dst_range->address, &dst_offset));
+-   uint32_t *dst;
+-   struct pipe_transfer *dst_t;
+-   struct pipe_box box;
+-
+-   u_box_1d(dst_offset, updcmd->data_size, &box);
+-   dst = state->pctx->buffer_map(state->pctx,
+-                                   dst_buffer->bo,
+-                                   0,
+-                                   PIPE_MAP_WRITE,
+-                                   &box,
+-                                   &dst_t);
+-
+-   memcpy(dst, updcmd->data, updcmd->data_size);
+-   state->pctx->buffer_unmap(state->pctx, dst_t);
++   asv_heap_write(state->heap, state->pctx, state->copier, dst_buffer->place + dst_offset, updcmd->data, updcmd->data_size);
+ }
+ 
+ static void handle_draw_indexed(struct vk_cmd_queue_entry *cmd,
+@@ -3212,6 +3142,8 @@ static void handle_draw_indirect(struct vk_cmd_queue_entry *cmd,
+    struct pipe_draw_start_count_bias draw = {0};
+    struct pipe_resource *index = NULL;
+    if (indexed) {
++      asv_todo("an indexed indirect draw");
++      return;
+       state->info.index_bounds_valid = false;
+       state->info.index_size = state->index_size;
+       state->info.index.resource = state->index_buffer;
+@@ -3226,7 +3158,7 @@ static void handle_draw_indirect(struct vk_cmd_queue_entry *cmd,
+       }
+    } else
+       state->info.index_size = 0;
+-   state->indirect_info.offset = cmd->u.draw_indirect.offset;
++   state->indirect_info.offset = asv_place(cmd->u.draw_indirect.buffer, cmd->u.draw_indirect.offset);
+    state->indirect_info.stride = cmd->u.draw_indirect.stride;
+    state->indirect_info.draw_count = cmd->u.draw_indirect.draw_count;
+    state->indirect_info.buffer = lvp_buffer_from_handle(cmd->u.draw_indirect.buffer)->bo;
+@@ -3241,6 +3173,8 @@ static void handle_draw_indirect2(struct vk_cmd_queue_entry *cmd,
+    struct pipe_draw_start_count_bias draw = {0};
+    struct pipe_resource *index = NULL;
+    if (indexed) {
++      asv_todo("an indexed indirect draw");
++      return;
+       state->info.index_bounds_valid = false;
+       state->info.index_size = state->index_size;
+       state->info.index.resource = state->index_buffer;
+@@ -3272,7 +3206,7 @@ static void handle_index_buffer(struct vk_cmd_queue_entry *cmd,
+    state->info.restart_index = util_prim_restart_index_from_size(state->index_size);
+ 
+    if (ib->buffer) {
+-      state->index_offset = ib->offset;
++      state->index_offset = asv_place(ib->buffer, ib->offset);
+       state->index_buffer = lvp_buffer_from_handle(ib->buffer)->bo;
+    } else {
+       state->index_offset = 0;
+@@ -3290,7 +3224,7 @@ static void handle_index_buffer2(struct vk_cmd_queue_entry *cmd,
+    if (ib->buffer) {
+       state->index_size = vk_index_type_to_bytes(ib->index_type);
+       state->index_buffer_size = ib->size;
+-      state->index_offset = ib->offset;
++      state->index_offset = asv_place(ib->buffer, ib->offset);
+       state->index_buffer = lvp_buffer_from_handle(ib->buffer)->bo;
+    } else {
+       state->index_size = 4;
+@@ -3353,7 +3287,7 @@ static void handle_dispatch_indirect(struct vk_cmd_queue_entry *cmd,
+                                      struct rendering_state *state)
+ {
+    state->dispatch_info.indirect = lvp_buffer_from_handle(cmd->u.dispatch_indirect.buffer)->bo;
+-   state->dispatch_info.indirect_offset = cmd->u.dispatch_indirect.offset;
++   state->dispatch_info.indirect_offset = asv_place(cmd->u.dispatch_indirect.buffer, cmd->u.dispatch_indirect.offset);
+    state->pctx->launch_grid(state->pctx, &state->dispatch_info);
+ }
+ 
+@@ -3934,6 +3868,8 @@ static void handle_draw_indirect_count(struct vk_cmd_queue_entry *cmd,
+    struct pipe_draw_start_count_bias draw = {0};
+    struct pipe_resource *index = NULL;
+    if (indexed) {
++      asv_todo("an indexed indirect draw");
++      return;
+       state->info.index_bounds_valid = false;
+       state->info.index_size = state->index_size;
+       state->info.index.resource = state->index_buffer;
+@@ -3948,7 +3884,7 @@ static void handle_draw_indirect_count(struct vk_cmd_queue_entry *cmd,
+       }
+    } else
+       state->info.index_size = 0;
+-   state->indirect_info.offset = cmd->u.draw_indirect_count.offset;
++   state->indirect_info.offset = asv_place(cmd->u.draw_indirect_count.buffer, cmd->u.draw_indirect_count.offset);
+    state->indirect_info.stride = cmd->u.draw_indirect_count.stride;
+    state->indirect_info.draw_count = cmd->u.draw_indirect_count.max_draw_count;
+    state->indirect_info.buffer = lvp_buffer_from_handle(cmd->u.draw_indirect_count.buffer)->bo;
+@@ -3965,6 +3901,8 @@ static void handle_draw_indirect_count2(struct vk_cmd_queue_entry *cmd,
+    struct pipe_draw_start_count_bias draw = {0};
+    struct pipe_resource *index = NULL;
+    if (indexed) {
++      asv_todo("an indexed indirect draw");
++      return;
+       state->info.index_bounds_valid = false;
+       state->info.index_size = state->index_size;
+       state->info.index.resource = state->index_buffer;
+@@ -4004,7 +3942,7 @@ static void handle_push_descriptor_set(struct vk_cmd_queue_entry *cmd,
+    u_foreach_bit(pipeline_type, types) {
+       struct lvp_descriptor_set *base = state->desc_sets[pipeline_type][pds->set];
+       if (base)
+-         memcpy(set->map, base->map, MIN2(set->bo->width0, base->bo->width0));
++         memcpy(set->map, base->map, MIN2(set->size, base->size));
+ 
+       VkDescriptorSet set_handle = lvp_descriptor_set_to_handle(set);
+ 
+@@ -4040,7 +3978,7 @@ static void handle_push_descriptor_set_with_template(struct vk_cmd_queue_entry *
+ 
+    struct lvp_descriptor_set *base = state->desc_sets[lvp_pipeline_type_from_bind_point(templ->bind_point)][pds->set];
+    if (base)
+-      memcpy(set->map, base->map, MIN2(set->bo->width0, base->bo->width0));
++      memcpy(set->map, base->map, MIN2(set->size, base->size));
+ 
+    VkDescriptorSet set_handle = lvp_descriptor_set_to_handle(set);
+    lvp_descriptor_set_update_with_template(lvp_device_to_handle(state->device), set_handle,
+@@ -5087,7 +5025,7 @@ handle_execute_generated_commands_ext(struct vk_cmd_queue_entry *cmd, struct ren
+    struct list_head *list = (void*)p;
+ 
+    struct vk_cmd_queue_entry *exec_cmd = list_first_entry(list, struct vk_cmd_queue_entry, cmd_link);
+-   if (exec_cmd && llvmpipe_check_render_cond(llvmpipe_context(state->pctx)))
++   if (exec_cmd)
+       lvp_execute_cmd_buffer(list, state, print_cmds);
+ }
+ 
+@@ -6344,7 +6282,8 @@ VkResult lvp_execute_cmds(struct lvp_device *device,
+    struct rendering_state *state = queue->state;
+    memset(state, 0, sizeof(*state));
+    state->pctx = queue->ctx;
+-   state->drv_pctx = pipe_get_driver_context(queue->ctx);
++   state->copier = queue->copier;
++   state->heap = &device->heap;
+    state->device = device;
+    state->uploader = queue->uploader;
+    state->cso = queue->cso;
+diff --git a/src/gallium/frontends/lavapipe/lvp_formats.c b/src/gallium/frontends/lavapipe/lvp_formats.c
+index 02e5847..f56b13c 100644
+--- a/src/gallium/frontends/lavapipe/lvp_formats.c
++++ b/src/gallium/frontends/lavapipe/lvp_formats.c
+@@ -178,7 +178,8 @@ lvp_physical_device_get_format_properties(struct lvp_physical_device *physical_d
+    if (pscreen->is_format_supported(pscreen, pformat, PIPE_TEXTURE_2D, 0, 0,
+                                     PIPE_BIND_RENDER_TARGET)) {
+       features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+-      if (!util_format_is_pure_integer(pformat))
++      if (!util_format_is_pure_integer(pformat) &&
++          pscreen->is_format_supported(pscreen, pformat, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_RENDER_TARGET | PIPE_BIND_BLENDABLE))
+          features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+    }
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+index c7913e9..ce10c43 100644
+--- a/src/gallium/frontends/lavapipe/lvp_image.c
++++ b/src/gallium/frontends/lavapipe/lvp_image.c
+@@ -22,7 +22,7 @@
+  */
+ 
+ #include "lvp_private.h"
+-#include "lp_texture_handle.h"
++#include "util/u_resource.h"
+ #include "util/format/u_format.h"
+ #include "util/u_inlines.h"
+ #include "util/u_surface.h"
+@@ -104,7 +104,7 @@ lvp_alloc_plane(struct lvp_device *device,
+    template.nr_samples = pCreateInfo->samples;
+    template.nr_storage_samples = pCreateInfo->samples;
+ 
+-   if (backed) {
++   if (true) { /* every image has a surface of its own; its VkDeviceMemory is only a number */
+       /* Driver-internal allocation: not bound to the image's VkDeviceMemory
+        * and not part of its memory requirements.
+        */
+@@ -116,7 +116,10 @@ lvp_alloc_plane(struct lvp_device *device,
+ 
+       *plane = (struct lvp_image_plane){
+          .bo = pres,
++         .offset = image->disjoint ? 0 : image->size,
++         .size = backed ? 0 : align64(MAX2(util_resource_size(pres), 1), image->alignment),
+       };
++      image->size += plane->size;
+ 
+       return VK_SUCCESS;
+    }
+@@ -653,43 +656,13 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateBuffer(
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    {
+-      struct pipe_resource template;
+-      memset(&template, 0, sizeof(struct pipe_resource));
+-
+-      if (pCreateInfo->usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+-         template.bind |= PIPE_BIND_CONSTANT_BUFFER;
+-
+-      template.screen = device->pscreen;
+-      template.target = PIPE_BUFFER;
+-      template.format = PIPE_FORMAT_R8_UNORM;
+-      template.width0 = buffer->vk.size;
+-      template.height0 = 1;
+-      template.depth0 = 1;
+-      template.array_size = 1;
+-      if (buffer->vk.usage & VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR)
+-         template.bind |= PIPE_BIND_SAMPLER_VIEW;
+-      if (buffer->vk.usage & VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT_KHR)
+-         template.bind |= PIPE_BIND_SHADER_BUFFER;
+-      if (buffer->vk.usage & VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR)
+-         template.bind |= PIPE_BIND_SHADER_IMAGE;
+-      template.flags = PIPE_RESOURCE_FLAG_DONT_OVER_ALLOCATE;
+-      if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+-         template.flags |= PIPE_RESOURCE_FLAG_SPARSE;
+-      buffer->bo = device->pscreen->resource_create_unbacked(device->pscreen,
+-                                                             &template,
+-                                                             &buffer->total_size);
+-      if (!buffer->bo) {
++      buffer->total_size = align64(buffer->vk.size, 64);
++      pipe_resource_reference(&buffer->bo, device->heap.res);
++      if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+          vk_free2(&device->vk.alloc, pAllocator, buffer);
+          return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       }
+ 
+-      if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+-         buffer->map = device->queue[0].ctx->buffer_map(device->queue[0].ctx, buffer->bo, 0,
+-                                                     PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT,
+-                                                     &(struct pipe_box){ 0 }, &buffer->transfer);
+-
+-         buffer->vk.device_address = (VkDeviceAddress)(uintptr_t)buffer->map;
+-      }
+    }
+    *pBuffer = lvp_buffer_to_handle(buffer);
+ 
+@@ -709,13 +682,10 @@ VKAPI_ATTR void VKAPI_CALL lvp_DestroyBuffer(
+ 
+    if (buffer->map) {
+       simple_mtx_lock(&device->bda_lock);
+-      struct hash_entry *he = _mesa_hash_table_search(&device->bda, buffer->map);
++      struct hash_entry *he = _mesa_hash_table_search(&device->bda, (void *)(uintptr_t)buffer->vk.device_address);
+       if (he)
+          _mesa_hash_table_remove(&device->bda, he);
+       simple_mtx_unlock(&device->bda_lock);
+-
+-      if (buffer->bo->flags & PIPE_RESOURCE_FLAG_SPARSE)
+-         device->queue[0].ctx->buffer_unmap(device->queue[0].ctx, buffer->transfer);
+    }
+    pipe_resource_reference(&buffer->bo, NULL);
+    vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
+@@ -728,10 +698,10 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL lvp_GetBufferDeviceAddress(
+    VK_FROM_HANDLE(lvp_device, device, _device);
+    VK_FROM_HANDLE(lvp_buffer, buffer, pInfo->buffer);
+    simple_mtx_lock(&device->bda_lock);
+-   _mesa_hash_table_insert(&device->bda, buffer->map, buffer);
++   _mesa_hash_table_insert(&device->bda, (void *)(uintptr_t)buffer->vk.device_address, buffer);
+    simple_mtx_unlock(&device->bda_lock);
+ 
+-   return (VkDeviceAddress)(uintptr_t)buffer->map;
++   return buffer->vk.device_address;
+ }
+ 
+ VKAPI_ATTR uint64_t VKAPI_CALL lvp_GetBufferOpaqueCaptureAddress(
+@@ -762,7 +732,7 @@ lvp_create_samplerview_buffer(struct lvp_buffer_view *bv)
+    templ.swizzle_b = PIPE_SWIZZLE_Z;
+    templ.swizzle_a = PIPE_SWIZZLE_W;
+    templ.format = bv->pformat;
+-   templ.u.buf.offset = bv->vk.offset;
++   templ.u.buf.offset = ((struct lvp_buffer *)bv->vk.buffer)->place + bv->vk.offset;
+    templ.u.buf.size = bv->vk.range;
+    pipe_resource_reference(&templ.texture, bo);
+ 
+@@ -777,7 +747,7 @@ lvp_create_imageview_buffer(const struct lvp_buffer_view *bv)
+       return view;
+    view.resource = ((struct lvp_buffer *)bv->vk.buffer)->bo;
+    view.format = bv->pformat;
+-   view.u.buf.offset = bv->vk.offset;
++   view.u.buf.offset = ((struct lvp_buffer *)bv->vk.buffer)->place + bv->vk.offset;
+    view.u.buf.size = bv->vk.range;
+    return view;
+ }
+@@ -1202,7 +1172,7 @@ lvp_image_bind_sparse(struct lvp_device *device,
+          uint32_t start_z = (sparse_block_base[2] + (block / sparse_block_counts[0] / sparse_block_counts[1]) % sparse_block_counts[2]) *
+                             sparse_tile_size[2];
+ 
+-         uint64_t offset = llvmpipe_get_texel_offset(image->planes[plane].bo, bind->subresource.mipLevel, start_x, start_y, start_z);
++         uint64_t offset = 0; /* sparse images are not announced */
+          device->pscreen->resource_bind_backing(device->pscreen,
+                                                 image->planes[plane].bo,
+                                                 mem ? mem->pmem : NULL,
+diff --git a/src/gallium/frontends/lavapipe/lvp_pipeline.c b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+index 7ea84fd..2e771ad 100644
+--- a/src/gallium/frontends/lavapipe/lvp_pipeline.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+@@ -39,7 +39,6 @@
+ #include "pipe/p_context.h"
+ #include "nir/nir_xfb_info.h"
+ 
+-#include "gallivm/lp_bld_debug.h"
+ 
+ typedef void (*cso_destroy_func)(struct pipe_context*, void*);
+ 
+@@ -418,7 +417,7 @@ compile_spirv(struct lvp_device *pdevice,
+ #ifdef VK_ENABLE_BETA_EXTENSIONS
+       .shader_index = node_info ? node_info->index : 0,
+ #endif
+-      .debug_info = gallivm_debug & GALLIVM_DEBUG_SYMBOLS,
++      .debug_info = false,
+    };
+ 
+    result = vk_pipeline_shader_stage_to_nir(&pdevice->vk, pipeline_flags, sinfo,
+@@ -654,7 +653,7 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader
+    if (nir->info.stage != MESA_SHADER_VERTEX)
+       nir_assign_io_var_locations(nir, nir_var_shader_in);
+    else {
+-      nir->num_inputs = util_last_bit64(nir->info.inputs_read);
++      nir->num_inputs = util_last_bit64(nir->info.inputs_read >> VERT_ATTRIB_GENERIC0); /* the card counts from 0 */
+       nir_foreach_shader_in_variable(var, nir) {
+          var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
+       }
+@@ -804,7 +803,8 @@ void *
+ lvp_shader_compile(struct lvp_device *device, struct lvp_shader *shader, nir_shader *nir)
+ {
+    const struct lvp_physical_device *pdev = lvp_device_physical(device);
+-   pdev->pscreen->finalize_nir(pdev->pscreen, nir, true);
++   if (pdev->pscreen->finalize_nir)
++      pdev->pscreen->finalize_nir(pdev->pscreen, nir, true);
+ 
+    return lvp_shader_compile_stage(device, shader, nir);
+ }
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+index 5ba00f4..e038cbe 100644
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -29,7 +29,7 @@
+ #include <assert.h>
+ #include <stdint.h>
+ 
+-#include <llvm/Config/llvm-config.h>
++#define LLVM_VERSION_MAJOR 0 /* no processor renderer below */
+ 
+ #include "util/macros.h"
+ #include "util/list.h"
+@@ -92,7 +92,7 @@ typedef uint32_t xcb_window_t;
+ #include "vk_sync_timeline.h"
+ #include "vk_ycbcr_conversion.h"
+ #include "vk_meta.h"
+-#include "lp_jit.h"
++#include "asv_desc.h"
+ 
+ #include "wsi_common.h"
+ 
+@@ -101,7 +101,7 @@ typedef uint32_t xcb_window_t;
+ extern "C" {
+ #endif
+ 
+-#define LVP_NUM_QUEUES 2
++#define LVP_NUM_QUEUES 1 /* the heap's copies belong to one queue thread */
+ #define MAX_SETS 8
+ #define MAX_DESCRIPTORS ((1<<20) - (1<<15)) /* Required by VK_EXT_descriptor_heap */
+ #define MAX_PUSH_CONSTANTS_SIZE 256
+@@ -200,6 +200,7 @@ struct lvp_queue {
+    struct pipe_context *ctx;
+    struct cso_context *cso;
+    struct u_upload_mgr *uploader;
++   struct u_upload_mgr *copier; /* sources of copies into the heap */
+    struct pipe_fence_handle *last_fence;
+    void *state;
+ };
+@@ -219,6 +220,7 @@ struct lvp_device {
+    struct vk_device vk;
+ 
+    struct lvp_queue queue[LVP_NUM_QUEUES];
++   struct asv_heap heap;
+    uint32_t queue_count;
+    struct pipe_screen *pscreen;
+    struct pipe_screen *drv_pscreen;
+@@ -262,7 +264,8 @@ struct lvp_device_memory {
+    struct vk_device_memory vk;
+ 
+    struct pipe_memory_allocation *pmem;
+-   struct llvmpipe_memory_allocation mem_alloc;
++   uint32_t place;   /* in lvp_device.heap; 0 = memory for images, which own their surfaces */
++   bool visible;
+    VkDeviceSize map_size;
+    void *map;
+    enum lvp_device_memory_type memory_type;
+@@ -420,6 +423,7 @@ struct lvp_descriptor_set {
+    /* Buffer holding the descriptors. */
+    struct pipe_memory_allocation *pmem;
+    struct pipe_resource *bo;
++   uint64_t size;
+    uint8_t *map;
+ };
+ 
+@@ -638,6 +642,8 @@ struct lvp_buffer {
+ 
+    struct pipe_resource *bo;
+    uint64_t total_size;
++   uint32_t place;   /* in lvp_device.heap */
++   bool visible;
+    void *map;
+    struct pipe_transfer *transfer;
+ };
+diff --git a/src/gallium/frontends/lavapipe/meson.build b/src/gallium/frontends/lavapipe/meson.build
+index 929302a..55735c8 100644
+--- a/src/gallium/frontends/lavapipe/meson.build
++++ b/src/gallium/frontends/lavapipe/meson.build
+@@ -35,6 +35,8 @@ liblvp_files = files(
+     'nir/lvp_nir_lower_sparse_residency.c',
+     'nir/lvp_nir_opt_robustness.c',
+     'nir/lvp_nir_ray_tracing.c',
++    'asv_heap.c',
++    'asv_screen.c',
+     'lvp_acceleration_structure.c',
+     'lvp_device.c',
+     'lvp_device_generated_commands.c',
+diff --git a/src/gallium/targets/lavapipe/meson.build b/src/gallium/targets/lavapipe/meson.build
+index ce294bb..04f0637 100644
+--- a/src/gallium/targets/lavapipe/meson.build
++++ b/src/gallium/targets/lavapipe/meson.build
+@@ -14,7 +14,7 @@ libvulkan_lvp = shared_library(
+   # The linker still expects a definition for weak symbols at build time, just not at runtime.
+   # We have to forcibly ignore undefined symbols, which unfortunately applies to all symbols.
+   override_options : ['b_lundef=@0@'.format(host_machine.system() == 'darwin' ? 'false' : get_option('b_lundef').to_string())],
+-  dependencies : [driver_llvmpipe, idep_mesautil],
++  dependencies : [driver_llvmpipe, driver_svga, dep_libdrm, idep_mesautil],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],
+   install : true,
+ )
+diff --git a/src/gallium/winsys/svga/drm/anasvga_caps.h b/src/gallium/winsys/svga/drm/anasvga_caps.h
+new file mode 100644
+index 0000000..3b5be6a
+--- /dev/null
++++ b/src/gallium/winsys/svga/drm/anasvga_caps.h
+@@ -0,0 +1,267 @@
++/* SPDX-License-Identifier: MIT
++ * What a real card says of itself (SVGA3D_DEVCAP_* number, value): VMware Workstation 26.0.1, virtual hardware 21, drawing through an Intel
++ * UHD 630; read by a program in a Linux guest, 2026-12-27. The recorder gives the same answers. */
++static const struct { uint16_t nr; uint32_t value; } real_caps[] = {
++   { 0, 0x1 }, /* 3D */
++   { 1, 0x8 }, /* MAX_LIGHTS */
++   { 2, 0x8 }, /* MAX_TEXTURES */
++   { 3, 0x8 }, /* MAX_CLIP_PLANES */
++   { 4, 0x7 }, /* VERTEX_SHADER_VERSION */
++   { 5, 0x1 }, /* VERTEX_SHADER */
++   { 6, 0xd }, /* FRAGMENT_SHADER_VERSION */
++   { 7, 0x1 }, /* FRAGMENT_SHADER */
++   { 8, 0x8 }, /* MAX_RENDER_TARGETS */
++   { 9, 0x1 }, /* S23E8_TEXTURES */
++   { 10, 0x1 }, /* S10E5_TEXTURES */
++   { 11, 0x4 }, /* MAX_FIXED_VERTEXBLEND */
++   { 12, 0x1 }, /* D16_BUFFER_FORMAT */
++   { 13, 0x1 }, /* D24S8_BUFFER_FORMAT */
++   { 14, 0x1 }, /* D24X8_BUFFER_FORMAT */
++   { 15, 0x1 }, /* QUERY_TYPES */
++   { 16, 0x1 }, /* TEXTURE_GRADIENT_SAMPLING */
++   { 17, 0x433d0000 }, /* MAX_POINT_SIZE */
++   { 18, 0x14 }, /* MAX_SHADER_TEXTURES */
++   { 19, 0x4000 }, /* MAX_TEXTURE_WIDTH */
++   { 20, 0x4000 }, /* MAX_TEXTURE_HEIGHT */
++   { 21, 0x800 }, /* MAX_VOLUME_EXTENT */
++   { 22, 0x4000 }, /* MAX_TEXTURE_REPEAT */
++   { 23, 0x4000 }, /* MAX_TEXTURE_ASPECT_RATIO */
++   { 24, 0x10 }, /* MAX_TEXTURE_ANISOTROPY */
++   { 25, 0x1fffff }, /* MAX_PRIMITIVE_COUNT */
++   { 26, 0xfffff }, /* MAX_VERTEX_INDEX */
++   { 27, 0xffff }, /* MAX_VERTEX_SHADER_INSTRUCTIONS */
++   { 28, 0xffff }, /* MAX_FRAGMENT_SHADER_INSTRUCTIONS */
++   { 29, 0x20 }, /* MAX_VERTEX_SHADER_TEMPS */
++   { 30, 0x20 }, /* MAX_FRAGMENT_SHADER_TEMPS */
++   { 31, 0x3ffffff }, /* TEXTURE_OPS */
++   { 32, 0x18ec1f }, /* SURFACEFMT_X8R8G8B8 */
++   { 33, 0x18e11f }, /* SURFACEFMT_A8R8G8B8 */
++   { 34, 0x8601f }, /* SURFACEFMT_A2R10G10B10 */
++   { 35, 0x8601f }, /* SURFACEFMT_X1R5G5B5 */
++   { 36, 0x8611f }, /* SURFACEFMT_A1R5G5B5 */
++   { 37, 0x611f }, /* SURFACEFMT_A4R4G4B4 */
++   { 38, 0x18ec1f }, /* SURFACEFMT_R5G6B5 */
++   { 39, 0x601f }, /* SURFACEFMT_LUMINANCE16 */
++   { 40, 0x6007 }, /* SURFACEFMT_LUMINANCE8_ALPHA8 */
++   { 41, 0x601f }, /* SURFACEFMT_ALPHA8 */
++   { 42, 0x601f }, /* SURFACEFMT_LUMINANCE8 */
++   { 43, 0x40c5 }, /* SURFACEFMT_Z_D16 */
++   { 44, 0x40c5 }, /* SURFACEFMT_Z_D24S8 */
++   { 45, 0x40c5 }, /* SURFACEFMT_Z_D24X8 */
++   { 46, 0xe005 }, /* SURFACEFMT_DXT1 */
++   { 47, 0xe005 }, /* SURFACEFMT_DXT2 */
++   { 48, 0xe005 }, /* SURFACEFMT_DXT3 */
++   { 49, 0xe005 }, /* SURFACEFMT_DXT4 */
++   { 50, 0xe005 }, /* SURFACEFMT_DXT5 */
++   { 51, 0x14005 }, /* SURFACEFMT_BUMPX8L8V8U8 */
++   { 52, 0x14007 }, /* SURFACEFMT_A2W10V10U10 */
++   { 53, 0x14007 }, /* SURFACEFMT_BUMPU8V8 */
++   { 54, 0x14005 }, /* SURFACEFMT_Q8W8V8U8 */
++   { 55, 0x14001 }, /* SURFACEFMT_CxV8U8 */
++   { 56, 0x80601f }, /* SURFACEFMT_R_S10E5 */
++   { 57, 0x80601f }, /* SURFACEFMT_R_S23E8 */
++   { 58, 0x80601f }, /* SURFACEFMT_RG_S10E5 */
++   { 59, 0x80601f }, /* SURFACEFMT_RG_S23E8 */
++   { 60, 0x80601f }, /* SURFACEFMT_ARGB_S10E5 */
++   { 61, 0x80601f }, /* SURFACEFMT_ARGB_S23E8 */
++   { 62, 0x0 }, /* MISSING62 */
++   { 63, 0x4 }, /* MAX_VERTEX_SHADER_TEXTURES */
++   { 64, 0x8 }, /* MAX_SIMULTANEOUS_RENDER_TARGETS */
++   { 65, 0x14007 }, /* SURFACEFMT_V16U16 */
++   { 66, 0x601f }, /* SURFACEFMT_G16R16 */
++   { 67, 0x601f }, /* SURFACEFMT_A16B16G16R16 */
++   { 68, 0x1246000 }, /* SURFACEFMT_UYVY */
++   { 69, 0x1246000 }, /* SURFACEFMT_YUY2 */
++   { 70, 0x0 }, /* DEAD4 */
++   { 71, 0x0 }, /* DEAD5 */
++   { 72, 0x0 }, /* DEAD7 */
++   { 73, 0x0 }, /* DEAD6 */
++   { 74, 0x1 }, /* AUTOGENMIPMAPS */
++   { 75, 0x1246000 }, /* SURFACEFMT_NV12 */
++   { 76, 0x0 }, /* DEAD10 */
++   { 77, 0x100 }, /* MAX_CONTEXT_IDS */
++   { 78, 0x8000 }, /* MAX_SURFACE_IDS */
++   { 79, 0x40c5 }, /* SURFACEFMT_Z_DF16 */
++   { 80, 0x40c5 }, /* SURFACEFMT_Z_DF24 */
++   { 81, 0x40c5 }, /* SURFACEFMT_Z_D24S8_INT */
++   { 82, 0x6005 }, /* SURFACEFMT_ATI1 */
++   { 83, 0x6005 }, /* SURFACEFMT_ATI2 */
++   { 84, 0x0 }, /* DEAD1 */
++   { 85, 0x0 }, /* DEAD8 */
++   { 86, 0x0 }, /* DEAD9 */
++   { 87, 0x1 }, /* LINE_AA */
++   { 88, 0x1 }, /* LINE_STIPPLE */
++   { 89, 0x41200000 }, /* MAX_LINE_WIDTH */
++   { 90, 0x41200000 }, /* MAX_AA_LINE_WIDTH */
++   { 91, 0x1246000 }, /* SURFACEFMT_YV12 */
++   { 92, 0x0 }, /* DEAD3 */
++   { 93, 0x1 }, /* TS_COLOR_KEY */
++   { 94, 0x0 }, /* DEAD2 */
++   { 95, 0x1 }, /* DXCONTEXT */
++   { 96, 0x0 }, /* DEAD11 */
++   { 97, 0x10 }, /* DX_MAX_VERTEXBUFFERS */
++   { 98, 0xf }, /* DX_MAX_CONSTANT_BUFFERS */
++   { 99, 0x1 }, /* DX_PROVOKING_VERTEX */
++   { 100, 0x2f7 }, /* DXFMT_X8R8G8B8 */
++   { 101, 0x3f7 }, /* DXFMT_A8R8G8B8 */
++   { 102, 0x2f7 }, /* DXFMT_R5G6B5 */
++   { 103, 0xf7 }, /* DXFMT_X1R5G5B5 */
++   { 104, 0xf7 }, /* DXFMT_A1R5G5B5 */
++   { 105, 0xf7 }, /* DXFMT_A4R4G4B4 */
++   { 106, 0x9 }, /* DXFMT_Z_D32 */
++   { 107, 0x26b }, /* DXFMT_Z_D16 */
++   { 108, 0x26b }, /* DXFMT_Z_D24S8 */
++   { 109, 0xb }, /* DXFMT_Z_D15S1 */
++   { 110, 0xf7 }, /* DXFMT_LUMINANCE8 */
++   { 111, 0xe3 }, /* DXFMT_LUMINANCE4_ALPHA4 */
++   { 112, 0xf7 }, /* DXFMT_LUMINANCE16 */
++   { 113, 0xe3 }, /* DXFMT_LUMINANCE8_ALPHA8 */
++   { 114, 0x63 }, /* DXFMT_DXT1 */
++   { 115, 0x63 }, /* DXFMT_DXT2 */
++   { 116, 0x63 }, /* DXFMT_DXT3 */
++   { 117, 0x63 }, /* DXFMT_DXT4 */
++   { 118, 0x63 }, /* DXFMT_DXT5 */
++   { 119, 0xe3 }, /* DXFMT_BUMPU8V8 */
++   { 120, 0x0 }, /* DXFMT_BUMPL6V5U5 */
++   { 121, 0x63 }, /* DXFMT_BUMPX8L8V8U8 */
++   { 122, 0x0 }, /* DXFMT_FORMAT_DEAD1 */
++   { 123, 0x3f7 }, /* DXFMT_ARGB_S10E5 */
++   { 124, 0x3f7 }, /* DXFMT_ARGB_S23E8 */
++   { 125, 0x3f7 }, /* DXFMT_A2R10G10B10 */
++   { 126, 0xe3 }, /* DXFMT_V8U8 */
++   { 127, 0x63 }, /* DXFMT_Q8W8V8U8 */
++   { 128, 0x63 }, /* DXFMT_CxV8U8 */
++   { 129, 0xe3 }, /* DXFMT_X8L8V8U8 */
++   { 130, 0xe3 }, /* DXFMT_A2W10V10U10 */
++   { 131, 0xf7 }, /* DXFMT_ALPHA8 */
++   { 132, 0x3f7 }, /* DXFMT_R_S10E5 */
++   { 133, 0x3f7 }, /* DXFMT_R_S23E8 */
++   { 134, 0x3f7 }, /* DXFMT_RG_S10E5 */
++   { 135, 0x3f7 }, /* DXFMT_RG_S23E8 */
++   { 136, 0x1 }, /* DXFMT_BUFFER */
++   { 137, 0x26b }, /* DXFMT_Z_D24X8 */
++   { 138, 0x1e3 }, /* DXFMT_V16U16 */
++   { 139, 0x3f7 }, /* DXFMT_G16R16 */
++   { 140, 0x1f7 }, /* DXFMT_A16B16G16R16 */
++   { 141, 0x1 }, /* DXFMT_UYVY */
++   { 142, 0x41 }, /* DXFMT_YUY2 */
++   { 143, 0x41 }, /* DXFMT_NV12 */
++   { 144, 0x0 }, /* DXFMT_FORMAT_DEAD2 */
++   { 145, 0x2e1 }, /* DXFMT_R32G32B32A32_TYPELESS */
++   { 146, 0x3e7 }, /* DXFMT_R32G32B32A32_UINT */
++   { 147, 0x3e7 }, /* DXFMT_R32G32B32A32_SINT */
++   { 148, 0xe1 }, /* DXFMT_R32G32B32_TYPELESS */
++   { 149, 0x1e3 }, /* DXFMT_R32G32B32_FLOAT */
++   { 150, 0x1e3 }, /* DXFMT_R32G32B32_UINT */
++   { 151, 0x1e3 }, /* DXFMT_R32G32B32_SINT */
++   { 152, 0x2e1 }, /* DXFMT_R16G16B16A16_TYPELESS */
++   { 153, 0x3e7 }, /* DXFMT_R16G16B16A16_UINT */
++   { 154, 0x3f7 }, /* DXFMT_R16G16B16A16_SNORM */
++   { 155, 0x3e7 }, /* DXFMT_R16G16B16A16_SINT */
++   { 156, 0x2e1 }, /* DXFMT_R32G32_TYPELESS */
++   { 157, 0x3e7 }, /* DXFMT_R32G32_UINT */
++   { 158, 0x3e7 }, /* DXFMT_R32G32_SINT */
++   { 159, 0x261 }, /* DXFMT_R32G8X24_TYPELESS */
++   { 160, 0x269 }, /* DXFMT_D32_FLOAT_S8X24_UINT */
++   { 161, 0x63 }, /* DXFMT_R32_FLOAT_X8X24 */
++   { 162, 0x63 }, /* DXFMT_X32_G8X24_UINT */
++   { 163, 0x2e1 }, /* DXFMT_R10G10B10A2_TYPELESS */
++   { 164, 0x3e7 }, /* DXFMT_R10G10B10A2_UINT */
++   { 165, 0x3f7 }, /* DXFMT_R11G11B10_FLOAT */
++   { 166, 0x2e1 }, /* DXFMT_R8G8B8A8_TYPELESS */
++   { 167, 0x3f7 }, /* DXFMT_R8G8B8A8_UNORM */
++   { 168, 0x2f7 }, /* DXFMT_R8G8B8A8_UNORM_SRGB */
++   { 169, 0x3e7 }, /* DXFMT_R8G8B8A8_UINT */
++   { 170, 0x3e7 }, /* DXFMT_R8G8B8A8_SINT */
++   { 171, 0x2e1 }, /* DXFMT_R16G16_TYPELESS */
++   { 172, 0x3e7 }, /* DXFMT_R16G16_UINT */
++   { 173, 0x3e7 }, /* DXFMT_R16G16_SINT */
++   { 174, 0x2e1 }, /* DXFMT_R32_TYPELESS */
++   { 175, 0x269 }, /* DXFMT_D32_FLOAT */
++   { 176, 0x3e7 }, /* DXFMT_R32_UINT */
++   { 177, 0x3e7 }, /* DXFMT_R32_SINT */
++   { 178, 0x261 }, /* DXFMT_R24G8_TYPELESS */
++   { 179, 0x269 }, /* DXFMT_D24_UNORM_S8_UINT */
++   { 180, 0x63 }, /* DXFMT_R24_UNORM_X8 */
++   { 181, 0x63 }, /* DXFMT_X24_G8_UINT */
++   { 182, 0x2e1 }, /* DXFMT_R8G8_TYPELESS */
++   { 183, 0x3f7 }, /* DXFMT_R8G8_UNORM */
++   { 184, 0x3e7 }, /* DXFMT_R8G8_UINT */
++   { 185, 0x3e7 }, /* DXFMT_R8G8_SINT */
++   { 186, 0x2e1 }, /* DXFMT_R16_TYPELESS */
++   { 187, 0x3f7 }, /* DXFMT_R16_UNORM */
++   { 188, 0x3e7 }, /* DXFMT_R16_UINT */
++   { 189, 0x3f7 }, /* DXFMT_R16_SNORM */
++   { 190, 0x3e7 }, /* DXFMT_R16_SINT */
++   { 191, 0x2e1 }, /* DXFMT_R8_TYPELESS */
++   { 192, 0x3f7 }, /* DXFMT_R8_UNORM */
++   { 193, 0x3e7 }, /* DXFMT_R8_UINT */
++   { 194, 0x3f7 }, /* DXFMT_R8_SNORM */
++   { 195, 0x3e7 }, /* DXFMT_R8_SINT */
++   { 196, 0x1 }, /* DXFMT_P8 */
++   { 197, 0xe3 }, /* DXFMT_R9G9B9E5_SHAREDEXP */
++   { 198, 0xe3 }, /* DXFMT_R8G8_B8G8_UNORM */
++   { 199, 0xe3 }, /* DXFMT_G8R8_G8B8_UNORM */
++   { 200, 0xe1 }, /* DXFMT_BC1_TYPELESS */
++   { 201, 0xe3 }, /* DXFMT_BC1_UNORM_SRGB */
++   { 202, 0xe1 }, /* DXFMT_BC2_TYPELESS */
++   { 203, 0xe3 }, /* DXFMT_BC2_UNORM_SRGB */
++   { 204, 0xe1 }, /* DXFMT_BC3_TYPELESS */
++   { 205, 0xe3 }, /* DXFMT_BC3_UNORM_SRGB */
++   { 206, 0xe1 }, /* DXFMT_BC4_TYPELESS */
++   { 207, 0x63 }, /* DXFMT_ATI1 */
++   { 208, 0xe3 }, /* DXFMT_BC4_SNORM */
++   { 209, 0xe1 }, /* DXFMT_BC5_TYPELESS */
++   { 210, 0x63 }, /* DXFMT_ATI2 */
++   { 211, 0xe3 }, /* DXFMT_BC5_SNORM */
++   { 212, 0x45 }, /* DXFMT_R10G10B10_XR_BIAS_A2_UNORM */
++   { 213, 0x2e1 }, /* DXFMT_B8G8R8A8_TYPELESS */
++   { 214, 0x2f7 }, /* DXFMT_B8G8R8A8_UNORM_SRGB */
++   { 215, 0x2e1 }, /* DXFMT_B8G8R8X8_TYPELESS */
++   { 216, 0x2f7 }, /* DXFMT_B8G8R8X8_UNORM_SRGB */
++   { 217, 0x6b }, /* DXFMT_Z_DF16 */
++   { 218, 0x6b }, /* DXFMT_Z_DF24 */
++   { 219, 0x6b }, /* DXFMT_Z_D24S8_INT */
++   { 220, 0x1 }, /* DXFMT_YV12 */
++   { 221, 0x3f7 }, /* DXFMT_R32G32B32A32_FLOAT */
++   { 222, 0x3f7 }, /* DXFMT_R16G16B16A16_FLOAT */
++   { 223, 0x3f7 }, /* DXFMT_R16G16B16A16_UNORM */
++   { 224, 0x3f7 }, /* DXFMT_R32G32_FLOAT */
++   { 225, 0x3f7 }, /* DXFMT_R10G10B10A2_UNORM */
++   { 226, 0x3f7 }, /* DXFMT_R8G8B8A8_SNORM */
++   { 227, 0x3f7 }, /* DXFMT_R16G16_FLOAT */
++   { 228, 0x3f7 }, /* DXFMT_R16G16_UNORM */
++   { 229, 0x3f7 }, /* DXFMT_R16G16_SNORM */
++   { 230, 0x3f7 }, /* DXFMT_R32_FLOAT */
++   { 231, 0x3f7 }, /* DXFMT_R8G8_SNORM */
++   { 232, 0x3f7 }, /* DXFMT_R16_FLOAT */
++   { 233, 0x269 }, /* DXFMT_D16_UNORM */
++   { 234, 0x2f7 }, /* DXFMT_A8_UNORM */
++   { 235, 0xe3 }, /* DXFMT_BC1_UNORM */
++   { 236, 0xe3 }, /* DXFMT_BC2_UNORM */
++   { 237, 0xe3 }, /* DXFMT_BC3_UNORM */
++   { 238, 0x2f7 }, /* DXFMT_B5G6R5_UNORM */
++   { 239, 0x2f7 }, /* DXFMT_B5G5R5A1_UNORM */
++   { 240, 0x3f7 }, /* DXFMT_B8G8R8A8_UNORM */
++   { 241, 0x3f7 }, /* DXFMT_B8G8R8X8_UNORM */
++   { 242, 0xe3 }, /* DXFMT_BC4_UNORM */
++   { 243, 0xe3 }, /* DXFMT_BC5_UNORM */
++   { 244, 0x1 }, /* SM41 */
++   { 245, 0x1 }, /* MULTISAMPLE_2X */
++   { 246, 0x1 }, /* MULTISAMPLE_4X */
++   { 247, 0x1 }, /* MS_FULL_QUALITY */
++   { 248, 0x1 }, /* LOGICOPS */
++   { 249, 0x1 }, /* LOGIC_BLENDOPS */
++   { 250, 0x0 }, /* DEAD12 */
++   { 251, 0xe1 }, /* DXFMT_BC6H_TYPELESS */
++   { 252, 0xe3 }, /* DXFMT_BC6H_UF16 */
++   { 253, 0xe3 }, /* DXFMT_BC6H_SF16 */
++   { 254, 0xe1 }, /* DXFMT_BC7_TYPELESS */
++   { 255, 0xe3 }, /* DXFMT_BC7_UNORM */
++   { 256, 0xe3 }, /* DXFMT_BC7_UNORM_SRGB */
++   { 257, 0x0 }, /* DEAD13 */
++   { 258, 0x1 }, /* SM5 */
++   { 259, 0x1 }, /* MULTISAMPLE_8X */
++   { 260, 0x8 }, /* MAX_FORCED_SAMPLE_COUNT */
++   { 261, 0x1 }, /* GL43 */
++};
+diff --git a/src/gallium/winsys/svga/drm/anasvga_record.c b/src/gallium/winsys/svga/drm/anasvga_record.c
+index 0fb7ad0..218442f 100644
+--- a/src/gallium/winsys/svga/drm/anasvga_record.c
++++ b/src/gallium/winsys/svga/drm/anasvga_record.c
+@@ -85,27 +85,13 @@ send_fd(int fd)
+       abort();
+ }
+ 
+-/* A card of the newest generation, but no more than what Direct3D 11 promises on every host. Not read from a real one. */
++#include "anasvga_caps.h"
+ static void
+ make_caps(void)
+ {
+-   const uint32_t all = SVGA3D_DXFMT_SUPPORTED | SVGA3D_DXFMT_SHADER_SAMPLE | SVGA3D_DXFMT_COLOR_RENDERTARGET | SVGA3D_DXFMT_BLENDABLE |
+-                        SVGA3D_DXFMT_MIPS | SVGA3D_DXFMT_ARRAY | SVGA3D_DXFMT_VOLUME | SVGA3D_DXFMT_DX_VERTEX_BUFFER | SVGA3D_DXFMT_MULTISAMPLE;
+-   for (unsigned i = SVGA3D_DEVCAP_DXFMT_X8R8G8B8; i < SVGA3D_DEVCAP_MAX; i++)
+-      caps[i] = all;
+-   caps[SVGA3D_DEVCAP_3D] = 1;
+-   caps[SVGA3D_DEVCAP_MAX_TEXTURE_WIDTH] = caps[SVGA3D_DEVCAP_MAX_TEXTURE_HEIGHT] = 16384;
+-   caps[SVGA3D_DEVCAP_MAX_VOLUME_EXTENT] = 2048;
+-   caps[SVGA3D_DEVCAP_MAX_TEXTURE_ANISOTROPY] = 16;
+-   caps[SVGA3D_DEVCAP_DXCONTEXT] = 1;
+-   caps[SVGA3D_DEVCAP_DX_MAX_VERTEXBUFFERS] = 32;
+-   caps[SVGA3D_DEVCAP_DX_MAX_CONSTANT_BUFFERS] = 14;
+-   caps[SVGA3D_DEVCAP_DX_PROVOKING_VERTEX] = 0;
+-   caps[SVGA3D_DEVCAP_MULTISAMPLE_2X] = caps[SVGA3D_DEVCAP_MULTISAMPLE_4X] = caps[SVGA3D_DEVCAP_MULTISAMPLE_8X] = 1;
+-   caps[SVGA3D_DEVCAP_SM41] = caps[SVGA3D_DEVCAP_SM5] = 1;
+-   caps[SVGA3D_DEVCAP_GL43] = 1;
+-   caps[SVGA3D_DEVCAP_MAX_FORCED_SAMPLE_COUNT] = 0;
+-   caps[SVGA3D_DEVCAP_LOGIC_BLENDOPS] = 1;
++   for (unsigned i = 0; i < sizeof(real_caps) / sizeof(real_caps[0]); i++)
++      if (real_caps[i].nr < SVGA3D_DEVCAP_MAX)
++         caps[real_caps[i].nr] = real_caps[i].value;
+ }
+ 
+ int

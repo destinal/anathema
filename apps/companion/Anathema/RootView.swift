@@ -4,7 +4,7 @@ import SwiftUI
 enum Page: Hashable, Identifiable {
     case yourPC, part(String), performance
     case general, updates, startup, menuBar
-    case drivers, usbInstaller, help, question(String)
+    case drivers, cards, usbInstaller, help, question(String)
 
     var id: Self { self }
 
@@ -18,6 +18,7 @@ enum Page: Hashable, Identifiable {
         case .startup: "Startup Disk"
         case .menuBar: "Menu Bar"
         case .drivers: "Drivers"
+        case .cards: "Finish Setting Up"
         case .usbInstaller: "USB Installer"
         case .help: "Help"
         case .question(let title): title
@@ -46,6 +47,7 @@ enum Page: Hashable, Identifiable {
         case .updates: ["Update macOS", "Update the boot loader", "Update the start menu", "Update drivers", "Update this app", "Automatic updates", "Early updates", "Go back to how it was", "Save how your Mac is now"]
         case .startup: ["Which system starts", "Restart into another system"]
         case .menuBar: ["Show Anathema in the menu bar", "Open at login"]
+        case .cards: ["Add files for Wi-Fi, Bluetooth and graphics"]
         case .drivers: ["Add a driver", "Remove a driver", "What comes with Anathema"]
         case .usbInstaller: ["Install Anathema on another PC", "Make a USB drive"]
         case .help: ["Report a problem", "Ask the community"]
@@ -68,6 +70,7 @@ enum Page: Hashable, Identifiable {
         case .updates: ("gear.badge", .gray)
         case .startup: ("internaldrive.fill", .gray)
         case .menuBar: ("menubar.rectangle", .gray)
+        case .cards: ("arrow.down.circle.fill", .blue)
         case .drivers: ("puzzlepiece.extension.fill", .purple)
         case .usbInstaller: ("externaldrive.badge.plus", .green)
         case .help: ("questionmark", .blue)
@@ -140,6 +143,7 @@ struct RootView: View {
         case .startup: StartupPage()
         case .menuBar: MenuBarPage()
         case .drivers: DriversPage()
+        case .cards: CardsPage()
         case .usbInstaller: USBInstallerPage()
         case .help: HelpPage()
         case .question(let title): QuestionPage(title: title)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""make-kit.py --new DISK --old DISK [--also DISK]... --version V --assets DIR --rt DIR --bin DIR --tools DIR --kdk DIR --source URL
+"""make-kit.py --new DISK --old DISK [--also DISK]... [--tags FILE] --version V --assets DIR --rt DIR --bin DIR --tools DIR --kdk DIR --source URL
              --notes FILE [--key PEM] (--sums FILE | --test) [--package FILE] [--minutes N] [--jobs N] --out OUT
 
 From one installation of the new version that has started to a signed update of the whole system, OUT/release. Everything
@@ -7,6 +7,7 @@ about the system is read from that installation; every program, every other file
 way a Mac makes them and have to be the installation's, or there is no release. A run that is stopped goes on where it was.
 
   --new      its disk after one start, a login and a shutdown: raw or qcow2 (with the files it stands on). Only read
+             The PC or VM it is installed on needs a Wi-Fi card our driver takes and none of a driver on trial
   --old      the disk of a fresh installation of the version before
   --also     a fresh installation of a version before that, which the same update has to fit
   --version  what the new one calls itself (install.json): another number stops the run
@@ -16,6 +17,7 @@ way a Mac makes them and have to be the installation's, or there is no release. 
   --tools    for this machine: anathema-core and anathema-media of this checkout, m27aot as in --bin. On a Mac --bin's will do
   --kdk      the unpacked Kernel Debug Kit (the folder named like the build)
   --source   the address of the InstallAssistant.pkg at Apple; --package is a copy of it, or its SharedSupport.dmg, here
+  --tags     output of git tag --list "installer-v*", where the tools run outside a checkout
   --sums     hashes of our files, written where they were built. With --test they are taken from the kit itself: such a
              release is for our own machines and says so; a disk with another number is taken then
   --key      the Ed25519 key. Without it the run ends with OUT/to-sign, a small folder with sign.sh for the computer
@@ -84,6 +86,9 @@ def pack(a, out, download):
     for q in open(os.path.join(st, "own.txt"), encoding="utf-8").read().splitlines():
         to = os.path.join(kit, "files" + q); os.makedirs(os.path.dirname(to), exist_ok=True)
         shutil.copy(os.path.join(REPO, allowed["files" + q].removeprefix("repo ")), to)
+    for n in os.listdir(os.path.join(st, "firmware")) if os.path.isdir(os.path.join(st, "firmware")) else ():
+        to = os.path.join(kit, "files/Library/Anathema/Firmware", n + ".zst"); os.makedirs(os.path.dirname(to), exist_ok=True)
+        subprocess.run(["zstd", "-19", "-T4", "-q", os.path.join(st, "firmware", n), "-o", to], check=True)
     json.dump({"format": 1, "source": a.source, "spare": a.spare, "download": download, "minutes": a.minutes, **json.load(open(os.path.join(st, "recipe-part.json")))}, open(os.path.join(kit, "recipe.json"), "w"))
     shutil.copy(os.path.join(st, "parts.json"), out)
     if os.path.isdir(os.path.join(a.assets, "AnathemaMetal.bundle")):
@@ -126,7 +131,7 @@ def tree(a, old, listing, recipe, to):
 
 def prepare(a, core, kit, parts, out, keep, system, collection, log):
     """`anathema-core prepare`, as the update's helper calls it."""
-    r = subprocess.run(["nice", "-n", "19", core, "prepare", "--kit", kit, "--parts", parts, "--out", out, "--work", keep, "--system", system, "--collection-sha256", collection, "--jobs", str(a.jobs), "--source", a.package or a.source],
+    r = subprocess.run(["nice", "-n", "19", core, "prepare", "--kit", kit, "--parts", parts, "--out", out, "--work", keep, "--system", system, "--collection-sha256", collection, "--jobs", str(a.jobs), "--source", a.package or a.source, "--list-wrong"],
                        stdout=open(log, "wb"), stderr=subprocess.STDOUT, env={**os.environ, "TMPDIR": os.path.join(a.out, "tmp")}).returncode
     return r, open(log, encoding="utf-8", errors="replace").read()
 
@@ -143,15 +148,18 @@ r=$?; [ $r = 0 ] || tail -3 try.log; echo "programs made on this Mac: $(find out
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for n in ("new", "old", "version", "assets", "rt", "bin", "tools", "kdk", "source", "notes", "out"): p.add_argument("--" + n, required=True)
-    p.add_argument("--also", action="append", default=[]); p.add_argument("--key"); p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
+    p.add_argument("--also", action="append", default=[]); p.add_argument("--tags"); p.add_argument("--key"); p.add_argument("--package"); p.add_argument("--sums"); p.add_argument("--test", action="store_true"); p.add_argument("--build", default="26C62"); p.add_argument("--macos", default="27.3")
     p.add_argument("--spare", type=int, default=7 << 29); p.add_argument("--minutes", type=int, default=45); p.add_argument("--jobs", type=int, default=os.cpu_count())
     a = p.parse_args()
     if bool(a.sums) == a.test: no("--sums FILE for a release, or --test for one of our own machines")
     for n in ("new", "old", "assets", "rt", "bin", "tools", "kdk", "notes", "out"): setattr(a, n, os.path.abspath(getattr(a, n)))
     a.also = [os.path.abspath(d) for d in a.also]
-    a.key = a.key and os.path.abspath(a.key); a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums)
+    a.key = a.key and os.path.abspath(a.key); a.package = a.package and os.path.abspath(a.package); a.sums = a.sums and os.path.abspath(a.sums); a.tags = a.tags and os.path.abspath(a.tags)
     o = lambda n: os.path.join(a.out, n)
     a.set = o("set"); media, core = (os.path.join(a.tools, n) for n in ("anathema-media", "anathema-core"))
+    # both cores: --bin's goes to users, --tools' makes the trial
+    r = subprocess.run([os.path.join(REPO, "tools/m27/gui/image/no-ready-files.sh"), os.path.join(a.bin, "anathema-core"), core], stderr=subprocess.PIPE, text=True)
+    if r.returncode: no(r.stderr.strip())
     os.makedirs(o("tmp"), exist_ok=True)
 
     # what a stopped run left counts only for the same input
@@ -205,6 +213,8 @@ def main():
             absent = [x for l in lines("absent.txt") for x in ("--absent", l)]
             run("started-set.py", ["nice", "-n", "19", sys.executable, "-I", os.path.join(HERE, "started-set.py"), "--media", media, "--old", old, o("old.tsv"), "--new", new, o("new.tsv"), "--version", a.version, "--from", oldest, *(x for d, n in zip(also, names[2:]) for x in ("--also", d, o(n + ".tsv"))), *absent, "--out", to], o("set.log"))
         step("set", the_set); recipe = json.load(open(o("set/recipe-part.json"))); say(open(o("set.log")).read().strip().splitlines()[-1])
+        # before the long steps: a released version or variant left out here shows only on users' PCs
+        if subprocess.run([sys.executable, "-I", os.path.join(HERE, "check-released.py"), o("set/parts.json"), "--version", a.version, *(["--tags", a.tags] if a.tags else [])]).returncode: no("the kit leaves released installations out (above)")
         step("system", lambda to: tree(a, old, o("old.tsv"), recipe, to))
     finally:
         for v in views: v.close()
@@ -212,7 +222,7 @@ def main():
     def index(to):
         run("kit-index", ["nice", "-n", "19", core, "kit-index", "--source", a.package or a.source, "--build", a.build, "--recipe", o("set/recipe-part.json"), "--out", to], o("index.log"), env={**os.environ, "TMPDIR": o("tmp")})
     step("files.txt", index)
-    download = int(re.findall(r"(\d+) bytes to download", open(o("index.log")).read())[-1]) + 60_000_000
+    download = int(re.findall(r"(\d+) bytes to download", open(o("index.log")).read())[-1]) + 85_000_000
     def packed(to): os.makedirs(to); pack(a, to, download)
     step("pack", packed); say(f"the kit is packed; each Mac fetches {download / 1e6:.0f} MB")
 

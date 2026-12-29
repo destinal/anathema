@@ -9,15 +9,15 @@ final class SafetyTests: XCTestCase {
         XCTAssertEqual(Safety.name(for: Drive(id: "disk7", model: "  ", size: 1)), "disk7")
     }
 
-    func testNameMatchIsExactAndCaseSensitive() {
-        XCTAssertTrue(Safety.nameMatches(typed: "SanDisk Cruzer 0C41", drive: stick))
-        XCTAssertTrue(Safety.nameMatches(typed: "  SanDisk Cruzer 0C41 \n", drive: stick))
-        XCTAssertFalse(Safety.nameMatches(typed: "sandisk cruzer 0c41", drive: stick))
-        XCTAssertFalse(Safety.nameMatches(typed: "SanDisk Cruzer", drive: stick), "the name alone")
-        XCTAssertFalse(Safety.nameMatches(typed: "SanDisk  Cruzer 0C41", drive: stick))
-        XCTAssertFalse(Safety.nameMatches(typed: "", drive: stick))
+    func testNameMatchForgivesCapitalsAndEndSpaces() {
+        XCTAssertTrue(Safety.nameMatches(typed: "SanDisk Cruzer 0C41", drive: stick, attached: [stick]))
+        XCTAssertTrue(Safety.nameMatches(typed: "  SanDisk Cruzer 0C41 \n", drive: stick, attached: [stick]))
+        XCTAssertTrue(Safety.nameMatches(typed: "sandisk cruzer 0c41", drive: stick, attached: [stick]))
+        XCTAssertFalse(Safety.nameMatches(typed: "SanDisk Cruzer", drive: stick, attached: [stick]), "the name alone")
+        XCTAssertFalse(Safety.nameMatches(typed: "SanDisk  Cruzer 0C41", drive: stick, attached: [stick]))
+        XCTAssertFalse(Safety.nameMatches(typed: "", drive: stick, attached: [stick]))
         // a helper that does not say what to type: nothing confirms
-        XCTAssertFalse(Safety.nameMatches(typed: "", drive: Drive(id: "disk7", model: "", size: 1)))
+        XCTAssertFalse(Safety.nameMatches(typed: "", drive: Drive(id: "disk7", model: "", size: 1), attached: []))
     }
 
     func testOnlyOkDrivesAreListed() {
@@ -52,5 +52,23 @@ final class SafetyTests: XCTestCase {
         XCTAssertEqual(Safety.formatSize(31_900_000_000), "31.9 GB")
         XCTAssertEqual(Safety.formatSize(16_000_000_000), "16 GB")
         XCTAssertEqual(Safety.formatSize(500_000_000), "500 MB")
+    }
+
+    /// The table the Windows tests run too.
+    func testTypedConfirmationCases() throws {
+        struct Table: Decodable {
+            struct Item: Decodable { var id, model, serial, confirm: String }
+            struct Case: Decodable { var name: String; var drives: [Item]; var selected: Int; var typed, result: String }
+            var cases: [Case]
+        }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let table = try JSONDecoder().decode(Table.self, from: Data(contentsOf: root.appendingPathComponent("apps/shared/confirm-cases.json")))
+        XCTAssertGreaterThan(table.cases.count, 30)
+        for c in table.cases {
+            let drives = c.drives.map { Drive(id: $0.id, model: $0.model, size: 16_000_000_000, serial: $0.serial, confirm: $0.confirm) }
+            let got = Safety.checkTyped(c.typed, drive: drives[c.selected], attached: drives)
+            XCTAssertEqual(got.rawValue, c.result, c.name)
+        }
     }
 }

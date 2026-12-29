@@ -68,6 +68,25 @@ final class FlashControllerScriptedTests: XCTestCase {
         XCTAssertNil(c.selected)
     }
 
+    func testLookAlikePluggedInMeanwhileIsNotGuessed() async {
+        let twin = Drive(id: "disk5", model: "Stick", size: 16_000_000_000, serial: "SNOC41", identity: "bb", confirm: "Stick OC41")
+        let runner = ScriptedRunner(disks: [[stick], [stick, twin]])
+        let c = FlashController(runner: runner, cacheDirectory: "/tmp/x")
+        await c.begin()
+        await c.refreshDrives()
+        c.select(stick)
+        c.typedName = "stick 0c41"
+        XCTAssertTrue(c.canErase)
+        await c.erase()
+        XCTAssertEqual(runner.writes, 0, "nothing may be written")
+        XCTAssertEqual(c.stage, .confirm)
+        XCTAssertFalse(c.canErase)
+        XCTAssertEqual(c.typedProblem, Texts.typedAlike)
+        c.typedName = "Stick 0C41"
+        await c.erase()
+        XCTAssertEqual(runner.writes, 1)
+    }
+
     /// A double click on "Erase and write" while the drives are listed again: one writer, and no way to press twice.
     func testPressingEraseTwiceWritesOnce() async {
         let runner = ScriptedRunner(disks: [[stick]])
@@ -112,16 +131,18 @@ final class FlashControllerScriptedTests: XCTestCase {
         XCTAssertEqual(c.stage, .drives)
     }
 
-    func testEraseNeedsTheExactName() async {
+    func testEraseNeedsTheNameAndTheSerialEnd() async {
         let runner = ScriptedRunner(disks: [[stick]])
         let c = FlashController(runner: runner, cacheDirectory: "/tmp/x")
         await c.begin(); await c.refreshDrives()
         c.select(stick)
-        c.typedName = "stick 0c41"
+        c.typedName = "Stick 0C42"
         XCTAssertFalse(c.canErase)
+        XCTAssertEqual(c.typedProblem, Texts.typedWrong)
         await c.erase()
         XCTAssertEqual(runner.writes, 0)
-        c.typedName = "Stick 0C41"
+        c.typedName = "stick oc41"
+        XCTAssertNil(c.typedProblem)
         await c.erase()
         XCTAssertEqual(runner.writes, 1)
         XCTAssertEqual(c.stage, .done)

@@ -59,9 +59,9 @@ home. `--version X.Y.Z`, `--base URL-OR-FOLDER` exist for tests; do not offer th
    that can't be told from another one (`not-alone`) is shown with its `why` and can't be chosen. One line: "Drives inside this computer
    are never offered." No "show fixed disks" switch, no `--allow-fixed`.
 4. **Confirm the erase.** "This erases the whole drive. Everything on it is lost." Drive name, size, id, serial number,
-   volumes. The person types `confirm` exactly: the drive name and the end of its serial number, as many characters as
+   volumes. The person types `confirm` (what counts: DESIGN.md 6.7): the drive name and the end of its serial number, as many characters as
    make it unlike every other drive that is plugged in. Never make this text up in the app. The danger button "Erase and
-   write" is enabled only when the text matches. Before writing, run `disks` again and stop with "That drive changed. Pick
+   write" is enabled only when the text counts; `write` is always given `confirm` itself. Before writing, run `disks` again and stop with "That drive changed. Pick
    it again." if the drive is gone, is no longer `ok`, or has another model, size, `identity` or `confirm`. (`write` checks
    all of this again; this is for the message.)
 5. **Writing.** Runs `write` with administrator rights (below). Steps: check the image, write, check the drive.

@@ -1,0 +1,480 @@
+From 1dfa461968548ae695b02d9103ac58687f049ecb Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 02:50:51 -0700
+Subject: [PATCH 29/29] svga, lavapipe front: draws can read the target they
+ draw into (dynamic rendering local read): the picture is copied at the
+ barrier, input attachments are texel fetches, targets are let go before a
+ dispatch
+
+---
+ src/gallium/drivers/svga/svga_pipe_cs.c       |  4 +
+ src/gallium/drivers/svga/svga_state.h         |  3 +
+ .../drivers/svga/svga_state_framebuffer.c     | 51 +++++++++++
+ src/gallium/drivers/svga/svga_surface.c       | 17 ++--
+ src/gallium/frontends/lavapipe/asv_bind.c     | 86 +++++++++++++++++++
+ src/gallium/frontends/lavapipe/asv_bind.h     | 10 +++
+ .../frontends/lavapipe/lvp_descriptor_set.c   | 14 +--
+ src/gallium/frontends/lavapipe/lvp_device.c   |  4 +-
+ src/gallium/frontends/lavapipe/lvp_execute.c  |  4 +
+ src/gallium/frontends/lavapipe/lvp_image.c    |  3 +-
+ src/gallium/frontends/lavapipe/lvp_pipeline.c |  3 +-
+ 11 files changed, 179 insertions(+), 20 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_cs.c b/src/gallium/drivers/svga/svga_pipe_cs.c
+index 3761cb2..c3b0cd6 100644
+--- a/src/gallium/drivers/svga/svga_pipe_cs.c
++++ b/src/gallium/drivers/svga/svga_pipe_cs.c
+@@ -204,6 +204,10 @@ svga_launch_grid(struct pipe_context *pipe,
+                                          svga->state.hw_draw.uavSpliceIndex));
+       svga->dirty |= SVGA_NEW_SHADER_BUFFER | SVGA_NEW_IMAGE_VIEW;
+    }
++   SVGA_RETRY(svga, svga_release_targets(svga));
++
++   /* A draw may have taken the dispatches' views away since the last one. */
++   svga->dirty |= SVGA_NEW_TEXTURE_BINDING;
+ 
+    svga_update_compute_state(svga);
+ 
+diff --git a/src/gallium/drivers/svga/svga_state.h b/src/gallium/drivers/svga/svga_state.h
+index eba1ec9..751037b 100644
+--- a/src/gallium/drivers/svga/svga_state.h
++++ b/src/gallium/drivers/svga/svga_state.h
+@@ -75,6 +75,9 @@ void svga_forget_read_bindings(struct svga_context *svga);
+ enum pipe_error svga_make_room_for_targets(struct svga_context *svga,
+                                            unsigned num_targets);
+ 
++enum pipe_error
++svga_release_targets(struct svga_context *svga);
++
+ enum pipe_error
+ svga_release_uavs(struct svga_context *svga, unsigned splice_index);
+ extern struct svga_tracked_state svga_hw_cs_sampler;
+diff --git a/src/gallium/drivers/svga/svga_state_framebuffer.c b/src/gallium/drivers/svga/svga_state_framebuffer.c
+index 706f847..e855dc9 100644
+--- a/src/gallium/drivers/svga/svga_state_framebuffer.c
++++ b/src/gallium/drivers/svga/svga_state_framebuffer.c
+@@ -156,6 +156,32 @@ svga_reemit_framebuffer_bindings_vgpu9(struct svga_context *svga)
+ 
+ 
+ 
++/* The device takes the views of a surface away from all shaders when it
++ * becomes a target.
++ */
++static void
++forget_views_of_targets(struct svga_context *svga,
++                        struct pipe_surface *const *rtv, unsigned num,
++                        struct pipe_surface *dsv)
++{
++   for (unsigned s = 0; s < ARRAY_SIZE(svga->state.hw_draw.sampler_views); s++) {
++      for (unsigned v = 0; v < svga->state.hw_draw.num_sampler_views[s]; v++) {
++         struct pipe_sampler_view *view = svga->state.hw_draw.sampler_views[s][v];
++         if (!view || view->texture->target == PIPE_BUFFER)
++            continue;
++         struct svga_winsys_surface *read = svga_texture(view->texture)->handle;
++         for (unsigned i = 0; i <= num; i++) {
++            struct pipe_surface *t = i < num ? rtv[i] : dsv;
++            if (t && svga_surface(t)->handle == read) {
++               svga_forget_read_bindings(svga);
++               return;
++            }
++         }
++      }
++   }
++}
++
++
+ static enum pipe_error
+ emit_fb_vgpu10(struct svga_context *svga)
+ {
+@@ -243,6 +269,8 @@ emit_fb_vgpu10(struct svga_context *svga)
+             return ret;
+       }
+ 
++      forget_views_of_targets(svga, rtv, num_color, dsv);
++
+       /* number of render targets sent to the device, not including trailing
+        * unbound render targets.
+        */
+@@ -283,6 +311,29 @@ emit_fb_vgpu10(struct svga_context *svga)
+ }
+ 
+ 
++/*
++ * Takes the targets of the last draw away before a dispatch: the device gives
++ * a compute shader nothing from a surface that is still bound for drawing, and
++ * drops the target when the dispatch stores into it.  The next draw binds
++ * them again.
++ */
++enum pipe_error
++svga_release_targets(struct svga_context *svga)
++{
++   struct svga_framebuffer_state now = svga->curr.framebuffer;
++   enum pipe_error ret;
++
++   if (!svga_have_vgpu10(svga) ||
++       (!svga->state.hw_clear.num_rendertargets && !svga->state.hw_clear.dsv))
++      return PIPE_OK;
++   memset(&svga->curr.framebuffer, 0, sizeof(svga->curr.framebuffer));
++   ret = emit_fb_vgpu10(svga);
++   svga->curr.framebuffer = now;
++   svga->dirty |= SVGA_NEW_FRAME_BUFFER;
++   return ret;
++}
++
++
+ static enum pipe_error
+ emit_framebuffer(struct svga_context *svga, uint64_t dirty)
+ {
+diff --git a/src/gallium/drivers/svga/svga_surface.c b/src/gallium/drivers/svga/svga_surface.c
+index f25fac6..41886d5 100644
+--- a/src/gallium/drivers/svga/svga_surface.c
++++ b/src/gallium/drivers/svga/svga_surface.c
+@@ -131,12 +131,14 @@ svga_texture_copy_handle_resource(struct svga_context *svga,
+             unsigned depth = (zslice_pick < 0 ?
+                               u_minify(src_tex->b.depth0, miplevel) : 1);
+ 
+-            if (src_tex->b.nr_samples > 1) {
+-               unsigned subResource = j * numMipLevels + i;
++            if (svga_have_vgpu10(svga)) {
+                svga_texture_copy_region(svga, src_tex->handle,
+-                                        subResource, 0, 0, zoffset,
+-                                        dst, subResource, 0, 0, 0,
+-                                        src_tex->b.width0, src_tex->b.height0, depth);
++                                        (j + layeroffset) * (src_tex->b.last_level + 1) + miplevel,
++                                        0, 0, zoffset,
++                                        dst, j * numMipLevels + i, 0, 0, 0,
++                                        u_minify(src_tex->b.width0, miplevel),
++                                        u_minify(src_tex->b.height0, miplevel),
++                                        depth);
+             }
+             else {
+                svga_texture_copy_handle(svga,
+@@ -520,9 +522,10 @@ svga_validate_surface_view(struct svga_context *svga, struct svga_surface *s)
+     * So first check if the resource bound to this surface view collides with
+     * a sampler view. If so, then we will clone this surface view and its
+     * associated resource. We will then use the cloned surface view for
+-    * render target.
++    * render target.  What a dispatch had read doesn't count: the device takes
++    * that view away, and svga_forget_read_bindings() has it bound again.
+     */
+-   for (shader = MESA_SHADER_VERTEX; shader <= MESA_SHADER_COMPUTE; shader++) {
++   for (shader = MESA_SHADER_VERTEX; shader < MESA_SHADER_COMPUTE; shader++) {
+       if (svga_check_sampler_view_resource_collision(svga, s->handle, shader)) {
+          SVGA_DBG(DEBUG_VIEWS,
+                   "same resource used in shaderResource and renderTarget 0x%x\n",
+diff --git a/src/gallium/frontends/lavapipe/asv_bind.c b/src/gallium/frontends/lavapipe/asv_bind.c
+index ff8626c..efbaf3d 100644
+--- a/src/gallium/frontends/lavapipe/asv_bind.c
++++ b/src/gallium/frontends/lavapipe/asv_bind.c
+@@ -1,16 +1,23 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "asv_bind.h"
+ #include "cso_cache/cso_context.h"
++#include "util/box.h"
+ #include "util/u_inlines.h"
+ #include "util/u_sampler.h"
+ #include "util/u_upload_mgr.h"
+ 
+ struct asv_view { struct pipe_sampler_view key, *view; };
++struct asv_copy {
++   struct pipe_resource *of, *copy;
++   unsigned first_level, last_level, first_layer, last_layer;
++   uint32_t age;
++};
+ 
+ void asv_bind_init(struct asv_binder *b, struct pipe_context *p, struct cso_context *cso, struct asv_heap *heap, struct u_upload_mgr *up)
+ {
+    *b = (struct asv_binder){ .p = p, .cso = cso, .heap = heap, .up = up };
+    b->views = UTIL_DYNARRAY_INIT;
++   b->copies = UTIL_DYNARRAY_INIT;
+ }
+ 
+ void asv_bind_fini(struct asv_binder *b)
+@@ -18,6 +25,11 @@ void asv_bind_fini(struct asv_binder *b)
+    for (unsigned s = 0; s <= MESA_SHADER_COMPUTE; s++) asv_unbind(b, s);
+    util_dynarray_foreach(&b->views, struct asv_view, v) pipe_sampler_view_reference(&v->view, NULL);
+    util_dynarray_fini(&b->views);
++   util_dynarray_foreach(&b->copies, struct asv_copy, c) {
++      pipe_resource_reference(&c->copy, NULL);
++      pipe_resource_reference(&c->of, NULL);
++   }
++   util_dynarray_fini(&b->copies);
+ }
+ 
+ void asv_unbind(struct asv_binder *b, mesa_shader_stage stage)
+@@ -27,6 +39,27 @@ void asv_unbind(struct asv_binder *b, mesa_shader_stage stage)
+    b->p->set_shader_images(b->p, stage, 0, 0, ASV_MAX_IMAGES, NULL);
+    b->p->set_sampler_views(b->p, stage, 0, 0, ASV_MAX_TEXTURES, NULL);
+    b->bound &= ~BITFIELD_BIT(stage);
++   b->reads_target &= ~BITFIELD_BIT(stage);
++}
++
++void asv_bind_targets(struct asv_binder *b, const struct pipe_framebuffer_state *fb)
++{
++   b->num_targets = 0;
++   b->age++;
++   for (unsigned i = 0; i <= fb->nr_cbufs; i++) {
++      const struct pipe_surface *s = i < fb->nr_cbufs ? &fb->cbufs[i] : &fb->zsbuf;
++      if (!s->texture) continue;
++      b->target[b->num_targets].res = s->texture;
++      b->target[b->num_targets].level = s->level;
++      b->target[b->num_targets].first_layer = s->first_layer;
++      b->target[b->num_targets++].last_layer = s->last_layer;
++   }
++}
++
++uint16_t asv_bind_barrier(struct asv_binder *b)
++{
++   b->age++;
++   return b->reads_target;
+ }
+ 
+ /* NULL: the program bound nothing there */
+@@ -40,6 +73,53 @@ static const uint8_t *find(struct lvp_descriptor_set **sets, const struct asv_bi
+    return (const uint8_t *)s->map + (*layout)->offset + (at->index + extra) * (*layout)->stride;
+ }
+ 
++/* Does the shader also store into this picture?  Then it can't read it either. */
++static bool stored(const struct asv_used *u, struct lvp_descriptor_set **sets, const struct pipe_resource *res)
++{
++   const struct lvp_descriptor_set_binding_layout *l;
++   for (unsigned i = 0; i < u->num_images; i++) {
++      const struct lp_image_descriptor *d = u->image[i].written ? (const void *)find(sets, &u->image[i].view, 0, &l) : NULL;
++      if (d && d->functions == asv_is_image.functions && d->image.resource == res) return true;
++   }
++   return false;
++}
++
++/* The picture a view of v.texture reads from: a copy if the view covers a part that is written meanwhile. */
++static struct pipe_resource *readable(struct asv_binder *b, const struct pipe_sampler_view *v, bool hit, bool draw)
++{
++   const bool flat = v->texture->target == PIPE_TEXTURE_3D;
++   for (unsigned i = 0; draw && i < b->num_targets; i++)
++      hit |= b->target[i].res == v->texture && b->target[i].level >= v->u.tex.first_level && b->target[i].level <= v->u.tex.last_level &&
++             (flat || (b->target[i].first_layer <= v->u.tex.last_layer && b->target[i].last_layer >= v->u.tex.first_layer));
++   if (!hit) return v->texture;
++
++   struct asv_copy *c = NULL;
++   util_dynarray_foreach(&b->copies, struct asv_copy, k)
++      if (k->of == v->texture && k->first_level == v->u.tex.first_level && k->last_level == v->u.tex.last_level &&
++          k->first_layer == v->u.tex.first_layer && k->last_layer == v->u.tex.last_layer) c = k;
++   if (!c) {
++      struct pipe_resource like = *v->texture;
++      struct asv_copy n = { .first_level = v->u.tex.first_level, .last_level = v->u.tex.last_level,
++                            .first_layer = v->u.tex.first_layer, .last_layer = v->u.tex.last_layer, .age = b->age - 1 };
++      like.next = NULL;
++      n.copy = b->p->screen->resource_create(b->p->screen, &like);
++      if (!n.copy) return v->texture;
++      pipe_resource_reference(&n.of, v->texture);
++      util_dynarray_append(&b->copies, n);
++      c = util_dynarray_top_ptr(&b->copies, struct asv_copy);
++   }
++   if (c->age != b->age) {
++      for (unsigned l = c->first_level; l <= c->last_level; l++) {
++         struct pipe_box box;
++         u_box_3d(0, 0, flat ? 0 : c->first_layer, u_minify(c->of->width0, l), u_minify(c->of->height0, l),
++                  flat ? u_minify(c->of->depth0, l) : c->last_layer - c->first_layer + 1, &box);
++         b->p->resource_copy_region(b->p, c->copy, l, 0, 0, box.z, c->of, l, &box);
++      }
++      c->age = b->age;
++   }
++   return c->copy;
++}
++
+ void asv_bind_constants(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets,
+                         const void *push, const uint32_t sys[4])
+ {
+@@ -95,6 +175,7 @@ void asv_bind_places(struct asv_binder *b, mesa_shader_stage stage, const struct
+    struct pipe_shader_buffer whole = { .buffer = b->heap->res, .buffer_size = b->heap->size };
+    b->p->set_shader_buffers(b->p, stage, 0, 1, heap ? &whole : NULL, u->heap_written);
+ 
++   b->reads_target &= ~BITFIELD_BIT(stage);
+    struct pipe_sampler_view *views[ASV_MAX_TEXTURES] = { 0 };
+    const struct pipe_sampler_state *samplers[ASV_MAX_TEXTURES] = { 0 };
+    static const struct pipe_sampler_state plain = { .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE };
+@@ -115,6 +196,11 @@ void asv_bind_places(struct asv_binder *b, mesa_shader_stage stage, const struct
+          v.u.tex.first_layer = d->image.u.tex.first_layer;
+          v.u.tex.last_layer = t->array ? d->image.u.tex.last_layer : d->image.u.tex.first_layer;
+       }
++      if (v.texture && v.target != PIPE_BUFFER) {
++         struct pipe_resource *r = readable(b, &v, stored(u, sets, v.texture), stage != MESA_SHADER_COMPUTE);
++         if (r != v.texture) b->reads_target |= BITFIELD_BIT(stage);
++         v.texture = r;
++      }
+       if (v.texture) views[i] = view_of(b, &v);
+       samplers[i] = &plain;
+       if (t->has_sampler) {
+diff --git a/src/gallium/frontends/lavapipe/asv_bind.h b/src/gallium/frontends/lavapipe/asv_bind.h
+index a3e1139..96ee381 100644
+--- a/src/gallium/frontends/lavapipe/asv_bind.h
++++ b/src/gallium/frontends/lavapipe/asv_bind.h
+@@ -10,6 +10,11 @@ struct asv_binder {
+    struct asv_heap *heap;
+    struct u_upload_mgr *up;
+    struct util_dynarray views;        /* struct asv_view: views made since asv_bind_init; each keeps its picture alive */
++   struct util_dynarray copies;       /* struct asv_copy: what shaders read instead of a target that is being drawn into */
++   struct { struct pipe_resource *res; unsigned level, first_layer, last_layer; } target[PIPE_MAX_COLOR_BUFS + 1];
++   unsigned num_targets;
++   uint32_t age;                      /* goes up where a draw may start to see what earlier draws wrote */
++   uint16_t reads_target;             /* stages that have such a copy in place */
+    uint16_t bound;                    /* stages that have the heap, pictures or samplers in place */
+ };
+ void asv_bind_init(struct asv_binder *b, struct pipe_context *p, struct cso_context *cso, struct asv_heap *heap, struct u_upload_mgr *up);
+@@ -18,6 +23,11 @@ void asv_bind_fini(struct asv_binder *b);
+ void asv_bind_constants(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets,
+                         const void *push, const uint32_t sys[4]);
+ void asv_bind_places(struct asv_binder *b, mesa_shader_stage stage, const struct asv_used *u, struct lvp_descriptor_set **sets);
++/* A pass starts with these targets.  The card gives a shader nothing from a target that is bound for drawing, so
++ * asv_bind_places puts a copy there, made anew after each asv_bind_barrier. */
++void asv_bind_targets(struct asv_binder *b, const struct pipe_framebuffer_state *fb);
++/* Returns the stages whose places must be bound again. */
++uint16_t asv_bind_barrier(struct asv_binder *b);
+ void asv_unbind(struct asv_binder *b, mesa_shader_stage stage);
+ static inline bool asv_stores(const struct asv_used *u)
+ {
+diff --git a/src/gallium/frontends/lavapipe/lvp_descriptor_set.c b/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
+index 4ceef0a..ea1503c 100644
+--- a/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
++++ b/src/gallium/frontends/lavapipe/lvp_descriptor_set.c
+@@ -520,6 +520,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
+          }
+          break;
+ 
++      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: /* read with a texel fetch, see asv_nir.c */
+       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+          for (uint32_t j = 0; j < write->descriptorCount; j++) {
+             VK_FROM_HANDLE(lvp_image_view, iview,
+@@ -539,7 +540,6 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
+          }
+          break;
+       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+-      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+          for (uint32_t j = 0; j < write->descriptorCount; j++) {
+             VK_FROM_HANDLE(lvp_image_view, iview,
+                             write->pImageInfo[j].imageView);
+@@ -840,6 +840,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
+             }
+             break;
+          }
++         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: /* read with a texel fetch, see asv_nir.c */
+          case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
+             VkDescriptorImageInfo *info = (VkDescriptorImageInfo *)pSrc;
+             VK_FROM_HANDLE(lvp_image_view, iview, info->imageView);
+@@ -857,8 +858,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
+             }
+             break;
+          }
+-         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+-         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
++         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+             VK_FROM_HANDLE(lvp_image_view, iview,
+                             ((VkDescriptorImageInfo *)pSrc)->imageView);
+ 
+@@ -1066,6 +1066,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
+       break;
+    }
+ 
++   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: /* read with a texel fetch, see asv_nir.c */
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
+       if (pCreateInfo->data.pSampledImage && pCreateInfo->data.pSampledImage->imageView) {
+          VK_FROM_HANDLE(lvp_image_view, iview, pCreateInfo->data.pSampledImage->imageView);
+@@ -1085,8 +1086,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
+    }
+ 
+    /* technically these use different pointers, but it's a union, so they're all the same */
+-   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+-   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
++   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+       if (pCreateInfo->data.pStorageImage && pCreateInfo->data.pStorageImage->imageView) {
+          VK_FROM_HANDLE(lvp_image_view, iview, pCreateInfo->data.pStorageImage->imageView);
+ 
+@@ -1221,9 +1221,9 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_WriteResourceDescriptorsEXT(
+       uint64_t *accel_struct_desc = pDescriptors[i].address;
+ 
+       switch (pResources[i].type) {
++      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: /* read with a texel fetch, see asv_nir.c */
+       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+-      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+-      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
++      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+          /* invariance tests require the descriptor to be zeroed */
+          memset(image_desc, 0, sizeof(*image_desc));
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 1f2d989..07e0f20 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -150,7 +150,7 @@ static const struct vk_device_extension_table lvp_device_extensions_supported =
+    .KHR_draw_indirect_count               = true,
+    .KHR_driver_properties                 = true,
+    .KHR_dynamic_rendering                 = true,
+-   .KHR_dynamic_rendering_local_read      = false,
++   .KHR_dynamic_rendering_local_read      = true,
+    .KHR_format_feature_flags2             = true,
+    .KHR_external_fence                    = true,
+ #ifdef HAVE_LIBDRM
+@@ -589,7 +589,7 @@ lvp_get_features(const struct lvp_physical_device *pdevice,
+       .vertexAttributeInstanceRateDivisor = instance_divisor,
+       .vertexAttributeInstanceRateZeroDivisor = instance_divisor,
+       .indexTypeUint8 = true,
+-      .dynamicRenderingLocalRead = false,
++      .dynamicRenderingLocalRead = true,
+       .maintenance5 = true,
+       .maintenance6 = true,
+       .pipelineRobustness = true,
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index 2fa95c8..8d5bfd2 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -520,9 +520,12 @@ emit_fb_state(struct rendering_state *state)
+       }
+       state->fb_max_cbufs = fb.nr_cbufs;
+       state->pctx->set_framebuffer_state(state->pctx, &fb);
++      asv_bind_targets(&state->binder, &fb);
+    } else {
+       state->pctx->set_framebuffer_state(state->pctx, &state->framebuffer);
++      asv_bind_targets(&state->binder, &state->framebuffer);
+    }
++   state->asv_dirty |= BITFIELD_MASK(MESA_SHADER_COMPUTE);
+ }
+ 
+ static void
+@@ -3413,6 +3416,7 @@ static void handle_pipeline_barrier(struct vk_cmd_queue_entry *cmd,
+                                     struct rendering_state *state)
+ {
+    finish_fence(state);
++   state->asv_dirty |= asv_bind_barrier(&state->binder);
+ 
+    /* Handle emulated compressed images transitioning from ZERO_INITIALIZED.
+     * When memory is zero-initialized, the emu_plane contains raw zeros,
+diff --git a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+index 6bd7671..bdcbff1 100644
+--- a/src/gallium/frontends/lavapipe/lvp_image.c
++++ b/src/gallium/frontends/lavapipe/lvp_image.c
+@@ -93,8 +93,7 @@ lvp_alloc_plane(struct lvp_device *device,
+       template.bind |= PIPE_BIND_SAMPLER_VIEW;
+ 
+    if (pCreateInfo->usage & (VK_IMAGE_USAGE_STORAGE_BIT |
+-                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+-                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
++                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+       template.bind |= PIPE_BIND_SHADER_IMAGE;
+ 
+    if (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+diff --git a/src/gallium/frontends/lavapipe/lvp_pipeline.c b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+index 6608c60..a6b59a2 100644
+--- a/src/gallium/frontends/lavapipe/lvp_pipeline.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+@@ -496,8 +496,7 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader
+    subgroup_opts.lower_rotate_to_shuffle = true;
+    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
+ 
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+-      lvp_lower_input_attachments(nir, false);
++   /* input attachments: asv_lower makes texel fetches of them */
+    NIR_PASS(_, nir, nir_lower_system_values);
+    NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+ 
+-- 
+2.98.0
+

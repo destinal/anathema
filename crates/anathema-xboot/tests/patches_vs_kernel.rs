@@ -20,7 +20,7 @@ use anathema_xboot::patches::{
     EARLY_NMI_PATCHES, EARLY_VM_PATCHES, F16C_PATCHES, FIXED_LOCATOR_PA, KEXTD_BUSY_PATCHES, KPRINTF_PATCHES, KPUTC_CAVE_PA, KPUTC_SITE_BYTES, KPUTC_SITE_PA,
     LOAD_INIT_PA, MARKER_MAGIC, MSGBUF_PA, MSG_MAGIC, NOKEXT_PATCHES, PE_KPUTC_PA, TSC_RATIO_SITE_PA, VM_MAP_EXEC_PA,
     WORK_INTERVAL_PATCHES, AMD_BACK_PA, AMD_SITE_PA, CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA,
-    PLATFORM_UUID_DONE_PA, tsc_leaf15_patch, AmdTopology, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES,
+    PLATFORM_UUID_DONE_PA, tsc_leaf15_patch, core_count_patches, intel_low_power, LOW_POWER_PATCHES, AmdTopology, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES,
 };
 
 use anathema_xboot::zerodiv::GUARDED_DIVS;
@@ -90,6 +90,8 @@ const ADDRESSES: &[(u64, &str, u64)] = &[
     (0x40885a, "_lapic_init", 0x20a),
     (0x4100ba, "_mtrr_update_all_cpus", 0x28a),
     (0x41074a, "_pat_init", 0x6a),
+    (0x414384, "_cpc_early_init", 0x34),
+    (0x4143c8, "_cpc_early_init", 0x78),
     (0x41e020, "_xcpm_bootstrap", 0x0),
     (0x41eb00, "_xcpm_init", 0x0),
     (0x45f2e0, "_random", 0x0),
@@ -427,6 +429,29 @@ fn leaf15_patch_applies_and_keeps_the_rest_of_the_site() {
     assert_eq!(now[10], 0xeb);
     assert_eq!(12 + now[11] as usize, pt.expect.len());
     assert_eq!(now[12..], before[12..]);
+}
+
+#[test]
+fn low_power_intel_patches_apply_with_the_msr_set() {
+    let Some(mut img) = kernel_image() else { return };
+    let msr: Vec<Patch> = AMD_PATCHES.iter().filter(|p| p.why.contains("msr") || p.why.contains("xcpm")).map(|p| Patch { va: p.va, expect: p.expect, replace: p.replace, why: p.why }).collect();
+    assert!(apply_lists(&mut img, &[LOW_POWER_PATCHES, &msr]).is_empty());
+    let counts = core_count_patches(4, 4);
+    assert_eq!(counts.len(), 2);
+    for pt in counts {
+        assert_eq!(apply_dyn_patch_in_buf(&mut img[..], KBASE, &pt), PatchOutcome::Applied, "{:#x} {}", pt.va, pt.why);
+    }
+}
+
+#[test]
+fn low_power_models() {
+    // Pentium N3710 (family 6 model 0x4c), Celeron N3350 (0x5c), N100 (0xbe); Haswell (0x3c), Raptor Lake (0xba)
+    for eax in [0x406c4, 0x506c9, 0xb06e0] {
+        assert!(intel_low_power(eax), "{eax:#x}");
+    }
+    for eax in [0x306c3, 0xb06a3] {
+        assert!(!intel_low_power(eax), "{eax:#x}");
+    }
 }
 
 /// The AMFI stand-in and AnathemaAMFI's MAC policy fill interface slots by offset, so the offsets must be the ones

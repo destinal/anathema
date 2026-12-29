@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 06:52:34 -0700
+Subject: [PATCH] lavapipe: the heap keeps the buffer it reads back through,
+ making 8 mb anew at each submit cost more than the copy
+
+---
+ src/gallium/frontends/lavapipe/asv_heap.c | 15 +++++++++++++--
+ src/gallium/frontends/lavapipe/asv_heap.h |  1 +
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index e81f5af..ed68889 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -80,6 +80,7 @@ void asv_heap_fini(struct asv_heap *h)
+    if (getenv("ANASVGA_STATS"))
+       fprintf(stderr, "heap: %llu KiB compared, %llu up, %llu down\n", (unsigned long long)h->compared >> 10, (unsigned long long)h->up_bytes >> 10,
+               (unsigned long long)h->down_bytes >> 10);
++   pipe_resource_reference(&h->st, NULL);
+    pipe_resource_reference(&h->next, NULL);
+    pipe_resource_reference(&h->res, NULL);
+    munmap(h->map, h->size);
+@@ -230,6 +231,17 @@ void asv_heap_wrote_all(struct asv_heap *h)
+    h->wrote_all = true;
+ }
+ 
++/* What came back lands here. Kept: a submit with addresses in it fetches all the program can see, some MB, and making and
++ * dropping a buffer of that size each time cost more than the copy (20 s of the kernel's time in 5000 submits). */
++static struct pipe_resource *staging(struct asv_heap *h, uint32_t n)
++{
++   if (h->st && h->st->width0 >= n) return h->st;
++   pipe_resource_reference(&h->st, NULL);
++   h->st = pipe_buffer_create(h->screen, 0, PIPE_USAGE_STAGING, MAX2(align(n, 1u << 20), 64u << 10));
++   if (!h->st) h->st = pipe_buffer_create(h->screen, 0, PIPE_USAGE_STAGING, n);
++   return h->st;
++}
++
+ /* Fetches what the card wrote; waits for it. A byte the card did not change keeps what the program wrote meanwhile. */
+ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+ {
+@@ -242,7 +254,7 @@ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+    util_dynarray_foreach(&h->wrote, struct asv_range, r) {
+       for (uint32_t done = 0; done < r->size;) {
+          uint32_t off = r->off + done, n = MIN2(r->size - done, 16u << 20);
+-         struct pipe_resource *st = pipe_buffer_create(p->screen, 0, PIPE_USAGE_STAGING, n);
++         struct pipe_resource *st = staging(h, n);
+          if (!st) return;
+          struct pipe_box b = { .x = off, .width = n, .height = 1, .depth = 1 };
+          const uint32_t dropped = vk_icdAnathemaDropped();
+@@ -269,7 +281,6 @@ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+             simple_mtx_unlock(&h->lock);
+             pipe_buffer_unmap(p, x);
+          }
+-         pipe_resource_reference(&st, NULL);
+          h->down_bytes += n;
+          done += n;
+       }
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.h b/src/gallium/frontends/lavapipe/asv_heap.h
+index 2717354..89ae727 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.h
++++ b/src/gallium/frontends/lavapipe/asv_heap.h
+@@ -23,6 +23,7 @@ struct asv_heap {
+    struct pipe_screen *screen;
+    struct pipe_resource *res;  /* the queue's thread only; holds the places below res->width0 */
+    struct pipe_resource *next; /* under the lock: larger, taken by the next asv_heap_upload */
++   struct pipe_resource *st;   /* the queue's thread only: what asv_heap_download reads through, kept between submits */
+    uint64_t held;              /* under the lock: what the larger of the two holds */
+    uint8_t *map, *shadow;
+    uint8_t *unknown;           /* a byte per block: 1 = the shadow may not be what the card has */

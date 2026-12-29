@@ -106,7 +106,22 @@ public sealed class Controller : IDisposable
     /// <summary>The window must not close: the drive is half written.</summary>
     public bool IsWriting => Screen == Screen.Writing && Problem is null;
     public bool IsFetching => Screen == Screen.Fetching && Problem is null;
-    public bool CanErase => Screen == Screen.Confirm && Selected is not null && !Checking && NameMatch.Matches(Selected, Typed);
+    public bool CanErase => Screen == Screen.Confirm && Selected is not null && !Checking && NameMatch.Matches(Selected, Typed, Attached);
+
+    private IEnumerable<Drive> Attached => Drives.Concat(Alike);
+
+    /// <summary>The line under the field when what was typed is long enough but does not count. Empty when there is none.</summary>
+    public string TypedProblem => Screen != Screen.Confirm || Selected is null
+        ? ""
+        : NameMatch.Check(Selected, Typed, Attached) switch
+        {
+            TypedResult.Wrong => TypedWrongText,
+            TypedResult.Alike => TypedAlikeText,
+            _ => "",
+        };
+
+    public const string TypedWrongText = "That doesn’t match. Compare it with the line above, one character at a time.";
+    public const string TypedAlikeText = "Another drive looks almost the same. Type it exactly as shown, capitals included.";
 
     private void Raise() => Changed?.Invoke();
 
@@ -579,6 +594,18 @@ public sealed class Controller : IDisposable
             Screen = Screen.ChooseDrive;
             Raise();
             StartTimer();
+            return;
+        }
+
+        // a drive plugged in meanwhile may look like what was typed: ask again with this list
+        Drives = fresh;
+        lock (events)
+        {
+            Alike = DriveList.AlikeFrom(events);
+        }
+        if (!NameMatch.Matches(picked, Typed, Attached))
+        {
+            Raise();
             return;
         }
 

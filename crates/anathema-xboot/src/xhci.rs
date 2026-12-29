@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! xHCI controllers with a single interrupt vector. Apple's AppleUSBXHCI sets up eight interrupters and puts transfer
 //! events on interrupters 1 to 7. With one MSI vector and at most one MSI-X entry (AMD Krackan, Ryzen AI 300), only
 //! interrupter 0 signals, so every transfer completion waits for the next MFINDEX wrap event on interrupter 0, every
@@ -165,10 +166,22 @@ unsafe fn take_ownership(
 pub struct Xhcis {
     base: [u64; 16],
     n: usize,
+    selected: Option<Selected>,
+}
+
+// For an explicitly selected controller only. Firmware can turn off memory
+// decoding in ExitBootServices while leaving the BAR assigned.
+struct Selected {
+    cfg: u64,
+    id: u32,
+    bar: u32,
+    caps: u32,
+    hcc: u32,
+    legacy: Option<u32>,
 }
 
 impl Xhcis {
-    pub fn push(&mut self, base: u64) {
+    fn push(&mut self, base: u64) {
         if self.n < self.base.len() {
             self.base[self.n] = base;
             self.n += 1;
@@ -177,12 +190,107 @@ impl Xhcis {
     pub fn bases(&self) -> &[u64] {
         &self.base[..self.n]
     }
+
+    /// Reset one of the bases returned by this handoff. No allocations or EFI calls.
+    ///
+    /// # Safety
+    /// ExitBootServices must have returned, with ECAM and BAR mappings still
+    /// valid and no other code accessing the controller.
+    pub unsafe fn reset_at(&self, base: u64, wait_us: &dyn Fn(u32), trace: &dyn Fn(&str, u32)) -> Stopped {
+        if !self.bases().contains(&base) {
+            return Stopped::Gone;
+        }
+        let Some(sel) = &self.selected else {
+            return stop_and_reset_at(base, wait_us);
+        };
+        let c = sel.cfg;
+        let matches = || {
+            rd32(c) == sel.id
+                && rd32(c + 8) >> 8 == 0x0c0330
+                && rd32(c + 0x10) == sel.bar
+                && (sel.bar & 6 != 4 || rd32(c + 0x14) == (base >> 32) as u32)
+        };
+        if !matches() {
+            return Stopped::Gone;
+        }
+        // Use 16-bit writes. Writing the status half of this dword can clear
+        // errors. Never turn bus mastering on. Skip an inconsistent combination.
+        let command = (c + 4) as *mut u16;
+        let saved = core::ptr::read_volatile(command);
+        trace("command", saved as u32);
+        if saved == u16::MAX || saved & 6 == 4 {
+            return Stopped::Gone;
+        }
+        let enable = saved & 2 == 0;
+        if enable {
+            core::ptr::write_volatile(command, saved | 2);
+        }
+        let live = core::ptr::read_volatile(command);
+        trace("decode", live as u32);
+        let result = if live == (saved | 2) && matches() {
+            let caps = rd32(base);
+            trace("cap", caps);
+            let owned = || sel.legacy.is_none_or(|off| rd32(base + off as u64) & (BIOS_OWNED | OS_OWNED) == OS_OWNED);
+            if caps == sel.caps && rd32(base + 0x10) == sel.hcc && owned() {
+                let op = base + (caps & 255) as u64;
+                let cmd = rd32(op);
+                let sts = rd32(op + 4);
+                trace("usbcmd", cmd);
+                trace("usbsts", sts);
+                if cmd & USBCMD_HCRST == 0 && sts & USBSTS_CNR == 0 {
+                    stop_and_reset_at(base, wait_us)
+                } else {
+                    Stopped::Gone
+                }
+            } else {
+                Stopped::Gone
+            }
+        } else {
+            Stopped::Gone
+        };
+        if enable && matches() {
+            core::ptr::write_volatile(command, saved);
+            let restored = core::ptr::read_volatile(command);
+            trace("restored", restored as u32);
+            if restored != saved {
+                return Stopped::Gone;
+            }
+        }
+        result
+    }
 }
 
-/// Whether the boot arguments ask for `stop_and_reset`. Off without `anxusbreset=1`: no real PC has started with it yet.
-/// Without it a QEMU guest with USB devices and little memory (2 GB) can panic, see `stop_and_reset`.
-pub fn reset_wanted(args: &str) -> bool {
-    args.split_whitespace().any(|a| a == "anxusbreset=1")
+/// Select the controllers before ExitBootServices. Restricting the reset to one
+/// xHCI avoids resetting a keyboard attached to a different controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reset<'a> {
+    Off,
+    All,
+    One(&'a str),
+}
+
+pub fn reset_request(args: &str) -> Reset<'_> {
+    let mut choices = args.split_whitespace().filter_map(|a| match a {
+        "anxusbreset" => Some(""),
+        _ => a.strip_prefix("anxusbreset="),
+    });
+    match (choices.next(), choices.next()) {
+        (Some("1"), None) => Reset::All,
+        (Some(value), None) if value.len() == 17 => Reset::One(value),
+        _ => Reset::Off,
+    }
+}
+
+impl Reset<'_> {
+    /// Match an exact segment-zero BB:DD.F@VVVV:DDDD. A controller can move
+    /// when a PCI card is added, so its address alone is not enough.
+    pub fn selects(self, (b, d, f): (u8, u8, u8), vendor: u16, device: u16) -> bool {
+        match self {
+            Reset::Off => false,
+            Reset::All => true,
+            Reset::One(s) => s.eq_ignore_ascii_case(&alloc::format!("{b:02x}:{d:02x}.{f}@{vendor:04x}:{device:04x}")),
+        }
+    }
 }
 
 /// How `stop_and_reset` left a controller
@@ -193,7 +301,7 @@ pub enum Stopped {
     Running,
     /// halted, but the reset did not finish in time
     ResetPending,
-    /// its registers read as all ones or its operational register offset is invalid
+    /// unsafe to access, gone, or invalid register layout
     Gone,
 }
 
@@ -208,7 +316,6 @@ const USBSTS_CNR: u32 = 1 << 11;
 /// adapter's link report): that overwrote the kernel's list of free pages at every start.
 /// `rd` and `wr` take offsets from BAR0.
 pub fn stop_and_reset(rd: &dyn Fn(u32) -> u32, wr: &dyn Fn(u32, u32), wait_us: &dyn Fn(u32)) -> Stopped {
-    // SPDX-License-Identifier: MIT
     let caps = rd(0);
     let cmd = caps & 0xff;
     if cmd < 0x20 || cmd & 3 != 0 {
@@ -257,12 +364,12 @@ pub unsafe fn stop_and_reset_at(base: u64, wait_us: &dyn Fn(u32)) -> Stopped {
 }
 
 /// Hand every usb controller (pci class 0c03) over from the firmware, like OpenCore's ReleaseUsbOwnership, and on Intel
-/// PCH xHCIs route the ports to xHCI. Returns the xHCIs.
+/// PCH xHCIs route the ports to xHCI. Return just the xHCIs selected for a later reset.
 ///
 /// # Safety
 /// The ECAM window and the controllers' BARs must be mapped as they are while boot services run, and nothing else may
 /// be using the controllers.
-pub unsafe fn usb_handoff(ecam: u64, first: u8, last: u8, stall_us: &dyn Fn(usize), log: &mut dyn FnMut(&str)) -> Xhcis {
+pub unsafe fn usb_handoff(ecam: u64, first: u8, last: u8, reset: Reset<'_>, stall_us: &dyn Fn(usize), log: &mut dyn FnMut(&str)) -> Xhcis {
     use alloc::format;
     let mut found = Xhcis::default();
     for b in first..=last {
@@ -299,10 +406,15 @@ pub unsafe fn usb_handoff(ecam: u64, first: u8, last: u8, stall_us: &dyn Fn(usiz
                     continue;
                 }
                 if progif == 0x30 {
-                    found.push(base);
-                    let xecp = rd32(base + 0x10) >> 16;
+                    let hcc = rd32(base + 0x10);
+                    if hcc == u32::MAX {
+                        log(&format!("{name}: unreadable HCCPARAMS1, skipped"));
+                        continue;
+                    }
+                    let xecp = hcc >> 16;
                     let mut read = |o: u32| rd32(base + o as u64);
-                    match xhci_legacy_cap(xecp, &mut read) {
+                    let legacy = xhci_legacy_cap(xecp, &mut read);
+                    match legacy {
                         Some(off) => take_ownership(base + off as u64, XHCI_SMI_ENABLES, stall_us, log, &name),
                         None => log(&format!("{}: xhci, no legacy cap (xecp {:#x})", name, xecp)),
                     }
@@ -314,6 +426,26 @@ pub unsafe fn usb_handoff(ecam: u64, first: u8, last: u8, stall_us: &dyn Fn(usiz
                             "{}: port routing USB3_PSSEN {:#x} -> {:#x} (USB3PRM {:#x}), XUSB2PR {:#x} -> {:#x} (XUSB2PRM {:#x})",
                             name, pssen, rd32(c + 0xd8), usb3prm, xusb2pr, rd32(c + 0xd0), xusb2prm
                         ));
+                    }
+                    if reset.selects((b, d, f), vendor, device) {
+                        if let Reset::One(_) = reset {
+                            let caps = rd32(base);
+                            let len = caps & 0xff;
+                            if caps == u32::MAX || caps >> 16 == 0 || len < 0x20 || len & 3 != 0 || bar0 & 2 != 0 {
+                                log(&format!("{name}: invalid xHCI capabilities, reset skipped"));
+                                continue;
+                            }
+                            if let Some(off) = legacy {
+                                let owner = rd32(base + off as u64);
+                                if owner & (BIOS_OWNED | OS_OWNED) != OS_OWNED {
+                                    log(&format!("{name}: legacy ownership {owner:#010x}, reset skipped"));
+                                    continue;
+                                }
+                            }
+                            found.selected = Some(Selected { cfg: c, id, bar: bar0, caps, hcc, legacy });
+                            log(&format!("{name}: selected for reset, PCI command {cmd:#06x}, CAP {caps:#010x}, HCCPARAMS1 {hcc:#010x}"));
+                        }
+                        found.push(base);
                     }
                 } else {
                     let eecp = rd32(base + 8) >> 8 & 0xff;

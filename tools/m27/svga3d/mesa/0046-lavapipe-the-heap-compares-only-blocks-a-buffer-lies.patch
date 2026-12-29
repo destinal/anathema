@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 10:56:57 -0700
+Subject: [PATCH] lavapipe: the heap compares only blocks a buffer lies in, and
+ copies to and from staging buffers go without the compare (3.5 mb looked at a
+ submit instead of 22)
+
+---
+ src/gallium/frontends/lavapipe/asv_heap.c    | 39 +++++++++--------
+ src/gallium/frontends/lavapipe/asv_heap.h    |  9 ++--
+ src/gallium/frontends/lavapipe/lvp_device.c  |  4 +-
+ src/gallium/frontends/lavapipe/lvp_execute.c | 45 ++++++++++++++------
+ src/gallium/frontends/lavapipe/lvp_image.c   |  1 +
+ src/gallium/frontends/lavapipe/lvp_private.h |  2 +
+ 6 files changed, 66 insertions(+), 34 deletions(-)
+
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index ed68889..c914848 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -56,10 +56,12 @@ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
+       h->map = reserve(h->size);
+       h->shadow = reserve(h->size);
+       h->unknown = calloc(h->size / ASV_BLOCK, 1);
++      h->used = calloc(h->size / ASV_BLOCK, sizeof(*h->used));
+    }
+-   if (!h->map || !h->shadow || !h->unknown) {
++   if (!h->map || !h->shadow || !h->unknown || !h->used) {
+       pipe_resource_reference(&h->res, NULL);
+       free(h->unknown);
++      free(h->used);
+       if (h->map) munmap(h->map, h->size);
+       if (h->shadow) munmap(h->shadow, h->size);
+       return false;
+@@ -68,7 +70,6 @@ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s)
+    /* the first 64 KiB stay zero: address 0 and small places behind it read as nothing */
+    util_vma_heap_init(&h->vma, 65536, h->size - 65536);
+    h->vma.alloc_high = false;
+-   h->live = UTIL_DYNARRAY_INIT;
+    h->wrote = UTIL_DYNARRAY_INIT;
+    h->seen = UTIL_DYNARRAY_INIT;
+    return true;
+@@ -87,7 +88,7 @@ void asv_heap_fini(struct asv_heap *h)
+    munmap(h->shadow, h->size);
+    free(h->unknown);
+    util_vma_heap_finish(&h->vma);
+-   util_dynarray_fini(&h->live);
++   free(h->used);
+    util_dynarray_fini(&h->wrote);
+    util_dynarray_fini(&h->seen);
+    simple_mtx_destroy(&h->lock);
+@@ -127,7 +128,7 @@ static void grow(struct asv_heap *h, struct pipe_context *p, struct pipe_resourc
+    h->res = n;
+ }
+ 
+-uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size, bool visible)
++uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size)
+ {
+    if (!size || size > h->size) return 0;
+    size = align64(size, ASV_BLOCK);
+@@ -137,8 +138,6 @@ uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size, bool visible)
+       util_vma_heap_free(&h->vma, a, size);
+       a = 0;
+    }
+-   if (a && visible)
+-      util_dynarray_append(&h->live, ((struct asv_range){ a, size }));
+    simple_mtx_unlock(&h->lock);
+    return a;
+ }
+@@ -148,18 +147,9 @@ void asv_heap_free(struct asv_heap *h, uint32_t off, uint64_t size, bool visible
+    if (!off) return;
+    size = align64(size, ASV_BLOCK);
+    simple_mtx_lock(&h->lock);
+-   if (visible) {
+-      struct asv_range *r = h->live.data;
+-      unsigned n = util_dynarray_num_elements(&h->live, struct asv_range);
+-      for (unsigned i = 0; i < n; i++)
+-         if (r[i].off == off) {
+-            r[i] = r[n - 1];
+-            (void)util_dynarray_pop(&h->live, struct asv_range);
+-            break;
+-         }
++   if (visible)
+       /* a piece nobody sees has map == shadow; what was never sent must not look sent */
+       memcpy(h->shadow + off, h->map + off, size);
+-   }
+    /* the card may hold something else than the shadow: the next owner's bytes go up even if they equal it */
+    memset(h->unknown + off / ASV_BLOCK, 1, size / ASV_BLOCK);
+    util_vma_heap_free(&h->vma, off, size);
+@@ -188,12 +178,27 @@ static void send(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr
+    }
+ }
+ 
++void asv_heap_use(struct asv_heap *h, uint32_t off, uint64_t size, bool on)
++{
++   if (!size || off >= h->size) return;
++   const uint32_t end = MIN2(off + size - 1, h->size - 1) / ASV_BLOCK;
++   simple_mtx_lock(&h->lock);
++   for (uint32_t b = off / ASV_BLOCK; b <= end; b++) h->used[b] += on ? 1 : -1;
++   simple_mtx_unlock(&h->lock);
++}
++
+ /* Sends what the program changed. Called on the queue's thread before the commands of a submit. */
+ void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up)
+ {
+    util_dynarray_clear(&h->seen);
+    simple_mtx_lock(&h->lock);
+-   util_dynarray_append_dynarray(&h->seen, &h->live);
++   /* places are given out from below: nothing lies above what the card was asked to hold */
++   for (uint32_t b = 0, end = h->held / ASV_BLOCK; b < end; b++) {
++      if (!h->used[b]) continue;
++      const uint32_t from = b;
++      while (b < end && h->used[b]) b++;
++      util_dynarray_append(&h->seen, ((struct asv_range){ from * ASV_BLOCK, (b - from) * ASV_BLOCK }));
++   }
+    struct pipe_resource *n = h->next;
+    h->next = NULL;
+    simple_mtx_unlock(&h->lock);
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.h b/src/gallium/frontends/lavapipe/asv_heap.h
+index 89ae727..bdd0a83 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.h
++++ b/src/gallium/frontends/lavapipe/asv_heap.h
+@@ -30,16 +30,19 @@ struct asv_heap {
+    uint64_t size;              /* where places end, not what the card holds */
+    simple_mtx_t lock;
+    struct util_vma_heap vma;
+-   struct util_dynarray live;  /* struct asv_range: pieces the processor can see */
++   uint16_t *used;             /* under the lock: how many buffers the processor can see lie in each block. Only these are compared:
++                                * memory is handed out in pieces of some MB with little in them, and comparing all of it at
++                                * every submit took more of WindowServer's time than everything else together */
+    struct util_dynarray wrote; /* struct asv_range: written by the card since the last asv_heap_download; the queue's thread only */
+-   struct util_dynarray seen;  /* struct asv_range: `live` when the submit began; the queue's thread only */
++   struct util_dynarray seen;  /* struct asv_range: the `used` blocks when the submit began; the queue's thread only */
+    bool wrote_all;             /* the card may have written any of `seen` */
+    uint64_t up_bytes, down_bytes, compared, kept_bytes;
+ };
+ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s);
+ void asv_heap_fini(struct asv_heap *h);
+-uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size, bool visible); /* 0: full */
++uint32_t asv_heap_alloc(struct asv_heap *h, uint64_t size); /* 0: full */
+ void asv_heap_free(struct asv_heap *h, uint32_t off, uint64_t size, bool visible);
++void asv_heap_use(struct asv_heap *h, uint32_t off, uint64_t size, bool on); /* a buffer the processor can see lies here, or no longer */
+ void asv_heap_upload(struct asv_heap *h, struct pipe_context *p, struct u_upload_mgr *up);
+ void asv_heap_wrote(struct asv_heap *h, uint64_t off, uint64_t size);
+ void asv_heap_wrote_all(struct asv_heap *h);
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 3a7b4ca..64e065b 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -2256,7 +2256,7 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
+    }
+    if (pAllocateInfo->memoryTypeIndex != 2) {
+       mem->visible = pAllocateInfo->memoryTypeIndex == 1;
+-      mem->place = asv_heap_alloc(&device->heap, pAllocateInfo->allocationSize, mem->visible);
++      mem->place = asv_heap_alloc(&device->heap, pAllocateInfo->allocationSize);
+       if (!mem->place)
+          goto fail;
+       mem->map = device->heap.map + mem->place;
+@@ -2501,6 +2501,8 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_BindBufferMemory2(VkDevice _device,
+ 
+       buffer->place = mem->place + pBindInfos[i].memoryOffset;
+       buffer->visible = mem->visible;
++      buffer->cpu_only = buffer->visible && !(buffer->vk.usage & ~(VkBufferUsageFlags2)(VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT));
++      if (buffer->visible && !buffer->cpu_only) asv_heap_use(&device->heap, buffer->place, buffer->vk.size, true);
+       buffer->map = device->heap.map + buffer->place;
+       buffer->vk.device_address = ASV_VA_BASE + buffer->place;
+       if (status)
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index 07bdb79..fa6728e 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -2529,7 +2529,7 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
+       struct lvp_buffer *dst_buf = lvp_buffer_from_handle(copycmd->dstBuffer);
+       uint32_t dst_place = dst_buf->place + region->bufferOffset;
+       uint32_t dst_size = asv_copy_size(dst_buf, &src_image->vk, region, box.depth);
+-      dst_data = asv_heap_cpu_begin(state->heap, state->pctx, dst_place, dst_size, dst_buf->visible);
++      dst_data = dst_buf->cpu_only ? state->heap->map + dst_place : asv_heap_cpu_begin(state->heap, state->pctx, dst_place, dst_size, dst_buf->visible);
+ 
+       enum pipe_format src_format = src_image->planes[plane].bo->format;
+       enum pipe_format dst_format = src_format;
+@@ -2563,7 +2563,7 @@ static void handle_copy_image_to_buffer2(struct vk_cmd_queue_entry *cmd,
+                        src_data, src_t->stride, src_t->layer_stride, 0, 0, 0);
+       }
+       state->pctx->texture_unmap(state->pctx, src_t);
+-      asv_heap_cpu_end(state->heap, state->pctx, state->copier, dst_place, dst_size);
++      if (!dst_buf->cpu_only) asv_heap_cpu_end(state->heap, state->pctx, state->copier, dst_place, dst_size);
+    }
+ }
+ 
+@@ -2765,13 +2765,18 @@ static void handle_copy_buffer_to_image(struct vk_cmd_queue_entry *cmd,
+       box.height = region->imageExtent.height;
+       box.depth = dst_image->vk.image_type == VK_IMAGE_TYPE_3D ? region->imageExtent.depth : subresource_layercount(dst_image, &region->imageSubresource);
+       struct lvp_buffer *src_buf = lvp_buffer_from_handle(copycmd->srcBuffer);
+-      src_data = asv_heap_cpu_begin(state->heap, state->pctx, src_buf->place + region->bufferOffset,
++      src_data = src_buf->cpu_only ? state->heap->map + src_buf->place + region->bufferOffset :
++                 asv_heap_cpu_begin(state->heap, state->pctx, src_buf->place + region->bufferOffset,
+                                     asv_copy_size(src_buf, &dst_image->vk, region, box.depth), src_buf->visible);
+ 
+       dst_data = state->pctx->texture_map(state->pctx,
+                                            dst_image->planes[plane].bo,
+                                            region->imageSubresource.mipLevel,
+-                                           PIPE_MAP_WRITE | PIPE_MAP_READ,
++                                           /* the whole box is written: reading it first made every new picture of a
++                                            * window wait for the card */
++                                           util_format_is_depth_or_stencil(dst_image->planes[plane].bo->format) ||
++                                           dst_image->emu_plane_format != VK_FORMAT_UNDEFINED ?
++                                              PIPE_MAP_WRITE | PIPE_MAP_READ : PIPE_MAP_WRITE,
+                                            &box,
+                                            &dst_t);
+ 
+@@ -3005,6 +3010,15 @@ static void handle_copy_memory_indirect(struct vk_cmd_queue_entry *cmd,
+    }
+ }
+ 
++/* Bytes the driver has at hand into a buffer, in the order of the commands. */
++static void
++asv_put(struct rendering_state *state, const struct lvp_buffer *to, uint32_t place, const void *data, uint64_t size)
++{
++   if (to && to->cpu_only) { memmove(state->heap->map + place, data, size); return; }
++   for (uint64_t done = 0; done < size; done += 1u << 20)
++      asv_heap_write(state->heap, state->pctx, state->copier, place + done, (const uint8_t *)data + done, MIN2(size - done, 1u << 20));
++}
++
+ static void handle_copy_buffer(struct vk_cmd_queue_entry *cmd,
+                                struct rendering_state *state)
+ {
+@@ -3012,7 +3026,11 @@ static void handle_copy_buffer(struct vk_cmd_queue_entry *cmd,
+ 
+    for (uint32_t i = 0; i < copycmd->regionCount; i++) {
+       const VkBufferCopy2 *region = &copycmd->pRegions[i];
+-      asv_heap_copy(state->heap, state->pctx, asv_place(copycmd->dstBuffer, region->dstOffset), asv_place(copycmd->srcBuffer, region->srcOffset), region->size);
++      const struct lvp_buffer *from = lvp_buffer_from_handle(copycmd->srcBuffer), *to = lvp_buffer_from_handle(copycmd->dstBuffer);
++      const unsigned dst = asv_place(copycmd->dstBuffer, region->dstOffset), src = asv_place(copycmd->srcBuffer, region->srcOffset);
++      if (from->cpu_only) asv_put(state, to, dst, state->heap->map + src, region->size);
++      else if (to->cpu_only) asv_put(state, to, dst, asv_heap_cpu_begin(state->heap, state->pctx, src, region->size, from->visible), region->size);
++      else asv_heap_copy(state->heap, state->pctx, dst, src, region->size);
+    }
+ }
+ 
+@@ -3135,13 +3153,13 @@ static void handle_blit_image(struct vk_cmd_queue_entry *cmd,
+ }
+ 
+ static void
+-asv_fill(struct rendering_state *state, uint32_t place, uint64_t size, uint32_t value)
++asv_fill(struct rendering_state *state, const struct lvp_buffer *to, uint32_t place, uint64_t size, uint32_t value)
+ {
+    uint32_t some[16384];
+    for (unsigned i = 0; i < MIN2(ARRAY_SIZE(some), DIV_ROUND_UP(size, 4)); i++)
+       some[i] = value;
+    for (uint64_t done = 0; done < size; done += sizeof(some))
+-      asv_heap_write(state->heap, state->pctx, state->copier, place + done, some, MIN2(sizeof(some), size - done));
++      asv_put(state, to, place + done, some, MIN2(sizeof(some), size - done));
+ }
+ 
+ static void handle_fill_buffer(struct vk_cmd_queue_entry *cmd,
+@@ -3155,7 +3173,7 @@ static void handle_fill_buffer(struct vk_cmd_queue_entry *cmd,
+    if (fillcmd->size == VK_WHOLE_SIZE)
+       size = ROUND_DOWN_TO(size, 4);
+ 
+-   asv_fill(state, dst->place + fillcmd->dst_offset, size, fillcmd->data);
++   asv_fill(state, dst, dst->place + fillcmd->dst_offset, size, fillcmd->data);
+ }
+ 
+ static void handle_fill_memory(struct vk_cmd_queue_entry *cmd,
+@@ -3167,14 +3185,14 @@ static void handle_fill_memory(struct vk_cmd_queue_entry *cmd,
+    VK_FROM_HANDLE(lvp_buffer, dst, get_buffer(state, (void*)(uintptr_t)fillcmd->dst_range->address, &dst_offset));
+ 
+    size = vk_buffer_range(&dst->vk, dst_offset, size);
+-   asv_fill(state, dst->place + dst_offset, size, fillcmd->data);
++   asv_fill(state, dst, dst->place + dst_offset, size, fillcmd->data);
+ }
+ 
+ static void handle_update_buffer(struct vk_cmd_queue_entry *cmd,
+                                  struct rendering_state *state)
+ {
+    struct vk_cmd_update_buffer *updcmd = &cmd->u.update_buffer;
+-   asv_heap_write(state->heap, state->pctx, state->copier, asv_place(updcmd->dst_buffer, updcmd->dst_offset), updcmd->data, updcmd->data_size);
++   asv_put(state, lvp_buffer_from_handle(updcmd->dst_buffer), asv_place(updcmd->dst_buffer, updcmd->dst_offset), updcmd->data, updcmd->data_size);
+ }
+ 
+ static void handle_update_memory(struct vk_cmd_queue_entry *cmd,
+@@ -3183,7 +3201,7 @@ static void handle_update_memory(struct vk_cmd_queue_entry *cmd,
+    struct vk_cmd_update_memory_khr *updcmd = &cmd->u.update_memory_khr;
+    size_t dst_offset;
+    VK_FROM_HANDLE(lvp_buffer, dst_buffer, get_buffer(state, (void*)(uintptr_t)updcmd->dst_range->address, &dst_offset));
+-   asv_heap_write(state->heap, state->pctx, state->copier, dst_buffer->place + dst_offset, updcmd->data, updcmd->data_size);
++   asv_put(state, dst_buffer, dst_buffer->place + dst_offset, updcmd->data, updcmd->data_size);
+ }
+ 
+ static void handle_draw_indexed(struct vk_cmd_queue_entry *cmd,
+@@ -3645,6 +3663,7 @@ static void handle_copy_query_pool_results(struct vk_cmd_queue_entry *cmd,
+    uint64_t stride = buffer ? c->stride : m->dst_range->stride;
+    uint32_t place = buffer ? asv_place(c->dst_buffer, c->dst_offset) : m->dst_range->address - ASV_VA_BASE;
+    unsigned size = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
++   const struct lvp_buffer *to = buffer ? lvp_buffer_from_handle(c->dst_buffer) : NULL;
+ 
+    for (uint32_t i = 0; i < count; i++) {
+       uint64_t v[16];
+@@ -3671,14 +3690,14 @@ static void handle_copy_query_pool_results(struct vk_cmd_queue_entry *cmd,
+       uint32_t at = place + i * stride;
+       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+          uint64_t a = ready;
+-         asv_heap_write(state->heap, state->pctx, state->copier, at + n * size, &a, size);
++         asv_put(state, to, at + n * size, &a, size);
+       }
+       if (!ready && !(flags & VK_QUERY_RESULT_PARTIAL_BIT))
+          continue;
+       if (size == 4)
+          for (unsigned k = 0; k < n; k++)
+             ((uint32_t *)v)[k] = MIN2(v[k], UINT32_MAX);
+-      asv_heap_write(state->heap, state->pctx, state->copier, at, v, n * size);
++      asv_put(state, to, at, v, n * size);
+    }
+ }
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+index 6138231..4901b84 100644
+--- a/src/gallium/frontends/lavapipe/lvp_image.c
++++ b/src/gallium/frontends/lavapipe/lvp_image.c
+@@ -693,6 +693,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_DestroyBuffer(
+          _mesa_hash_table_remove(&device->bda, he);
+       simple_mtx_unlock(&device->bda_lock);
+    }
++   if (buffer->visible && !buffer->cpu_only) asv_heap_use(&device->heap, buffer->place, buffer->vk.size, false);
+    pipe_resource_reference(&buffer->bo, NULL);
+    vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
+ }
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+index d08bcbd..6d79040 100644
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -648,6 +648,8 @@ struct lvp_buffer {
+    uint64_t total_size;
+    uint32_t place;   /* in lvp_device.heap */
+    bool visible;
++   bool cpu_only;    /* made for nothing but to be copied from or to: the processor does that in what the program sees, and
++                      * the card never gets these bytes (a window's pixels went up twice, once for nobody) */
+    void *map;
+    struct pipe_transfer *transfer;
+ };

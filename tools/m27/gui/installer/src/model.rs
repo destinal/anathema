@@ -401,18 +401,24 @@ pub enum Licence {
     Failed(String),
 }
 
-/// Firmware a card of this PC needs, under its maker's own licence. The person may say no to it.
-#[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct FirmwareTerms {
-    pub maker: &'static str,
-    /// a graphics card; else Wi-Fi
+/// What a card of this PC needs and the installer's USB drive doesn't have (missing, damaged, or never carried there).
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+pub struct Gaps {
+    pub wifi: bool,
+    pub bluetooth: bool,
     pub graphics: bool,
-    #[serde(skip)]
-    pub text: Arc<str>,
-    pub sha256: String,
-    pub bytes: u64,
-    /// the server it comes from; empty with an older engine
-    pub from: String,
+}
+
+impl Gaps {
+    /// Wi-Fi and Bluetooth, in words; None if neither is short.
+    pub fn radios(&self) -> Option<&'static str> {
+        match (self.wifi, self.bluetooth) {
+            (true, true) => Some("Wi-Fi and Bluetooth"),
+            (true, false) => Some("Wi-Fi"),
+            (false, true) => Some("Bluetooth"),
+            (false, false) => None,
+        }
+    }
 }
 
 // ---- disks -----------------------------------------------------------------------------------------------
@@ -518,10 +524,20 @@ pub fn serial_end(all: &[Disk], d: &Disk) -> String {
     end(d, n)
 }
 
+/// A disk of a VMware machine has no serial number, only a place ("0000:03:00.0 disk 0.0", made in platform/linux/disks.rs).
+/// The controller belongs to it: a second one has a disk 0.0 too.
+pub fn place(d: &Disk) -> Option<String> {
+    let (card, unit) = d.serial.split_once(" disk ")?;
+    Some(format!("{unit} at PCI {}", card.trim_start_matches("0000:")))
+}
+
 /// What a drive is called in a list or a sentence: with the end of its serial number where it could be taken for another.
 pub fn drive_name(all: &[Disk], d: &Disk) -> String {
     if alike(all, d).next().is_some() && !d.serial.trim().is_empty() {
-        format!("{} (serial ending {})", d.friendly(), serial_end(all, d))
+        match place(d) {
+            Some(place) => format!("{} (disk {place})", d.friendly()),
+            None => format!("{} (serial ending {})", d.friendly(), serial_end(all, d)),
+        }
     } else {
         d.friendly()
     }
@@ -1122,6 +1138,8 @@ pub struct Versions {
     /// what that commit holds beyond main ("main 8714498c + #342 #347 …"), from image/engine.txt
     pub engine_contains: String,
     /// this program: its version, the commit it was built from, and when
+    /// a TEST image whose engine takes ready files instead of making them (image/ready-image.py marks it)
+    pub ready_files: bool,
     pub installer: String,
     pub installer_commit: String,
     pub built: String,
@@ -1362,8 +1380,10 @@ pub struct State {
     /// "Save a hardware report"
     pub report: ReportSave,
     pub licence: Licence,
-    /// there before `licence` is ready, so no page appears after somebody has gone past it
-    pub firmware: Vec<FirmwareTerms>,
+    /// looked at on the network page while offline, for what it says there; None until then
+    pub stick_gaps: Option<Gaps>,
+    /// what this installation goes without because it takes its firmware from the USB drive
+    pub gaps: Gaps,
     pub disks: Vec<Disk>,
     pub disks_loaded: bool,
     /// the time zone another system on this PC is set to, as that system names it
@@ -1376,6 +1396,8 @@ pub struct State {
     pub versions: Versions,
     /// The installer's USB drive, when it holds a copy of macOS: nothing has to be downloaded.
     pub media: Option<std::path::PathBuf>,
+    /// The licences and notices of the Wi-Fi and Bluetooth firmware on the USB drive, when it carries it.
+    pub firmware_texts: Option<Arc<str>>,
     /// looked at once an installation is done
     pub start_drive: StartDrive,
     pub log: Log,
@@ -1386,7 +1408,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), inventory: Default::default(), report: ReportSave::Idle, licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, clock: None, clock_synced: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, start_drive: StartDrive::Unknown, log: Log::default(), events: VecDeque::new(), next_event: 0, firmware: vec![] }
+        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], boot_changed: None, net: NetState::default(), hw: HwCheck::default(), inventory: Default::default(), report: ReportSave::Idle, licence: Licence::Idle, disks: vec![], disks_loaded: false, other_zone: None, clock: None, clock_synced: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, firmware_texts: None, start_drive: StartDrive::Unknown, log: Log::default(), events: VecDeque::new(), next_event: 0, stick_gaps: None, gaps: Gaps::default() }
     }
 }
 

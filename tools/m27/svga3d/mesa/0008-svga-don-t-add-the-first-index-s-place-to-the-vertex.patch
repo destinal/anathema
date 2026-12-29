@@ -1,0 +1,33 @@
+From c91fedfafefd325f0c7fb9c1b796f0771fd2d9d8 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 00:31:01 -0700
+Subject: [PATCH 08/13] svga: don't add the first index's place to the vertex
+ number of an indexed draw
+
+---
+ src/gallium/drivers/svga/svga_pipe_draw.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_draw.c b/src/gallium/drivers/svga/svga_pipe_draw.c
+index 3444e5f..2799729 100644
+--- a/src/gallium/drivers/svga/svga_pipe_draw.c
++++ b/src/gallium/drivers/svga/svga_pipe_draw.c
+@@ -237,8 +237,13 @@ svga_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+     * DrawIndexed.
+     */
+    unsigned index_bias = info->index_size ? draws->index_bias : 0;
+-   if (svga->curr.vertex_id_bias != (draws[0].start + index_bias)) {
+-      svga->curr.vertex_id_bias = draws[0].start + index_bias;
++   /* The device's vertex number starts at 0 in a plain draw and is the index
++    * itself, without the bias, in an indexed one.  Where the first index lies
++    * in the index buffer has nothing to do with it.
++    */
++   const unsigned vertex_id_bias = info->index_size ? index_bias : draws[0].start;
++   if (svga->curr.vertex_id_bias != vertex_id_bias) {
++      svga->curr.vertex_id_bias = vertex_id_bias;
+       svga->dirty |= SVGA_NEW_VS_CONSTS;
+    }
+ 
+-- 
+2.98.0
+

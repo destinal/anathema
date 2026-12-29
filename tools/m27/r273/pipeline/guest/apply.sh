@@ -37,12 +37,14 @@ inst $W/libxldcpuengine.dylib $CLCAT/Libraries/libxldcpuengine.dylib 755 0:0
 
 say "== inst.sh: no Bluetooth controller in QEMU (bluetoothd hangs the session)"
 off $LD/com.apple.bluetoothd.plist
+off $LD/com.apple.BlueTool.plist
 # With nobody behind its name, ContextStoreAgent and sharingd look it up thousands of times a second, for good. The stub
 # (../../btstub) holds it and answers "nothing here". In /System, so that the name is there before WindowServer first asks.
 # root runs these, so only root may own the folder and its parents: Homebrew takes over /usr/local
 /bin/mkdir -p $MP/Library/Anathema && /usr/sbin/chown 0:0 $MP/Library/Anathema && /bin/chmod 755 $MP/Library/Anathema || exit 1
 inst $W/anathema-btstub $MP/Library/Anathema/anathema-btstub 755 0:0
 inst $W/com.anathema.btstub.plist $LD/com.anathema.btstub.plist 644 0:0
+inst $W/com.anathema.bluetool.plist $LD/com.anathema.bluetool.plist 644 0:0
 # A silent sound output (../../nosound), shown only while there is no other: without any, macOS's own Podcasts crashes at Play.
 HALP=$MP/Library/Audio/Plug-Ins/HAL/AnathemaNoSound.driver/Contents
 /bin/mkdir -p $HALP/MacOS; /usr/sbin/chown -R 0:0 $MP/Library/Audio/Plug-Ins/HAL/AnathemaNoSound.driver
@@ -150,6 +152,9 @@ say "== Wi-Fi joins again when a card comes back"
 # airportd keeps its dead connection to an interface that is gone; ../../wifireturn starts it anew when ours returns
 inst $W/anathema-wifi-return $MP/Library/Anathema/anathema-wifi-return 755 0:0
 inst $W/net.summyt.anathema.wifi-return.plist $LD/net.summyt.anathema.wifi-return.plist 644 0:0
+say "== a laptop keeps its brightness over a restart"
+inst $W/anathema-brightness $MP/Library/Anathema/anathema-brightness 755 0:0
+inst $W/net.summyt.anathema.brightness.plist $LD/net.summyt.anathema.brightness.plist 644 0:0
 say "== a quiet login window: audiomxd spins while nobody is logged in"
 inst $W/anathema-login-audio.pl $MP/Library/Anathema/anathema-login-audio 755 0:0
 inst $W/net.summyt.anathema.login-audio.plist $LD/net.summyt.anathema.login-audio.plist 644 0:0

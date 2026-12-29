@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Duprey <eduprey@gmail.com>
+Date: Mon, 28 Dec 2026 05:55:14 -0700
+Subject: [PATCH] merge the front worker's branch anathema-svga (download
+ rules, texture barrier)
+
+---
+ src/gallium/drivers/svga/svga_pipe_flush.c   | 19 +++++++++++++++++++
+ src/gallium/frontends/lavapipe/asv_heap.c    | 13 ++++++++++---
+ src/gallium/frontends/lavapipe/asv_heap.h    |  4 ++--
+ src/gallium/frontends/lavapipe/lvp_execute.c |  2 ++
+ 4 files changed, 33 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/svga/svga_pipe_flush.c b/src/gallium/drivers/svga/svga_pipe_flush.c
+index 6d96990..fadd46c 100644
+--- a/src/gallium/drivers/svga/svga_pipe_flush.c
++++ b/src/gallium/drivers/svga/svga_pipe_flush.c
+@@ -97,9 +97,28 @@ svga_fence_server_sync(struct pipe_context *pipe,
+ }
+ 
+ 
++/**
++ * svga_texture_barrier
++ *
++ * A target that is also being read is drawn to a copy (svga_validate_surface_view()).
++ * Here the program says that what it drew is to be seen by its next reads, so the
++ * copy goes back into the texture.  Without that the reads see the picture as it was
++ * before the copy was made.
++ */
++static void
++svga_texture_barrier(struct pipe_context *pipe, unsigned flags)
++{
++   struct svga_context *svga = svga_context(pipe);
++
++   if (svga->state.hw_draw.has_backed_views)
++      svga_surfaces_flush(svga);
++}
++
++
+ void
+ svga_init_flush_functions(struct svga_context *svga)
+ {
++   svga->pipe.texture_barrier = svga_texture_barrier;
+    svga->pipe.flush = svga_flush;
+    svga->pipe.create_fence_fd = svga_create_fence_fd;
+    svga->pipe.fence_server_sync = svga_fence_server_sync;
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.c b/src/gallium/frontends/lavapipe/asv_heap.c
+index 7dcc029..e81f5af 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.c
++++ b/src/gallium/frontends/lavapipe/asv_heap.c
+@@ -220,7 +220,7 @@ void asv_heap_wrote(struct asv_heap *h, uint64_t off, uint64_t size)
+ {
+    if (off >= h->res->width0) return;
+    size = MIN2(size, h->res->width0 - off);
+-   if (size) util_dynarray_append(&h->wrote, ((struct asv_range){ off, size }));
++   if (size) util_dynarray_append(&h->wrote, ((struct asv_range){ off, size, false }));
+ }
+ 
+ /* A shader with an address may have written anywhere this submit's program may look. Pieces that came later are not the
+@@ -236,7 +236,8 @@ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+    if (h->wrote_all) {
+       h->wrote_all = false;
+       util_dynarray_clear(&h->wrote);
+-      util_dynarray_append_dynarray(&h->wrote, &h->seen);
++      util_dynarray_foreach(&h->seen, struct asv_range, r)
++         util_dynarray_append(&h->wrote, ((struct asv_range){ r->off, r->size, true }));
+    }
+    util_dynarray_foreach(&h->wrote, struct asv_range, r) {
+       for (uint32_t done = 0; done < r->size;) {
+@@ -251,15 +252,21 @@ void asv_heap_download(struct asv_heap *h, struct pipe_context *p)
+          const uint8_t *m = vk_icdAnathemaDropped() == dropped ? pipe_buffer_map(p, st, PIPE_MAP_READ, &x) : NULL;
+          if (m) {
+             uint8_t *map = h->map + off, *sh = h->shadow + off;
++            /* Memory allocated since the upload is not this submit's: the card still has its last owner's bytes there, and
++             * they must not land on what the new owner has written. The lock keeps pieces from changing hands meanwhile. */
++            simple_mtx_lock(&h->lock);
+             for (uint32_t i = 0; i < n;) {
+                uint32_t k = MIN2(n - i, 64);
+-               if (memcmp(m + i, sh + i, k)) {
++               if (r->any && h->unknown[(off + i) / ASV_BLOCK]) {
++                  h->kept_bytes += memcmp(m + i, sh + i, k) ? k : 0;
++               } else if (memcmp(m + i, sh + i, k)) {
+                   if (!memcmp(map + i, sh + i, k)) memcpy(map + i, m + i, k);
+                   else for (uint32_t j = i; j < i + k; j++) if (m[j] != sh[j]) map[j] = m[j];
+                   memcpy(sh + i, m + i, k);
+                }
+                i += k;
+             }
++            simple_mtx_unlock(&h->lock);
+             pipe_buffer_unmap(p, x);
+          }
+          pipe_resource_reference(&st, NULL);
+diff --git a/src/gallium/frontends/lavapipe/asv_heap.h b/src/gallium/frontends/lavapipe/asv_heap.h
+index 7a0f0eb..2717354 100644
+--- a/src/gallium/frontends/lavapipe/asv_heap.h
++++ b/src/gallium/frontends/lavapipe/asv_heap.h
+@@ -18,7 +18,7 @@ struct u_upload_mgr;
+ #define ASV_VA_BASE (1ull << 32)
+ #define ASV_BLOCK 4096u
+ #define ASV_HEAP_START (4u << 20)
+-struct asv_range { uint32_t off, size; };
++struct asv_range { uint32_t off, size; bool any; }; /* any: not named by a command, only possible (asv_heap_wrote_all) */
+ struct asv_heap {
+    struct pipe_screen *screen;
+    struct pipe_resource *res;  /* the queue's thread only; holds the places below res->width0 */
+@@ -33,7 +33,7 @@ struct asv_heap {
+    struct util_dynarray wrote; /* struct asv_range: written by the card since the last asv_heap_download; the queue's thread only */
+    struct util_dynarray seen;  /* struct asv_range: `live` when the submit began; the queue's thread only */
+    bool wrote_all;             /* the card may have written any of `seen` */
+-   uint64_t up_bytes, down_bytes, compared;
++   uint64_t up_bytes, down_bytes, compared, kept_bytes;
+ };
+ bool asv_heap_init(struct asv_heap *h, struct pipe_screen *s);
+ void asv_heap_fini(struct asv_heap *h);
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index c095cc4..07bdb79 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -3451,6 +3451,8 @@ static void handle_pipeline_barrier(struct vk_cmd_queue_entry *cmd,
+     */
+    if (!state->heap)
+       finish_fence(state);
++   else if (state->pctx->texture_barrier)
++      state->pctx->texture_barrier(state->pctx, PIPE_TEXTURE_BARRIER_SAMPLER);
+    state->asv_dirty |= asv_bind_barrier(&state->binder);
+ 
+    /* Handle emulated compressed images transitioning from ZERO_INITIALIZED.

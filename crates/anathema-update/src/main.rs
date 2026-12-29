@@ -211,6 +211,12 @@ fn every_start(root: &std::path::Path) {
             Ok(false) => {}
             Err(e) => eprintln!("writing the job for a returning Wi-Fi card: {e}"),
         }
+        // the job that keeps a laptop's brightness over a restart (brightness.rs)
+        match anathema_update::brightness::write_job(root) {
+            Ok(true) => load_job(root, anathema_update::brightness::LABEL, |run| anathema_update::brightness::load(run)),
+            Ok(false) => {}
+            Err(e) => eprintln!("writing the brightness job: {e}"),
+        }
         // the login job that gives Settings the wallpaper's name and preview (wallpaper.rs): each account's next login runs it
         if let Err(e) = anathema_update::wallpaper::write_job(root) {
             eprintln!("writing the wallpaper's login job: {e}");

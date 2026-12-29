@@ -1,4 +1,5 @@
-use anathema_xboot::xhci::{cfg_addr, intx_wanted, mcfg_segment0, msi_vectors, reset_wanted, stop_and_reset, Stopped};
+// SPDX-License-Identifier: MIT
+use anathema_xboot::xhci::{cfg_addr, intx_wanted, mcfg_segment0, msi_vectors, reset_request, stop_and_reset, Reset, Stopped};
 use std::cell::RefCell;
 
 fn cfg(caps: &[(usize, u8, u16)]) -> Vec<u8> {
@@ -143,13 +144,12 @@ fn a_controller_that_does_not_answer_holds_nothing_up() {
 
 #[test]
 fn the_reset_after_boot_services_is_only_done_when_asked_for() {
-    assert!(reset_wanted("-v anxusbreset=1 keepsyms=1"));
+    assert_eq!(reset_request("-v anxusbreset=1 keepsyms=1"), Reset::All);
     for args in ["", "-v keepsyms=1", "anxusbreset=0", "anxusbreset", "anxusbreset=10", "xanxusbreset=1"] {
-        assert!(!reset_wanted(args), "{args}");
+        assert_eq!(reset_request(args), Reset::Off, "{args}");
     }
 }
 
-// SPDX-License-Identifier: MIT
 #[test]
 fn unreadable_handoff_never_becomes_a_reset_command() {
     use std::cell::Cell;
@@ -185,4 +185,127 @@ fn halt_and_reset_include_the_last_poll_but_never_wait_beyond_it() {
     // Reset has a mandatory quiet millisecond before the 1000 ms polling budget.
     assert_eq!(stopped(Some(32), Some(1001), 1), (Stopped::Reset, false, 1033));
     assert_eq!(stopped(Some(32), Some(1002), 1), (Stopped::ResetPending, true, 1033));
+}
+
+#[test]
+fn reset_matches_one_address_and_id_together() {
+    let dock = (0x73, 0, 0);
+    let request = reset_request("-v anxusbreset=73:00.0@1B21:2426 keepsyms=1");
+    assert!(request.selects(dock, 0x1b21, 0x2426));
+    assert!(!request.selects((0x74, 0, 0), 0x1b21, 0x2426));
+    assert!(!request.selects((0x73, 1, 0), 0x1b21, 0x2426));
+    assert!(!request.selects((0x73, 0, 1), 0x1b21, 0x2426));
+    assert!(!request.selects(dock, 0x1b21, 0x2425));
+    assert!(!request.selects(dock, 0x1022, 0x2426));
+    assert!(!request.selects((0x0b, 0, 0), 0x1022, 0x43fc));
+    for args in [
+        "anxusbreset=73:00.0", "anxusbreset=1b21:2426", "anxusbreset=73:00.0@1b21:2426x",
+        "anxusbreset=73:00.0@1b21:2426 anxusbreset=1", "anxusbreset=1 anxusbreset=0", "anxusbreset anxusbreset=1",
+        "anxusbreset=73:00.0*1b21:2426", "anxusbreset=73:00.0@1b21:2425",
+    ] {
+        assert!(!reset_request(args).selects(dock, 0x1b21, 0x2426), "{args}");
+    }
+}
+
+#[test]
+fn scoped_handoff_keeps_the_boot_controller_and_usb4_router_out_of_the_reset_list() {
+    // A single bus, two identical 64-bit xHCIs and a USB4 function. The test
+    // uses aligned RAM for configuration space and both register windows.
+    use anathema_xboot::xhci::usb_handoff;
+    #[repr(align(4096))]
+    struct Bar([u32; 1024]);
+    let mut bars = [Bar([0; 1024]), Bar([0; 1024])];
+    let mut ecam = vec![u32::MAX; 1 << 18];
+    for (dev, bar) in bars.iter_mut().enumerate() {
+        bar.0[0] = 0x0120_0040;
+        let base = bar.0.as_ptr() as u64;
+        let cfg = &mut ecam[dev << 13..];
+        cfg[0] = 0x2426_1b21;
+        cfg[1] = 6;
+        cfg[2] = 0x0c03_3001;
+        cfg[4] = (base as u32) | 4;
+        cfg[5] = (base >> 32) as u32;
+    }
+    ecam[2 << 13] = 0x2425_1b21;
+    ecam[(2 << 13) + 2] = 0x0c03_4001;
+    let run = |args: &str, cfg: &[u32]| unsafe {
+        usb_handoff(cfg.as_ptr() as u64, 0x73, 0x73, reset_request(args), &|_| panic!(), &mut |_| {})
+    };
+    let one = "anxusbreset=73:01.0@1b21:2426";
+    assert!(run("", &ecam).bases().is_empty());
+    assert_eq!(run("anxusbreset=1", &ecam).bases().len(), 2);
+    assert_eq!(run(one, &ecam).bases(), &[bars[1].0.as_ptr() as u64]);
+    assert!(run("anxusbreset=73:02.0@1b21:2425", &ecam).bases().is_empty());
+    bars[1].0[4] = u32::MAX;
+    assert!(run(one, &ecam).bases().is_empty());
+    bars[1].0[4] = 0;
+    bars[1].0[0] = 0x0120_0001;
+    assert!(run(one, &ecam).bases().is_empty());
+    bars[1].0[0] = 0x0120_0040;
+    ecam[(1 << 13) + 1] = 0;
+    assert!(run(one, &ecam).bases().is_empty());
+}
+
+#[test]
+fn firmware_disables_decode_on_exit_and_we_restore_its_exact_command() {
+    use anathema_xboot::xhci::usb_handoff;
+    // RAM emulates the volatile registers, including the high half of a 64-bit BAR.
+    #[repr(align(4096))]
+    struct Bar([u32; 1024]);
+    let mut bar = Bar([0; 1024]);
+    bar.0[0] = 0x0100_0040;
+    bar.0[4] = 0x0000_7001;
+    let base = bar.0.as_mut_ptr() as u64;
+    let mut cfg = vec![u32::MAX; 1 << 18];
+    cfg[0] = 0x000d_1b36;
+    cfg[1] = 0x0010_0007;
+    cfg[2] = 0x0c03_3001;
+    cfg[4] = base as u32 | 4;
+    cfg[5] = (base >> 32) as u32;
+    let command = cfg.as_mut_ptr().wrapping_add(1);
+    let handoff = unsafe {
+        usb_handoff(cfg.as_mut_ptr() as u64, 0, 0, reset_request("anxusbreset=00:00.0@1b36:000d"), &|_| panic!(), &mut |_| {})
+    };
+    let trace = RefCell::new(Vec::new());
+    for saved in [0x0000, 0x0401, 0x0006] {
+        cfg[1] = 0x0010_0000 | saved;
+        bar.0[16] = 0;
+        bar.0[17] = 9;
+        trace.borrow_mut().clear();
+        let result = unsafe {
+            handoff.reset_at(base, &|us| {
+                assert_eq!(us, 1000);
+                assert_eq!(core::ptr::read_volatile(command), 0x0010_0002 | saved);
+                let cmd = (base + 0x40) as *mut u32;
+                assert_eq!(core::ptr::read_volatile(cmd), 2);
+                core::ptr::write_volatile(cmd, 0);
+            }, &|name, value| trace.borrow_mut().push((name.to_string(), value)))
+        };
+        assert_eq!(result, Stopped::Reset);
+        assert_eq!(cfg[1], 0x0010_0000 | saved);
+        assert_eq!(trace.borrow()[1], ("decode".into(), saved | 2));
+        assert_eq!(trace.borrow().len(), if saved & 2 == 0 { 6 } else { 5 });
+    }
+
+    // No reset on changed identity/class/BAR, unexpected bus mastering,
+    // device loss, reset already underway or Controller Not Ready.
+    for (index, value) in [(0, 0x000e_1b36), (1, 4), (1, 0xffff), (2, 0x0c03_4001), (4, 4), (5, cfg[5] ^ 1)] {
+        let old = cfg[index];
+        cfg[index] = value;
+        let result = unsafe { handoff.reset_at(base, &|_| panic!(), &|_, _| ()) };
+        assert_eq!(result, Stopped::Gone);
+        assert_eq!(cfg[index], value);
+        assert_eq!(bar.0[16], 0);
+        cfg[index] = old;
+    }
+    cfg[1] = 0x0010_0000;
+    for (index, value) in [(0, 0x0120_0040), (4, 0xffff_ffff), (16, 2), (17, 1 << 11)] {
+        let old = bar.0[index];
+        bar.0[index] = value;
+        let result = unsafe { handoff.reset_at(base, &|_| panic!(), &|_, _| ()) };
+        assert_eq!(result, Stopped::Gone);
+        assert_eq!(cfg[1], 0x0010_0000);
+        assert_eq!(bar.0[index], value);
+        bar.0[index] = old;
+    }
 }
