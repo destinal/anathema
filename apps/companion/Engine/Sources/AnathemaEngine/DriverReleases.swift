@@ -45,10 +45,13 @@ public struct PCDrivers: Sendable {
 
     private var stager: UpdateStager { UpdateStager(transport: updates.downloads, key: updates.key) }
 
-    /// Nil when there is no list that can be trusted: none published, unreachable, badly signed, or withdrawn.
+    /// A release without drivers when the feed answered and has none. Nil when there is no list that can be trusted:
+    /// the feed unreachable, a bad signature, or the list of withdrawn updates missing.
     public func newest() async -> DriverRelease? {
         let checker = updates.checker(.drivers, installed: "0.0.0")
-        guard case .available(let found) = await checker.outcome(useCache: false), let assets = found.assets,
+        let outcome = await checker.outcome(useCache: false)
+        if outcome == .upToDate { return DriverRelease(version: "", drivers: []) }
+        guard case .available(let found) = outcome, let assets = found.assets,
               let manifest = try? await stager.loadManifest(assets: assets, expectedVersion: found.version, installed: nil,
                                                             kind: SystemUpdate.driversKind).manifest,
               let cleared = try? await checker.clearance(for: found.version) else { return nil }

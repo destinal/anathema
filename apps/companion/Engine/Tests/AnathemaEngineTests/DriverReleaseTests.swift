@@ -45,8 +45,6 @@ final class DriverReleaseTests: XCTestCase {
     }
 
     func testWithoutAListThatCanBeTrustedThereIsNone() async throws {
-        let none = await PCDrivers(updates: Feed().updates).newest()
-        XCTAssertNil(none, "no release")
         let wrongKey = Feed()
         try release(wrongKey, signedBy: Curve25519.Signing.PrivateKey())
         let unsigned = await PCDrivers(updates: wrongKey.updates).newest()
@@ -60,6 +58,15 @@ final class DriverReleaseTests: XCTestCase {
         offline.transport = UpdateTransport { _ in throw URLError(.notConnectedToInternet) }
         let unreachable = await PCDrivers(updates: offline).newest()
         XCTAssertNil(unreachable)
+    }
+
+    func testNoDriversReleaseYetIsAnEmptyListAndNoFailure() async throws {
+        let feed = Feed()
+        let nothing = await PCDrivers(updates: feed.updates).newest()
+        XCTAssertEqual(nothing?.drivers, [])
+        try feed.release("app-v0.3.0", version: "0.3.0", kind: "app")
+        let others = await PCDrivers(updates: feed.updates).newest()
+        XCTAssertEqual(others?.drivers, [], "releases, none of them drivers")
     }
 
     func testAWrongDownloadIsNotHandedOn() async throws {
