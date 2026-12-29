@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 use anathema_xboot::dt::usb_map_node;
 use anathema_xboot::usbmap::*;
 
@@ -744,6 +745,113 @@ fn dell_100_series_tables() {
     assert_eq!(nums(&r), (1..=9).chain(16..=21).collect::<Vec<u8>>());
 }
 
+// Every path in these tests ends at a PCI I/O handle, without an End node.
+fn usb_pci_path(uid: u32, hops: &[(u8, u8)]) -> Vec<u8> {
+    let mut path = vec![2, 1, 12, 0, 0xd0, 0x41, 3, 10];
+    path.extend(uid.to_le_bytes());
+    for &(d, f) in hops {
+        path.extend([1, 1, 6, 0, f, d]);
+    }
+    path
+}
+
+fn usb_hop(name: &str, adr: u32, body: Vec<u8>) -> Vec<u8> {
+    device(name, &[name_obj("_ADR", &int(adr)), body].concat())
+}
+
+fn pci_root(name: &str, uid: u32, body: Vec<u8>) -> Vec<u8> {
+    device(name, &[name_obj("_HID", &int(0x080a_d041)), name_obj("_UID", &int(uid)), body].concat())
+}
+
+#[test]
+fn find_only_the_controller_at_the_complete_pci_path() {
+    // The two PCI functions both end in 00.0, as does an alternative endpoint
+    // at the same address as one of the switches. No ACPI node names are fixed.
+    let branch = |name, adr, port_name, port| {
+        let hub = usb_hop("HUB0", 0, usb_hop(port_name, port, vec![]));
+        let ctl = usb_hop("CTL0", 0, hub);
+        let bridge = usb_hop("UPST", 0, usb_hop("DNST", 2 << 16, ctl));
+        usb_hop(name, adr, [bridge, usb_hop("ALT0", 0, vec![])].concat())
+    };
+    let a = branch("RP01", 0x20001, "P001", 16);
+    let b = branch("RP02", 0x20002, "UHS1", 3);
+    let root = pci_root("PC00", 0, [a, b.clone()].concat());
+    let other = pci_root("PC01", 1, b);
+    let bytes = sdt(b"DSDT", &scope("\\_SB_", &[root, other].concat()));
+    let refs = [bytes.as_slice()];
+    let ns = UsbNamespace::new(&refs);
+    let mut raw = usb_pci_path(0, &[(2, 2), (0, 0), (2, 0), (0, 0)]);
+    let ports = ns.bridged_ports(&raw, 0, 0);
+    assert_eq!(ports.len(), 1);
+    assert_eq!((ports[0].adr, ports[0].name), (3, *b"UHS1"));
+    assert!(ns.bridged_ports(&raw, 0, 1).is_empty());
+    for n in 0..raw.len() {
+        assert!(ns.bridged_ports(&raw[..n], 0, 0).is_empty(), "truncated after {n}");
+    }
+    for (slot, value) in [(0, 1), (2, 0), (4, 0), (8, 2), (16, 8), (17, 32), (20, 3), (29, 5)] {
+        let mut bad = raw.clone();
+        bad[slot] = value;
+        assert!(ns.bridged_ports(&bad, 0, 0).is_empty());
+    }
+    raw[16] = 1;
+    let ports = ns.bridged_ports(&raw, 0, 0);
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].adr, 16);
+    raw.extend([3, 5, 6, 0, 0, 0]);
+    assert!(ns.bridged_ports(&raw, 0, 0).is_empty());
+}
+
+#[test]
+fn skip_ambiguous_routes_dynamic_segments_and_duplicate_roots() {
+    let ctl = |name| usb_hop(name, 3, usb_hop("RHUB", 0, usb_hop("PRT1", 1, vec![])));
+    let bridge = usb_hop("RP01", 0x80001, ctl("XHC0"));
+    let route = usb_pci_path(3, &[(8, 1), (0, 3)]);
+    let read = |roots: Vec<u8>| {
+        let bytes = sdt(b"DSDT", &scope("\\_SB_", &roots));
+        UsbNamespace::new(&[&bytes]).bridged_ports(&route, 0, 3)
+    };
+    assert_eq!(read(pci_root("PC00", 3, bridge.clone())).len(), 1);
+    assert!(read([pci_root("PC00", 3, bridge.clone()), pci_root("PC01", 3, bridge.clone())].concat()).is_empty());
+    for extra in [
+        name_obj("_SEG", &int(1)), method("_SEG", &[0xa4, 0]), method("_UID", &[0xa4, 1]),
+        usb_hop("RP02", 0x80001, ctl("XHC2")),
+    ] {
+        assert!(read(pci_root("PC00", 3, [bridge.clone(), extra].concat())).is_empty());
+    }
+    let conflict = usb_hop("RP01", 0x80001, [name_obj("_ADR", &int(42)), ctl("XHC0")].concat());
+    assert!(read(pci_root("PC00", 3, conflict)).is_empty());
+}
+
+#[test]
+fn repeated_location_does_not_evict_real_devices() {
+    let ranges = [ProtoRange { major: 3, first: 1, count: 5 }, ProtoRange { major: 2, first: 6, count: 12 }];
+    let mut acpi: Vec<_> = (1..=17).map(|p| {
+        let mut port = ap(p, Some(true), None, None);
+        port.group = Some((0, 1));
+        port
+    }).collect();
+    let active = [3, 8, 9, 10, 12, 16];
+    let kept = |a: &[AcpiPort], busy: &[u8]| nums(&run_in_use(&ranges, a, None, busy).0);
+    assert_eq!(kept(&acpi, &active), (1..=14).chain([16]).collect::<Vec<_>>());
+    for added in 1..=17 {
+        let mut busy = active.to_vec();
+        busy.push(added);
+        let selected = kept(&acpi, &busy);
+        assert_eq!(selected.len(), 15);
+        assert!(busy.iter().all(|p| selected.contains(p)));
+    }
+    // Enough real pairs to fill the map. An occupied port must still take
+    // priority over any unoccupied companion when they cannot all fit.
+    for (i, a) in acpi.iter_mut().enumerate() {
+        a.group = Some((1, if i < 5 { i as u8 } else { (i - 5) as u8 }));
+    }
+    let busy: Vec<u8> = (1..=5).chain(11..=17).collect();
+    let selected = kept(&acpi, &busy);
+    assert!(busy.iter().all(|p| selected.contains(p)));
+}
+
+/// For a bridged controller, set ANATHEMA_USB_PCI_ROUTE to PCI root UID
+/// and device.function pairs in hex, for example 0/02.2/00.0/02.0/00.0.
 /// What the map picks with a real machine's tables (not in the repository):
 /// `ANATHEMA_ACPI_DIR=<folder with DSDT.aml and SSDT*.aml> [ANATHEMA_XHCI_PROTOS=2:1+16,3:17+10] [ANATHEMA_IN_USE=3,19]
 /// cargo test -p anathema-xboot --test usbmap -- --ignored --nocapture`
@@ -767,8 +875,19 @@ fn real_tables_from_a_folder() {
         .collect();
     let in_use: Vec<u8> =
         std::env::var("ANATHEMA_IN_USE").unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect();
-    let acpi = acpi_ports(&refs, XHC_ADR);
-    println!("{} tables, {} port nodes under the device with _ADR {:#x}", tables.len(), acpi.len(), XHC_ADR);
+    let acpi = if let Ok(route) = std::env::var("ANATHEMA_USB_PCI_ROUTE") {
+        let mut parts = route.split('/');
+        let uid = u32::from_str_radix(parts.next().unwrap(), 16).unwrap();
+        let hops: Vec<_> = parts.map(|s| {
+            let (d, f) = s.split_once('.').unwrap();
+            (u8::from_str_radix(d, 16).unwrap(), u8::from_str_radix(f, 16).unwrap())
+        }).collect();
+        let &(d, f) = hops.last().expect("missing PCI device");
+        UsbNamespace::new(&refs).bridged_ports(&usb_pci_path(uid, &hops), d, f)
+    } else {
+        acpi_ports(&refs, XHC_ADR)
+    };
+    println!("{} tables, {} port nodes", tables.len(), acpi.len());
     for a in &acpi {
         println!(
             "  {} port {:>2}: connectable {:?} type {:?} visible {:?} group {:?}",
