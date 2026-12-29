@@ -524,8 +524,9 @@ pub fn run(a: &Args) -> Result<()> {
     // 24: without Metal, windows are minimised with the Scale effect into the application's icon;
     // 25: WebKit draws into bitmaps also where only the processor's Metal layer for programs is there;
     // 26: a laptop's brightness is kept over a restart; 27: the wallpaper thumbnails, FSKit's extensions leave at SIGTERM (cache patch);
-    // 28: Apple's Bluetooth service starts through our launcher when an adapter is there
-    const ROOT_REV: u32 = 28;
+    // 28: Apple's Bluetooth service starts through our launcher when an adapter is there;
+    // 29: FAT and exFAT volumes are unmounted before launchd stops the programs behind them (the shutdown helper)
+    const ROOT_REV: u32 = 29;
     let installer_stamp = if installed {
         "installed".to_string()
     } else {
