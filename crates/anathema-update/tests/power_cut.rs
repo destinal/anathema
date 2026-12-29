@@ -29,31 +29,9 @@ fn set(all: &BTreeMap<String, Vec<u8>>) -> Vec<Option<Vec<u8>>> {
     SET.iter().map(|p| all.iter().find(|(k, _)| k.eq_ignore_ascii_case(p)).map(|(_, v)| v.clone())).collect()
 }
 
-/// What the drive can hold after a cut at each write of the log: all up to there, or of the writes since it last had to
-/// keep everything only the newest. With what the watched files on the volume held then.
+/// [`cuts_of`] a log that is not nearly empty.
 fn cuts(start: &Mem, op: &Opener, see: &mut dyn FnMut(&str, &Mem, &[Option<Vec<u8>>])) {
     assert!(cuts_of(start, op, see) > 20);
-}
-
-fn cuts_of(start: &Mem, op: &Opener, see: &mut dyn FnMut(&str, &Mem, &[Option<Vec<u8>>])) -> usize {
-    let log = op.log.lock().unwrap();
-    let (kept, mut open) = (start.deep_clone(), Vec::<&Write1>::new());
-    let put = |m: &Mem, w: &Write1| m.data.lock().unwrap()[w.at as usize..][..w.data.len()].copy_from_slice(&w.data);
-    let mut seen = 0;
-    for (n, w) in log.iter().enumerate() {
-        let Some(w) = w else {
-            open.drain(..).for_each(|w| put(&kept, w));
-            continue;
-        };
-        open.push(w);
-        for only in [false, true] {
-            let m = kept.deep_clone();
-            open.iter().filter(|x| !only || std::ptr::eq(**x, w)).for_each(|x| put(&m, x));
-            see(&format!("cut at {n}{}", if only { ", the writes before it lost" } else { "" }), &m, &w.files);
-            seen += 1;
-        }
-    }
-    seen
 }
 
 /// The files of the old version, of the new one, and none that is anything else.
