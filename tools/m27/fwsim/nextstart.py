@@ -493,7 +493,77 @@ def undo_restarts_end_in_macos(pc, first):
     assert not (pc.dir / "root/Library/Anathema/Updates/other-first").exists()
 
 
-CASES = {f.__name__: f for f in [plain_restart, shutdown_and_power_on, once, once_and_a_key, once_cut_off_after_clearing, once_and_shutdown,
+# the start menu's own variables
+OURS = uuid.UUID("a9a7be3a-6a2c-4f6e-9a5a-3c1d0b7e2f11").bytes_le
+SIZE_FILE = "anathema/xgop"
+
+
+def choose_a_size(pc):
+    """As the menu's list leaves it (that list needs a graphics card): the size, and the note that it is on trial."""
+    found = run.read_vars(pc.vars)
+    found["AnathemaSize", OURS] = (7, 0, bytes(16), 0, bytes(8))
+    run.write_vars(pc.vars, found)
+    put(pc.ours, SIZE_FILE, b"800x600\n")
+
+
+def on_trial(pc):
+    return ("AnathemaSize", OURS) in run.read_vars(pc.vars)
+
+
+def new_size_then_restart_at_once(pc, first):
+    """The normal way: somebody chooses a size, macOS comes up, and they restart it straight away."""
+    choose_a_size(pc)
+    pc.into_macos()
+    assert get(pc.ours, "anathema/up.txt") == b"wait\n", get(pc.ours, "anathema/up.txt")
+    pc.helper()
+    assert get(pc.ours, "anathema/up.txt") == b"seen\n", get(pc.ours, "anathema/up.txt")
+    pc.restart()
+    pc.wait(" in 10", " in 9")
+    assert not pc.screens("did not get far"), pc.text()
+    pc.wait(usual(first))
+    assert get(pc.ours, SIZE_FILE) == b"800x600\n" and not on_trial(pc), (get(pc.ours, SIZE_FILE), on_trial(pc))
+
+
+def new_size_macos_never_up(pc, first):
+    """macOS did not get far: back without the update helper ever having run, and the size is taken back."""
+    choose_a_size(pc)
+    pc.into_macos()
+    pc.restart()
+    pc.wait("did not get far")
+    assert get(pc.ours, SIZE_FILE) is None and not on_trial(pc), (get(pc.ours, SIZE_FILE), on_trial(pc))
+
+
+def fill(pc):
+    """Every free byte of our boot partition."""
+    said = sh("mdir", "-i", f"{pc.ours}@@1M", "::/").decode()
+    free = int("".join(said.rsplit("bytes free", 1)[0].splitlines()[-1].split()))
+    put(pc.ours, "FILL.BIN", bytes(free))
+
+
+def full_partition(pc, first):
+    text = get(pc.ours, "anathema/start.cfg")
+    fill(pc)
+    pc.into_macos()
+    said = pc.helper()
+    assert not (said or {}).get("available"), said
+    assert get(pc.ours, "anathema/start.cfg") == text and get(pc.ours, "anathema/start.new") is None
+    pc.restart()
+    pc.wait(usual(first))
+
+
+def full_partition_later(pc, first):
+    """Filled after the settings became one sector: they are written over in place, which needs no room."""
+    pc.into_macos()
+    pc.helper()
+    fill(pc)
+    wanted = "macos" if first == "other" else "other"
+    pc.choose(wanted)
+    pc.restart()
+    pc.wait("macos" if wanted == "macos" else "windows")
+    assert pc.cfg().get("starts") == wanted and "want" not in pc.cfg(), pc.cfg()
+
+
+CASES = {f.__name__: f for f in [new_size_then_restart_at_once, new_size_macos_never_up, full_partition, full_partition_later,plain_restart, shutdown_and_power_on, once, once_and_a_key, once_cut_off_after_clearing, once_and_shutdown,
                                  read_only, old_menu_ignores_the_new_lines, with_an_old_menu_nothing_changes, unknown_settings, switched_off,
                                  macos_drive_removed, other_drive_removed, undo_restarts_end_in_macos]}
 CASES |= {f"want_{c}": want(c) for c in ("macos", "other", "ask")}
