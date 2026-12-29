@@ -80,7 +80,11 @@ impl Updater<'_> {
         }
         let new = startcfg::changed(&text, &[]).ok_or("the settings are too long for one sector")?;
         (self.before_write)();
-        write_checked(&fs.root_dir(), new.as_bytes(), NEW)?;
+        if let Err(e) = write_checked(&fs.root_dir(), new.as_bytes(), NEW) {
+            // a full partition takes the name and not the contents
+            remove_if(&fs.root_dir(), NEW)?;
+            return Err(e);
+        }
         fs.unmount().map_err(fe)?;
         self.esp.settle()?;
         (self.before_write)();

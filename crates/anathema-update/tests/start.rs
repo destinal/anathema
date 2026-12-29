@@ -164,3 +164,31 @@ fn an_update_or_undo_keeps_macos_first_and_refuses_the_app() {
     assert_eq!((after.macos_first, after.ask), (false, true), "{}", settings(&disk.mem));
     assert!(!env.root().join("Library/Anathema/Updates/other-first").exists());
 }
+
+/// Fills every free cluster of the image.
+fn fill(mem: &Mem) {
+    let fs = fatfs::FileSystem::new(mem.clone(), fatfs::FsOptions::new()).unwrap();
+    let mut f = fs.root_dir().create_file("FILL.BIN").unwrap();
+    while f.write(&[0; 4096]).is_ok_and(|n| n > 0) {}
+    while f.write(&[0; 512]).is_ok_and(|n| n > 0) {}
+    drop(f);
+    assert_eq!(fs.stats().unwrap().free_clusters(), 0);
+}
+
+#[test]
+fn a_full_boot_partition_loses_nothing() {
+    // the installer's file has nowhere to grow from: nothing is offered and nothing changes
+    let mem = works(INSTALLED);
+    fill(&mem);
+    let (env, disk) = (Env::new(), Opener::new(mem));
+    let said = ask(&env, &disk, Some(choose("macos")));
+    assert_eq!((&said["available"], &said["answer"]["ok"]), (&json!(false), &json!(false)), "{said}");
+    assert_eq!(settings(&disk.mem), INSTALLED);
+    assert!(!snapshot(&disk.mem).contains_key("anathema/start.new"));
+    // one sector already: written over in place, which needs no room
+    let (env, disk) = (Env::new(), Opener::new(works(INSTALLED)));
+    ask(&env, &disk, None);
+    fill(&disk.mem);
+    let said = ask(&env, &disk, Some(choose("macos")));
+    assert_eq!((&said["answer"]["ok"], &said["want"]), (&json!(true), &json!("macos")), "{said}");
+}
