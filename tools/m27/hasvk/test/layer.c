@@ -65,7 +65,7 @@ static void out(Img *m) { VkBufferImageCopy r = {4096, 0, 0, {VK_IMAGE_ASPECT_CO
 static const struct { const uint32_t *p; size_t n; } FS[3] = {{CODE(fs_f)}, {CODE(fs_u)}, {CODE(fs_i)}}, TX[3] = {{CODE(tx_f)}, {CODE(tx_u)}, {CODE(tx_i)}}, MS[3] = {{CODE(ms_f)}, {CODE(ms_u)}, {CODE(ms_i)}}, CS[3] = {{CODE(cs_f)}, {CODE(cs_u)}, {CODE(cs_i)}};
 int main(int ac, char **av) {
 	only = ac > 1 ? av[1] : 0; char n[96]; VkApplicationInfo S(APPLICATION_INFO, ai, 0); ai.apiVersion = VK_API_VERSION_1_3; VkInstanceCreateInfo S(INSTANCE_CREATE_INFO, ii, 0, 0, &ai); VkInstance in; OK(vkCreateInstance(&ii, 0, &in));
-	uint32_t np = 1; vkEnumeratePhysicalDevices(in, &np, &pd); if (!np) { puts("no device"); return 2; }
+	uint32_t np = 1; vkEnumeratePhysicalDevices(in, &np, &pd); if (!pd) { puts("no device"); return 2; }
 	VkPhysicalDeviceDepthStencilResolveProperties S(PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES, dr, 0); VkPhysicalDeviceProperties2 S(PHYSICAL_DEVICE_PROPERTIES_2, pp, &dr); vkGetPhysicalDeviceProperties2(pd, &pp); const VkPhysicalDeviceLimits *l = &pp.properties.limits; printf("%s\n", pp.properties.deviceName);
 	VkPhysicalDeviceVulkan13Features S(PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, f3, 0); VkPhysicalDeviceVulkan12Features S(PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, f2, &f3); VkPhysicalDeviceVulkan11Features S(PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, f1, &f2);
 	VkPhysicalDeviceFeatures2 S(PHYSICAL_DEVICE_FEATURES_2, f, &f1); vkGetPhysicalDeviceFeatures2(pd, &f); f.features.robustBufferAccess = 0;

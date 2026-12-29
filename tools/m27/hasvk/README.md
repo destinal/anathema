@@ -79,6 +79,7 @@ both get SIMD-groups of 32. The translator's triangle (vertex and fragment) is a
 `test/textures.sh`: the Metal layer's binding cases (textures, samplers, texel buffers; translated AIR through `vkrun`/`vkdraw`, not the layer itself) on the same stand-ins: 16 cases, 148 batches for either chip, none refused.
 `test/layer`: one job for each thing the Metal layer turns on by itself where the chip has it: stores in vertex functions, half and double floats in them and in fragment functions, 2/4/8 samples with resolve (depth and stencil to min and max too),
 images of the full width, and every format the driver offers, sampled with a border, drawn into and written. 134 jobs on Broadwell, 109 on Haswell, none refused; all values right on lavapipe, none computed on a stand-in.
+Without any one of 0025 to 0029 no texture case and no `layer` run gets through on Broadwell. In macOS 27.3 on the SIMULATED Broadwell that passes over drawing (2026-12-29): the same 148 and 269 batches accepted by AnathemaBDW, none refused, no hang.
 
 ## Tests
 

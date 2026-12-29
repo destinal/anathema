@@ -13,6 +13,6 @@ open(sys.argv[2] + "/jumps.s", "w").write(".text\n" + "".join(f".globl _{x}\n_{x
 P
 "${cc[@]}" -Wall -dynamiclib -install_name @loader_path/libvkdirect.dylib -I"$o" -o "$o/libvkdirect.dylib" "$s/direct.c" "$o/jumps.s" -framework IOKit -framework CoreFoundation
 export LIBVK="$o/libvkdirect.dylib"
-for t in second gather pair locmap smallload vertimage; do bash "$s/$t.sh" "$o" "${cc[@]}" -w; done
+for t in second gather pair locmap smallload vertimage layer; do bash "$s/$t.sh" "$o" "${cc[@]}" -w; done
 "${cc[@]}" -w -o "$o/fulltest" "$s/fulltest.c" "$LIBVK"
 [ -z "${MORE:-}" ] || for f in $MORE; do "${cc[@]}" -w -I"$(dirname "$f")" -o "$o/$(basename "$f" .c)" "$f" "$LIBVK"; done

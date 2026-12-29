@@ -13,7 +13,7 @@ for p in vkrun vkdraw; do
 	cat > "$O/bin/$p" <<X
 #!/bin/bash
 # the values are nobody's: only what the compiler, Vulkan and the kernel's checker say counts
-unset DISPLAY WAYLAND_DISPLAY; export VK_DRIVER_FILES="$O/icd.json" VK_LOADER_LAYERS_DISABLE='*' MESA_SHADER_CACHE_DISABLE=1 NOCHIP=1 LD_LIBRARY_PATH="$O/lib"
+echo "$p \$*" >> "$O/cmds"; unset DISPLAY WAYLAND_DISPLAY; export VK_DRIVER_FILES="$O/icd.json" VK_LOADER_LAYERS_DISABLE='*' MESA_SHADER_CACHE_DISABLE=1 NOCHIP=1 LD_LIBRARY_PATH="$O/lib"
 x=\$(timeout 120 "$O/bin/$p.real" "\$@" 2>&1); r=\$?
 n=\$(sed -n 's/^CHECK \([0-9]*\) accepted 0 refused.*/\1/p' <<< "\$x"); echo "\$x" >> "$O/all.log"
 if [ \$r -le 1 ] && [ "\${n:-0}" != 0 ]; then echo "\$n" >> "$O/batches"; echo "PASS \$n batches"
@@ -21,7 +21,7 @@ else echo "FAIL rc \$r: \$(grep -m1 'REFUSED\|Assertion\|vkrun:\|vkdraw:' <<< "\
 X
 	chmod +x "$O/bin/$p"
 done
-: > "$O/batches"; : > "$O/all.log"
+: > "$O/batches"; : > "$O/all.log"; : > "$O/cmds"      # cmds: to run the same in macOS
 AIR=$A AIR2SPV=$T VKRUN=$O/bin/vkrun VKDRAW=$O/bin/vkdraw OUT=$O/t FLAGS="$f --subgroup 32 ${ALSO:-}" bash "$M/harness/bindtest.sh" 0 "$W" > "$O/log" 2>&1
 # bd_past looks at the values itself; here it counts like the others
 x=$(cat "$O/t/bd_past.log" 2>/dev/null); sed -i "s/^FAIL bd_past: 0 of 128 .*/${x%% batches*} batches bd_past fixed/" "$O/log"

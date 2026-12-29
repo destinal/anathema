@@ -29,7 +29,10 @@ static void nothing(void) { fprintf(stderr, "direct: a Vulkan call this driver d
 static void fill(VkInstance in) { for (int i = 0; i < DIRECT_N; i++) if (!direct_to[i] || direct_to[i] == (void *)nothing) { void *p = (void *)gipa(in, direct_name[i]); direct_to[i] = p ? p : (void *)nothing; } }
 static VkResult create(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *in)
 {
-	VkResult r = ((PFN_vkCreateInstance)gipa(0, "vkCreateInstance"))(ci, a, in);
+	// the loader keeps this extension to itself, and so must this: a driver doesn't know it (vkrun and vkdraw ask for it on macOS)
+	VkInstanceCreateInfo c = *ci; const char *x[16]; uint32_t n = 0; for (uint32_t i = 0; i < ci->enabledExtensionCount && n < 16; i++) if (strcmp(ci->ppEnabledExtensionNames[i], "VK_KHR_portability_enumeration")) x[n++] = ci->ppEnabledExtensionNames[i];
+	c.enabledExtensionCount = n; c.ppEnabledExtensionNames = x; c.flags &= ~VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+	VkResult r = ((PFN_vkCreateInstance)gipa(0, "vkCreateInstance"))(&c, a, in);
 	if (!r) fill(*in);
 	return r;
 }
