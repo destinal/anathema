@@ -189,4 +189,10 @@ mod tests {
         // adrp x0, page; bl: x0 is the call's result, perhaps the interpreter; add x9, x0, #0x400
         assert_eq!(run(&[0x9000_0000, BL, 0x9110_0009], true).1, [8]);
     }
+
+    /// Its API version comes on the stack on arm64, in a register on x86_64.
+    #[test]
+    fn the_handshake_is_variadic() {
+        assert!(matches!(crate::bridge::classify("_Perl_xs_handshake"), crate::bridge::Kind::VaInt(3)));
+    }
 }
