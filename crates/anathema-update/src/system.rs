@@ -14,6 +14,7 @@
 //!   they go before the first login. From then on a program is known by its name and as a part of the system, and what
 //!   it saves outlives every later update. Nothing gets access to an item it had none to.
 
+use crate::firmware::{Added, CardSide, PACK};
 use crate::home;
 use crate::layer::{Layer, JOB};
 use crate::programs::{path_ok, sync_dir};
@@ -126,12 +127,17 @@ const DRIVER_FILES: [&str; 3] = ["/Library/Anathema/Drivers/parts/parts.tgz", "/
 /// a card that is put in later starts without a download.
 const FIRMWARE_FILES: [&str; 2] = ["/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt"];
 
+/// The small pictures of the wallpapers on System Settings' Wallpaper page, there since 0.2.0: Apple's, each Mac takes them
+/// from Apple's download.
+const THUMBNAILS: &str = "/System/Library/Desktop Pictures/.thumbnails";
+
 /// The only folders an update makes, for the files right in them; an outer one first.
-const FOLDERS: [&str; 3] = ["/Library/Anathema/Drivers", "/Library/Anathema/Drivers/parts", "/Library/Anathema/Firmware"];
+const FOLDERS: [&str; 4] = ["/Library/Anathema/Drivers", "/Library/Anathema/Drivers/parts", "/Library/Anathema/Firmware", THUMBNAILS];
 
 /// Those that have to be there for one of these files.
 fn folders<'a>(files: impl Iterator<Item = &'a str> + Clone) -> impl DoubleEndedIterator<Item = &'static str> {
-    FOLDERS.into_iter().filter(move |d| files.clone().any(|p| (DRIVER_FILES.contains(&p) || FIRMWARE_FILES.contains(&p)) && Path::new(p).starts_with(d)))
+    let one = |p: &str| DRIVER_FILES.contains(&p) || FIRMWARE_FILES.contains(&p) || Path::new(p).parent() == Some(Path::new(THUMBNAILS));
+    FOLDERS.into_iter().filter(move |d| files.clone().any(|p| one(p) && Path::new(p).starts_with(d)))
 }
 
 /// What this helper takes away by itself when it finds it: the programs root ran from /usr/local and the installer
@@ -241,6 +247,9 @@ struct Journal {
     /// [`OLD_ITEMS`] are still to go
     #[serde(default)]
     old_items: bool,
+    /// see firmware.rs
+    #[serde(default)]
+    firmware: Added,
     #[serde(default)]
     settings: Vec<settings::Change>,
     /// the next start looks at them once more
@@ -315,6 +324,13 @@ pub fn meet(known: &[u32], apps: &[PathBuf]) -> Result<Option<u32>, String> {
     Ok(Some(uid))
 }
 
+/// See [`System::found`].
+struct Found {
+    old: Option<fs::Metadata>,
+    here: PathBuf,
+    was: Option<String>,
+}
+
 pub struct System<'a> {
     pub paths: Paths,
     /// this start's id
@@ -329,6 +345,7 @@ pub struct System<'a> {
     /// runs pmset, see [`crate::sleep_switch::take_back`]
     pub pmset: &'a dyn Fn(&[&str]) -> Option<String>,
     pub apps: AppSide<'a>,
+    pub cards: CardSide<'a>,
 }
 
 /// What the containers of apps need to know of the running Mac.
@@ -614,6 +631,62 @@ impl System<'_> {
         progress::find(&self.paths.system("/"), off, new).err()
     }
 
+    /// What is on the Mac where the update has `p`, if the list knows it; only looks. None: something of ours that is gone already.
+    fn found(&self, p: &Part, root: &Path) -> Result<Option<Found>, String> {
+        let at = self.paths.system(&p.path);
+        let why = |w: &str| format!("{}: {w}", p.path);
+        // a folder on the way that is a link would lead somewhere the list does not name
+        let folder = at.parent().unwrap();
+        if fs::canonicalize(folder).ok() != Some(root.join(p.path[1..].rsplit_once('/').map_or("", |x| x.0))) {
+            return Err(why("its folder is not where it should be"));
+        }
+        let mut old = plain(&at)?;
+        let (mut here, mut was) = (at.clone(), None);
+        if let Some(w) = &p.was {
+            here = self.paths.system(w);
+            if fs::canonicalize(here.parent().unwrap()).ok() != Some(root.join(&OLD_JOBS[1..OLD_JOBS.len() - 1])) {
+                return Err(why("the folder it was in is not where it should be"));
+            }
+            match (plain(&here)?, &old) {
+                (Some(_), Some(_)) => return Err(why("there twice, in the old place too")),
+                // in the new place already
+                (None, _) => here = at.clone(),
+                (m, None) => (old, was) = (m, Some(w.clone())),
+            }
+        }
+        // the helper has written some of our own files before the update did (battery.rs, helpers.rs): the very file
+        // that comes is as good as an old one, and what should go may be gone
+        let known = |h: &String| p.old.contains(h) || p.new.as_ref() == Some(h);
+        match &old {
+            None if !p.old.is_empty() && p.new.is_none() && (our_leftover(&p.path) || p.path == progress::OFF) => {
+                return Ok(None);
+            }
+            None if !p.old.is_empty() => return Err(why("not on this Mac")),
+            Some(m) if m.nlink() != 1 => return Err(why("the same file has another name too")),
+            Some(_) if !known(&sha256(File::open(&here).map_err(fe)?).map_err(fe)?) => {
+                return Err(why(if p.old.is_empty() { "there already" } else { "not the file of a released version" }));
+            }
+            _ => {}
+        }
+        Ok(Some(Found { old, here, was }))
+    }
+
+    /// The part of [`System::ready_saying`] that needs nothing prepared: every file on the Mac is one the list knows. It
+    /// changes nothing, so an update this Mac can't take is refused before an hour of work, and looked at again at the end.
+    pub(crate) fn old_files_fit(&self, parts: &Parts) -> Result<(), String> {
+        let root = fs::canonicalize(self.paths.system("/")).map_err(fe)?;
+        let left_out = self.progress_left_out(parts);
+        for p in &parts.files {
+            // a file that only comes, into a folder that only comes
+            let missing = p.old.is_empty() && self.paths.system(&p.path).parent().is_some_and(|f| fs::symlink_metadata(f).is_err());
+            if missing || left_out.is_some() && progress::TOGETHER.contains(&p.path.as_str()) {
+                continue;
+            }
+            self.found(p, &root)?;
+        }
+        Ok(())
+    }
+
     /// `say`: how much is done, 0 to 1. It reads all of both systems, which takes minutes.
     pub fn ready_saying(&self, parts: &Parts, say: &dyn Fn(f64)) -> Result<(), String> {
         if let Some(j) = self.journal()?.filter(|j| !matches!(j.stage, Stage::Ready | Stage::Confirmed | Stage::Old)) {
@@ -622,8 +695,12 @@ impl System<'_> {
         let dir = self.prepared(&parts.version);
         let root = fs::canonicalize(self.paths.system("/")).map_err(fe)?;
         for d in folders(parts.files.iter().filter(|p| p.new.is_some()).map(|p| p.path.as_str())) {
-            let d = self.paths.system(d);
+            let (name, d) = (d, self.paths.system(d));
             if fs::symlink_metadata(&d).is_err() {
+                // the same as for a file: a link on the way would lead somewhere else
+                if fs::canonicalize(d.parent().unwrap()).ok() != Some(root.join(name[1..].rsplit_once('/').unwrap().0)) {
+                    return Err(format!("{name}: its folder is not where it should be"));
+                }
                 (self.before_write)();
                 fs::create_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
                 fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).map_err(fe)?;
@@ -639,44 +716,14 @@ impl System<'_> {
             if left_out.is_some() && progress::TOGETHER.contains(&p.path.as_str()) {
                 continue;
             }
-            let (at, new) = (self.paths.system(&p.path), dir.join(&p.path[1..]));
+            let new = dir.join(&p.path[1..]);
             let why = |w: &str| format!("{}: {w}", p.path);
-            // a folder on the way that is a link would lead somewhere the list does not name
-            let folder = at.parent().unwrap();
-            if fs::canonicalize(folder).ok() != Some(root.join(p.path[1..].rsplit_once('/').map_or("", |x| x.0))) {
-                return Err(why("its folder is not where it should be"));
-            }
-            let mut old = plain(&at)?;
-            let (mut here, mut was) = (at.clone(), None);
-            if let Some(w) = &p.was {
-                here = self.paths.system(w);
-                if fs::canonicalize(here.parent().unwrap()).ok() != Some(root.join(&OLD_JOBS[1..OLD_JOBS.len() - 1])) {
-                    return Err(why("the folder it was in is not where it should be"));
+            let Some(Found { old, here, was }) = self.found(p, &root)? else {
+                if plain(&new)?.is_some() {
+                    return Err(why("prepared, but it should go away"));
                 }
-                match (plain(&here)?, &old) {
-                    (Some(_), Some(_)) => return Err(why("there twice, in the old place too")),
-                    // in the new place already
-                    (None, _) => here = at.clone(),
-                    (m, None) => (old, was) = (m, Some(w.clone())),
-                }
-            }
-            // the helper has written some of our own files before the update did (battery.rs, helpers.rs): the very file
-            // that comes is as good as an old one, and what should go may be gone
-            let known = |h: &String| p.old.contains(h) || p.new.as_ref() == Some(h);
-            match &old {
-                None if !p.old.is_empty() && p.new.is_none() && (our_leftover(&p.path) || p.path == progress::OFF) => {
-                    if plain(&new)?.is_some() {
-                        return Err(why("prepared, but it should go away"));
-                    }
-                    continue;
-                }
-                None if !p.old.is_empty() => return Err(why("not on this Mac")),
-                Some(m) if m.nlink() != 1 => return Err(why("the same file has another name too")),
-                Some(_) if !known(&sha256(File::open(&here).map_err(fe)?).map_err(fe)?) => {
-                    return Err(why(if p.old.is_empty() { "there already" } else { "not the file of a released version" }));
-                }
-                _ => {}
-            }
+                continue;
+            };
             let laid = plain(&new)?;
             if let Some(want) = &p.new {
                 let f = laid.as_ref().ok_or_else(|| why("not prepared")).and_then(|_| File::open(&new).map_err(fe))?;
@@ -708,7 +755,7 @@ impl System<'_> {
             self.note(&parts.version, &format!("MiniLauncherPlugin.bundle stays as it is, new accounts may not get the Setup Assistant: {e}"));
             0
         });
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new(), launcher })
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new(), launcher, firmware: Added::default() })
     }
 
     /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
@@ -750,6 +797,11 @@ impl System<'_> {
         self.already_asked();
         // after .skipbuddy, or who has an account would be asked like a new one
         self.turn_launcher(&j, true);
+        let brought = j.files.iter().any(|f| f.path == PACK && f.new != 0);
+        let mut added = std::mem::take(&mut j.firmware);
+        let said = self.add_firmware(brought, &mut added, &|a| self.save(&Journal { firmware: a.clone(), ..j.clone() }));
+        self.note(&j.version, &said);
+        j.firmware = added;
         j.stage = Stage::New;
         j.moved_in = self.session.clone();
         self.save(&j)
@@ -950,6 +1002,7 @@ impl System<'_> {
         self.save(j)?;
         self.turn_launcher(j, false);
         self.move_all(j, false)?;
+        self.firmware_back(&j.firmware);
         // one with something of the person's in it stays
         for d in folders(j.files.iter().filter(|f| f.old == 0).map(|f| f.path.as_str())).rev() {
             let _ = fs::remove_dir(self.paths.system(d));

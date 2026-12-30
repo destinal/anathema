@@ -35,12 +35,15 @@ impl Output {
 
 /// The output to hand over: one with memory, and a real one before the console's copy of it. When the console's own
 /// output has memory, that is the picture people are looking at, so the real one with the same memory goes first.
-/// Otherwise the firmware's order counts. With no memory anywhere the first one, so the record names something.
+/// Otherwise the first one whose monitor the firmware has read: macOS draws on this one alone until a graphics driver
+/// runs, and with a second card nobody plugged anything into, that can be the wrong one. Then the firmware's order. With
+/// no memory anywhere the first one, so the record names something.
 pub fn choose(outs: &[Output]) -> Option<usize> {
     let real = |o: &Output| o.fb != 0 && o.pci_path().is_some();
     let console = outs.iter().find(|o| o.fb != 0 && o.path.is_none()).map(|o| o.fb);
     outs.iter()
         .position(|o| real(o) && Some(o.fb) == console)
+        .or_else(|| outs.iter().position(|o| real(o) && o.monitor == Some(true)))
         .or_else(|| outs.iter().position(real))
         .or_else(|| outs.iter().position(|o| o.fb != 0))
         .or(if outs.is_empty() { None } else { Some(0) })

@@ -51,7 +51,7 @@ pub fn fault(v: &Value) -> String {
         "check-first" => "Check the file again first.".into(),
         "refused" => refused(&v["refused"]),
         "no-parts" => "This installation can't add drivers yet. Update Anathema to 0.1.3 or newer first.".into(),
-        "parts-other" => "The files needed to add drivers don't match this version of Anathema.".into(),
+        "parts-other" => "This version of Anathema came without the files for adding drivers. In the Anathema app, open General, then Software Update, and choose Go Back. Then add the driver again.".into(),
         "no-room" => format!("There is not enough room on the boot partition: {} MB needed, {} MB free.", v["needed_mb"], v["free_mb"]),
         "disk-full" => "The macOS drive is full. Free some space and try again. Nothing was changed.".into(),
         "update-waiting" => "An update is waiting for a restart. Restart first, then try again.".into(),
@@ -61,6 +61,7 @@ pub fn fault(v: &Value) -> String {
         "trial-running" => "Another driver is being tried right now. Keep or remove it first.".into(),
         "unknown-driver" => "There is no added driver with this name. This shows them all: anathema-driver list".into(),
         "several-named" => format!("More than one driver has this name. Say which one by its id: {}", v["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+        "all-in-use" => "No drivers are left out of this start.".into(),
         "busy" => "Another change is being made right now. Try again in a minute.".into(),
         "too-big" => refused(v),
         c => format!("Something went wrong ({c} {}). Nothing was changed.", v["detail"].as_str().unwrap_or("")),
@@ -87,7 +88,8 @@ pub fn state(d: &Value) -> &'static str {
         "trial-failed" => "the start with it didn't work or ended suddenly; not in use",
         "kept" if d["running"] == true => "in use",
         "kept" => "in use after the next restart",
-        "off-after-update" => "switched off by an update; add it again from its file",
+        "off-after-update" if d["reason"] == "parts-other" => "switched off by an update; once drivers can be added again, add it again from its file",
+        "off-after-update" => "switched off by an update that it doesn't fit; look for a newer version of it",
         "off-bad-starts" if d["running"] == true => "the PC went down suddenly three times with it; off after the next restart",
         "off-bad-starts" if d["reason"] == "ended-suddenly" => "switched off: the PC went down suddenly three times with it",
         "off-bad-starts" => "switched off: the PC failed to start with it twice",
@@ -122,6 +124,9 @@ pub fn window(state: &Value) -> Option<(String, String, bool)> {
         };
         return Some((format!("You are trying the driver {n}"), format!("{so_far}Does it work? Then open Terminal and type:\n\nanathema-driver keep {}\n\nIf you do nothing, the next restart is without it.", quoted(n)), false));
     }
+    if state["left_out"]["new"] == true {
+        return left_out(&state["left_out"]);
+    }
     let n = &state["notice"];
     let name = n["name"].as_str().filter(|_| state["notice_new"] == true)?;
     let code = n["code"].as_str()?;
@@ -132,6 +137,10 @@ pub fn window(state: &Value) -> Option<(String, String, bool)> {
         "set-aside" if one => "This version of Anathema has its own driver that is as new or newer, so the one you added was set aside.",
         "set-aside" => "This version of Anathema has its own drivers that are as new or newer, so the ones you added were set aside.",
         "trial-over" => "You tried this driver and didn't keep it. It is not in use any more. To use it, add it again from its file.",
+        // the driver may be fine: another version of it would be refused too
+        "off-after-update" if all.iter().any(|d| d["id"] == n["id"] && d["reason"] == "parts-other") => {
+            "The update came without the files for adding drivers, so what you added was switched off. To use it again, open General, then Software Update, in the Anathema app and choose Go Back."
+        }
         "off-after-update" if one => "It doesn't fit the updated system and was switched off. Look for a newer version of it.",
         "off-after-update" => "Together they don't fit the updated system and were switched off. Look for newer versions of them.",
         "off-bad-starts" if all.iter().any(|d| d["id"] == n["id"] && d["reason"] == "ended-suddenly") => match one {
@@ -149,6 +158,46 @@ pub fn window(state: &Value) -> Option<(String, String, bool)> {
         Some((last, rest)) => format!("Drivers {name}, {} and {last}", rest.join(", ")),
     };
     Some((title, text.into(), !matches!(code, "trial-over" | "rejoined" | "set-aside")))
+}
+
+pub fn listed(all: &[&str]) -> String {
+    match all.split_last() {
+        None => String::new(),
+        Some((one, [])) => one.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why this start is without some drivers. There may be no network in it: all that is to be done stands here.
+pub fn left_out(l: &Value) -> Option<(String, String, bool)> {
+    let names = |k: &str| listed(&l[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>());
+    let (mut what, added) = (names("drivers"), names("added"));
+    if !added.is_empty() {
+        what += &format!(". It is also without {added}, which you added");
+    }
+    let by_hand = "open Terminal and type:\n\nanathema-driver use-all\n\nThen restart. Or open Anathema in Applications and click Turn On.";
+    Some(match l["why"].as_str()? {
+        "once" => (
+            "This start is without some drivers".into(),
+            format!("The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for {what}. There may be no network and no sound.\n\nYou don't have to do anything: the next restart uses them again. If that one goes wrong too, they stay off until you turn them on."),
+            true,
+        ),
+        "was" => (
+            "All drivers are in use again".into(),
+            "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it.\n\nYou don't have to do anything. If this start goes wrong too, they stay off until you turn them on.".into(),
+            false,
+        ),
+        "stay" => (
+            "Some drivers are off".into(),
+            format!("Twice this PC didn't get as far as the desktop with all drivers, and without some it did. The drivers for {what} are off until you turn them on. There may be no network and no sound.\n\nTo turn them on, {by_hand}"),
+            true,
+        ),
+        _ => (
+            "This start is without some drivers".into(),
+            format!("macOS stopped several times in a row while it was starting. This start leaves out the drivers for {what}.\n\nYou don't have to do anything: the next restart uses them again."),
+            true,
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -170,6 +219,19 @@ mod tests {
             let state = json!({"drivers": [], "notice_new": true, "notice": {"id": "x", "name": "X", "code": code}});
             assert_eq!(window(&state).unwrap().2, wrong, "{code}");
         }
+    }
+
+    #[test]
+    fn an_update_without_the_files_blames_no_driver() {
+        let said = |reason: &str| {
+            let d = json!({"id": "x", "name": "X", "state": "off-after-update", "reason": reason});
+            let state = json!({"drivers": [d], "notice_new": true, "notice": {"id": "x", "name": "X", "code": "off-after-update"}});
+            (window(&state).unwrap().1, super::state(&d))
+        };
+        let (long, short) = said("parts-other");
+        assert!(long.contains("Go Back") && !long.contains("newer version") && !short.contains("newer version"), "{long} {short}");
+        let (long, short) = said("missing-functions");
+        assert!(long.contains("newer version") && short.contains("newer version"), "{long} {short}");
     }
 
     #[test]

@@ -144,6 +144,20 @@ final class DailyCheckTests: XCTestCase {
         j.set(on: true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: j.file.path), "two jobs would ask twice")
     }
+
+    /// "Update All" goes on after the app's part: once, and only soon after the press.
+    func testUpdateAllGoesOnOnce() {
+        let notes = UpdateNotes(UserDefaults(suiteName: "goes-\(UUID().uuidString)")!), now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertFalse(notes.goesOn(at: now))
+        notes.goOn(at: now)
+        XCTAssertTrue(notes.goesOn(at: now.addingTimeInterval(60)))
+        XCTAssertFalse(notes.goesOn(at: now.addingTimeInterval(61)))
+        for late in [700.0, -5] {
+            notes.goOn(at: now)
+            XCTAssertFalse(notes.goesOn(at: now.addingTimeInterval(late)))
+            XCTAssertFalse(notes.goesOn(at: now.addingTimeInterval(60)))
+        }
+    }
 }
 
 final class CardNoticeTests: XCTestCase {

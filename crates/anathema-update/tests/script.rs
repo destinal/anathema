@@ -453,6 +453,36 @@ fn a_kit_goes_out_without_the_kext_collection() {
     refused("is not a list of programs", &|f| f.get_mut("trustcache.bin").unwrap().extend(b"more"));
     refused("is not a file index", &|f| f.get_mut("files.txt").unwrap().extend(b"more\n"));
     refused("too long to be ours", &|f| drop(f.insert("recipe.json", recipe.to_string().replace(r#""new":"ff""#, &format!(r#""new":"{}""#, "ff".repeat(2000))).into_bytes())));
+    // Apple's files that come as they are: made on each Mac, counted, and never in the kit
+    let q = "System/Library/Desktop Pictures/.thumbnails/Big Sur Road.heic";
+    let picture = sha_hex(b"Apple's picture");
+    let mut more: serde_json::Value = serde_json::from_str(&list).unwrap();
+    more["files"].as_array_mut().unwrap().push(serde_json::json!({"path": format!("/{q}"), "old": [], "new": picture, "mode": 0o644}));
+    std::fs::write(p("parts.json"), more.to_string()).unwrap();
+    refused("nothing in the kit makes /System/Library/Desktop Pictures/.thumbnails/Big Sur Road.heic", &|_| ());
+    let known = |sha: &str| index.replace("files 2\n", "files 3\n") + &format!("35\t15\t{sha}\t{q}\n");
+    let taken = |f: &mut std::collections::BTreeMap<&str, Vec<u8>>, sha: &str| {
+        let mut r = recipe.clone();
+        r["apple"] = serde_json::json!([q]);
+        f.insert("recipe.json", r.to_string().into_bytes());
+        f.insert("files.txt", known(sha).into_bytes());
+    };
+    kit(&|f| taken(f, &picture));
+    assert_eq!(run(true).unwrap()["prepare"], serde_json::json!({"download":50,"room":1130,"minutes":45}));
+    refused("another one than Apple's", &|f| taken(f, &"1".repeat(64)));
+    refused("does not know System/Library/Desktop Pictures", &|f| {
+        taken(f, &picture);
+        f.insert("files.txt", index.clone().into_bytes());
+    });
+    refused("is a file of Apple's", &|f| {
+        taken(f, &picture);
+        f.insert(kext, b"Apple's picture".to_vec());
+    });
+    refused("is not on the list of what a kit may hold", &|f| {
+        taken(f, &picture);
+        f.insert("files/System/Library/Desktop Pictures/.thumbnails/Big Sur Road.heic", b"Apple's picture".to_vec());
+    });
+    std::fs::write(p("parts.json"), &list).unwrap();
     refused("holds more than a recipe", &|f| drop(f.insert("recipe.json", recipe.to_string().replace(r#""minutes":45"#, r#""more":"x""#).into_bytes())));
     // a file that nobody built
     kit(&|_| ());

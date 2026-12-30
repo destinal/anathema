@@ -126,7 +126,7 @@ def main(kit, listed, collection, sums, dest, *others):
     if any(n.startswith("files/Library/Anathema/Firmware/") for n in have): firmware(have)
     size = index(have["files.txt"])
     r = json.loads(have["recipe.json"])
-    if set(r) - {"format", "source", "spare", "download", "minutes", "translate", "place", "patch", "insert", "copy", "absent", "strings", "link"}: no("recipe.json of the kit holds more than a recipe")
+    if set(r) - {"format", "source", "spare", "download", "minutes", "translate", "place", "patch", "insert", "copy", "absent", "strings", "link", "apple"}: no("recipe.json of the kit holds more than a recipe")
     if not re.fullmatch(r"https?://[a-z0-9.-]+\.apple\.com/[!-~]*", r["source"]): no(f"the kit fetches from {r['source']}, not from Apple")
     if sum(len(x["new"]) // 2 for k in ("patch", "insert") for l in r.get(k, {}).values() for x in l) > PATCHES: no("the patches in recipe.json are too long to be ours")
     t = have["trustcache.bin"]
@@ -136,7 +136,7 @@ def main(kit, listed, collection, sums, dest, *others):
     place = r.get("place", {})
     # Apple's, made from the one each Mac has under the second name
     progress = "/System/Library/LaunchDaemons/com.apple.InstallerProgress.plist"
-    makes = {f["path"] for f in listed["files"] if f["path"] in (progress, progress + ".off")} | {"/" + place.get(p, p) for p in r["translate"]} | set(r["patch"]) | set(r.get("insert", {})) | set(r["copy"]) | set(r.get("strings", [])) | set(r.get("link", []))
+    makes = {f["path"] for f in listed["files"] if f["path"] in (progress, progress + ".off")} | {"/" + place.get(p, p) for p in r["translate"]} | set(r["patch"]) | set(r.get("insert", {})) | set(r["copy"]) | set(r.get("strings", [])) | set(r.get("link", [])) | {"/" + p for p in r.get("apple", [])}
     # the second look: whatever its name in the kit, it is not a file of Apple's nor one the Mac is to make
     theirs = {h for _, h in size.values()} | {h for f in listed["files"] if f["path"] in makes for h in [f.get("new"), *f.get("old", [])] if h}
     for n, data in have.items():
@@ -154,11 +154,15 @@ def main(kit, listed, collection, sums, dest, *others):
     brought = {n[5:]: sha(d) for n, d in have.items() if n.startswith("layer/")}
     if brought != {f["path"]: f["sha256"] for f in layer["files"] if f.get("sha256")}: no("the files in layer/ of the kit are not those of the list")
 
-    unknown = [p for p in r["translate"] if p not in size]
+    taken = r.get("apple", [])
+    unknown = [p for p in (*r["translate"], *taken) if p not in size]
     if unknown: no(f"files.txt of the kit does not know {unknown[0]}")
-    originals = sum(size[p][0] for p in r["translate"])
+    wrong = [f["path"] for f in listed["files"] if f["path"][1:] in taken and f.get("new") != size[f["path"][1:]][1]]
+    if wrong: no(f"{wrong[0]} is another one than Apple's: a Mac could not take it from Apple's package")
+    as_they_are = sum(size[p][0] for p in taken)
+    originals = sum(size[p][0] for p in r["translate"]) + as_they_are
     if r["download"] < originals / 4: no("the download in recipe.json is too small to be measured")
-    out = {"download": r["download"], "room": originals + sum(r["translate"].values()) + r["spare"]}
+    out = {"download": r["download"], "room": originals + sum(r["translate"].values()) + as_they_are + r["spare"]}
     if r.get("minutes"): out["minutes"] = r["minutes"]
     json.dump(out, open(dest, "w"))
 

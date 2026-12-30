@@ -48,6 +48,29 @@ fn the_picture_the_console_uses_goes_first() {
     assert_eq!(choose(&outs), Some(1));
 }
 
+// two cards, the monitor on the second one: the order OVMF gives with a second display device in front of the card
+#[test]
+fn the_output_with_a_monitor_goes_before_an_empty_one() {
+    let with = |mut o: Output, m| {
+        o.monitor = m;
+        o
+    };
+    let (a, b, c) = (out(Some(path(2, 0)), 0x8400_0000), out(Some(path(1, 0)), 0x8_0000_0000), out(None, 0));
+    for empty in [None, Some(false)] {
+        let outs = [with(a.clone(), empty), with(b.clone(), Some(true)), c.clone()];
+        assert_eq!(choose(&outs), Some(1));
+        assert_eq!(display_path(&outs, choose(&outs)), outs[1].pci_path());
+    }
+    // no monitor read anywhere, or on both: the firmware's order, as before
+    for m in [None, Some(false), Some(true)] {
+        assert_eq!(choose(&[with(a.clone(), m), with(b.clone(), m), c.clone()]), Some(0));
+    }
+    // a monitor on an output without memory helps nobody
+    assert_eq!(choose(&[with(a.clone(), None), with(out(Some(path(1, 0)), 0), Some(true))]), Some(0));
+    // what the console shows is seen by somebody, whatever the firmware says about monitors
+    assert_eq!(choose(&[with(b, Some(true)), a, out(None, 0x8400_0000)]), Some(1));
+}
+
 #[test]
 fn the_boot_display_is_the_card_with_the_picture() {
     let outs = [out(Some(path(1, 0)), 0), out(Some(path(5, 0)), 0x8100_0000)];

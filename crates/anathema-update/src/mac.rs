@@ -21,6 +21,8 @@ extern "C" {
     fn IOObjectRelease(object: u32) -> i32;
     fn IOServiceMatching(name: *const c_char) -> *mut std::ffi::c_void;
     fn IOServiceGetMatchingService(main_port: u32, matching: *mut std::ffi::c_void) -> u32;
+    fn IOServiceGetMatchingServices(main_port: u32, matching: *mut std::ffi::c_void, all: *mut u32) -> i32;
+    fn IOIteratorNext(all: u32) -> u32;
 }
 
 /// For how long nobody has pressed a key or moved a mouse; since the start of macOS when nobody has yet.
@@ -39,6 +41,41 @@ pub fn idle() -> Option<std::time::Duration> {
         CFType::wrap_under_create_rule(raw)
     };
     u64::try_from(v.downcast::<CFNumber>()?.to_i64()?).ok().map(std::time::Duration::from_nanos)
+}
+
+/// (vendor, device) of every PCI card.
+pub fn pci_cards() -> Vec<(u16, u16)> {
+    let id = |entry: u32, key: &str| -> Option<u16> {
+        let key = CFString::new(key);
+        // SAFETY: an entry we hold; the property follows the create rule
+        let v = unsafe {
+            let raw = IORegistryEntryCreateCFProperty(entry, key.as_concrete_TypeRef(), kCFAllocatorDefault, 0);
+            if raw.is_null() {
+                return None;
+            }
+            CFType::wrap_under_create_rule(raw)
+        };
+        let d = v.downcast::<CFData>()?;
+        d.bytes().get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let mut all = Vec::new();
+    // SAFETY: plain IOKit calls; the lookup takes the matching dictionary, the list and each entry are released
+    unsafe {
+        let mut list = 0;
+        if IOServiceGetMatchingServices(0, IOServiceMatching(c"IOPCIDevice".as_ptr()), &mut list) != 0 {
+            return all;
+        }
+        loop {
+            let entry = IOIteratorNext(list);
+            if entry == 0 {
+                break;
+            }
+            all.extend(id(entry, "vendor-id").zip(id(entry, "device-id")));
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(list);
+    }
+    all
 }
 
 /// `boot-uuid` of IODeviceTree:/chosen (our loader sets it from xargs.txt).
@@ -80,6 +117,15 @@ extern "C" {
 /// "no screen" when macOS only has the one it makes up for a PC without any; None: there is no answer. A daemon of the system is told about the windows of whoever has the screen (seen in 0.1.2, before
 /// and after a login). CoreGraphics is opened only here: the updater itself never talks to WindowServer.
 pub fn windows(server: i64) -> Option<&'static str> {
+    shown(server, false)
+}
+
+/// The same for somebody who has to know whether the desktop is drawn: "picture" when the desktop picture is there.
+pub fn picture(server: i64) -> Option<&'static str> {
+    shown(server, true)
+}
+
+fn shown(server: i64, picture: bool) -> Option<&'static str> {
     const ON_SCREEN: u32 = 1;
     // SAFETY: the signature of CGWindowListCopyWindowInfo; the array follows the create rule, what it holds the get rule
     unsafe {
@@ -108,13 +154,18 @@ pub fn windows(server: i64) -> Option<&'static str> {
                 if b.is_null() {
                     return None;
                 }
-                Some((number(w, "kCGWindowOwnerPID")? as i64, number(b, "Width")?, number(b, "Height")?))
+                let layer = number(w, "kCGWindowLayer").unwrap_or(0.0) as i64;
+                Some(((number(w, "kCGWindowOwnerPID")? as i64, number(b, "Width")?, number(b, "Height")?), layer))
             })
             .collect();
         // WindowServer's own background is always there: without it this is no answer
         if all.is_empty() {
             return None;
         }
+        if picture && crate::trial::desktop_picture(&all, server) {
+            return Some("picture");
+        }
+        let all: Vec<_> = all.into_iter().map(|(w, _)| w).collect();
         if crate::trial::usable(&all, server) {
             return Some("window");
         }

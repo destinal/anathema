@@ -63,7 +63,7 @@
 	<string>Interactive</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Library/Anathema/anathema-btstub</string>
+		<string>/usr/libexec/anathema-bluetooth</string>
 	</array>
 	<key>PublishesEvents</key>
 	<array>

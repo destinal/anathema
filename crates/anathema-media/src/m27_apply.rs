@@ -744,6 +744,7 @@ pub fn headless(t: &mut Tree, adbd: Option<(&Path, &[String])>) -> Result<()> {
 pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
 
 /// Mounts the Data stand-in volume, from [`FEATUREFLAGS`] before any daemon starts and from [`BOOTFIX_SH`] if that failed.
+pub const UNMOUNT_FAT_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-unmount-fat.sh");
 pub const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
 
 pub const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
@@ -809,7 +810,7 @@ pub fn bluetooth_off(t: &mut Tree) -> Result<()> {
     t.say("== inst.sh: no Bluetooth controller in QEMU");
     t.off(&format!("{LD}/com.apple.bluetoothd.plist"))?;
     t.off(&format!("{LD}/com.apple.BlueTool.plist"))?;
-    t.put("Library/Anathema/anathema-btstub", BTSTUB, 0o755)?;
+    t.put("usr/libexec/anathema-bluetooth", BTSTUB, 0o755)?;
     t.put(&format!("{LD}/com.anathema.bluetool.plist"), BLUETOOL_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.put(&format!("{LD}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
@@ -894,6 +895,8 @@ pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
     t.put("Library/Anathema/anathema-bootfix", BOOTFIX_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("Library/Anathema/anathema-datavol", DATAVOL_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("System/Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
+    t.say("== FAT volumes leave before launchd stops the programs behind them");
+    t.put("usr/libexec/mantashutdownhelper", UNMOUNT_FAT_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.say("== shut down in order when a laptop battery is empty");
     // keep our helper in /Library/Anathema
     t.mkdir("Library/Anathema")?;
@@ -1961,8 +1964,8 @@ mod tests {
             assert!(!t.exists(&bt) && t.exists(&format!("{bt}.off")));
             assert!(!t.exists(&tool) && t.exists(&format!("{tool}.off")));
             assert_eq!(t.mode_of(&format!("{LD}/com.anathema.bluetool.plist")).unwrap(), 0o644);
-            assert_eq!(fs::read(t.p("Library/Anathema/anathema-btstub")).unwrap(), BTSTUB);
-            assert_eq!(t.mode_of("Library/Anathema/anathema-btstub").unwrap(), 0o755);
+            assert_eq!(fs::read(t.p("usr/libexec/anathema-bluetooth")).unwrap(), BTSTUB);
+            assert_eq!(t.mode_of("usr/libexec/anathema-bluetooth").unwrap(), 0o755);
             assert_eq!(t.mode_of(&format!("{LD}/com.anathema.btstub.plist")).unwrap(), 0o644);
         }
     }
@@ -2063,6 +2066,8 @@ mod tests {
         // the volume is mounted by a boot task, before mds can ask for it; bootfix only repeats it
         assert!(sh.contains("\n/Library/Anathema/anathema-datavol\n") && FEATUREFLAGS.contains("/Library/Anathema/anathema-datavol early\n"));
         assert_eq!(t.mode_of("Library/Anathema/anathema-datavol").unwrap(), 0o755);
+        assert!(fs::read_to_string(r.join("usr/libexec/mantashutdownhelper")).unwrap().starts_with("#!/bin/sh\n"));
+        assert_eq!(t.mode_of("usr/libexec/mantashutdownhelper").unwrap(), 0o755);
         assert!(!sh.contains('\r'));
         assert_eq!(t.mode_of("Library/Anathema/anathema-bootfix").unwrap(), 0o755);
         // the empty battery: started only by the driver's announcement, never at boot or by the clock

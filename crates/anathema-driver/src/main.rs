@@ -23,6 +23,12 @@ fn main() {
         },
         #[cfg(target_os = "macos")]
         Some("migrated") if args.len() == 1 => anathema_driver::mac::migrated(),
+        // a look at the screen for the service, in a process that may hang with WindowServer
+        #[cfg(target_os = "macos")]
+        Some("--windows") if args.len() == 2 => {
+            println!("{}", args[1].parse().ok().and_then(anathema_update::mac::picture).unwrap_or("unknown"));
+            0
+        }
         #[cfg(target_os = "macos")]
         Some("notice") if args.len() == 1 => anathema_driver::mac::notice(),
         // the companion app runs this as the person who uses it

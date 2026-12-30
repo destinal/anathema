@@ -62,10 +62,12 @@ struct PCFacts {
     /// Nil until the list was downloaded and its signature checked.
     var driverList: DriverList?
     var driverListFailed = false
-    /// Why this installation can't add drivers, in words. Nil when it can.
-    var driversNotReady: String?
+    /// Why this installation can't add drivers: the service's code, and in words. Nil when it can.
+    var driversNotReadyCode: String?
+    var driversNotReady: String? { driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) } }
     var driverRestartNeeded = false
     var driverNotice: DriverNotice?
+    var driversLeftOut: DriversLeftOut?
     var administrator = true
     /// What the driver service has to say for the maker of a driver.
     var driverServiceReport: String?
@@ -79,6 +81,8 @@ struct PCFacts {
     var systemChecked = true
     var downloadBytes: Int64?
     var downloadPage: URL?
+    /// A newer version that is out with nothing to install from here.
+    var newerOut: NewerOut?
     /// Why the last update or "Go Back" didn't happen.
     var updateProblem: InstallProblem?
     /// The system version the last update replaced, when it can be put back.
@@ -112,7 +116,7 @@ enum PCAction {
     case retryGraphics
     /// Get what the cards need from their makers.
     case setUpCards, stopCards, restartForCards
-    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, readDriverNotice(Int)
+    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, useAllDrivers, readDriverNotice(Int)
 }
 
 @MainActor
@@ -333,7 +337,7 @@ final class PCModel {
     }
 
     /// What the top of Software Update shows.
-    enum UpdatesTop: Equatable { case offline, loading, restart, installing, making, paused, made, available, upToDate, partly, failed, never }
+    enum UpdatesTop: Equatable { case offline, loading, restart, installing, making, paused, made, available, newer, upToDate, partly, failed, never }
     var updatesTop: UpdatesTop {
         // what is already downloaded needs no internet and no new look
         switch updateStep {
@@ -349,6 +353,7 @@ final class PCModel {
         if !updates.isEmpty { return .available }
         if facts.checkFailed { return .failed }
         if lastCheck == nil || !facts.checkedNow { return .never }
+        if facts.newerOut != nil { return .newer }
         // "up to date" only when everything was looked at
         return facts.systemChecked ? .upToDate : .partly
     }

@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 # firmware for a system that was installed without a connection
 anathema-core = { path = "../anathema-core" }
+anathema-firmware = { path = "../anathema-firmware" }
 anathema-fat = { path = "../anathema-fat" }
 anathema-kc = { path = "../anathema-kc" }
 anathema-media = { path = "../anathema-media" }

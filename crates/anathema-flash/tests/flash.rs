@@ -341,7 +341,11 @@ fn fetch_checks_the_signature_and_the_digest() {
     // the image changed after signing: thrown away, not kept
     fs::write(Path::new(&src.base).join(&src.image), b"tampered").unwrap();
     let cache4 = dir.path().join("c4");
-    assert!(download::fetch_with_key(&src, &cache4, &mut Collect::default(), &sk.verifying_key()).is_err());
+    let Err(e) = download::fetch_with_key(&src, &cache4, &mut Collect::default(), &sk.verifying_key()) else { panic!("a tampered image was taken") };
+    // what the person reads must not promise what the details take back
+    assert!(e.contains("thrown away"), "{e}");
+    assert!(!anathema_flash::texts::not_fetched(e).hint.contains("kept"));
+    assert!(anathema_flash::texts::not_fetched("the line broke".into()).hint.contains("is kept"));
     assert!(!cache4.join(&src.image).exists());
     assert!(!cache4.join(format!("{}.part", src.image)).exists());
 }

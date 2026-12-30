@@ -82,6 +82,7 @@ dependencies = [
 name = "anathema-core"
 version = "0.1.0"
 dependencies = [
+ "anathema-firmware",
  "anathema-kc",
  "anathema-media",
  "anathema-mediapack",
@@ -109,6 +110,7 @@ version = "0.1.0"
 dependencies = [
  "anathema-core",
  "anathema-fat",
+ "anathema-firmware",
  "anathema-kc",
  "anathema-media",
  "anathema-mediapack",
@@ -128,6 +130,15 @@ dependencies = [
 [[package]]
 name = "anathema-fat"
 version = "0.1.0"
+
+[[package]]
+name = "anathema-firmware"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "anathema-flash"
@@ -259,6 +270,8 @@ name = "anathema-update"
 version = "0.1.0"
 dependencies = [
  "anathema-fat",
+ "anathema-firmware",
+ "anathema-mediapack",
  "anathema-rootapply",
  "anathema-xboot",
  "base64 0.22.1",

@@ -131,3 +131,74 @@ fn empty_range_retries_then_advances_by_actual_bytes() {
     assert!(!cache.0.join("media.part").exists());
     assert!(!cache.0.join("media.part.etag").exists());
 }
+
+/// A download that is complete but wrong must not be taken for a finished one again and again.
+#[test]
+fn a_download_with_the_wrong_sha1_is_not_resumed() {
+    use anathema_media::download::download;
+    let dir = std::env::temp_dir().join(format!("media-sha1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    // all 8 bytes are there, one of them damaged
+    std::fs::write(dir.join("media.part"), b"abcdefgX").unwrap();
+    std::fs::write(dir.join("media.part.etag"), "\"v1\"").unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/media", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(&stream);
+            while !request.ends_with("\r\n\r\n") && reader.read_line(&mut request).unwrap() != 0 {}
+            let (range, body) = if request.to_ascii_lowercase().contains("range: bytes=0-0\r\n") { ("0-0", "a") } else { ("0-7", "abcdefgh") };
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/8\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let sha1 = hash::sha1_reader(&b"abcdefgh"[..], &mut |_| {}).unwrap();
+    let e = download(&url, &dir, Some(&sha1)).unwrap_err().to_string();
+    assert!(e.contains("sha1 mismatch"), "{e}");
+    let got = download(&url, &dir, Some(&sha1)).unwrap();
+    assert_eq!(std::fs::read(got).unwrap(), b"abcdefgh");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 3 MB from a server that answers what it is asked: at once, in two goes, and after the file there was replaced.
+#[test]
+fn whole_resumed_and_replaced_files_arrive() {
+    use anathema_media::download::download;
+    let file: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let sha1 = hash::sha1_reader(&file[..], &mut |_| {}).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/media", server.local_addr().unwrap());
+    let (tx, asked) = std::sync::mpsc::channel();
+    let body = file.clone();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(&stream);
+            while !request.ends_with("\r\n\r\n") && reader.read_line(&mut request).unwrap() != 0 {}
+            let request = request.to_ascii_lowercase();
+            let (from, to) = request.split_once("range: bytes=").unwrap().1.lines().next().unwrap().split_once('-').unwrap();
+            let (from, to) = (from.parse::<usize>().unwrap(), to.parse().unwrap_or(body.len() - 1));
+            let _ = tx.send((from, to));
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n", body.len(), to + 1 - from).unwrap();
+            let _ = stream.write_all(&body[from..=to]);
+        }
+    });
+    // what is there, from which version of the file, and where the download goes on
+    for (name, there, tag, from) in [("whole", 0, "", 0), ("resumed", 1_234_567, "\"v2\"", 1_234_567), ("replaced", 1_234_567, "\"v1\"", 0)] {
+        let dir = std::env::temp_dir().join(format!("media-real-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        if there > 0 {
+            std::fs::write(dir.join("media.part"), &file[..there]).unwrap();
+            std::fs::write(dir.join("media.part.etag"), tag).unwrap();
+        }
+        let got = download(&url, &dir, Some(&sha1)).unwrap();
+        assert!(std::fs::read(got).unwrap() == file, "{name}");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [(0, 0), (from, file.len() - 1)], "{name}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{name}: nothing is left beside it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

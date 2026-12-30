@@ -17,7 +17,7 @@
 	<string>Adaptive</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Library/Anathema/anathema-btstub</string>
+		<string>/usr/libexec/anathema-bluetooth</string>
 		<string>bluetool</string>
 	</array>
 	<key>UserName</key>

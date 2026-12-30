@@ -126,6 +126,8 @@ impl Updater<'_> {
                 Outcome::Nothing
             }
             Err(e) => {
+                // a kit that is refused leaves nothing of its size behind
+                let _ = fs::remove_dir_all(self.paths.work().join("incoming"));
                 self.log(&format!("prepare failed: {e}"));
                 self.set("failed", "prepare", &version, "verify", 0.0, &format!("{} Your system is unchanged.", e.trim_end()));
                 Outcome::Failed
@@ -159,6 +161,10 @@ impl Updater<'_> {
         let named = Parts::parse(&fs::read(incoming.join(&parts.name)).map_err(fe)?, &m.version)?;
         boot_files_fit(&open_fs(self.esp)?.root_dir(), &named, &m).map_err(|e| {
             self.log(&format!("boot files: {e}"));
+            format!("This update does not fit this Mac's system ({e}). Nothing was prepared.")
+        })?;
+        self.system().old_files_fit(&named).map_err(|e| {
+            self.log(&format!("system files: {e}"));
             format!("This update does not fit this Mac's system ({e}). Nothing was prepared.")
         })?;
         let list = dir.join(manifest::PARTS);

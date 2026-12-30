@@ -23,6 +23,15 @@ public struct Newer: Sendable, Equatable {
     }
 }
 
+/// A newer version that is published, but with nothing this app can install.
+public struct NewerOut: Sendable, Equatable {
+    public var version: String
+    public var page: URL
+    /// It has a package, but nothing proves that the project made it.
+    public var refused: Bool
+    public init(version: String, page: URL, refused: Bool = false) { self.version = version; self.page = page; self.refused = refused }
+}
+
 public struct UpdateAnswer: Sendable, Equatable {
     public var app: Newer?
     public var system: Newer?
@@ -30,8 +39,10 @@ public struct UpdateAnswer: Sendable, Equatable {
     public var failed = false
     /// The installed system was asked about and answered. False where this app has no way to know.
     public var systemChecked = false
-    public init(app: Newer? = nil, system: Newer? = nil, failed: Bool = false, systemChecked: Bool = false) {
-        self.app = app; self.system = system; self.failed = failed; self.systemChecked = systemChecked
+    /// Set only when there is nothing to install.
+    public var newerOut: NewerOut?
+    public init(app: Newer? = nil, system: Newer? = nil, failed: Bool = false, systemChecked: Bool = false, newerOut: NewerOut? = nil) {
+        self.app = app; self.system = system; self.failed = failed; self.systemChecked = systemChecked; self.newerOut = newerOut
     }
 }
 
@@ -66,14 +77,28 @@ public struct PCUpdates: Sendable {
     public func check(app: String, system: String?) async -> UpdateAnswer {
         var answer = UpdateAnswer()
         let mine = Self.three(app)
-        (answer.app, answer.failed) = await newer(.app, than: mine, kind: SystemUpdate.appKind)
+        var refused: NewerOut?
+        (answer.app, answer.failed, refused) = await newer(.app, than: mine, kind: SystemUpdate.appKind)
         if let system, !Self.noSystemUpdates.contains(system) {
-            let (found, failed) = await newer(Self.system, than: Self.three(system), kind: nil)
+            let (found, failed, no) = await newer(Self.system, than: Self.three(system), kind: nil)
+            refused = refused ?? no
             answer.system = found
             answer.systemChecked = !failed
             answer.failed = answer.failed || failed
         }
+        guard answer.app == nil, answer.system == nil, !answer.failed else { return answer }
+        if let refused { answer.newerOut = refused; return answer }
+        do { answer.newerOut = try await newerOut(app: mine, system: system) } catch { answer.failed = true }
         return answer
+    }
+
+    /// A release without a package must not read as "up to date". An installer and a system update are held against
+    /// the installed system, which can be older than the app.
+    private func newerOut(app: String, system: String?) async throws -> NewerOut? {
+        guard let mine = SemVer(app) else { return nil }
+        let installed = system.flatMap { SemVer(Self.three($0)) } ?? mine
+        let found = try await checker(.app, installed: app).newerListed([(.app, mine), (Self.system, installed), (.installer, installed)])
+        return found.map { NewerOut(version: $0.version.string, page: $0.page) }
     }
 
     /// "0.1" is 0.1.0.
@@ -87,15 +112,21 @@ public struct PCUpdates: Sendable {
                       flavor: flavor, feedURL: feed, key: key, serials: serials)
     }
 
-    private func newer(_ flavor: UpdateFlavor, than installed: String, kind: String?) async -> (Newer?, failed: Bool) {
+    private func newer(_ flavor: UpdateFlavor, than installed: String, kind: String?) async -> (Newer?, failed: Bool, refused: NewerOut?) {
         switch await checker(flavor, installed: installed).outcome(useCache: false) {
-        case .upToDate: return (nil, false)
-        case .failed: return (nil, true)
+        case .upToDate: return (nil, false, nil)
+        case .failed: return (nil, true, nil)
         case .available(let found):
-            // a version without a good signature is not there as far as anybody is told
-            guard let manifest = try? await UpdateStager(transport: downloads, key: key)
-                .loadManifest(assets: found.assets ?? [], expectedVersion: found.version, installed: installed, kind: kind).manifest
-            else { return (nil, false) }
+            // a version without a good signature is never offered; that it is out may be said
+            let manifest: UpdateManifest
+            do {
+                manifest = try await UpdateStager(transport: downloads, key: key)
+                    .loadManifest(assets: found.assets ?? [], expectedVersion: found.version, installed: installed, kind: kind).manifest
+            } catch StageError.signature {
+                return (nil, false, NewerOut(version: found.version, page: found.page, refused: true))
+            } catch StageError.network, StageError.http {
+                return (nil, true, nil)
+            } catch { return (nil, false, nil) }
             var newer = Newer(version: found.version, page: found.page,
                               notes: manifest.notes.split(whereSeparator: \.isNewline).map(String.init), bytes: Int64(manifest.totalSize))
             newer.loader = manifest.files.contains { $0.component == "loader" }
@@ -105,7 +136,7 @@ public struct PCUpdates: Sendable {
                 let needs = manifest.prepare
                 newer.whole = WholeNeeds(minutes: needs?.minutes, room: Int64(needs?.room ?? 0), fromApple: Int64(needs?.download ?? 0))
             }
-            return (newer, false)
+            return (newer, false, nil)
         }
     }
 }

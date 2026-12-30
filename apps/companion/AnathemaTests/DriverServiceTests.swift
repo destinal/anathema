@@ -120,6 +120,7 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(DriverNotice(n: 1, code: "off-bad-starts", name: "A", more: ["B", "C"]).sentence == "This PC had trouble starting twice, so A, B, and C are off.")
         #expect(DriverNotice(n: 1, code: "off-after-update", name: "A", more: ["B"]).sentence == "The update turned off A and B, because they don't fit the new version.")
         #expect(DriverNotice(n: 1, code: "off-after-update", name: "A").sentence == "The update turned off A, because it doesn't fit the new version.")
+        #expect(DriverNotice(n: 1, code: "off-after-update", name: "A", reason: "parts-other").sentence == "The update turned off A, because it came without the files for adding drivers.")
     }
 
     @Test func aTrialThatWorkedOrFailedIsListedAndNotInUse() throws {
