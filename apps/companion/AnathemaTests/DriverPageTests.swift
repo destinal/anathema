@@ -44,9 +44,9 @@ import Testing
     @Test func whereGoingBackHelpsItIsSaid() {
         var facts = PCFacts()
         facts.driversNotReadyCode = "parts-other"
-        #expect(facts.driversNotReady?.contains("Report") == true && facts.driversNotReady?.contains("go back") == false)
+        #expect(facts.driversNotReady?.contains("Report") == true && facts.driversNotReady?.contains("Go Back") == false)
         facts.earlier = "0.1.4"
-        #expect(facts.driversNotReady?.contains("go back to before the update") == true)
+        #expect(facts.driversNotReady?.contains("open General, then Software Update, and choose Go Back") == true)
     }
 
     @Test func aPCWithoutTheServiceIsToldSo() {
