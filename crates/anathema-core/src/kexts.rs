@@ -541,6 +541,7 @@ mod tests {
         assert_eq!(on(&[(0x8086, 0x095a), (0x8086, 0x0412)]), ["AnathemaHSW"]);
         assert_eq!(on(&[(0x1002, 0x1638)]), ["AnathemaRadeon"]);
         assert!(on(&[(0x1002, 0x1114)]).is_empty(), "the Radeon 860M is left alone, yet on trial");
+        assert!(on(&[(0x1002, 0x15e7)]).is_empty(), "Barcelo is left alone, yet on trial");
         assert_eq!(untried_of(all().iter(), &d, None, &[]), ["AnxWiFi80211", "AnathemaRadeon", "AnathemaHSW"], "an unknown PC");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -573,7 +574,8 @@ mod tests {
         let off = &all().iter().find(|k| k.name == "AnathemaRadeon").unwrap().off;
         assert_eq!(pci_ids("AnathemaRadeon").into_iter().filter(|id| !off.contains(id)).collect::<Vec<_>>(), [(0x1002, 0x1638)]);
         let desk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/m27/kext/shared/radeon_desk.h")).unwrap();
-        assert!(desk.contains("return vendor == 0x1002 && device == 0x1638;"), "the driver itself takes the screen of other chips too");
+        assert!(desk.contains("return (vendor == 0x1002 && device == 0x1638) || (radeonBarcelo(vendor, device) && radeonBarceloAsked());"), "the driver itself takes the screen of other chips too");
+        assert!(crate::check::gpu(0x1002, 0x15e7).1.contains("only with the boot argument radeonbarcelo=1"));
         let p = plist_of("AnathemaRadeon");
         for q in p.as_dictionary().unwrap()["IOKitPersonalities"].as_dictionary().unwrap().values().map(|q| q.as_dictionary().unwrap()) {
             assert!(q.contains_key("IOPCIMatch") && !q.contains_key("IOPCIClassMatch") && !q.contains_key("IONameMatch"), "{q:?}");
