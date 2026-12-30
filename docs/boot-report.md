@@ -277,6 +277,13 @@ Whitespace-separated tokens, kernel VAs in hex:
 | `stay`: without them until the user turns them on | `stay` | `stay` | `stay` |
 | `spent`: they were not the cause, all drivers | `no` | `spent` | the rule for panics counts it |
 
+Two more lines are about panics, whatever `safe` says:
+
+- `bad`: the drivers named by the panic of the last start, if nobody had closed that start.
+- `off`: drivers that stay out until the user turns them on. A driver gets there when it is named by the panics of two starts in a row that nobody had closed, or when macOS panicked with it, a start without it was good, and the next one with it panicked again. `sd`, `usb1` and `usb2` never get there.
+
+A start without a new panic, an update and `use-all` empty `bad`; only `use-all` and Turn On (and Try Again for a new driver) empty `off`. A panic in a start that was closed doesn't count for `off`: the rule for panics leaves the driver out of one start after three in a row, as it does with a macOS that closes no starts. If the record can't be written, nothing new is counted or left out, and what is in `off` stays out.
+
 When every graphics driver is left out, that start also gets `anametal=0`, and `anametal=`, `anaiop=` and `anvgpu3d=` from the user's boot arguments are ignored for it. The file with the arguments stays as it is.
 
 A start that panicked is judged by the rule for panics only, so no start counts twice. A start that tries an update or a driver for the first time is not marked: those have their own way back. A record that is torn or can't be read means a usual start. The loader's lines begin with `safe start:` or `panic loop:`; `anathema-driver list` says what is left out, `anathema-driver use-all` turns everything on from the next restart.

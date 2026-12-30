@@ -21,6 +21,7 @@ aot_swhook.c U _abort
 aot_swhook.c U _aot_call_generic
 aot_swhook.c U _aot_cpu
 aot_swhook.c U _aot_enter_arm
+aot_swhook.c U _aot_env
 aot_swhook.c U _aot_is_entry
 aot_swhook.c U _aot_name
 aot_swhook.c U _aot_peek
@@ -31,7 +32,6 @@ aot_swhook.c U _aot_xcall_ret
 aot_swhook.c U _dladdr
 aot_swhook.c U _dlsym
 aot_swhook.c U _free
-aot_swhook.c U _getenv
 aot_swhook.c U _getpid
 aot_swhook.c U _mach_absolute_time
 aot_swhook.c U _mach_task_self_
@@ -115,6 +115,7 @@ aot_rt.c T _aot_dczva
 aot_rt.c T _aot_dyld_lazy_load
 aot_rt.c T _aot_enter_arm
 aot_rt.c T _aot_enter_c
+aot_rt.c T _aot_env
 aot_rt.c T _aot_err
 aot_rt.c T _aot_fatal_call
 aot_rt.c T _aot_fell
@@ -215,11 +216,15 @@ aot_rt.c U _fopen
 aot_rt.c U _free
 aot_rt.c U _frexp
 aot_rt.c U _fscanf
+aot_rt.c U _getegid
 aot_rt.c U _getenv
+aot_rt.c U _geteuid
+aot_rt.c U _getgid
 aot_rt.c U _getpid
 aot_rt.c U _getppid
 aot_rt.c U _getsectiondata
 aot_rt.c U _getuid
+aot_rt.c U _issetugid
 aot_rt.c U _ldexp
 aot_rt.c U _mach_absolute_time
 aot_rt.c U _mach_port_deallocate
@@ -302,6 +307,7 @@ aot_abi.c T _aot_call_csig_va
 aot_abi.c T _aot_call_fmt
 aot_abi.c T _aot_call_imp
 aot_abi.c T _aot_call_pairs
+aot_abi.c T _aot_call_swiftpkxi
 aot_abi.c T _aot_call_swiftxi
 aot_abi.c T _aot_call_vafmt
 aot_abi.c T _aot_call_valist
@@ -350,8 +356,10 @@ aot_abi.c U ___memcpy_chk
 aot_abi.c U ___strlcpy_chk
 aot_abi.c U _abort
 aot_abi.c U _aot_call_generic
+aot_abi.c U _aot_call_swiftpk
 aot_abi.c U _aot_call_vaint
 aot_abi.c U _aot_cpu
+aot_abi.c U _aot_env
 aot_abi.c U _aot_err
 aot_abi.c U _aot_fenv
 aot_abi.c U _aot_find_fn
@@ -367,7 +375,6 @@ aot_abi.c U _calloc
 aot_abi.c U _dlsym
 aot_abi.c U _dprintf
 aot_abi.c U _free
-aot_abi.c U _getenv
 aot_abi.c U _mach_task_self_
 aot_abi.c U _mach_vm_read_overwrite
 aot_abi.c U _malloc
@@ -410,13 +417,13 @@ aot_eh.c U _aot_enter
 aot_eh.c U _aot_enter_end
 aot_eh.c U _aot_enter_typed
 aot_eh.c U _aot_enter_typed_end
+aot_eh.c U _aot_env
 aot_eh.c U _aot_err
 aot_eh.c U _aot_name
 aot_eh.c U _aot_xcall
 aot_eh.c U _aot_xcall_end
 aot_eh.c U _aot_xcall_land
 aot_eh.c U _dladdr
-aot_eh.c U _getenv
 aot_eh.c U _memcpy
 aot_eh.c U _strlen
 aot_eh.c U _unw_get_proc_info

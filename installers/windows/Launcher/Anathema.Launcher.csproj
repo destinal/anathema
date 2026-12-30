@@ -13,7 +13,7 @@
     <AssemblyTitle>Anathema USB Installer</AssemblyTitle>
     <Product>Anathema USB Installer</Product>
     <Company>Anathema</Company>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <DebugType>none</DebugType>
     <!-- no Anathema.exe.config beside it -->

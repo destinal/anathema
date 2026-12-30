@@ -51,6 +51,8 @@ echo "== AnathemaACPIPlatform/ssealign/tests/run.sh"
 bash "$K/AnathemaACPIPlatform/ssealign/tests/run.sh" 5000 30
 echo "== AnathemaDriveGuard/tests/run.sh"
 bash "$K/AnathemaDriveGuard/tests/run.sh"
+echo "== AnathemaUSBTrackpad/test.sh"
+CC=clang CXX=clang++ bash "$K/AnathemaUSBTrackpad/test.sh"
 echo "== AnathemaAMFI/tests/run.sh"
 ANX_SANITIZE=1 bash "$K/AnathemaAMFI/tests/run.sh"
 echo "== AnathemaSandbox/tests/run.sh"

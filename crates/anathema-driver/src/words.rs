@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 
+pub const AFTER_RETRY: &str = "Restart this PC to try it. If the screen stays black, hold the power button until the PC turns off, then turn it on again: that start is without the driver.";
+
 pub const WARNING: &str = "This driver is not from Anathema. It will have full control of this PC, including your files and passwords.\nAdd it only if you trust its maker.";
 
 fn names(v: &Value) -> String {
@@ -59,6 +61,7 @@ pub fn fault(v: &Value) -> String {
         "no-boot-partition" => "Anathema's boot partition wasn't found.".into(),
         "not-in-trial" => "\"keep\" works only while the driver is being tried, after the restart.".into(),
         "trial-running" => "Another driver is being tried right now. Keep or remove it first.".into(),
+        "nothing-left-out" => "No new driver of this PC is turned off. To use drivers again that were left out after bad starts, type: anathema-driver use-all".into(),
         "unknown-driver" => "There is no added driver with this name. This shows them all: anathema-driver list".into(),
         "several-named" => format!("More than one driver has this name. Say which one by its id: {}", v["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
         "all-in-use" => "No drivers are left out of this start.".into(),
@@ -171,12 +174,21 @@ pub fn listed(all: &[&str]) -> String {
 /// Why this start is without some drivers. There may be no network in it: all that is to be done stands here.
 pub fn left_out(l: &Value) -> Option<(String, String, bool)> {
     let names = |k: &str| listed(&l[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>());
-    let (mut what, added) = (names("drivers"), names("added"));
+    let off = names("off");
+    // those come back by themselves, the ones in `off` don't
+    let back: Vec<&str> = l["drivers"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter(|d| l["why"] == "stay" || !l["off"].as_array().is_some_and(|o| o.iter().any(|o| o == d))).collect();
+    let (mut what, added) = (listed(&back), names("added"));
     if !added.is_empty() {
         what += &format!(". It is also without {added}, which you added");
     }
     let by_hand = "open Terminal and type:\n\nanathema-driver use-all\n\nThen restart. Or open Anathema in Applications and click Turn On.";
-    Some(match l["why"].as_str()? {
+    let (title, text, wrong) = match l["why"].as_str()? {
+        "twice" => return Some((
+            "Some drivers are off".into(),
+            format!("macOS stopped more than once while it was starting, and the drivers for {off} are the likely cause. They are off until you turn them on. Everything else is in use.\n\nTo turn them on, {by_hand} If macOS then stops twice in a row again, they are off again."),
+            true,
+        )),
         "once" => (
             "This start is without some drivers".into(),
             format!("The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for {what}. There may be no network and no sound.\n\nYou don't have to do anything: the next restart uses them again. If that one goes wrong too, they stay off until you turn them on."),
@@ -189,7 +201,7 @@ pub fn left_out(l: &Value) -> Option<(String, String, bool)> {
         ),
         "stay" => (
             "Some drivers are off".into(),
-            format!("Twice this PC didn't get as far as the desktop with all drivers, and without some it did. The drivers for {what} are off until you turn them on. There may be no network and no sound.\n\nTo turn them on, {by_hand}"),
+            format!("Twice this PC didn't get as far as the desktop with all drivers, or it was turned off or lost its power before that. The drivers for {what} are off until you turn them on. There may be no network and no sound.\n\nTo turn them on, {by_hand}"),
             true,
         ),
         _ => (
@@ -197,7 +209,9 @@ pub fn left_out(l: &Value) -> Option<(String, String, bool)> {
             format!("macOS stopped several times in a row while it was starting. This start leaves out the drivers for {what}.\n\nYou don't have to do anything: the next restart uses them again."),
             true,
         ),
-    })
+    };
+    let more = if off.is_empty() || l["why"] == "stay" { String::new() } else { format!("\n\nThe drivers for {off} stay off after that. To turn them on, {by_hand}") };
+    Some((title, text + &more, wrong))
 }
 
 #[cfg(test)]

@@ -660,3 +660,42 @@ fn a_file_name_cannot_forge_log_lines() {
     assert!(log.contains("FORGED"), "{log}");
     assert!(!log.lines().any(|l| l.starts_with("FORGED")), "{log}");
 }
+
+/// Cut at any write while drivers or a request are staged, the next start of the helper has no space lost and no folder
+/// that shows old bytes. Both folders are made on the way, and grow.
+#[test]
+fn no_cut_in_staging_loses_space() {
+    let names: Vec<String> = (0..6).map(|i| format!("a-driver-with-a-longer-name-{i}.kext.tar")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &[7u8; 900][..])).collect();
+    for wanted in [false, true] {
+        let mut r = Rig { env: Env::new(), esp: Opener::new(standard_fat(fatfs::FatType::Fat16)) };
+        turn_on(&r.env);
+        let space = r.env.root().join("Library/Anathema/boot-space");
+        r.esp.watch = vec![space.clone()];
+        let before = r.esp.mem.deep_clone();
+        let out = if wanted {
+            let dir = staged_build(&r, "0.2.0", Some("26C62"));
+            r.updater().want_build(dir.to_str().unwrap())
+        } else {
+            r.stage_all("1.2.0", &files)
+        };
+        assert_eq!(out, Outcome::Done, "{}", r.message());
+        assert!(!space.exists(), "the record of a job that is done");
+        let lost = |m: &Mem| anathema_fat::Fat::open(Opener::new(m.clone()).open().unwrap()).unwrap().lost();
+        assert_eq!(lost(&r.esp.mem), Ok(0));
+        let mut worst = 0;
+        let seen = cuts_of(&before, &r.esp, &mut |at, m, files| {
+            worst = worst.max(lost(m).unwrap_or(0));
+            let e = Env::new();
+            if let Some(s) = &files[0] {
+                fs::write(e.root().join("Library/Anathema/boot-space"), s).unwrap();
+            }
+            let op = Opener::new(m.clone());
+            let mut u = Updater::new(e.root(), key().verifying_key(), &op);
+            u.session = "boot-2".into();
+            u.confirm();
+            assert_eq!(lost(m), Ok(0), "wanted {wanted}, {at}");
+        });
+        assert!(seen > 50 && worst > 500, "{seen} {worst}");
+    }
+}

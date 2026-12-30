@@ -46,15 +46,19 @@ public struct DriverState: Decodable, Sendable, Equatable {
     }
     /// What this start does without, because starts before it went wrong.
     public struct LeftOut: Decodable, Sendable, Equatable {
-        /// `once`, `stay` (until somebody turns them on) or `panics`.
+        /// `once`, `stay` (until somebody turns them on), `panics`, `was`, or `twice` (only those in `off` are out).
         public var why: String
         public var drivers: [String]
+        /// Those that macOS stopped with twice in a row: out until somebody turns them on.
+        public var off: [String]?
         /// The names of the drivers a person added.
         public var added: [String]?
         public var new: Bool?
         /// They were turned on again, from the next restart.
         public var back: Bool?
     }
+    /// A new driver of Anathema that is out of the collection because the starts it was tried in failed.
+    public struct TurnedOff: Decodable, Sendable, Equatable { public var id, name: String }
     public var v: Int
     public var ready: Bool
     public var whyNot: String?
@@ -64,6 +68,10 @@ public struct DriverState: Decodable, Sendable, Equatable {
     public var notice: Notice?
     public var builtin: [BuiltIn]?
     public var leftOut: LeftOut?
+    /// Drivers of Anathema that are turned off because the last starts failed.
+    public var turnedOff: [TurnedOff]?
+    /// One more start with them is set up.
+    public var retryWaits: Bool?
 
     /// The state inside the answer to `try`, `keep`, `remove` or `cancel`.
     public static func parse(answer: Data) -> DriverState? {
@@ -84,6 +92,7 @@ public struct DriverState: Decodable, Sendable, Equatable {
         state.builtin = state.builtin?.map { var b = $0; b.name = shown(b.name); b.version = shown(b.version); return b }
         let noticed = state.notice?.name.map(shown)
         state.notice?.name = noticed
+        state.turnedOff = state.turnedOff?.map { var l = $0; l.name = shown(l.name); return l }
         let others = state.notice?.more?.map(shown)
         state.notice?.more = others
         let sitting = state.leftOut?.added?.map(shown)

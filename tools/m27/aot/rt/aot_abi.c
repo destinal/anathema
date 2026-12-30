@@ -1253,7 +1253,7 @@ static plan *make_plan(u64 self, u64 cls, u64 sel, void *m, u64 imp) {
         if (!simple) p->kind = P_TYPED;
         else if (packed_stack(&p->sig)) {
             p->kind = P_TYPED;
-            if (getenv("M27AOT_PLANLOG")) aot_err("m27aot: packed plan %s %s\n", sn ? sn : "?", enc);
+            if (aot_env("M27AOT_PLANLOG")) aot_err("m27aot: packed plan %s %s\n", sn ? sn : "?", enc);
         }
         else if (p->sig.ret.kind == K_INT && p->sig.ret.size < 4) p->kind = P_RETEXT;
         if (simple && sn && p->kind != P_TYPED) maybe_fmt(p, sn, enc);
@@ -1443,7 +1443,7 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup) {
     plan *p = own ? NULL : get_plan(sup ? 0 : self, cls, k.x[1]);
     aot_args_back(&k, c);
     static int trace = -1;
-    if (trace < 0) trace = getenv("AOT_TRACE") != NULL;
+    if (trace < 0) trace = aot_env("AOT_TRACE") != NULL;
     if (trace) {
         static const char *(*selname)(u64);
         static const char *(*clsname)(u64);
@@ -2563,6 +2563,20 @@ static void xi_back(void *how, u64 *r) {
     }
 }
 
+/* The registers of such a call, before and after it: how as for aot_call_swiftxi. */
+static void xi_args(cpu_t *c, u32 how) {
+    for (int i = 0; i < 8; i++) {
+        if (how >> i & 1) c->x[i] = xi_to_x86(c->x[i]);
+        if (how >> 13 & 1) c->x[i] = xi_data_to_x86(c->x[i]);
+    }
+    if (how >> 15 & 1 && how >> 8 & 0x4f) aot_when_back(c, xi_back, (void *)(u64)how);
+}
+static void xi_results(cpu_t *c, u32 how) {
+    if (how >> 15 & 1) return;
+    xi_back((void *)(u64)how, c->x);
+    if (how >> 12 & 1) xi_class_witnesses(c->x[0]);
+}
+
 /* A call to a native Swift function with such a reference in argument registers (how bits 0-7) or result registers
  * (bits 8-11), known from its mangled name (swiftxi.rs). Another translated image uses the arm rule itself.
  * Bit 12: the result is the new metadata of a generic class of the program. Bit 13: a Data? is among the arguments, bit 14:
@@ -2572,21 +2586,18 @@ void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
         aot_call_generic(c, target);
         return;
     }
-    for (int i = 0; i < 8; i++)
-        if (how >> i & 1) c->x[i] = xi_to_x86(c->x[i]);
-    if (how >> 13 & 1)
-        for (int i = 0; i < 8; i++) c->x[i] = xi_data_to_x86(c->x[i]);
-    if (how >> 15 & 1) {
-        if (how >> 8 & 0x4f) aot_when_back(c, xi_back, (void *)(u64)how);
-        aot_call_generic(c, target);
-        return;
-    }
+    xi_args(c, how);
     aot_call_generic(c, target);
-    for (int i = 0; i < 4; i++)
-        if (how >> (8 + i) & 1) c->x[i] = xi_to_arm(c->x[i]);
-    if (how >> 14 & 1)
-        for (int i = 0; i < 4; i++) c->x[i] = xi_data_to_arm(c->x[i]);
-    if (how >> 12 & 1) xi_class_witnesses(c->x[0]);
+    xi_results(c, how);
+}
+
+/* The same for a call whose arm64 stack arguments are packed as well (aot_rt.c). */
+void aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);
+void aot_call_swiftpkxi(cpu_t *c, u64 target, const unsigned short *pk, u32 n, u32 how) {
+    int ours = aot_is_entry(target);
+    if (!ours) xi_args(c, how);
+    aot_call_swiftpk(c, target, pk, n);
+    if (!ours) xi_results(c, how);
 }
 
 /* The value witnesses of a type laid out as one reference, with the arm rule. libswiftCore's builtin tables ($sBoWV a

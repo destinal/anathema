@@ -206,7 +206,8 @@ fn main() {
                 }
             }
             if let Some(cache) = opt(&args, "--cache") {
-                let _ = std::fs::create_dir_all(cache);
+                // not its parents: a test that has ended removed them, and nothing may make them again
+                let _ = std::fs::create_dir(cache);
             }
             replay(FETCH, speed, fail_at);
         }
@@ -258,8 +259,11 @@ fn main() {
             let out = std::path::Path::new(out);
             let esp = out.join("esp");
             let uuid = "5A1D2C3E-27C3-4B6F-9A10-26C62ANATHEM".replace("ANATHEM", "0DEC0DE");
-            let _ = std::fs::create_dir_all(esp.join("EFI/BOOT"));
-            let _ = std::fs::create_dir_all(esp.join("anathema"));
+            // one level at a time, below a folder that is there: a test that has ended removed it, and this child of
+            // its installation must not make it again
+            for d in [out.to_path_buf(), esp.clone(), esp.join("EFI"), esp.join("EFI/BOOT"), esp.join("anathema")] {
+                let _ = std::fs::create_dir(d);
+            }
             let _ = std::fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), b"fake loader");
             let _ = std::fs::write(esp.join("anathema/xkernel"), b"fake kernel");
             let _ = std::fs::write(esp.join("anathema/xkc.bin"), b"fake kernel collection");
