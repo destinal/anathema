@@ -858,6 +858,11 @@ pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()
     Ok(())
 }
 
+// its temp_dir() goes away after a panic too
+#[cfg(test)]
+#[path = "../../anathema-kc/tests/support/mod.rs"]
+mod support;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,7 +902,7 @@ mod tests {
     #[test]
     fn the_loader_uses_the_spare_collection_of_a_fresh_install() {
         use anathema_xboot::update::{undo_damaged, Outcome};
-        let d = std::env::temp_dir().join(format!("anx-spare-{}", std::process::id()));
+        let d = support::temp_dir("anx-spare");
         let a = d.join("anathema");
         fs::create_dir_all(&a).unwrap();
         fs::write(a.join("xkc.bin"), b"good").unwrap();
@@ -915,7 +920,7 @@ mod tests {
     #[test]
     fn every_driver_that_needs_firmware_goes_in_without_its_card() {
         let list: serde_json::Value = serde_json::from_str(include_str!("../data/firmware.json")).unwrap();
-        let d = std::env::temp_dir().join(format!("anathema-kc-fw-{}", std::process::id()));
+        let d = support::temp_dir("anathema-kc-fw");
         for k in kexts::all().iter().filter(|k| k.name != "AnathemaWiFi") {
             fs::create_dir_all(d.join(k.folder()).join("Contents")).unwrap();
             fs::write(d.join(k.folder()).join("Contents/Info.plist"), "<plist version=\"1.0\"><dict/></plist>").unwrap();
@@ -934,7 +939,7 @@ mod tests {
     /// The drives behind Intel's VMD can be members of a RAID: its driver goes in only with the guard that keeps macOS off those
     #[test]
     fn the_vmd_and_raid_drivers_need_the_drive_guard() {
-        let d = std::env::temp_dir().join(format!("anathema-kc-vmd-{}", std::process::id()));
+        let d = support::temp_dir("anathema-kc-vmd");
         let put = |k: &str, version: &str| {
             fs::create_dir_all(d.join(k).join("Contents")).unwrap();
             let x = format!("<plist version=\"1.0\"><dict><key>CFBundleVersion</key><string>{version}</string></dict></plist>");
@@ -1013,7 +1018,7 @@ mod tests {
     #[test]
     fn a_new_driver_that_stops_the_start_is_left_out_after_three() {
         use anathema_xboot::update::{check, undo_damaged, Outcome};
-        let d = std::env::temp_dir().join(format!("anx-untried-{}", std::process::id()));
+        let d = support::temp_dir("anx-untried");
         let a = d.join("anathema");
         fs::create_dir_all(&a).unwrap();
         fs::write(a.join("xkc.bin"), b"with the new driver").unwrap();
@@ -1043,7 +1048,7 @@ mod tests {
         for name in ["NVClean", "AnathemaHSW"] {
             let k = all.iter().find(|k| k.name == name).unwrap();
             assert!(k.on_trial() && new_drivers(&all).contains(&k.id), "{name}");
-            let d = std::env::temp_dir().join(format!("anx-screen-{name}-{}", std::process::id()));
+            let d = support::temp_dir(&format!("anx-screen-{name}"));
             let a = d.join("anathema");
             fs::create_dir_all(&a).unwrap();
             fs::write(a.join("xkc.bin"), b"with the graphics driver").unwrap();
@@ -1154,7 +1159,7 @@ mod tests {
     #[test]
     fn amfi_needs_a_usable_trust_cache() {
         use anathema_media::trustcache as tc;
-        let d = std::env::temp_dir().join(format!("anathema-kc-tc-{}", std::process::id()));
+        let d = support::temp_dir("anathema-kc-tc");
         fs::create_dir_all(&d).unwrap();
         let (list, kext) = (d.join("trustcache.bin"), d.join("AnathemaAMFI"));
         let mut image = b"code".to_vec();
@@ -1224,7 +1229,7 @@ mod tests {
         let (l1, l2) = (list(1), list(2));
         let had = [("com.apple.security.sandbox", "300.0"), ("net.summyt.anathema.re", "1.9.0")];
         let old = collection(&had, &l1);
-        let d = std::env::temp_dir().join(format!("anathema-kc-fits-{}", std::process::id()));
+        let d = support::temp_dir("anathema-kc-fits");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("old"), &old).unwrap();
         // through the command, as try-driver.sh runs it for a finished file
@@ -1267,7 +1272,7 @@ mod tests {
     #[test]
     fn a_complete_kdk_store_needs_no_server() {
         use anathema_media::blockstore::Store;
-        let dir = std::env::temp_dir().join(format!("anathema-kdkstore-{}", std::process::id()));
+        let dir = support::temp_dir("anathema-kdkstore");
         let _ = fs::remove_dir_all(&dir);
         // nothing listens there: any question to the server is an error
         let url = "http://127.0.0.1:1/kdk.dmg";
@@ -1320,7 +1325,7 @@ mod tests {
 
     #[test]
     fn anathemarge_needs_realteks_notice() {
-        let d = std::env::temp_dir().join(format!("anathema-rge-notice-{}", std::process::id()));
+        let d = support::temp_dir("anathema-rge-notice");
         fs::create_dir_all(&d).unwrap();
         realtek_notice(&d).expect("no AnathemaRGE, nothing to ask for");
         let c = d.join("AnathemaRGE.kext/Contents");
