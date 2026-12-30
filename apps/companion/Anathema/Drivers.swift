@@ -28,6 +28,7 @@ struct DriverRefusal: Equatable, Hashable {
         "update-first": "Anathema has to be updated first. Then this driver can be tried.",
         "download": "It couldn't be downloaded. Check your internet connection and try again.",
         "damaged-download": "The file from Anathema is damaged. Try again later.",
+        "no-answer": "The driver service isn't answering. Restarting your PC may help.",
         "list-bad": "It couldn't be checked that this driver is from Anathema, so nothing was added.",
         "list-old": "This PC has seen a newer list of drivers. Try again later.",
         "list-withdrawn": "This driver was withdrawn.",
@@ -51,6 +52,7 @@ enum DriverTrouble {
         switch code {
         case "descriptions-full": "There is no room for another driver. Remove one first."
         case "damaged-download": "The file from Anathema is damaged. Try again later."
+        case "no-answer": "The driver service isn't answering. Restarting your PC may help."
         case "password": "The password wasn't accepted. Try again."
         case "not-admin": "Only an administrator of this PC can add, keep or remove drivers."
         case "check-first": "Too much time has passed since the file was looked at. Add it again."
@@ -132,6 +134,8 @@ struct DriverFile: Identifiable, Equatable {
     var device: String?
     /// The driver that waited to be tried until this one took its place.
     var pushedOut: String?
+    /// The driver service didn't answer, so this says nothing about the file.
+    var unanswered = false
 
     var madeBy: String {
         if fromAnathema { return "Anathema" }
@@ -274,8 +278,7 @@ extension PCModel {
         lookingAt = .reading(offer.driver.name)
         Task {
             let file = await source.inspect(offer)
-            // closed meanwhile
-            if case .reading = lookingAt { lookingAt = .found(file) }
+            found(file)
         }
     }
 
@@ -308,9 +311,16 @@ extension PCModel {
         lookingAt = .reading(url.lastPathComponent)
         Task {
             let file = await source.inspect(url)
-            // closed meanwhile
-            if case .reading = lookingAt { lookingAt = .found(file) }
+            found(file)
         }
+    }
+
+    /// What came of looking at a file or an offer.
+    private func found(_ file: DriverFile) {
+        // the page stops offering what can't be done now
+        if file.unanswered { facts.driverServiceSilent = true }
+        // closed meanwhile
+        if case .reading = lookingAt { lookingAt = .found(file) }
     }
 
     private var whyNothingCanBeAdded: String {

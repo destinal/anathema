@@ -68,13 +68,16 @@ import Testing
         _ = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
         listen(fd, 1)
         let answer = Data(#"{"v":1,"ok":true,"state":{"v":1,"ready":false,"why_not":"no-boot-partition","restart_needed":false,"drivers":[],"notice":null}}"#.utf8) + Data([0x0A])
+        // every request gets it, also the question whether the service is there
         Thread.detachNewThread {
-            let client = accept(fd, nil, nil)
-            guard client >= 0 else { return }
-            var chunk = [UInt8](repeating: 0, count: 4096)
-            _ = recv(client, &chunk, chunk.count, 0)
-            _ = answer.withUnsafeBytes { send(client, $0.baseAddress, $0.count, 0) }
-            close(client)
+            while true {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { return }
+                var chunk = [UInt8](repeating: 0, count: 4096)
+                _ = recv(client, &chunk, chunk.count, 0)
+                _ = answer.withUnsafeBytes { send(client, $0.baseAddress, $0.count, 0) }
+                close(client)
+            }
         }
         let real = source(DriverService(socketPath: path, stateFile: URL(filePath: "/nowhere/state.json")))
         real.getDrivers = { nil }

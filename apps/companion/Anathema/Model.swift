@@ -64,7 +64,9 @@ struct PCFacts {
     var driverListFailed = false
     /// Why this installation can't add drivers: the service's code, and in words. Nil when it can.
     var driversNotReadyCode: String?
-    var driversNotReady: String? { driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) } }
+    var driversNotReady: String? {
+        driverServiceSilent ? DriverTrouble.sentence("no-answer") : driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) }
+    }
     var driverRestartNeeded = false
     var driverNotice: DriverNotice?
     var driversLeftOut: DriversLeftOut?
@@ -100,6 +102,8 @@ struct PCFacts {
     var graphics: GraphicsRecord?
     /// This PC has nothing that could add a driver.
     var noDriverService = false
+    /// It has, but the driver service doesn't answer.
+    var driverServiceSilent = false
     /// The engine's hardware report, for the copy on Help.
     var details = ""
     /// The installed system's version as install.json has it, for comparing with releases.

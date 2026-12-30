@@ -12,36 +12,67 @@ private func names(_ prefix: String) throws -> [String] {
 
 /// Stands in for the service: one connection, keeps what it was sent, answers with these bytes.
 nonisolated private final class FakeService: @unchecked Sendable {
+    /// `closes`: hangs up without a word. `silent`: never takes the connection. `refuses`: the socket is there, nobody listens.
+    enum Health { case well, closes, silent, refuses }
     let path = "/tmp/anathema-test-\(UInt32.random(in: 0...UInt32.max)).sock"
     private let fd: Int32
     private let lock = NSLock()
     private var got = Data()
     var received: Data { lock.withLock { got } }
+    private var state = Health.well
+    var health: Health {
+        get { lock.withLock { state } }
+        set { lock.withLock { state = newValue } }
+    }
 
     /// `expect` bytes are read after the first line before it answers. A nil answer waits for the other side to hang up.
-    init(answer: Data?, expect: Int = 0) {
+    /// The question whether it is there is answered on its own connection and not kept.
+    init(answer: Data?, expect: Int = 0, health: Health = .well) {
+        state = health
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let name = Array(path.utf8)
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: name) }
         _ = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        listen(fd, 1)
+        if health == .refuses { return }
+        listen(fd, 8)
+        if health == .silent { return }
         let server = fd
         Thread.detachNewThread { [self] in
-            let client = accept(server, nil, nil)
-            guard client >= 0 else { return }
-            var chunk = [UInt8](repeating: 0, count: 4096)
             while true {
-                let have = received
-                if let end = have.firstIndex(of: 0x0A), have.count - (end + 1) >= expect, answer != nil { break }
-                let n = recv(client, &chunk, chunk.count, 0)
-                if n <= 0 { break }
-                lock.withLock { got.append(contentsOf: chunk[0..<n]) }
+                let client = accept(server, nil, nil)
+                guard client >= 0 else { return }
+                let over = serve(client, answer: answer, expect: expect)
+                close(client)
+                if over { return }
             }
-            if let answer { _ = answer.withUnsafeBytes { send(client, $0.baseAddress, $0.count, 0) } }
-            close(client)
         }
+    }
+
+    /// True after the one request it is there for.
+    private func serve(_ client: Int32, answer: Data?, expect: Int) -> Bool {
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var have = Data()
+        func read() -> Bool {
+            let n = recv(client, &chunk, chunk.count, 0)
+            if n > 0 { have.append(contentsOf: chunk[0..<n]) }
+            return n > 0
+        }
+        func say(_ data: Data) { _ = data.withUnsafeBytes { Darwin.send(client, $0.baseAddress, $0.count, 0) } }
+        while !have.contains(0x0A), read() {}
+        if health == .closes { return false }
+        if String(decoding: have, as: UTF8.self).contains(#""do":"hello""#) {
+            say(Data((#"{"v":1,"ok":false,"code":"bad-request","detail":"unknown request hello"}"# + "\n").utf8))
+            return false
+        }
+        while true {
+            lock.withLock { got = have }
+            if let end = have.firstIndex(of: 0x0A), have.count - (end + 1) >= expect, answer != nil { break }
+            if !read() { break }
+        }
+        if let answer { say(answer) }
+        return true
     }
 
     var service: DriverService { DriverService(socketPath: path, stateFile: URL(filePath: "/nowhere/state.json")) }
@@ -429,6 +460,57 @@ nonisolated private final class Steps: @unchecked Sendable {
             guard case .refused(let why) = file.verdict else { Issue.record("not refused"); return }
             #expect(why.sentence == sentence)
         }
+    }
+
+    private let silentSentence = "The driver service isn't answering. Restarting your PC may help."
+
+    @Test func aServiceThatDoesNotAnswerIsSaidAndNothingIsOfferedToTry() async {
+        for health in [FakeService.Health.refuses, .closes, .silent] {
+            let fake = FakeService(answer: nil, health: health)
+            var service = fake.service
+            service.patience = .milliseconds(300)
+            let model = offering(service, release: released)
+            await model.openDrivers()
+            model.facts.administrator = true
+            #expect(model.facts.driversNotReady == silentSentence, "\(health)")
+            #expect(!model.canAddDrivers && !model.facts.noDriverService, "\(health)")
+            withExtendedLifetime(fake) {}
+        }
+        // one that answers, and then none at all: each says what it did before
+        let fake = FakeService(answer: nil)
+        let well = offering(fake.service, release: released)
+        await well.openDrivers()
+        #expect(well.facts.driversNotReady == nil)
+        let none = offering(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json")), release: released)
+        await none.openDrivers()
+        #expect(none.facts.noDriverService && none.facts.driversNotReady == nil)
+    }
+
+    /// It can stop answering while the page is open.
+    @Test func theServiceIsAskedAgainBeforeATry() async {
+        let fake = FakeService(answer: nil)
+        let model = offering(fake.service, release: released)
+        let real = model.source as! RealSource
+        let downloaded = Steps()
+        real.downloadDriver = { driver, _, _ in downloaded.add(driver.name); return [] }
+        await model.openDrivers()
+        model.facts.administrator = true
+        #expect(model.facts.driversNotReady == nil)
+        fake.health = .closes
+        model.look(at: model.offers(withTest: false)[0])
+        await until("the answer") { if case .found = model.lookingAt { true } else { false } }
+        guard case .found(let file) = model.lookingAt, case .refused(let why) = file.verdict else { Issue.record("not refused"); return }
+        #expect(why.sentence == silentSentence && downloaded.seen.isEmpty)
+        #expect(model.facts.driversNotReady == silentSentence)
+
+        model.facts.driverServiceSilent = false
+        var checked = DriverFile(name: "Mine", identifier: "org.mine", version: "1", fileName: "m.zip", maker: nil, bytes: 1, verdict: .unknown)
+        checked.sha256 = String(repeating: "a", count: 64)
+        model.lookingAt = nil
+        model.tryDriver(checked)
+        await until("the answer") { if case .failed = model.lookingAt { true } else { false } }
+        guard case .failed(_, let sentence, _) = model.lookingAt else { return }
+        #expect(sentence == silentSentence && model.facts.driversNotReady == silentSentence)
     }
 
     @Test func anOlderServiceSaysAnathemaHasToBeUpdated() async {

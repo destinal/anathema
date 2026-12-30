@@ -177,6 +177,8 @@ public final class DriverCall: @unchecked Sendable {
 public struct DriverService: Sendable {
     public var socketPath: String
     public var stateFile: URL
+    /// How long the service has to say anything at all, for `answers`.
+    public var patience: Duration = .seconds(5)
 
     public init(socketPath: String = "/var/run/net.summyt.anathema.driver.sock",
                 stateFile: URL = URL(filePath: "/Library/Anathema/Drivers/state.json")) {
@@ -199,6 +201,21 @@ public struct DriverService: Sendable {
     public func state() -> DriverState? {
         guard let data = try? Data(contentsOf: stateFile), data.count < 1 << 20 else { return nil }
         return DriverState.parse(data)
+    }
+
+    /// Whether something answers behind the socket. It is asked for something it turns down at once, so nothing is read for
+    /// it and no other request is waited for. Refused, closed without a word and silence all mean no.
+    public func answers() async -> Bool {
+        let call = DriverCall(), limit = patience
+        let tired = Task { try await Task.sleep(for: limit); call.cancel() }
+        defer { tired.cancel() }
+        do {
+            _ = try await ask(["do": "hello"], call: call)
+            return true
+        } catch {
+            // the codes of this side for a connection that came to nothing; any other one is the service's answer
+            return (error as? DriverFault).map { !["internal", "cancelled"].contains($0.code) } ?? false
+        }
     }
 
     public struct File: Sendable, Equatable {

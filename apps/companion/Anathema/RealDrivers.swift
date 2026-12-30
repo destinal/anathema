@@ -8,12 +8,14 @@ extension RealSource {
     func openDrivers(_ model: PCModel, again: Bool) async {
         guard driversOffered else { return }
         readDrivers(model)
+        let silent = await lookForService()
+        show(on: &model.facts)
         // no state file yet: the service knows, a guess would not
-        if drivers.isThere, drivers.state() == nil, let answer = try? await drivers.ask(["do": "state"]),
+        if drivers.isThere, !silent, drivers.state() == nil, let answer = try? await drivers.ask(["do": "state"]),
            let state = DriverState.parse(answer: answer) {
             apply(state, to: &model.facts)
         }
-        if drivers.isThere, model.facts.administrator, !model.facts.addedDrivers.isEmpty, model.facts.driverServiceReport == nil {
+        if drivers.isThere, !silent, model.facts.administrator, !model.facts.addedDrivers.isEmpty, model.facts.driverServiceReport == nil {
             model.facts.driverServiceReport = await serviceReport()
         }
         if again || listAsked.map({ Date.now.timeIntervalSince($0) >= 3600 }) ?? true { await askForDrivers(model) }
@@ -35,7 +37,14 @@ extension RealSource {
         show(on: &model.facts)
     }
 
+    /// Whether the service is there to be asked but doesn't answer. Without a socket there is none, which is said differently.
+    private func lookForService() async -> Bool {
+        serviceSilent = drivers.isThere ? !(await drivers.answers()) : false
+        return serviceSilent
+    }
+
     private func show(on facts: inout PCFacts) {
+        facts.driverServiceSilent = serviceSilent
         facts.driverOffers = offers
         facts.driverListFailed = listFailed
         if Self.systemTooOld(facts.system) != nil { facts.driversNotReadyCode = "system-too-old" }
@@ -109,11 +118,13 @@ extension RealSource {
         self.call = call
         do {
             let files = try await Task.detached { try DriverService.files(of: url) }.value
+            if await lookForService() { throw DriverFault("no-answer") }
             let answer = try await drivers.ask(["do": "check", "name": url.lastPathComponent], files: files, call: call)
             guard let check = DriverCheck.parse(answer) else { return file }
             return Self.file(from: check, fileName: url.lastPathComponent)
         } catch let fault as DriverFault {
             file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code))
+            file.unanswered = fault.code == "no-answer"
             return file
         } catch {
             file.verdict = .refused(DriverRefusal(code: "damaged"))
@@ -132,6 +143,8 @@ extension RealSource {
         let call = DriverCall()
         self.call = call
         do {
+            // before anything is downloaded for it
+            if await lookForService() { throw DriverFault("no-answer") }
             let files = try await downloadDriver(driver, release, folder)
             let answer = try await drivers.ask(["do": "check-listed"], files: files, call: call)
             // only the service says it is from Anathema, and nothing that it doesn't say so about goes on from here
@@ -146,6 +159,7 @@ extension RealSource {
             // a service from before this doesn't know the request
             file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code == "bad-request" ? "update-first" : fault.code,
                                                                                  said: DriverTrouble.sentence(fault.code)))
+            file.unanswered = fault.code == "no-answer"
             return file
         } catch {
             return file
@@ -185,6 +199,10 @@ extension RealSource {
             self.call = call
             Task {
                 do {
+                    if await lookForService() {
+                        model.facts.driverServiceSilent = true
+                        throw DriverFault("no-answer")
+                    }
                     let answer = try await changing(["do": "try", "sha256": file.sha256], call: call) { step in
                         Task { @MainActor in if case .adding = model.lookingAt { model.lookingAt = .adding(file, step: Self.step(step)) } }
                     }

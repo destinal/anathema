@@ -28,6 +28,8 @@ final class RealSource: PCSource {
     var offers: [DriverOffer]?
     var listAsked: Date?
     var listFailed = false
+    /// The driver service didn't answer when it was last tried.
+    var serviceSilent = false
     /// The driver service's own request that is under way.
     var call: DriverCall?
     var askedAboutDrivers = false
