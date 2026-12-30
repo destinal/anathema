@@ -218,11 +218,11 @@ extension RealSource {
                 }
             }
         case .keepDriver(let driver):
-            change(["do": "keep", "id": driver.id], password: true, model)
+            change(["do": "keep", "id": driver.id], of: driver, password: true, model)
         case .removeDriver(let driver):
             // one that only waits is taken back without a password, one that is off is only taken off the list
-            if driver.state == .waiting { change(["do": "cancel"], password: false, model) }
-            else { change(["do": "remove", "id": driver.id], password: !driver.state.isOff, model) }
+            if driver.state == .waiting { change(["do": "cancel"], of: driver, password: false, model) }
+            else { change(["do": "remove", "id": driver.id], of: driver, password: !driver.state.isOff, model) }
         case .readDriverNotice(let n):
             defaults.set(n, forKey: "driverNoticeRead")
         case .useAllDrivers:
@@ -250,11 +250,21 @@ extension RealSource {
         }
     }
 
-    private func change(_ request: [String: any Sendable], password: Bool, _ model: PCModel) {
+    /// The steps of keeping or removing one that is there already.
+    static func changeStep(_ progress: String) -> String {
+        progress == "building" ? "Putting your other drivers together again. This can take a minute." : step(progress)
+    }
+
+    /// `of`: the row that says how far it is.
+    private func change(_ request: [String: any Sendable], of driver: AddedDriver? = nil, password: Bool, _ model: PCModel) {
         model.facts.driverProblem = nil
+        if let driver { model.changingDriver = DriverChange(id: driver.id, step: Self.changeStep("")) }
         Task {
+            defer { if driver != nil { model.changingDriver = nil } }
             do {
-                let answer = password ? try await changing(request, call: DriverCall()) { _ in }
+                let answer = password ? try await changing(request, call: DriverCall(), progress: { step in
+                    Task { @MainActor in model.changingDriver?.step = Self.changeStep(step) }
+                })
                     : try await drivers.ask(request)
                 take(answer, model)
             } catch {

@@ -35,8 +35,12 @@ enum Snapshots {
             await picture("Drivers empty")
             pc.tryDriver(files[0]); await picture("Drivers waiting")
             pc.restartForDrivers(); await picture("Drivers trying")
+            pc.changingDriver = DriverChange(id: pc.facts.addedDrivers[0].id, step: RealSource.changeStep("password")); await picture("Drivers keeping")
+            pc.changingDriver = nil
             pc.keepDriver(pc.facts.addedDrivers[0]); pc.tryDriver(files[1]); pc.driverStartedBadly()
             await picture("Drivers kept and left out")
+            pc.changingDriver = DriverChange(id: pc.facts.addedDrivers.first { $0.state == .kept }?.id ?? "", step: RealSource.changeStep("building")); await picture("Drivers removing")
+            pc.changingDriver = nil
             UserDefaults.standard.set(true, forKey: "showTestDrivers")
             let other = Demo(); other.go(.drivers)
             await save(DriversPage().formStyle(.grouped).environment(other).environment(log), CGSize(width: 508, height: 900), after: 0.5, folder, "Drivers with test")

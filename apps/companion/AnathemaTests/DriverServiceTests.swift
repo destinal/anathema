@@ -13,7 +13,10 @@ private func names(_ prefix: String) throws -> [String] {
 /// Stands in for the service: one connection, keeps what it was sent, answers with these bytes.
 nonisolated private final class FakeService: @unchecked Sendable {
     /// `closes`: hangs up without a word. `silent`: never takes the connection. `refuses`: the socket is there, nobody listens.
-    enum Health { case well, closes, silent, refuses }
+    /// `holds`: says its answer and stays on the line until `letGo`.
+    enum Health { case well, closes, silent, refuses, holds }
+    private let held = DispatchSemaphore(value: 0)
+    func letGo() { held.signal() }
     let path = "/tmp/anathema-test-\(UInt32.random(in: 0...UInt32.max)).sock"
     private let fd: Int32
     private let lock = NSLock()
@@ -72,6 +75,7 @@ nonisolated private final class FakeService: @unchecked Sendable {
             if !read() { break }
         }
         if let answer { say(answer) }
+        if health == .holds { held.wait() }
         return true
     }
 
@@ -329,6 +333,41 @@ nonisolated private final class Steps: @unchecked Sendable {
         try await Task.sleep(for: .milliseconds(300))
         call.cancel()
         #expect(await asking.value == "cancelled")
+    }
+
+    /// The service's whole answer about a file it can't unpack: nothing but the reason.
+    @Test func aFileThatCannotBeUnpackedSaysWhy() async throws {
+        let zip = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).zip")
+        try Data("no zip".utf8).write(to: zip)
+        defer { try? FileManager.default.removeItem(at: zip) }
+        for code in ["damaged", "several", "none", "not-a-driver", "too-big"] {
+            let answer = #"{"v":1,"ok":true,"sha256":null,"drivers":[],"refused":{"code":"\#(code)","count":1,"names":["a reason"]}}"#
+            let fake = FakeService(answer: Data((answer + "\n").utf8), expect: 6)
+            let file = await source(fake.service).inspect(zip)
+            guard case .refused(let why) = file.verdict else { Issue.record("\(code): not refused"); continue }
+            #expect(why.code == code && why.sentence == DriverRefusal.sentences[code] && !file.usable)
+            #expect(file.name == zip.lastPathComponent)
+        }
+        // one that isn't refused has to say everything
+        #expect(DriverCheck.parse(Data(#"{"v":1,"ok":true,"sha256":null,"drivers":[],"refused":null}"#.utf8)) == nil)
+    }
+
+    @Test func keepAndRemoveSayHowFarTheyAre() async throws {
+        let file = DriverFile(name: "Mine", identifier: "org.mine", version: "1", fileName: "m.zip", maker: nil, bytes: 1, verdict: .unknown)
+        let kept = AddedDriver(file: file, state: .kept, added: .now)
+        let fake = FakeService(answer: Data((#"{"progress":"building"}"# + "\n").utf8), health: .holds)
+        let model = PCModel(source: source(fake.service))
+        model.removeDriver(kept)
+        #expect(model.changingDriver == DriverChange(id: kept.id, step: "One moment."))
+        await until("the step") { model.changingDriver?.step.hasPrefix("Putting your other drivers together") == true }
+        // a second click changes nothing while it runs
+        model.keepDriver(AddedDriver(file: DriverFile(name: "Other", identifier: "org.other", version: "1", fileName: "", maker: nil, bytes: 1, verdict: .unknown), state: .trying, added: .now))
+        model.useAllDrivers()
+        #expect(model.changingDriver?.id == kept.id)
+        fake.letGo()
+        await until("the end") { model.changingDriver == nil }
+        #expect(model.facts.driverProblem != nil)
+        #expect(RealSource.changeStep("writing") == RealSource.step("writing"))
     }
 
     @Test func aFileThatIsNoDriverIsNotSent() async throws {

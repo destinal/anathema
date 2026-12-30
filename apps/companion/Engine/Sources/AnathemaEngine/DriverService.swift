@@ -123,6 +123,26 @@ public struct DriverCheck: Decodable, Sendable, Equatable {
     public var warnings: [String]
     public var size: Int64?
 
+    private enum CodingKeys: String, CodingKey { case sha256, drivers, maker, refused, replaces, fitsThisPc, device, warnings, size }
+
+    /// Of a file that could not even be unpacked the service says only why. Every other answer has to be whole.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let refused = try c.decodeIfPresent(DriverRefused.self, forKey: .refused)
+        self.refused = refused
+        func value<T: Decodable>(_ key: CodingKeys, unread: T) throws -> T {
+            refused == nil ? try c.decode(T.self, forKey: key) : try c.decodeIfPresent(T.self, forKey: key) ?? unread
+        }
+        sha256 = try value(.sha256, unread: "")
+        drivers = try value(.drivers, unread: [])
+        maker = try value(.maker, unread: DriverMaker(anathema: false, signer: nil))
+        replaces = try value(.replaces, unread: [])
+        fitsThisPc = try value(.fitsThisPc, unread: "unknown")
+        warnings = try value(.warnings, unread: [])
+        device = try c.decodeIfPresent(String.self, forKey: .device)
+        size = try c.decodeIfPresent(Int64.self, forKey: .size)
+    }
+
     public static func parse(_ data: Data) -> DriverCheck? {
         guard var check = try? DriverService.decoder.decode(DriverCheck.self, from: data) else { return nil }
         check.drivers = check.drivers.map { var k = $0; k.name = shown(k.name); k.version = shown(k.version); k.id = shown(k.id); return k }
