@@ -95,8 +95,9 @@ fn size_later(c: &mut dyn Config, bar: u8) -> Option<u64> {
     Some(small.map_or(now, |s| s.min(now)))
 }
 
-pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
-    let mut out = Survey::default();
+pub mod bar32;
+
+fn functions(pci: &mut dyn Pci, first: u8, last: u8) -> Vec<(Bdf, bool)> {
     let mut found: Vec<(Bdf, bool)> = Vec::new();
     for b in first..=last {
         for d in 0..32 {
@@ -115,6 +116,12 @@ pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
             }
         }
     }
+    found
+}
+
+pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
+    let mut out = Survey::default();
+    let found = functions(pci, first, last);
     // buses behind each bridge, nothing if the firmware left it without
     let behind = |pci: &mut dyn Pci, at: Bdf| {
         let r = pci.read32(at, 0x18);

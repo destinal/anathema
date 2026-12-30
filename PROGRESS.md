@@ -80,6 +80,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-29
 
+- [Optional XTX BAR32 records](docs/gpu-development.md#check-the-xtx-memory-window-in-a-loader-log) compare the allocation before the PCI survey and after ReBAR handling. Tested with synthetic PCI functions and the driver checker. No boot on hardware with this change.
 - The Mac build check now leaves AnathemaRadeon to Linux. Its build script requires Linux. The [Radeon host tests](https://github.com/destinal/anathema-drivers/blob/67ab8e4a759d62d4fe528beb3c1718660678082b/.github/workflows/radeon.yml) run separately.
 
 ### 2026-12-28
