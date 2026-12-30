@@ -510,16 +510,18 @@ nonisolated private final class Steps: @unchecked Sendable {
             model.facts.administrator = true
             #expect(model.facts.driversNotReady == silentSentence, "\(health)")
             #expect(!model.canAddDrivers && !model.facts.noDriverService, "\(health)")
+            #expect(model.facts.driverOffers != nil && !model.offersTestSwitch, "\(health)")
             withExtendedLifetime(fake) {}
         }
         // one that answers, and then none at all: each says what it did before
         let fake = FakeService(answer: nil)
         let well = offering(fake.service, release: released)
         await well.openDrivers()
-        #expect(well.facts.driversNotReady == nil)
+        #expect(well.facts.driversNotReady == nil && well.offersTestSwitch)
         let none = offering(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json")), release: released)
         await none.openDrivers()
         #expect(none.facts.noDriverService && none.facts.driversNotReady == nil)
+        #expect(none.facts.driverOffers != nil && !none.offersTestSwitch)
     }
 
     /// It can stop answering while the page is open.

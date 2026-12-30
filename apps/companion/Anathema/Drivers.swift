@@ -269,6 +269,8 @@ extension PCModel {
         let loose = Set(looseOffers(withTest: withTest).map(\.id))
         return otherOffers(withTest: withTest).filter { !loose.contains($0.id) }
     }
+    /// The switch is for what could be tried. Without a driver service, or with a silent one, nothing can.
+    var offersTestSwitch: Bool { facts.driverOffers != nil && !facts.noDriverService && !facts.driverServiceSilent }
     /// How many more there are with test drivers shown.
     var testDriversForThisPC: Int { offers(withTest: true).filter { $0.driver.level == .test }.count }
 

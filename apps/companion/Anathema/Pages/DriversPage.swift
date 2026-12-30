@@ -149,7 +149,7 @@ struct DriversPage: View {
                     Button("Try Again") { Task { await model.openDrivers(again: true) } }
                 }
             }
-            if model.facts.driverOffers != nil {
+            if model.offersTestSwitch {
                 Toggle(isOn: $withTest.animation()) {
                     Text("Show test drivers")
                     Text(model.testDriversForThisPC == 0 ? "Not finished yet. There are none for this PC right now."
