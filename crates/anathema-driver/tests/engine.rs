@@ -390,6 +390,9 @@ fn kept_drivers_that_break_the_start_are_left_out() {
     assert_eq!(s.restart(true), Some(added::Kind::Kept));
     assert_eq!(s.restart(false), None);
     assert_eq!((s.states(), s.state()["notice"]["code"].clone()), (vec!["1.0 off-bad-starts false".to_string()], json!("off-bad-starts")));
+    // nothing says it is off once it is gone
+    let r = line(s.e.remove(&ADMIN, "org.example.mine", &Proof::None, &mut |_| {}));
+    assert!(r["ok"] == true && r["state"]["notice"].is_null(), "{r}");
 }
 
 /// The start is a good one, and minutes later the PC goes down.
@@ -2047,6 +2050,6 @@ fn a_driver_that_is_off_is_checked_again_from_what_was_added() {
     // nothing came back by looking
     assert_eq!(s.states(), ["1.0 off-bad-starts false"]);
     let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
-    assert!(t["ok"] == true && t["state"]["restart_needed"] == true, "{t}");
+    assert!(t["ok"] == true && t["state"]["restart_needed"] == true && t["state"]["notice"].is_null(), "{t}");
     assert_eq!(s.states(), ["1.0 waiting-for-restart false"]);
 }

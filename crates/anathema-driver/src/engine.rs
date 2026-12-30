@@ -590,7 +590,10 @@ impl<W: World> Engine<W> {
         }
         // only one can wait: whoever adds another is told which one it pushed out
         let pushed_out = s.drivers.iter().find(|d| d.state == store::WAITING && d.sha256 != sha).map(|d| d.shown_name().to_string());
-        s.drivers.retain(|d| d.state != store::WAITING && !(d.id == main.id && ![store::KEPT, store::REMOVING].contains(&d.state.as_str())));
+        let replaced = |d: &Driver| d.state == store::WAITING || d.id == main.id && ![store::KEPT, store::REMOVING].contains(&d.state.as_str());
+        let gone: Vec<Driver> = s.drivers.iter().filter(|d| replaced(d)).cloned().collect();
+        s.drivers.retain(|d| !replaced(d));
+        gone.iter().for_each(|d| s.unsay(d));
         let info = kexts[0].1.info.get("NSHumanReadableCopyright").and_then(Plist::as_str).map(short);
         s.drivers.push(Driver {
             id: main.id, name: main.name, version: main.version, file: fs::read_to_string(to.join("file")).unwrap_or_default(), sha256: sha.into(), anathema: listed.is_some(), listed,
@@ -689,7 +692,8 @@ impl<W: World> Engine<W> {
         let (id, was) = (s.drivers[i].id.clone(), s.drivers[i].state.clone());
         if was != store::ON_TRIAL && was != store::KEPT {
             let _changes = self.changing();
-            s.drivers.remove(i);
+            let gone = s.drivers.remove(i);
+            s.unsay(&gone);
             self.save(&s)?;
             self.sweep(&s);
             return self.answer(&s);

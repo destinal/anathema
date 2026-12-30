@@ -162,6 +162,22 @@ impl Store {
         self.notice_session = self.session.clone();
     }
 
+    /// `gone` left the list, or is being tried again: the notice no longer names it.
+    pub fn unsay(&mut self, gone: &Driver) {
+        let name = gone.shown_name();
+        let Some(n) = &mut self.notice else { return };
+        n.more.retain(|m| m != name);
+        if n.id != gone.id {
+            return;
+        }
+        if n.more.is_empty() {
+            self.notice = None;
+            return;
+        }
+        n.name = n.more.remove(0);
+        n.id = self.drivers.iter().find(|d| d.shown_name() == n.name).map_or_else(String::new, |d| d.id.clone());
+    }
+
     pub fn find(&self, name: &str, states: &[&str]) -> Option<usize> {
         let is = |d: &Driver| d.id.eq_ignore_ascii_case(name) || d.called(name.strip_suffix(".kext").unwrap_or(name));
         states.iter().find_map(|s| self.drivers.iter().position(|d| d.state == *s && is(d)))
