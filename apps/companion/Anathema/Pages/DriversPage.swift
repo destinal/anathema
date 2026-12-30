@@ -421,6 +421,8 @@ struct DriverSheet: View {
         switch file.verdict {
         case .fits(let part):
             Label { Text("Fits your \(part)") } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }.foregroundStyle(.secondary)
+        case .forThisPC:
+            Label { Text("Fits this PC") } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }.foregroundStyle(.secondary)
         case .noPart:
             Label { Text("This PC has no part it's made for, so it won't do anything here.") } icon: { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange) }.foregroundStyle(.secondary)
         case .unknown: Text("The file doesn't say whether it fits this PC.").foregroundStyle(.secondary)

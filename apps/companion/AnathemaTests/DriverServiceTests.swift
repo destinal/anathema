@@ -443,6 +443,24 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(String(decoding: fake.received, as: UTF8.self).contains(#""do":"check-listed""#))
     }
 
+    /// The release's rules put it on the page, so they say that it fits, also when the file says no such thing.
+    @Test func forAListedDriverTheReleaseSaysWhetherItFits() async throws {
+        let answer = String(decoding: try sample("check-cannot-tell.json"), as: UTF8.self).replacingOccurrences(of: #""anathema": false"#, with: #""anathema": true"#)
+        let wifi = Part.wifi("Broadcom BCM4360", .notYet).with(id: "pci:14e4:4359")
+        for (hardware, expected) in [([wifi], DriverFile.Verdict.fits("Broadcom BCM4360")), ([], .forThisPC)] {
+            let fake = FakeService(answer: Data((answer + "\n").utf8), expect: 5)
+            let model = offering(fake.service, release: released)
+            await model.openDrivers()
+            model.facts.administrator = true
+            model.situation = .fine
+            model.hardware = hardware
+            model.look(at: model.offers(withTest: false)[0])
+            await until("the answer") { if case .found = model.lookingAt { true } else { false } }
+            guard case .found(let file) = model.lookingAt else { return }
+            #expect(file.usable && file.verdict == expected, "\(file.verdict)")
+        }
+    }
+
     @Test func theServicesWordIsTheOnlyOneThatCounts() async throws {
         let (file, _) = await looked(at: String(decoding: try sample("check-fits.json"), as: UTF8.self), expect: 5)
         #expect(file?.usable == false && file?.fromAnathema == false)

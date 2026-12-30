@@ -113,7 +113,8 @@ struct DriverOffer: Equatable, Identifiable {
 
 /// What the tool found in a file, before anything is added.
 struct DriverFile: Identifiable, Equatable {
-    enum Verdict: Equatable { case fits(String), noPart, unknown, refused(DriverRefusal) }
+    /// `forThisPC`: the release says it fits, and there is no one part to name.
+    enum Verdict: Equatable { case fits(String), forThisPC, noPart, unknown, refused(DriverRefusal) }
     var id: String { identifier + version }
     let name, identifier, version, fileName: String
     /// Nil when the file doesn't say.
@@ -277,7 +278,11 @@ extension PCModel {
         go(.drivers)
         lookingAt = .reading(offer.driver.name)
         Task {
-            let file = await source.inspect(offer)
+            var file = await source.inspect(offer)
+            if file.listed != nil, file.usable {
+                // the release's rules put it on the page, so they say whether it fits, not what the file says about itself
+                file.verdict = parts.first { $0.hardwareID.map(offer.parts.contains) == true }.map { .fits($0.model) } ?? .forThisPC
+            }
             found(file)
         }
     }
