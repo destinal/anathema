@@ -781,6 +781,11 @@ mod uefi_app {
         }
     }
 
+    fn bar32_sample() -> Result<pci64::bar32::Sample, &'static str> {
+        let (ecam, first, last) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0).ok_or("no segment 0 MCFG")?;
+        pci64::bar32::sample(&mut EcamPci { ecam, first }, first, last)
+    }
+
     /// End of the RAM below 4 GiB, and what the memory map has besides RAM and devices
     fn memory_below_4g() -> (u64, Vec<pci64::Range>) {
         let Ok(mm) = boot::memory_map(MemoryType::LOADER_DATA) else { return (0, Vec::new()) };
@@ -921,10 +926,15 @@ mod uefi_app {
     }
 
     fn pci_location(pio: &mut PciIoLocation) -> Option<(u8, u8, u8)> {
+        let (_, bus, dev, func) = pci_location_and_segment(pio)?;
+        Some((bus as u8, dev as u8, func as u8))
+    }
+
+    fn pci_location_and_segment(pio: &mut PciIoLocation) -> Option<(usize, usize, usize, usize)> {
         let (mut seg, mut bus, mut dev, mut func) = (0usize, 0usize, 0usize, 0usize);
         let me: *mut PciIoLocation = pio;
         let st = unsafe { ((*me).get_location)(me, &mut seg, &mut bus, &mut dev, &mut func) };
-        st.is_success().then_some((bus as u8, dev as u8, func as u8))
+        st.is_success().then_some((seg, bus, dev, func))
     }
 
     // a look at a protocol the firmware's own drivers keep using
@@ -2558,9 +2568,34 @@ mod uefi_app {
         if !try_note.is_empty() {
             println!("{}", try_note.trim_end());
         }
+        // after a start that hung, stayed black or panicked again and again: what this one does without (panicloop.rs)
+        let left_out = {
+            use anathema_xboot::panicloop::{check, Start};
+            let panic = prev.as_ref().map(|p| String::from_utf8_lossy(&p.panic));
+            let (mut note, mut out) = (String::new(), Default::default());
+            with_volume(|v| {
+                let start = if kc_try.is_some() || args_try.is_some() {
+                    Start::Test
+                } else if update != anathema_xboot::update::Outcome::Nothing || anathema_xboot::added::trial_waits(v) {
+                    Start::Counted
+                } else {
+                    Start::Usual
+                };
+                out = check(v, panic.as_deref(), start, &mut note);
+                true
+            });
+            print!("{}", note);
+            com1(&note);
+            try_note.push_str(&note);
+            if out.any() {
+                println!("\n{}\n", out.on_screen());
+                boot::stall(core::time::Duration::from_secs(5));
+            }
+            out
+        };
         // drivers somebody added: a collection of their own beside xkc.bin (added.rs). A test boot's file goes before them
         let mut added = None;
-        if kc_try.is_none() {
+        if kc_try.is_none() && !left_out.without_added() {
             let mut note = String::new();
             with_volume(|v| {
                 added = anathema_xboot::added::choose(v, trustlist::can_replace, &mut note);
@@ -2575,24 +2610,6 @@ mod uefi_app {
         let added_trial = added.as_ref().is_some_and(|a| a.kind == anathema_xboot::added::Kind::Trial);
         let (trial_args, trial_kc) = (args_try.is_some(), kc_try.is_some() || added_trial);
         let test_boot = trial_args || trial_kc;
-        // a driver that panics at every start is left out once (panicloop.rs)
-        let left_out = {
-            let panic = prev.as_ref().map(|p| String::from_utf8_lossy(&p.panic));
-            let usual = !test_boot && update == anathema_xboot::update::Outcome::Nothing;
-            let (mut note, mut out) = (String::new(), Default::default());
-            with_volume(|v| {
-                out = anathema_xboot::panicloop::check(v, panic.as_deref(), usual, &mut note);
-                true
-            });
-            print!("{}", note);
-            com1(&note);
-            try_note.push_str(&note);
-            if out.any() {
-                println!("\n{}\n", out.on_screen());
-                boot::stall(core::time::Duration::from_secs(5));
-            }
-            out
-        };
         checkpoint!("kernel read: {} bytes; trial args: {}; trial kexts: {}", kernel_file.len(), trial_args, trial_kc);
         let args: String = match args_try.map(Ok).unwrap_or_else(|| fs.read(cstr16!("\\anathema\\xargs.txt"))) {
             Ok(d) => String::from_utf8_lossy(&d).trim().into(),
@@ -2632,6 +2649,8 @@ mod uefi_app {
             with
         };
         let args = left_out.with_args(&args);
+        // Observe the assignment before the PCI survey and again after the ordinary ReBAR policy.
+        let bar32 = pci64::bar32::requested(&args).then(bar32_sample);
         // a graphics card that the firmware put above 4 GiB and that has no room below: macOS may leave it there
         let mut pci64_note = String::from("pci64: no MCFG, not checked");
         // BARs too large for macOS: address, size
@@ -3172,6 +3191,13 @@ mod uefi_app {
             usb_log.push(String::from("usb map: skipped by marker"));
         } else if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
             let tables: Vec<&[u8]> = fw_aml.iter().map(|t| t.1).collect();
+            let usb_namespace = usbmap::UsbNamespace::new(&tables);
+            let pci_handles: Vec<_> = boot::find_handles::<PciIoLocation>().unwrap_or_default().into_iter()
+                .filter_map(|h| {
+                    let (seg, bus, dev, func) = pci_location_and_segment(&mut *protocol::<PciIoLocation>(h)?)?;
+                    (seg == 0 && bus <= 255 && dev <= 31 && func <= 7)
+                        .then_some(((bus as u8, dev as u8, func as u8), h))
+                }).collect();
             let keep_text: Option<String> = fs.read(cstr16!("\\anathema\\usbmap.txt")).ok().and_then(|v| String::from_utf8(v).ok());
             for (b, d, f, cfg) in unsafe { xhci::functions(ecam, first, last) } {
                 let pre = alloc::format!("usb map {:02x}:{:02x}.{}: ", b, d, f);
@@ -3212,7 +3238,15 @@ mod uefi_app {
                         vendor, device, r(0xd0), r(0xd4), r(0xd8), r(0xdc)
                     ));
                 }
-                let acpi = if b == first { usbmap::acpi_ports(&tables, (d as u32) << 16 | f as u32) } else { Vec::new() };
+                let acpi = if b == first {
+                    usb_namespace.root_ports((d as u32) << 16 | f as u32)
+                } else {
+                    let mut found = pci_handles.iter().filter(|(at, _)| *at == (b, d, f));
+                    match (found.next(), found.next()) {
+                        (Some((_, h)), None) => usb_namespace.bridged_ports(&path_bytes(*h), d, f),
+                        _ => Vec::new(),
+                    }
+                };
                 say(&alloc::format!("{} ACPI port node(s)", acpi.len()));
                 let keep = keep_text.as_deref().and_then(|t| usbmap::parse_keep_list(t, b, d, f, vendor, device));
                 if let Some(k) = keep.as_ref() {
@@ -3786,6 +3820,11 @@ mod uefi_app {
             } else {
                 note("rebar: no MCFG, display cards not checked");
             }
+        }
+        if let Some(before) = bar32 {
+            let report = pci64::bar32::report(before, bar32_sample(), gop_fb);
+            com1(&report);
+            hw.push_str(&report);
         }
         // nothing to be done here, so at least say it while the screen still works
         let too_large_card = rebar::hold_picture(&too_large_bars, gop_fb);

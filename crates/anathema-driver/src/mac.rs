@@ -4,15 +4,18 @@ use crate::cli::SOCKET;
 use crate::engine::{private, Device, Engine, Peer, Proof, World};
 use crate::files::{Files, No};
 use crate::listed::{Hardware, Pci};
+use crate::reached::{self, Watch};
 use crate::{login, serve, words};
 use anathema_kc::drvcov::{catalog::Personality, inventory::{PciDev, UsbDev}, matching};
 use anathema_update::esp::{Discovering, EspOpener};
 use anathema_update::mac::{chosen_boot_uuid, MacDisks};
+use anathema_update::trial;
 use anathema_update::updater::sysctl_text;
-use core_foundation::base::TCFType;
+use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
+use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource};
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::url::CFURL;
 use serde_json::Value;
@@ -23,7 +26,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -309,15 +312,10 @@ impl World for Pc {
         &*self.esp
     }
     fn hold_boot(&self) -> Option<Box<dyn Any>> {
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(BOOT_LOCK).ok()?;
-        for _ in 0..60 {
-            // SAFETY: an open descriptor; the lock goes with it
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Some(Box::new(f));
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        None
+        hold_boot(60)
+    }
+    fn hold_boot_briefly(&self) -> Option<Box<dyn Any>> {
+        hold_boot(2)
     }
     fn session(&self) -> String {
         sysctl_text(c"kern.bootsessionuuid")
@@ -387,8 +385,137 @@ fn listener() -> Option<UnixListener> {
 /// How long a start with added drivers has to last to be a good one however it ends.
 const LONG_ENOUGH: Duration = Duration::from_secs(15 * 60);
 
+fn hold_boot(seconds: u32) -> Option<Box<dyn Any>> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(BOOT_LOCK).ok()?;
+    for _ in 0..seconds {
+        // SAFETY: an open descriptor; the lock goes with it
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(Box::new(f));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    None
+}
+
+/// Whether this start can be called good, and whether the loader was told.
+#[derive(Default)]
+struct Reached {
+    watch: Mutex<Watch>,
+    closed: AtomicBool,
+}
+
+impl Reached {
+    fn is(&self, what: impl FnOnce(&mut Watch) -> bool) -> bool {
+        what(&mut self.watch.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn close(&self, e: &Engine<Pc>, going_down: bool) {
+        match e.close_start(going_down) {
+            Ok(wrote) => {
+                self.closed.store(true, Ordering::SeqCst);
+                if wrote {
+                    println!("this start is good, the loader knows");
+                }
+            }
+            Err(b) => eprintln!("the loader was not told that this start is good: {b:?}"),
+        }
+    }
+}
+
+/// What a person sees now, as the updater finds it out, and the WindowServer that shows it.
+fn look() -> (trial::Sight, Option<u32>) {
+    let ps = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let Some(ids) = trial::login_window(&ps) else { return (trial::Sight::Nothing, None) };
+    let server = ids.split(' ').next();
+    let windows = std::env::current_exe().ok().and_then(|me| trial::output_within(Command::new(me).args(["--windows", server?]), Duration::from_secs(20)));
+    (reached::sight(person_here(), windows.as_deref()), server.and_then(|s| s.parse().ok()))
+}
+
+/// Until the loader knows that this start was good.
+fn watch_the_start(e: &Engine<Pc>, reached: &Reached, began: Instant) {
+    // most often a second run of this process in the same start
+    if matches!(e.boot_is_closed(), Ok(true)) {
+        reached.closed.store(true, Ordering::SeqCst);
+    }
+    while !reached.closed.load(Ordering::SeqCst) {
+        let (sight, server) = look();
+        if reached.is(|w| w.look(sight, server, began.elapsed())) {
+            reached.close(e, false);
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IORegisterForSystemPower(refcon: *mut c_void, port: *mut *mut c_void, back: extern "C" fn(*mut c_void, u32, u32, *mut c_void), notifier: *mut u32) -> u32;
+    fn IONotificationPortGetRunLoopSource(port: *mut c_void) -> *mut c_void;
+    fn IOAllowPowerChange(root: u32, id: isize) -> i32;
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+    fn IORegistryEntryCreateCFProperty(entry: u32, key: CFStringRef, a: *const c_void, options: u32) -> *const c_void;
+    fn IOObjectRelease(o: u32) -> i32;
+}
+
+fn lid_closed() -> bool {
+    // SAFETY: the lookup takes the matching dictionary, the property follows the create rule
+    unsafe {
+        let root = IOServiceGetMatchingService(0, IOServiceMatching(c"IOPMrootDomain".as_ptr()));
+        if root == 0 {
+            return false;
+        }
+        let raw = IORegistryEntryCreateCFProperty(root, CFString::new("AppleClamshellState").as_concrete_TypeRef(), std::ptr::null(), 0);
+        IOObjectRelease(root);
+        !raw.is_null() && CFType::wrap_under_create_rule(raw).downcast::<CFBoolean>().is_some_and(bool::from)
+    }
+}
+
+struct Sleeper {
+    e: Arc<Engine<Pc>>,
+    reached: Arc<Reached>,
+    root: AtomicU32,
+}
+
+/// The PC sleeps before anybody has logged in, and its battery may run out there.
+extern "C" fn power(me: *mut c_void, _: u32, what: u32, id: *mut c_void) {
+    /// kIOMessageCanSystemSleep and kIOMessageSystemWillSleep: both wait for an answer
+    const CAN: u32 = 0xe000_0270;
+    const WILL: u32 = 0xe000_0280;
+    // SAFETY: made once in `watch_the_sleep` and never freed
+    let me = unsafe { &*me.cast::<Sleeper>() };
+    if what == WILL && !me.reached.closed.load(Ordering::SeqCst) {
+        let (lid, idle) = (lid_closed(), anathema_update::mac::idle());
+        if me.reached.is(|w| w.sleeps(lid, idle)) {
+            me.reached.close(&me.e, true);
+        }
+    }
+    if what == CAN || what == WILL {
+        // SAFETY: the port of the registration, and the id that came with this message
+        unsafe { IOAllowPowerChange(me.root.load(Ordering::SeqCst), id as isize) };
+    }
+}
+
+fn watch_the_sleep(e: &Arc<Engine<Pc>>, reached: &Arc<Reached>) {
+    let me = Box::leak(Box::new(Sleeper { e: e.clone(), reached: reached.clone(), root: AtomicU32::new(0) }));
+    std::thread::spawn(move || {
+        let (mut port, mut notifier) = (std::ptr::null_mut(), 0);
+        // SAFETY: `me` lives as long as the process; the source belongs to the port
+        unsafe {
+            let root = IORegisterForSystemPower((me as *const Sleeper as *mut Sleeper).cast(), &mut port, power, &mut notifier);
+            if root == 0 || port.is_null() {
+                eprintln!("macOS doesn't say when it goes to sleep");
+                return;
+            }
+            me.root.store(root, Ordering::SeqCst);
+            let source = CFRunLoopSource::wrap_under_get_rule(IONotificationPortGetRunLoopSource(port).cast());
+            CFRunLoop::get_current().add_source(&source, kCFRunLoopDefaultMode);
+        }
+        CFRunLoop::run_current();
+    });
+}
+
 /// launchd's SIGTERM is how a start with added drivers learns that the PC is shut down in order.
-fn watch_the_end(e: &Arc<Engine<Pc>>) {
+fn watch_the_end(e: &Arc<Engine<Pc>>, reached: &Arc<Reached>, began: Instant) {
     // SAFETY: a set of our own; every thread made after this has SIGTERM blocked, and only the new one takes it
     let term = unsafe {
         let mut t: libc::sigset_t = std::mem::zeroed();
@@ -397,11 +524,14 @@ fn watch_the_end(e: &Arc<Engine<Pc>>) {
         libc::pthread_sigmask(libc::SIG_BLOCK, &t, std::ptr::null_mut());
         t
     };
-    let e = e.clone();
+    let (e, reached) = (e.clone(), reached.clone());
     std::thread::spawn(move || {
         let mut sig = 0;
         // SAFETY: a set with SIGTERM alone
         while unsafe { libc::sigwait(&term, &mut sig) } != 0 {}
+        if !reached.closed.load(Ordering::SeqCst) && reached.is(|w| w.ends(began.elapsed())) {
+            reached.close(&e, true);
+        }
         let _whole = e.stop();
         std::process::exit(0);
     });
@@ -453,8 +583,17 @@ pub fn service() -> i32 {
         work: Mutex::new(()),
         changes: Mutex::new(()),
     });
-    watch_the_end(&e);
-    let (busy, stay) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(1)));
+    let (reached, began) = (Arc::new(Reached::default()), Instant::now());
+    watch_the_end(&e, &reached, began);
+    watch_the_sleep(&e, &reached);
+    let (busy, stay) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(2)));
+    {
+        let (e, stay) = (e.clone(), stay.clone());
+        std::thread::spawn(move || {
+            watch_the_start(&e, &reached, began);
+            stay.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
     {
         // beside the requests: the update helper can hold the boot partition for a while after a start
         let (e, stay) = (e.clone(), stay.clone());
@@ -488,7 +627,7 @@ pub fn service() -> i32 {
                     Err(_) => std::thread::sleep(Duration::from_secs(3)),
                 }
             }
-            stay.store(0, Ordering::SeqCst);
+            stay.fetch_sub(1, Ordering::SeqCst);
         });
     }
     loop {
@@ -612,9 +751,9 @@ pub fn notice() -> i32 {
     if matches!(page, Some(anathema_media::plist::Value::Int(1))) {
         return i32::from(!Command::new("/usr/bin/open").args(["-b", "net.summyt.anathema"]).status().is_ok_and(|s| s.success()));
     }
-    // a login can be faster than the service
+    // a login can be faster than the service, by minutes on a slow disk, and this runs once
     let session = sysctl_text(c"kern.bootsessionuuid");
-    for _ in 0..60 {
+    for _ in 0..900 {
         let state: Option<Value> = std::fs::read(Path::new(DIR).join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         if let Some(s) = state.filter(|s| s["session"] == session.as_str()) {
             let Some((head, text, wrong)) = words::window(&s) else { return 0 };

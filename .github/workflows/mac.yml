@@ -108,21 +108,31 @@ jobs:
         if: ${{ !cancelled() && env.SWIFT == 'true' }}
         working-directory: apps/companion/Engine
         run: swift test
+      # the app's own tests: the Drivers page with safe start, the update page
+      - name: Anathema.app, its pages
+        if: ${{ !cancelled() && env.SWIFT == 'true' }}
+        working-directory: apps/companion
+        run: |
+          xcodebuild test -project Anathema.xcodeproj -scheme Tests -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/app-tests" CODE_SIGNING_ALLOWED=NO
 
       # ---- the cargo tests on macOS
       - name: Cargo tests
         if: ${{ !cancelled() && env.HOST == 'true' }}
         run: |
           set -euo pipefail
-          cargo test --locked -p anathema-bootlog
-          cargo test --locked -p anathema-update -p anathema-driver
-          cargo test -p anathema-media
-          cargo test -p anathema-kc
-          cargo test -p anathema-xboot
-          cargo test -p anathema-test
-          cargo test -p anathema-translate
-          cargo test -p anathema-setup --lib --test kernel_files
-          cargo check -p anathema-setup --bin anathema-esp
+          # one red test must not hide the crates after it: all run, then the step fails
+          failed=0
+          cargo test --no-fail-fast --locked -p anathema-bootlog || failed=1
+          cargo test --no-fail-fast --locked -p anathema-update -p anathema-driver || failed=1
+          cargo test --no-fail-fast -p anathema-media || failed=1
+          cargo test --no-fail-fast -p anathema-kc || failed=1
+          cargo test --no-fail-fast -p anathema-xboot || failed=1
+          cargo test --no-fail-fast -p anathema-test || failed=1
+          cargo test --no-fail-fast -p anathema-translate || failed=1
+          cargo test --no-fail-fast -p anathema-setup --lib --test kernel_files || failed=1
+          cargo check -p anathema-setup --bin anathema-esp || failed=1
+          [ "$failed" = 0 ]
       - name: Build Intel boot logger
         if: ${{ !cancelled() && env.HOST == 'true' }}
         run: |

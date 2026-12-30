@@ -5,7 +5,7 @@ mod support;
 
 use anathema_driver::engine::{line, Device, Engine, Peer, Proof, World};
 use anathema_driver::files::{from_folder, Files, No};
-use anathema_driver::{boot::Boot, unpack};
+use anathema_driver::{boot::Boot, unpack, words};
 use anathema_driver::listed::{Hardware, Pci};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use base64::Engine as _;
@@ -13,7 +13,7 @@ use anathema_kc::{parts, Config};
 use anathema_media::trustcache as tc;
 use anathema_update::blockdev::{Aligned, Dev};
 use anathema_update::esp::EspOpener;
-use anathema_xboot::added;
+use anathema_xboot::{added, panicloop};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -25,11 +25,32 @@ use support::*;
 const KPI: &str = "com.apple.kpi.iokit";
 const USUAL: &str = "anathema/xkc.bin";
 
+thread_local! {
+    /// The drive fails to read a record that names a collection (not the folders around it).
+    static BAD_SECTOR: std::cell::Cell<Sector> = const { std::cell::Cell::new(Sector::Good) };
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sector {
+    Good,
+    Bad,
+    /// bad as soon as a record is written
+    BadOnceWritten,
+}
+
+fn names_a_collection(b: &[u8]) -> bool {
+    b.chunks(512).any(|s| s.starts_with(b"base="))
+}
+
 /// A disk whose power goes after so many writes: what comes later is not on it.
 struct Disk(fs::File, Arc<AtomicI64>);
 impl Read for Disk {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(b)
+        let n = self.0.read(b)?;
+        if BAD_SECTOR.get() == Sector::Bad && names_a_collection(&b[..n]) {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(n)
     }
 }
 impl Seek for Disk {
@@ -43,6 +64,9 @@ impl Write for Disk {
             return Err(std::io::Error::other("no power"));
         }
         self.0.write_all(b)?;
+        if BAD_SECTOR.get() == Sector::BadOnceWritten && names_a_collection(b) {
+            BAD_SECTOR.set(Sector::Bad);
+        }
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -64,7 +88,7 @@ struct Image(PathBuf, Arc<AtomicI64>);
 impl EspOpener for Image {
     fn open(&self) -> Result<Box<dyn Dev>, String> {
         if MOUNTED.load(SeqCst) && self.0.parent().is_some_and(|p| p.to_string_lossy().contains("mounted")) {
-            return Err("Could not open the boot partition: Resource busy (os error 16)".into());
+            return Err(anathema_update::esp::MOUNTED.into());
         }
         for (_, hook) in ON_OPEN.lock().unwrap().iter_mut().filter(|h| h.0 == self.0) {
             hook();
@@ -560,6 +584,138 @@ fn what_the_report_and_the_list_say() {
     s.e.remove(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
     let d = s.state()["drivers"][0].clone();
     assert_eq!((d["state"].clone(), d["in_use"].clone(), anathema_driver::words::unused(&d)), (json!("removing"), json!(false), String::new()));
+}
+
+/// Something comes between the password and the write: the driver is still kept, and can be removed later.
+#[test]
+fn a_removal_that_fails_can_be_asked_for_again() {
+    let s = system("again");
+    let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+    for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+        assert_eq!(s.try_it(&k)["ok"], true);
+        s.restart(false);
+        s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+    }
+    s.restart(false);
+    let kept = ["1.0 kept true", "1.0 kept true"];
+    assert_eq!(s.states(), kept);
+    let usual = Boot(&s.e.world.esp).read(USUAL).unwrap().unwrap();
+    // an update brings another collection while the password is typed
+    let mut other = usual.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "password" { put_file(s.img(), USUAL, &other) }));
+    assert_eq!((r["code"].clone(), s.states()), (json!("update-waiting"), kept.map(String::from).to_vec()));
+    put_file(s.img(), USUAL, &usual);
+    // the boot partition takes no writes
+    let noted = || serde_json::from_slice::<Value>(&fs::read(s.d.join("Drivers/store.json")).unwrap()).unwrap()["drivers"].clone();
+    let before = noted();
+    let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { s.power.store(0, SeqCst) }));
+    s.power.store(i64::MAX, SeqCst);
+    assert_eq!((r["ok"].clone(), s.states()), (json!(false), kept.map(String::from).to_vec()), "{r}");
+    assert_eq!(noted(), before);
+    let r = line(s.e.remove(&ADMIN, "Second", &pw(), &mut |_| {}));
+    assert_eq!((r["ok"].clone(), s.states()), (json!(true), vec!["1.0 kept true".to_string(), "1.0 removing true".to_string()]), "{r}");
+}
+
+/// The boot partition can't be opened for a moment: that is no reason to take a collection for one nobody needs.
+#[test]
+fn tidying_up_needs_to_read_the_records() {
+    struct Shy<'a>(&'a Image, AtomicU32);
+    impl EspOpener for Shy<'_> {
+        fn open(&self) -> Result<Box<dyn Dev>, String> {
+            if self.1.fetch_add(1, SeqCst) < 2 { Err("busy".into()) } else { self.0.open() }
+        }
+    }
+    let s = system("shy");
+    s.try_it(&s.mine("1.0"));
+    let file = Boot(&s.e.world.esp).record(added::TRIAL).unwrap().unwrap().file;
+    assert_eq!(Boot(&Shy(&s.e.world.esp, AtomicU32::new(0))).tidy(), Err("busy".into()));
+    assert!(Boot(&s.e.world.esp).read(&file).unwrap().is_some());
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+}
+
+/// The same when the drive fails under the record itself: nothing is taken away, and nothing written over it.
+#[test]
+fn a_record_the_drive_fails_to_read_is_not_an_empty_one() {
+    let s = system("sector");
+    s.try_it(&s.mine("1.0"));
+    s.restart(false);
+    s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    let boot = Boot(&s.e.world.esp);
+    let file = boot.record(added::KEPT).unwrap().unwrap().file;
+    let is = boot.read(&file).unwrap().unwrap();
+    BAD_SECTOR.set(Sector::Bad);
+    let (tidied, wrote) = (boot.tidy(), boot.put(added::KEPT, b"another", "base", "Another"));
+    BAD_SECTOR.set(Sector::Good);
+    assert!(tidied.is_err() && wrote.is_err(), "{tidied:?} {wrote:?}");
+    assert!(boot.read(&file).unwrap() == Some(is));
+    assert_eq!(s.restart(false), Some(added::Kind::Kept));
+    // a record that can be read and says nothing is no reason to stop
+    put_file(s.img(), added::KEPT, b"half a rec");
+    assert_eq!((boot.record(added::KEPT), boot.tidy()), (Ok(None), Ok(())));
+}
+
+/// Nobody can say which record is there after a removal that failed: the next start looks, and goes by it.
+#[test]
+fn after_a_removal_that_nobody_can_read_back_the_next_start_decides() {
+    for (sector, then) in [(Sector::Bad, vec!["1.0 kept true", "1.0 kept true"]), (Sector::BadOnceWritten, vec!["1.0 kept false"])] {
+        let s = system(if sector == Sector::Bad { "unread-old" } else { "unread-new" });
+        let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+        for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+            s.try_it(&k);
+            s.restart(false);
+            s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+        }
+        s.restart(false);
+        let r = s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { BAD_SECTOR.set(sector) });
+        BAD_SECTOR.set(Sector::Good);
+        assert!(r.is_err());
+        assert_eq!(s.states(), ["1.0 kept true", "1.0 removing true"]);
+        assert_eq!(s.restart(false), Some(added::Kind::Kept));
+        assert_eq!(s.states(), then);
+        s.e.good_start().unwrap();
+        // it joined the ones that stay anew, not knowing the collection that is there
+        assert_eq!(s.restart(false), Some(added::Kind::Kept));
+        assert_eq!(s.states(), then.iter().map(|_| "1.0 kept true").collect::<Vec<_>>());
+    }
+}
+
+/// The new record is written, only the tidying after it fails: what is noted has to be what is there.
+#[test]
+fn a_removal_whose_tidying_fails_is_still_noted() {
+    let s = system("untidy");
+    let second = kext(&s.d.join("t2"), "Second", "org.example.second", "1.0", "", vec![2; 0x200], "_kernel_fn");
+    for (k, id) in [(s.mine("1.0"), "org.example.mine"), (second, "org.example.second")] {
+        s.try_it(&k);
+        s.restart(false);
+        s.e.keep(&ADMIN, id, &pw(), &mut |_| {}).unwrap();
+    }
+    s.restart(false);
+    let on_disk = || Boot(&s.e.world.esp).record(added::KEPT).unwrap().unwrap().sha256;
+    let (old, before) = (on_disk(), fs::read(s.img()).unwrap());
+    let store = s.d.join("Drivers/store.json");
+    let noted = fs::read(&store).unwrap();
+    let remove_with = |writes: i64| {
+        let r = s.e.remove(&ADMIN, "Second", &pw(), &mut |p| if p == "writing" { s.power.store(writes, SeqCst) });
+        let used = writes - s.power.swap(i64::MAX, SeqCst);
+        let kept: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+        let now = (on_disk(), kept["kept"].clone());
+        fs::write(s.img(), &before).unwrap();
+        fs::write(&store, &noted).unwrap();
+        (r.is_ok(), used, now)
+    };
+    let (ok, all, _) = remove_with(i64::MAX);
+    assert!(ok);
+    let mut seen = false;
+    // the power goes before each of the last writes
+    for n in (all - 40).max(0)..all {
+        let (ok, _, (there, kept)) = remove_with(n);
+        if !ok && there != old {
+            assert_eq!(kept, json!(there), "{n} of {all}");
+            seen = true;
+        }
+    }
+    assert!(seen, "no failure after the new record left it noted");
 }
 
 #[test]
@@ -1560,4 +1716,188 @@ fn a_release_made_by_the_script_is_taken() {
     let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
     assert_eq!(t["state"]["drivers"][0]["maker"]["anathema"], true, "{t}");
     assert_eq!(s.restart(false), Some(added::Kind::Trial));
+}
+
+// ---------------------------------------------------- a start that never got to a desktop
+
+#[derive(Clone, Copy, PartialEq)]
+enum Went {
+    /// somebody logged in, or it was shut down in order
+    Good,
+    /// it hung after the service had begun, and the power button ended it
+    Black,
+    /// it hung in the kernel
+    Hung,
+    /// shut down in order before the service had looked at it
+    Untold,
+}
+
+/// A start as main.rs of the loader makes it, and what the service does in it. What was left out, for people.
+fn start(s: &Sys, went: Went) -> Vec<&'static str> {
+    s.power.store(i64::MAX, SeqCst);
+    let (mut esp, mut log) = (LoaderEsp(s.img()), String::new());
+    let how = if added::trial_waits(&mut esp) { panicloop::Start::Counted } else { panicloop::Start::Usual };
+    let out = panicloop::check(&mut esp, None, how, &mut log);
+    let a = if out.without_added() { None } else { added::choose(&mut esp, |x| matches!(tc::embedded(x), Ok(Some(_))), &mut log) };
+    s.e.world.session.fetch_add(1, SeqCst);
+    *s.e.world.args.lock().unwrap() = added::with_arg("-v", a.as_ref());
+    let names = Boot(&s.e.world.esp).starts().unwrap().map_or(vec![], |r| r.left_out());
+    if went == Went::Untold {
+        s.e.close_start(false).unwrap();
+    } else if went != Went::Hung {
+        s.e.new_start().unwrap();
+        s.e.end(false);
+    }
+    if went == Went::Good {
+        s.e.close_start(false).unwrap();
+        s.e.good_start().unwrap();
+        drop(s.e.stop());
+    }
+    names
+}
+
+fn with_a_kept_driver(tag: &str) -> Sys {
+    let s = system(tag);
+    assert_eq!(s.try_it(&s.mine("1.0"))["ok"], true);
+    s.restart(false);
+    assert_eq!(line(s.e.keep(&ADMIN, "my driver", &pw(), &mut |_| {}))["ok"], true);
+    s
+}
+
+#[test]
+fn one_bad_start_is_one_without_the_drivers_and_a_second_one_ends_it() {
+    for bad in [Went::Hung, Went::Black] {
+        let s = with_a_kept_driver(if bad == Went::Hung { "safe-hung" } else { "safe-black" });
+        // the first start of this version: nobody has ever closed one, so an open one means nothing
+        assert!(start(&s, bad).is_empty() && start(&s, Went::Good).is_empty() && start(&s, Went::Good).is_empty());
+        assert_eq!((s.states(), s.state()["left_out"].clone()), (vec!["1.0 kept true".to_string()], Value::Null));
+
+        assert!(start(&s, bad).is_empty());
+        assert!(!start(&s, Went::Good).is_empty());
+        let st = s.state();
+        let l = &st["left_out"];
+        assert!(l["why"] == "once" && l["added"] == json!(["My Driver"]) && l["new"] == true, "{l}");
+        // only sat out: not joined again, not switched off, and nobody has to do anything
+        assert_eq!(s.states(), ["1.0 kept false"]);
+        assert!(s.e.world.window.load(SeqCst));
+        let (_, text, _) = words::window(&st).unwrap();
+        assert!(text.contains("My Driver") && text.contains("the next restart uses them again"), "{text}");
+
+        // they come back, and the second bad start with them is the last one
+        assert!(start(&s, bad).is_empty());
+        for n in 0..4 {
+            assert!(!start(&s, Went::Good).is_empty());
+            let l = s.state()["left_out"].clone();
+            assert!(l["why"] == "stay" && l["new"] == (n == 0), "{n}: {l}");
+            // said once at the login, and always there to be read
+            assert_eq!(words::window(&s.state()).is_some_and(|w| w.0 == "Some drivers are off"), n == 0);
+        }
+        assert_eq!(line(s.e.use_all(&Peer { uid: 502, admin: false, sandboxed: false }))["code"], "not-admin");
+        let r = line(s.e.use_all(&ADMIN));
+        assert!(r["state"]["left_out"]["back"] == true && r["state"]["restart_needed"] == true, "{r}");
+        for _ in 0..2 {
+            assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+        }
+        assert_eq!(line(s.e.use_all(&ADMIN))["code"], "all-in-use");
+    }
+}
+
+/// The devices and the installed collection take long to read right after a login. The PC may be off again by then.
+#[test]
+fn what_was_left_out_is_said_before_the_long_look() {
+    let s = with_a_kept_driver("safe-early");
+    for w in [Went::Good, Went::Good, Went::Hung] {
+        start(&s, w);
+    }
+    let ready = s.state()["ready"].clone();
+    s.e.world.window.store(false, SeqCst);
+    s.e.world.stuck.store(true, SeqCst);
+    std::thread::scope(|t| {
+        let going = t.spawn(|| start(&s, Went::Good));
+        while !s.e.world.asking.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // the file, as the companion app reads it: the engine itself would ask which drivers run and get no answer either
+        let (st, window) = (fs::read(s.d.join("Drivers/state.json")), s.e.world.window.load(SeqCst));
+        s.e.world.stuck.store(false, SeqCst);
+        let st: Value = serde_json::from_slice(&st.unwrap()).unwrap();
+        assert!(!going.join().unwrap().is_empty());
+        assert!(st["left_out"]["why"] == "once" && st["left_out"]["added"] == json!(["My Driver"]) && window, "{st}");
+        assert_eq!((&st["session"], &st["ready"]), (&s.state()["session"], &ready));
+    });
+}
+
+/// A start without the drivers that ended before the service had looked at it: the next one says it, once.
+#[test]
+fn a_start_without_drivers_that_told_nobody_is_said_afterwards() {
+    let s = with_a_kept_driver("safe-untold");
+    for w in [Went::Good, Went::Good, Went::Hung] {
+        start(&s, w);
+    }
+    assert!(!start(&s, Went::Untold).is_empty());
+    assert!(start(&s, Went::Good).is_empty());
+    let (head, text, wrong) = words::window(&s.state()).unwrap();
+    assert!(head == "All drivers are in use again" && text.contains("lost its power") && !wrong, "{head} {text}");
+    assert_eq!((line(s.e.use_all(&ADMIN))["code"].clone(), s.state()["restart_needed"].clone()), (json!("all-in-use"), json!(false)));
+    assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+    // told in time: not a second time
+    start(&s, Went::Hung);
+    assert!(!start(&s, Went::Good).is_empty() && s.state()["left_out"]["why"] == "once");
+    assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+}
+
+#[test]
+fn a_start_that_is_closed_writes_nothing_more() {
+    let s = system("safe-quiet");
+    start(&s, Went::Good);
+    assert_eq!(s.e.boot_is_closed().unwrap(), true);
+    let before = fs::read(s.img()).unwrap();
+    s.power.store(0, SeqCst);
+    assert_eq!(s.e.close_start(true).unwrap(), false);
+    assert!(fs::read(s.img()).unwrap() == before);
+}
+
+/// The power goes after any write of the service. The next start may only be a usual one or one without the drivers, the
+/// one after a good one has them all, and the service can still write.
+#[test]
+fn a_power_cut_while_a_start_is_closed_or_the_drivers_are_turned_on() {
+    let s = with_a_kept_driver("safe-cut");
+    let img = s.img().to_path_buf();
+    let save = |name: &str| fs::copy(&img, s.d.join(name)).unwrap();
+    let mut cuts = 0;
+    let first = |s: &Sys| { s.e.new_start().unwrap(); };
+    for (what, bad) in [("the first close", 0), ("a close", 1), ("use-all", 3)] {
+        first(&s);
+        if bad > 0 {
+            start(&s, Went::Good);
+            start(&s, Went::Hung);
+        }
+        if bad == 3 {
+            start(&s, Went::Good);
+            start(&s, Went::Hung);
+            assert!(!start(&s, Went::Good).is_empty() && s.state()["left_out"]["why"] == "stay");
+        }
+        save("esp.saved");
+        let step = |s: &Sys| if bad == 3 { s.e.use_all(&ADMIN).is_ok() } else { s.e.close_start(true).is_ok() };
+        s.power.store(i64::MAX, SeqCst);
+        assert!(step(&s), "{what}");
+        let all = i64::MAX - s.power.load(SeqCst);
+        assert!(all > 0, "{what} wrote nothing");
+        for n in 0..all {
+            fs::copy(s.d.join("esp.saved"), &img).unwrap();
+            s.power.store(n, SeqCst);
+            let _ = step(&s);
+            s.power.store(i64::MAX, SeqCst);
+            assert!(matches!(tc::embedded(&Boot(&s.e.world.esp).read(USUAL).unwrap().unwrap()), Ok(Some(_))), "{what}, {n}");
+            let at_once = start(&s, Went::Good);
+            assert!(bad != 0 || at_once.is_empty(), "{what}, cut after {n} of {all}: {at_once:?}");
+            assert!(s.e.boot_is_closed().unwrap(), "{what}, cut after {n} of {all}");
+            if bad != 3 {
+                assert!(start(&s, Went::Good).is_empty(), "{what}, cut after {n} of {all}");
+            }
+            cuts += 1;
+        }
+        fs::copy(s.d.join("esp.saved"), &img).unwrap();
+    }
+    assert!(cuts >= 3, "{cuts}");
 }

@@ -15,7 +15,7 @@ use std::io::Read;
 
 impl Updater<'_> {
     pub fn system(&self) -> System<'_> {
-        System { paths: self.paths.clone(), session: self.session.clone(), first_uid: crate::home::FIRST_UID, before_write: self.before_write, forget_items: self.forget_items, login_list: self.login_list, pmset: self.pmset, apps: self.apps }
+        System { paths: self.paths.clone(), session: self.session.clone(), first_uid: crate::home::FIRST_UID, before_write: self.before_write, forget_items: self.forget_items, login_list: self.login_list, pmset: self.pmset, apps: self.apps, cards: crate::firmware::CardSide { free: self.free, ..self.cards } }
     }
 
     /// `key=` of a file the updater or the loader left on the boot partition; None: no such file.

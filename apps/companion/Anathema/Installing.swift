@@ -127,16 +127,28 @@ extension RealSource {
         let app = chosen.contains { $0.name == "Anathema App" }
         let target: InstallTarget = app ? .app : .system
         guard let installed = app ? model.components.first(where: { $0.name == "Anathema App" })?.installed : model.facts.system else { return }
+        // an update of the whole system asks once more, since it takes long
+        let more = app && chosen.count > 1 && !model.inTwoSteps
         start(model, Set(app ? ["Anathema App"] : chosen.map(\.name)))
         let installing = installing
         Task {
             let end = await installing.install(target, installed) { step in
                 await MainActor.run { Self.show(step, of: app ? .app : .system, on: model) }
             }
+            // not when the person quit meanwhile: then no app opens
+            if more, end == .relaunch, !Installing.quitWaits { notes.goOn(at: .now) }
             await finish(end, on: model)
             // what was begun of a whole update is still there
             if app, model.facts.updateProblem != nil { await resumeWhole(model) }
         }
+    }
+
+    /// The rest of "Update All", after the new app has opened and looked.
+    func goOn(_ model: PCModel) {
+        let rest = model.updates
+        guard !rest.isEmpty, model.facts.whole == nil, !rest.contains(where: { $0.name == "Anathema App" }) else { return }
+        model.go(.updates)
+        install(rest, on: model)
     }
 
     func undoUpdate(on model: PCModel) {

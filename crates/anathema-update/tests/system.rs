@@ -2,6 +2,7 @@
 //! the next start must end on one whole version, the person's login keychain must be one that version can open, and
 //! nothing the person saved may be gone.
 #![cfg(unix)]
+use anathema_update::firmware::CardSide;
 use anathema_rootapply::progress;
 use anathema_update::settings::Setting;
 use anathema_update::state::Paths;
@@ -38,6 +39,9 @@ fn service() -> Vec<u8> {
 
 const PARTS: &str = "Library/Anathema/Drivers/parts/parts.tgz";
 const FIRMWARE: &str = "Library/Anathema/Firmware/macos.firmware";
+/// small pictures of the wallpapers, in a folder of Apple's that no version before 0.2.0 has
+const PICTURES: &str = "System/Library/Desktop Pictures/.thumbnails";
+const PICTURE: [&str; 2] = ["Big Sur Road.heic", "Hello Blue.heic"];
 
 fn sha(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
@@ -50,6 +54,9 @@ struct Mac {
     no_progress: bool,
     /// this test puts the plugin for new accounts where it wants
     no_plugin: bool,
+    /// its PCI cards
+    pci: Vec<(u16, u16)>,
+    free: Option<u64>,
 }
 
 fn settings() -> Vec<Setting> {
@@ -90,7 +97,7 @@ impl Mac {
         let dir = tempfile::tempdir().unwrap();
         // macOS's temp folder is behind a link
         let r = dir.path().canonicalize().unwrap();
-        for d in ["private/var/root/Library/Preferences", "Library/Preferences/FeatureFlags/Domain", "usr/bin", "usr/libexec", "Library/Anathema", "Users/ada/Library/Keychains", "Users/Shared"] {
+        for d in ["private/var/root/Library/Preferences", "Library/Preferences/FeatureFlags/Domain", "usr/bin", "usr/libexec", "Library/Anathema", "System/Library/Desktop Pictures", "Users/ada/Library/Keychains", "Users/Shared"] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
         let v = "0.1.3";
@@ -102,6 +109,11 @@ impl Mac {
             fs::write(laid.join(p), text).unwrap();
         }
         let mut files = Vec::new();
+        fs::create_dir_all(laid.join(PICTURES)).unwrap();
+        for p in PICTURE {
+            fs::write(laid.join(PICTURES).join(p), p).unwrap();
+            files.push(Part { was: None, path: format!("/{PICTURES}/{p}"), old: vec![], new: Some(sha(p.as_bytes())), mode: 0o644, own: false });
+        }
         for i in 0..N {
             let (o, n) = (format!("old {i}"), format!("new {i}"));
             fs::write(r.join(format!("usr/bin/p{i}")), &o).unwrap();
@@ -142,7 +154,7 @@ impl Mac {
         fs::write(r.join(KC), "kc old").unwrap();
         before_prefs().to_file_xml(r.join(PREFS[0])).unwrap();
         fs::set_permissions(r.join(PREFS[0]), fs::Permissions::from_mode(0o640)).unwrap();
-        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: launcher_list() }, no_progress: false, no_plugin: false }
+        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: launcher_list() }, no_progress: false, no_plugin: false, pci: Vec::new(), free: None }
     }
     fn pref(&self, i: usize) -> Option<plist::Dictionary> {
         fs::read(self.root().join(PREFS[i])).ok().map(|b| plist::from_bytes(&b).unwrap())
@@ -168,7 +180,7 @@ impl Mac {
         let s = System { paths: Paths::new(self.root()), session: session.into(), first_uid: uid, before_write: &step, forget_items: &|u, k| {
             assert_eq!(u, uid);
             fs::write(k, fs::read_to_string(k).unwrap().replace("old", "old, less")).unwrap();
-        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap(), pmset: &|a| self.pmset(a), apps: AppSide { boxed: &|| self.version_now() == "new", ..NO_BOXES } };
+        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap(), pmset: &|a| self.pmset(a), apps: AppSide { boxed: &|| self.version_now() == "new", ..NO_BOXES }, cards: CardSide { pci: &|| self.pci.clone(), free: &|_| self.free, list: &firmware::list } };
         let done = catch_unwind(AssertUnwindSafe(|| f(&s))).ok();
         self.each_job_once(before);
         (done, n.get())
@@ -220,6 +232,7 @@ impl Mac {
         all.push(!self.root().join("usr/libexec/gone").exists());
         all.push(self.root().join(PARTS).exists());
         all.push(self.root().join(FIRMWARE).exists());
+        all.extend(PICTURE.map(|p| self.root().join(PICTURES).join(p).exists()));
         if !self.no_progress {
             all.extend(self.progress());
         }
@@ -427,6 +440,134 @@ fn the_folders_of_driver_parts_and_firmware_come_and_go() {
         assert!(!drivers.join("parts").exists());
         assert_eq!((drivers.exists(), firmware.exists()), (added, added));
     }
+}
+
+/// 0.2.0 has the small pictures of System Settings' Wallpaper page, in a folder that no version before has.
+#[test]
+fn the_folder_of_the_wallpapers_small_pictures_comes_and_goes() {
+    for added in [false, true] {
+        let m = Mac::new();
+        let d = m.root().join(PICTURES);
+        assert!(!d.exists());
+        m.ready();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!(fs::metadata(&d).unwrap().mode() & 0o777, 0o755);
+        for p in PICTURE {
+            assert_eq!(fs::read_to_string(d.join(p)).unwrap(), p);
+            assert_eq!(fs::metadata(d.join(p)).unwrap().mode() & 0o777, 0o644);
+        }
+        if added {
+            fs::write(d.join("theirs"), "").unwrap();
+        }
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert_eq!(m.version("undone"), "old");
+        assert_eq!(d.exists(), added);
+        assert!(d.parent().unwrap().exists());
+    }
+}
+
+/// The folder may be there: of an update that was given up or taken back, or because the person has added something.
+#[test]
+fn a_folder_of_small_pictures_that_is_there_already() {
+    let refused = |m: &Mac| m.run("a", None, |s| s.ready(&m.parts)).0.unwrap().unwrap_err();
+    // with the very file that comes and one of somebody else's: both are there after an undo too
+    let m = Mac::new();
+    let d = m.root().join(PICTURES);
+    fs::create_dir(&d).unwrap();
+    fs::write(d.join(PICTURE[0]), PICTURE[0]).unwrap();
+    fs::write(d.join("theirs"), "theirs").unwrap();
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    assert_eq!(m.version("after"), "new");
+    m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+    assert!(d.join(PICTURE[0]).exists() && !d.join(PICTURE[1]).exists());
+    assert_eq!(fs::read_to_string(d.join("theirs")).unwrap(), "theirs");
+    // another file under the name
+    let m = Mac::new();
+    let d = m.root().join(PICTURES);
+    fs::create_dir(&d).unwrap();
+    fs::write(d.join(PICTURE[0]), "another").unwrap();
+    assert!(refused(&m).contains("there already"));
+    assert_eq!(fs::read_to_string(d.join(PICTURE[0])).unwrap(), "another");
+    // a link in its place or on the way to it: nothing is written where it leads
+    for on_the_way in [false, true] {
+        let m = Mac::new();
+        let (d, away) = (m.root().join(PICTURES), m.root().join("Users/Shared"));
+        if on_the_way {
+            fs::remove_dir(d.parent().unwrap()).unwrap();
+            symlink(&away, d.parent().unwrap()).unwrap();
+        } else {
+            symlink(&away, &d).unwrap();
+        }
+        assert!(refused(&m).contains("folder is not where it should be"));
+        assert_eq!(fs::read_dir(&away).unwrap().count(), 0);
+    }
+    // a file in its place
+    let m = Mac::new();
+    fs::write(m.root().join(PICTURES), "x").unwrap();
+    assert!(refused(&m).contains(PICTURES));
+}
+
+/// Between making the folders and the files, and at any other change of getting ready: the old version goes on, and the
+/// next try gets there.
+#[test]
+fn a_cut_at_every_change_of_getting_ready() {
+    let all = {
+        let m = Mac::new();
+        m.run("a", None, |s| s.ready(&m.parts).unwrap()).1
+    };
+    let mut alone = 0;
+    for n in 0..all {
+        let m = Mac::new();
+        assert!(m.run("a", Some(n), |s| s.ready(&m.parts).unwrap()).0.is_none());
+        let d = m.root().join(PICTURES);
+        if d.exists() {
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "cut before change {n} of {all}");
+            alone += 1;
+        }
+        starts(&m, BootFiles::Old);
+        assert_eq!(m.version("cut"), "old", "cut before change {n} of {all}");
+        m.ready();
+        m.run("b", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!(m.version("again"), "new", "cut before change {n} of {all}");
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert!(!d.exists(), "cut before change {n} of {all}");
+    }
+    assert!(alone > 0);
+}
+
+/// A disk that gets full at any point of getting ready: said, the old version goes on, and with room again it works.
+/// Needs a small disk of its own: `unshare -rm sh -c 'mount -t tmpfs -o nr_inodes=500 x DIR; TMPDIR=DIR PROGRAM --ignored a_full_disk'`
+#[test]
+#[ignore = "fills the disk of TMPDIR"]
+fn a_full_disk_while_getting_ready() {
+    let (mut without, mut alone) = (0, 0);
+    for free in 0.. {
+        let m = Mac::new();
+        let d = m.root().join(PICTURES);
+        let fill = m.root().join("fill");
+        fs::create_dir(&fill).unwrap();
+        let n = (0..1_000_000).find(|i| fs::write(fill.join(i.to_string()), "").is_err()).unwrap();
+        (0..free).for_each(|i| fs::remove_file(fill.join((n - 1 - i).to_string())).unwrap());
+        let done = m.run("a", None, |s| s.ready(&m.parts)).0.unwrap();
+        fs::remove_dir_all(&fill).unwrap();
+        assert_eq!(m.version("full"), "old", "{free} free");
+        if d.exists() {
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        }
+        if done.is_ok() {
+            break;
+        }
+        assert!(done.unwrap_err().contains("No space left"));
+        if d.exists() { alone += 1 } else { without += 1 }
+        starts(&m, BootFiles::Old);
+        m.ready();
+        m.run("b", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!(m.version("again"), "new", "{free} free");
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert!(!d.exists());
+    }
+    assert!(without > 0 && alone > 0, "{without} without the folder, {alone} with it");
 }
 
 #[test]
@@ -922,4 +1063,309 @@ fn the_list_of_the_plugin_stays_inside_it() {
     }
     assert!(!parse("Contents/Info.plist", "abc", "/usr/bin/a"));
     assert!(!parse("Contents/Info.plist", &a, &format!("{LAUNCHER}/Contents/Info.plist")));
+}
+
+/// The firmware of the Wi-Fi card, which the update adds by itself.
+mod firmware {
+    use super::*;
+
+    const DIR: &str = "private/var/db/anathema/firmware";
+    const CARD: (u16, u16) = (0x8086, 0x06f0);
+    const ALL: [&str; 4] = ["LICENCE.w", "chip-Notice.txt", "w.pnvm", "w.ucode"];
+
+    pub fn list() -> serde_json::Value {
+        json!({
+            "dir": format!("/{DIR}"),
+            "licences": [{"name": "LICENCE.w", "sha256": sha(b"terms"), "notices": [{"path": "chip/Notice.txt", "sha256": sha(b"notice")}, {"path": "other/Notice.txt", "sha256": sha(b"other notice")}]},
+                         {"name": "LICENCE.b", "sha256": sha(b"terms b")}, {"name": "LICENCE.n", "sha256": sha(b"terms n"), "dir": "/private/var/db/nvclean"}],
+            "files": [{"file": "w.ucode", "path": "chip/w.ucode", "sha256": sha(b"ucode"), "licence": "LICENCE.w"}, {"file": "w.pnvm", "path": "chip/w.pnvm", "sha256": sha(b"pnvm"), "licence": "LICENCE.w"},
+                      {"file": "other.ucode", "path": "other/w.ucode", "sha256": sha(b"other"), "licence": "LICENCE.w"},
+                      {"file": "b.sfi", "path": "b.sfi", "sha256": sha(b"pnvm"), "licence": "LICENCE.b"}, {"file": "n.bin", "path": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"}],
+            "cards": [{"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:06f0"], "files": ["w.ucode", "w.pnvm"]},
+                      {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:2723"], "files": ["other.ucode"]},
+                      {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:7000"], "on": false, "files": ["other.ucode"]},
+                      {"kexts": ["AnathemaBTFirmware"], "usb": ["8086:06f0"], "files": ["b.sfi"]}, {"kexts": ["NVClean"], "pci": ["10de:2480-24ff"], "files": ["n.bin"]}],
+        })
+    }
+
+    fn all() -> Vec<Vec<u8>> {
+        [&b"terms"[..], b"notice", b"other notice", b"terms b", b"terms n", b"ucode", b"pnvm", b"other", b"nnn"].map(<[u8]>::to_vec).to_vec()
+    }
+
+    /// A Mac with these cards whose update brings `pack`.
+    fn mac(pci: &[(u16, u16)], pack: Vec<u8>) -> Mac {
+        let mut m = Mac::new();
+        m.pci = pci.to_vec();
+        fs::create_dir_all(m.root().join("private/var/db")).unwrap();
+        fs::write(Paths::new(m.root()).whole_system().join("0.1.3/files").join(FIRMWARE), &pack).unwrap();
+        m.parts.files.iter_mut().find(|f| f.path == format!("/{FIRMWARE}")).unwrap().new = Some(sha(&pack));
+        m
+    }
+    fn good(pci: &[(u16, u16)]) -> Mac {
+        mac(pci, anathema_mediapack::firmware::build(&all()).unwrap())
+    }
+    fn there(m: &Mac) -> Vec<String> {
+        let mut n: Vec<String> = fs::read_dir(m.root().join(DIR)).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        n.sort();
+        n
+    }
+    fn forward(s: &System) {
+        s.begin(true).and_then(|_| s.exchange()).unwrap()
+    }
+    fn update(m: &Mac) {
+        m.ready();
+        m.run("a", None, forward).0.unwrap();
+        assert_eq!(m.version("updated"), "new");
+    }
+    fn undo(m: &Mac) {
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert_eq!(m.version("undone"), "old");
+    }
+    /// what the log says of it
+    fn log(m: &Mac) -> String {
+        let r = m.root();
+        let at = Paths::new(&r).log();
+        fs::read_to_string(at).unwrap().lines().filter(|l| l.contains("irmware")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_card_finds_its_firmware_at_the_first_start_and_going_back_leaves_nothing() {
+        let m = good(&[(0x1af4, 0x1000), CARD]);
+        update(&m);
+        assert_eq!(there(&m), ALL, "{}", log(&m));
+        assert_eq!(fs::read(m.root().join(DIR).join("w.ucode")).unwrap(), b"ucode");
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!((mode(m.root().join(DIR).join("w.ucode")), mode(m.root().join(DIR))), (0o644, 0o755));
+        undo(&m);
+        assert!(m.root().join("private/var/db").exists() && !m.root().join("private/var/db/anathema").exists());
+    }
+
+    /// No card, one the list doesn't have, one that is switched off there, a graphics card: those are not for this.
+    #[test]
+    fn no_wifi_card_of_ours_and_nothing_is_added() {
+        for pci in [&[][..], &[(0x8086, 0x1234)], &[(0x8086, 0x7000)], &[(0x10de, 0x2488)]] {
+            let m = good(pci);
+            update(&m);
+            assert!(!m.root().join("private/var/db/anathema").exists() && !m.root().join("private/var/db/nvclean").exists(), "{pci:x?}");
+            undo(&m);
+        }
+    }
+
+    /// Whatever is wrong, the update comes to its end, nothing of the firmware is there, and the log says why.
+    #[test]
+    fn a_fault_here_is_no_fault_of_the_update() {
+        let pack = || anathema_mediapack::firmware::build(&all()).unwrap();
+        let without = |gone: &[u8]| anathema_mediapack::firmware::build(&all().into_iter().filter(|f| f != gone).collect::<Vec<_>>()).unwrap();
+        let mut changed = pack();
+        let at = changed.windows(5).rposition(|w| w == b"ucode").unwrap();
+        changed[at] ^= 1;
+        let mut index = pack();
+        index[70] ^= 1;
+        for (what, pack) in [("a changed file", changed), ("a changed index", index), ("no licence", without(b"terms")), ("no notice", without(b"notice")), ("a file missing", without(b"pnvm")), ("cut off", pack()[..70_000].to_vec()), ("empty", Vec::new()), ("no pack", b"firmware".to_vec())] {
+            let m = mac(&[CARD], pack);
+            update(&m);
+            assert!(!m.root().join("private/var/db/anathema").exists(), "{what}: {:?}", there(&m));
+            assert!(log(&m).contains("no Wi-Fi firmware added"), "{what}: {}", log(&m));
+            undo(&m);
+        }
+        let mut m = good(&[CARD]);
+        m.free = Some(100 << 20);
+        update(&m);
+        assert!(!m.root().join("private/var/db/anathema").exists() && log(&m).contains("almost full"), "{}", log(&m));
+    }
+
+    #[test]
+    fn never_through_a_link_nor_into_a_folder_others_can_write() {
+        for (what, below) in [("the folder", "private/var/db/anathema/firmware"), ("the one above", "private/var/db/anathema")] {
+            let m = good(&[CARD]);
+            let (at, away) = (m.root().join(below), m.root().join("away"));
+            fs::create_dir_all(&away).unwrap();
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(&away, &at).unwrap();
+            update(&m);
+            assert_eq!(fs::read_dir(&away).unwrap().count(), 0, "{what}");
+            assert!(log(&m).contains("no Wi-Fi firmware added"), "{what}: {}", log(&m));
+            undo(&m);
+            assert!(fs::symlink_metadata(&at).unwrap().is_symlink());
+        }
+        let m = good(&[CARD]);
+        fs::create_dir_all(m.root().join(DIR)).unwrap();
+        fs::set_permissions(m.root().join(DIR), fs::Permissions::from_mode(0o777)).unwrap();
+        update(&m);
+        assert!(there(&m).is_empty(), "{:?}", there(&m));
+    }
+
+    /// What was there before stays as it was, on the way there and back.
+    #[test]
+    fn files_that_were_there_stay() {
+        let m = good(&[CARD]);
+        fs::create_dir_all(m.root().join(DIR)).unwrap();
+        for (n, b) in [("LICENCE.w", "terms"), ("w.ucode", "ucode"), ("mine", "mine")] {
+            fs::write(m.root().join(DIR).join(n), b).unwrap();
+        }
+        update(&m);
+        assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "mine", "w.pnvm", "w.ucode"]);
+        undo(&m);
+        // w.ucode was there without its notice; the texts stay as long as a file is under them
+        assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "mine", "w.ucode"]);
+
+        let m = good(&[CARD]);
+        fs::create_dir_all(m.root().join(DIR)).unwrap();
+        fs::write(m.root().join(DIR).join("w.ucode"), "another version").unwrap();
+        update(&m);
+        assert_eq!(there(&m), ["w.ucode"], "{}", log(&m));
+        assert_eq!(fs::read(m.root().join(DIR).join("w.ucode")).unwrap(), b"another version");
+    }
+
+    /// The button may add another card's files under the same licence later: going back leaves them, and the maker's texts.
+    #[test]
+    fn a_licence_stays_while_files_are_under_it() {
+        let m = good(&[CARD]);
+        update(&m);
+        fs::write(m.root().join(DIR).join("other.ucode"), "other").unwrap();
+        undo(&m);
+        assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "other.ucode"]);
+    }
+
+    #[test]
+    fn a_cut_at_every_change() {
+        let count = |ready: &dyn Fn(&Mac), f: &dyn Fn(&System)| {
+            let m = good(&[CARD]);
+            ready(&m);
+            m.run("b", None, |s| f(s)).1
+        };
+        let there_and_back: [(&dyn Fn(&Mac), &dyn Fn(&System)); 2] = [(&|m| m.ready(), &forward), (&update, &|s| s.undo().unwrap())];
+        for (way, (ready, f)) in there_and_back.into_iter().enumerate() {
+            let changes = count(ready, f);
+            assert!(changes > 20, "{changes}");
+            for n in 0..changes {
+                for boot in [BootFiles::New, BootFiles::Old] {
+                    let m = good(&[CARD]);
+                    ready(&m);
+                    assert!(m.run("b", Some(n), |s| f(s)).0.is_none());
+                    starts(&m, boot);
+                    let at = format!("way {way}, cut before change {n} of {changes}, {}", if boot == BootFiles::New { "new" } else { "old" });
+                    // all of it with the new system, nothing with the old one, no half-written file ever
+                    match m.version(&at) {
+                        "new" => assert_eq!(there(&m), ALL, "{at}: {}", log(&m)),
+                        _ => assert!(!m.root().join("private/var/db/anathema").exists(), "{at}: {:?}", there(&m)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// A step that ends the helper each time must not keep the Mac from its new system.
+    #[test]
+    fn a_step_that_never_ends_is_left_out() {
+        let m = good(&[CARD]);
+        m.ready();
+        m.run("a", None, |s| s.begin(true)).0.unwrap().unwrap();
+        for i in 0..2 {
+            let dies = || -> Vec<(u16, u16)> { std::panic::resume_unwind(Box::new("dies")) };
+            let r = m.run(&format!("d{i}"), None, |s| System { paths: s.paths.clone(), session: s.session.clone(), cards: CardSide { pci: &dies, ..s.cards }, ..*s }.exchange());
+            assert!(r.0.is_none());
+            assert_eq!(m.stage(), Stage::Exchanging);
+        }
+        starts(&m, BootFiles::New);
+        assert_eq!(m.version("after"), "new");
+        assert!(!m.root().join("private/var/db/anathema").exists() && log(&m).contains("never came to an end"), "{}", log(&m));
+    }
+
+    /// The list as it is shipped: each Wi-Fi card gets all its files, each with its licence, and nobody else's.
+    #[test]
+    fn every_wifi_card_of_the_real_list() {
+        let raw = anathema_firmware::ours();
+        let list = anathema_firmware::List::of(&raw);
+        let mut n = 0;
+        for c in raw["cards"].as_array().unwrap().iter().filter(|c| c["on"] != false && c["kexts"].as_array().unwrap().iter().any(|k| k == "AnxWiFi80211")) {
+            let id = c["pci"][0].as_str().unwrap();
+            let (v, d) = id.split_once(':').unwrap();
+            let hex = |t: &str| u16::from_str_radix(&t[..4], 16).unwrap();
+            let got = anathema_firmware::for_cards(&raw, "AnxWiFi80211", &[(hex(v), hex(d))]);
+            let places: Vec<_> = got.iter().flat_map(|s| list.get(s).unwrap().1).collect();
+            for f in c["files"].as_array().unwrap() {
+                assert!(places.iter().any(|p| p.name == f.as_str().unwrap()), "{id}: {f}");
+            }
+            for p in &places {
+                assert!(p.part.is_none_or(|x| x == "Wi-Fi card"), "{id}: {} is for a {:?}", p.name, p.part);
+                assert!(places.iter().any(|l| l.part.is_none() && l.name == p.licence), "{id}: {} without {}", p.name, p.licence);
+            }
+            n += 1;
+        }
+        assert!(n > 20, "{n}");
+    }
+}
+
+/// Bluetooth's job got root with the version that brought /usr/libexec/anathema-bluetooth. The program up to 0.1.4 lies in /Library/Anathema, where
+/// an update of the system doesn't reach and one of the app may have put the new one: started as root the old one would stay root.
+#[test]
+fn bluetooths_root_job_never_meets_the_program_of_a_version_before() {
+    const OLD_AT: &str = "Library/Anathema/anathema-btstub";
+    const NEW_AT: &str = "usr/libexec/anathema-bluetooth";
+    const BT: &str = "System/Library/LaunchDaemons/com.anathema.btstub.plist";
+    const TOOL: &str = "System/Library/LaunchDaemons/com.anathema.bluetool.plist";
+    let guest = |f: &str| fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/r273/pipeline/guest").join(f)).unwrap();
+    let (program, bt, tool) = (guest("anathema-btstub"), guest("com.anathema.btstub.plist"), guest("com.anathema.bluetool.plist"));
+    // what 0.1.3 and 0.1.4 have
+    let before = format!("<plist version=\"1.0\"><dict><key>ProgramArguments</key><array><string>/{OLD_AT}</string></array><key>UserName</key><string>nobody</string></dict></plist>");
+    // each file comes from the kit, or the update would bring a job without its program
+    let kit = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/kit-files.txt")).unwrap();
+    for f in [NEW_AT, BT, TOOL] {
+        assert!(kit.contains(&format!("\nfiles/{f}\trepo ")), "{f} is not in kit-files.txt");
+    }
+    // the user, the program's path and what lies there, of each of the two jobs that is there
+    let jobs = |m: &Mac| -> Vec<(bool, String, Option<Vec<u8>>)> {
+        let read = |j: &str| plist::Value::from_file(m.root().join(j)).ok().and_then(plist::Value::into_dictionary);
+        [BT, TOOL].iter().filter_map(|j| read(j)).map(|d| {
+            let at = d["ProgramArguments"].as_array().unwrap()[0].as_string().unwrap()[1..].to_string();
+            (!d.contains_key("UserName"), at.clone(), fs::read(m.root().join(at)).ok())
+        }).collect()
+    };
+    for app_is_new in [false, true] {
+        let in_the_app_folder = if app_is_new { program.clone() } else { b"the program of 0.1.4".to_vec() };
+        let mac = || {
+            let mut m = Mac::new();
+            let laid = Paths::new(&m.root()).whole_system().join("0.1.3/files");
+            fs::write(m.root().join(OLD_AT), &in_the_app_folder).unwrap();
+            fs::write(m.root().join(BT), &before).unwrap();
+            for (f, new, old, mode) in [(BT, &bt, vec![sha(before.as_bytes())], 0), (TOOL, &tool, vec![], 0o644), (NEW_AT, &program, vec![], 0o755)] {
+                fs::write(laid.join(f), new).unwrap();
+                m.parts.files.push(Part { was: None, path: format!("/{f}"), old, new: Some(sha(new)), mode, own: f == NEW_AT });
+            }
+            m.ready();
+            m
+        };
+        let old = vec![(false, OLD_AT.to_string(), Some(in_the_app_folder.clone()))];
+        let new = vec![(true, NEW_AT.to_string(), Some(program.clone())), (false, NEW_AT.to_string(), Some(program.clone()))];
+        let go = |m: &Mac, cut| m.run("a", cut, |s| s.begin(true).and_then(|_| s.exchange()).unwrap()).1;
+        let back = |m: &Mac, cut| m.run("c", cut, |s| s.undo().unwrap()).1;
+        // the old one never as root, at no moment
+        let safe = |m: &Mac, at: &str| for (root, path, there) in jobs(m) {
+            assert!(!root || path == NEW_AT && there.is_none_or(|t| t == program), "{at}: root runs /{path}");
+        };
+        let m = mac();
+        assert_eq!(jobs(&m), old);
+        let steps = go(&m, None);
+        assert_eq!(jobs(&m), new);
+        assert_eq!(fs::metadata(m.root().join(NEW_AT)).unwrap().mode() & 0o7777, 0o755);
+        let steps_back = back(&m, None);
+        assert_eq!(jobs(&m), old);
+        assert!(!m.root().join(NEW_AT).exists());
+        for n in 0..steps {
+            let m = mac();
+            go(&m, Some(n));
+            safe(&m, &format!("cut {n} of {steps}"));
+            starts(&m, BootFiles::Old);
+            assert_eq!(jobs(&m), old, "cut {n} of {steps}");
+        }
+        for n in 0..steps_back {
+            let m = mac();
+            go(&m, None);
+            back(&m, Some(n));
+            safe(&m, &format!("cut {n} of {steps_back} on the way back"));
+            starts(&m, BootFiles::Old);
+            assert_eq!(jobs(&m), old, "cut {n} of {steps_back} on the way back");
+        }
+    }
 }

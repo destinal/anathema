@@ -233,7 +233,7 @@ impl Pc {
         self.helper("one", power, |u| u.apply(dir.to_str().unwrap())).0
     }
     fn stage_now(&self) -> Option<Stage> {
-        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| (), pmset: &|_| None, apps: anathema_update::system::NO_BOXES };
+        let s = System { paths: Paths::new(self.env.root()), session: String::new(), first_uid: 501, before_write: &|| (), forget_items: &|_, _| (), login_list: &|| (), pmset: &|_| None, apps: anathema_update::system::NO_BOXES, cards: anathema_update::firmware::NO_CARDS };
         s.stage().unwrap().map(|x| x.1)
     }
     fn menu_changed(&self) -> bool {
@@ -845,6 +845,7 @@ fn who_got_in() {
         (501, Some("window"), Sight::Desktop),
         (501, None, Sight::Desktop),
         (501, Some("nothing"), Sight::Unknown),
+        (501, Some("picture\n"), Sight::Desktop),
     ] {
         assert_eq!(sight(console, windows), s, "{console} {windows:?}");
     }
@@ -859,6 +860,7 @@ fn who_got_in() {
     let nap = |d: std::time::Duration| {
         time.set(time.get() + d.as_secs());
         assert!(time.get() < 100_000, "for ever");
+        None
     };
     type Shown = (Option<String>, Sight);
     // (sees, over ssh, the last time a key was pressed) by the time; also: how often it said that nobody came
@@ -866,7 +868,7 @@ fn who_got_in() {
         (time.set(0), nobody.set(0));
         let look = || {
             let (t, (session, sight)) = (time.get(), f(time.get()));
-            Seen { session, sight, ssh: ssh(t), idle: key(t).map(|k| std::time::Duration::from_secs(20 + t - k)) }
+            Some(Seen { session, sight, picture: sight == Sight::Desktop, ssh: ssh(t), idle: key(t).map(|k| std::time::Duration::from_secs(20 + t - k)) })
         };
         (watch(&look, &|| time.get() >= 50_000, &|| nobody.set(nobody.get() + 1), &nap), time.get(), nobody.get())
     };
@@ -912,11 +914,87 @@ fn who_got_in() {
     time.set(0);
 }
 
+/// A system update and shutdowns before the trial is over: with nobody in as often as you like, with somebody in once.
+#[test]
+fn an_update_and_early_shutdowns() {
+    use anathema_update::trial::{End, Trial};
+    let pc = Pc::new();
+    changed_over(&pc);
+    let run = |n: usize, end: End| {
+        let power = Power::new(ALL);
+        let trial = |_: &dyn Fn()| Trial::Down(end);
+        let restart = || panic!("macOS is on its way down already");
+        let disk = Disk(pc.mem.clone(), &power);
+        let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
+        (u.session, u.trial, u.restart) = (format!("s{n}"), &trial, &restart);
+        u.process_queue()
+    };
+    for n in 0..6 {
+        assert!(pc.loader(), "start {n}");
+        assert_eq!(run(n, End::Open), [Outcome::Nothing]);
+        assert_eq!(pc.stage_now(), Some(Stage::New));
+    }
+    assert!(pc.loader());
+    assert_eq!(run(7, End::Good), [Outcome::Done]);
+    assert_eq!(pc.stage_now(), Some(Stage::Confirmed));
+    assert_eq!(pc.starts(), 0);
+    pc.is(true, "somebody got in");
+}
+
+/// macOS is shut down in order while the start is still on trial.
+#[test]
+fn an_early_end_in_order() {
+    use anathema_update::trial::{watch, Down, End, Seen, Sight, Sight::*, Trial};
+    type Look = (u32, Sight, bool, bool); // the login window's processes (0: missing), what is seen, the desktop picture, over ssh
+    let ends = |looks: &[Look], after: u64, touched: bool| {
+        let n = Cell::new(0);
+        let look = || {
+            let (ids, sight, picture, ssh) = *looks.get(n.replace(n.get() + 1))?;
+            Some(Seen { session: (ids != 0).then(|| ids.to_string()), sight, picture, ssh, idle: None })
+        };
+        let end = |cut: usize| {
+            n.set(0);
+            let nap = |_| (n.get() == looks.len() + cut).then_some(Down { after: std::time::Duration::from_secs(after), touched });
+            match watch(&look, &|| false, &|| panic!("nobody?"), &nap) {
+                Trial::Down(e) => e,
+                t => panic!("{t:?}"),
+            }
+        };
+        // between two looks, and in one that is given up because launchd does not wait for it
+        let e = end(0);
+        assert_eq!(end(1), e, "{looks:?}");
+        e
+    };
+    let (none, window, desktop) = ((0, Nothing, false, false), (1, LoginWindow, false, false), (1, Desktop, true, false));
+    // a login, a short look around, Shut Down in the menu; the person is logged out before launchd says anything
+    assert_eq!(ends(&[none, window, desktop], 60, false), End::Good);
+    assert_eq!(ends(&[none, window, desktop, desktop, (1, Unknown, false, false), (0, Nothing, false, false)], 60, false), End::Good);
+    // nobody logged in
+    assert_eq!(ends(&[none, window], 60, true), End::Open);
+    assert_eq!(ends(&[none, window, window], 9_000, false), End::Open);
+    // black after the login: windows and no picture, or no answer
+    assert_eq!(ends(&[none, window, (1, Desktop, false, false)], 60, true), End::Open);
+    // automatic login: the picture can be drawn on a screen that shows nothing
+    assert_eq!(ends(&[none, desktop, desktop], 600, false), End::Open);
+    assert_eq!(ends(&[none, desktop, desktop], 600, true), End::Good);
+    // thrown out again: WindowServer crashed under the desktop, once and again and again
+    assert_eq!(ends(&[window, desktop, (2, LoginWindow, false, false)], 60, true), End::Open);
+    assert_eq!(ends(&[window, (2, LoginWindow, false, false), (3, Desktop, true, false)], 60, true), End::Bad);
+    // over ssh somebody got in, but that says nothing about a screen without a window
+    assert_eq!(ends(&[none, (1, LoginWindow, false, true), window], 600, false), End::Good);
+    assert_eq!(ends(&[none, (1, Nothing, false, true)], 600, false), End::Bad);
+    assert_eq!(ends(&[(1, NoScreen, false, true)], 60, false), End::Open);
+    // never anything to log in at, and an end that came before there could be
+    assert_eq!(ends(&[none, none], 120, true), End::Bad);
+    assert_eq!(ends(&[none], 119, false), End::Open);
+    // in the look that would have been one too many: macOS is on its way down, nobody restarts it
+    assert_eq!(ends(&vec![none; 179], 900, false), End::Bad);
+}
+
 /// A PC that nobody sits at is started again and again: the update stays, and is still not called good. People who can't
 /// get in still have their three starts.
 #[test]
 fn a_start_without_people_does_not_count() {
-    use anathema_update::trial::Trial;
     let pc = Pc::new();
     changed_over(&pc);
     let run = |n: usize, somebody: bool| {
@@ -1178,6 +1256,20 @@ fn the_mac_makes_the_new_files_itself() {
     let said = status()["message"].as_str().unwrap().to_string();
     assert!(said.contains("anathema/xcp3.bin is not the one the update was tried with") && said.contains("Nothing was prepared"), "{said}");
     assert!(!folder.join("kit/bin").exists() && !folder.join("keep/runs").exists(), "the work began");
+    assert!(!Paths::new(pc.env.root()).work().join("incoming").exists(), "the refused kit is still there");
+
+    // a system the list does not know: said then too, and nothing on the Mac is touched
+    let own = pc.env.root().join("usr/bin/p0");
+    let was = fs::read(&own).unwrap();
+    fs::write(&own, "altered").unwrap();
+    hand(MAKES, 34);
+    assert_eq!(prepare(), Outcome::Failed);
+    let said = status()["message"].as_str().unwrap().to_string();
+    assert!(said.contains("/usr/bin/p0: not the file of a released version") && said.contains("Nothing was prepared"), "{said}");
+    assert!(!folder.join("kit/bin").exists() && !folder.join("keep/runs").exists(), "the work began");
+    assert!(!Paths::new(pc.env.root()).work().join("incoming").exists(), "the refused kit is still there");
+    assert_eq!(fs::read(&own).unwrap(), b"altered");
+    fs::write(&own, was).unwrap();
 
     // stopped, with everything it started
     hand("echo $$ > \"$9/pid\"; sleep 600 & wait", 34);

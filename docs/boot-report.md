@@ -260,3 +260,23 @@ Whitespace-separated tokens, kernel VAs in hex:
 - `A<va>` checkpoint right after the `call rel32` at that VA returns (listed as "after the call at ..." in the report)
 - `B<va>=<hex>` write those bytes (up to 16) over kernel code at that VA, after every other patch, to try a fix
   without rebuilding the loader
+
+## A start that never got to a desktop
+
+`anathema/panic-loop.txt` on the EFI partition is one sector with a check sum. The loader and the driver service (`anathema-driver`) share it.
+
+- `watch=1`: the service of this macOS closes its starts. Without it (0.1.3's service, the installer's drive) the loader never marks a start.
+- `open=1`: the loader started macOS and nobody has closed that start. The service closes it, with one write, once somebody has been at the desktop for 10 seconds, the login window has been up for five minutes, the PC goes to sleep with the lid closed or after a minute without input, or macOS shuts down in order.
+- `safe`: what the next start does.
+
+| `safe` | the last start was closed | it was left open | it panicked |
+|---|---|---|---|
+| `no`: all drivers | `no` | `once` | the rule for panics counts it |
+| `once`: without the added drivers | `trial` | `spent` | `spent` |
+| `trial`: all of them again | `no` | `stay` | `stay` |
+| `stay`: without them until the user turns them on | `stay` | `stay` | `stay` |
+| `spent`: they were not the cause, all drivers | `no` | `spent` | the rule for panics counts it |
+
+When every graphics driver is left out, that start also gets `anametal=0`, and `anametal=`, `anaiop=` and `anvgpu3d=` from the user's boot arguments are ignored for it. The file with the arguments stays as it is.
+
+A start that panicked is judged by the rule for panics only, so no start counts twice. A start that tries an update or a driver for the first time is not marked: those have their own way back. A record that is torn or can't be read means a usual start. The loader's lines begin with `safe start:` or `panic loop:`; `anathema-driver list` says what is left out, `anathema-driver use-all` turns everything on from the next restart.

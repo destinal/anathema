@@ -148,6 +148,39 @@ import Testing
         #expect(model.facts.needsAdministrator && !model.canGoBack && log.installs == 0 && model.updateStep == .waiting)
     }
 
+    /// One press of "Update All": the app is replaced, and the new one does the rest.
+    @Test func updateAllNeedsOnePress() async {
+        let settings = UserDefaults(suiteName: "all-\(UUID().uuidString)")!
+        settings.set(false, forKey: "tellAboutUpdates")
+        settings.set(false, forKey: "checkForUpdates")
+        let parts = Newer(version: "0.2.0", page: page, notes: [], bytes: 5, loader: true, drivers: true)
+        let (old, source, log) = pc(UpdateAnswer(app: app, system: parts), defaults: settings)
+        log.end = .relaunch
+        await source.look(old, byItself: false)
+        #expect(!old.inTwoSteps && old.updates.count == 3)
+        old.startUpdate(old.updates)
+        await until("the app quits") { log.quit == 1 }
+        #expect(log.installs == 1)
+
+        let (new, second, after) = pc(UpdateAnswer(system: parts), defaults: settings)
+        after.end = .restart
+        second.loaded(new)
+        await until("the rest is there") { new.updateStep == .ready }
+        #expect(after.installs == 1 && after.restarts == 0, "the restart is the person's")
+
+        // once only, and the whole system is never begun this way
+        let (third, thirdSource, later) = pc(UpdateAnswer(system: parts), defaults: settings)
+        thirdSource.loaded(third)
+        let (big, bigSource, whole) = pc(UpdateAnswer(system: self.whole), defaults: settings)
+        UpdateNotes(settings).goOn(at: .now)
+        bigSource.loaded(big)
+        await until("looked") { big.facts.whole != nil }
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(later.installs == 0 && whole.installs == 0)
+        UpdateNotes(settings).goOn(at: .now.addingTimeInterval(-700))
+        #expect(!UpdateNotes(settings).goesOn(at: .now))
+    }
+
     @Test func goingBackRestartsAtOnce() async {
         let (model, _, log) = pc(UpdateAnswer()) { $0.earlierHasOwnPasswords = { true } }
         #expect(UpdatesPage.goingBack(to: "0.1.3", model.facts).contains("Passwords"))

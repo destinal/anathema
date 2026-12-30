@@ -119,7 +119,15 @@ methods and passes each `Notify()` on: the device's nub sends `kIOACPIMessageDev
 argument, to its drivers' `message()` and to whoever registered for general interest. GPEs that a device's `_PRW` names
 for waking stay off, except those of the embedded controller, the lid and the buttons. `M27_LAPTOP=1` puts the boot-arg
 on the stick; without it nothing of this runs, because no real firmware's event methods have been tried yet. Not there:
-the fixed power button, embedded controller queries, GPIO-signalled ACPI events (`_AEI`). Method arguments may be packages (`_DSM` takes one).
+embedded controller queries (off unless `anec_query=<ms>`), GPIO-signalled ACPI events (`_AEI`). Method arguments may be packages (`_DSM` takes one).
+
+### Power button
+
+`AnathemaButtons` (AnathemaPlatform) looks at the fixed power and sleep button four times a second and needs no ACPI events.
+Buttons that are devices (`PNP0C0C`, `PNP0C0E`) speak through `Notify`, so they need `anacpi_events=1`. Either way macOS gets a
+press of its power key: 0.75 s, on which it sleeps, or 2 s, on which it asks (Shut Down, Restart, Sleep, Cancel), where the PC
+can't sleep or sleep is switched off (`pmset disablesleep 1`, as our start-up job sets it for screens that don't come back).
+With the display dark the press is 0.1 s: it lights the display and does nothing else. `anbuttons=0` turns it off.
 
 ### Keyboard and pointer
 

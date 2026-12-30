@@ -19,6 +19,7 @@ pub mod listed;
 pub mod login;
 #[cfg(target_os = "macos")]
 pub mod mac;
+pub mod reached;
 #[cfg(unix)]
 pub mod serve;
 pub mod store;

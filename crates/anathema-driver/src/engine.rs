@@ -10,6 +10,7 @@ use anathema_media::{hash::sha256, plist::Value as Plist, trustcache};
 use anathema_update::esp::EspOpener;
 use anathema_update::state::{now_rfc3339, write_atomic};
 use anathema_xboot::added::{self, KEPT, TRIAL};
+use anathema_xboot::panicloop::{Record as Starts, Safe};
 use ed25519_dalek::VerifyingKey;
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -47,6 +48,10 @@ pub trait World: Send + Sync {
     fn esp(&self) -> &dyn EspOpener;
     /// Nobody else writes to the boot partition while the answer lives. None: somebody does.
     fn hold_boot(&self) -> Option<Box<dyn std::any::Any>>;
+    /// The same for a PC that is going down: it asks for a moment only.
+    fn hold_boot_briefly(&self) -> Option<Box<dyn std::any::Any>> {
+        self.hold_boot()
+    }
     fn session(&self) -> String;
     fn boot_args(&self) -> String;
     fn unpack(&self, uid: u32, name: &str, sent: Files) -> Result<(String, Files), No>;
@@ -108,7 +113,7 @@ fn no_esp(e: String) -> Bad {
 
 /// EBUSY: macOS has the partition mounted.
 fn esp_fault(e: &str) -> &'static str {
-    if e.contains("(os error 16)") { "boot-partition-open" } else { "no-boot-partition" }
+    if e.contains(anathema_update::esp::MOUNTED) { "boot-partition-open" } else { "no-boot-partition" }
 }
 
 /// The last line of every answer.
@@ -194,8 +199,23 @@ impl<W: World> Engine<W> {
     fn publish(&self, s: &Store) -> Result<(), Bad> {
         let state = self.state_of(s);
         write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(internal)?, 0o644).map_err(internal)?;
-        let news = s.notice.is_some() && s.notice_session == s.session;
+        let news = s.notice.is_some() && s.notice_session == s.session || s.left_out.as_ref().is_some_and(|l| l.new);
         self.world.login_window(news || s.drivers.iter().any(|d| [store::WAITING, store::ON_TRIAL].contains(&d.state.as_str())));
+        Ok(())
+    }
+
+    /// The news of this start before the installed collection and the devices are looked at: about these it says what was
+    /// known last.
+    fn publish_early(&self, s: &Store) -> Result<(), Bad> {
+        let last: Value = fs::read(self.dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut state = self.state_with(s, &Err("starting"), None);
+        for k in ["ready", "why_not", "builtin"] {
+            if !last[k].is_null() || k == "why_not" && last["ready"] == true {
+                state[k] = last[k].clone();
+            }
+        }
+        write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(internal)?, 0o644).map_err(internal)?;
+        self.world.login_window(true);
         Ok(())
     }
 
@@ -235,9 +255,11 @@ impl<W: World> Engine<W> {
     }
 
     pub fn state_of(&self, s: &Store) -> Value {
-        let left_out = self.left_out();
+        self.state_with(s, &self.left_out(), self.world.in_use())
+    }
+
+    fn state_with(&self, s: &Store, left_out: &Result<Vec<String>, &'static str>, used: Option<Vec<String>>) -> Value {
         let why = left_out.as_ref().err();
-        let used = self.world.in_use();
         // in the collection is not at work: with two drivers for a device macOS takes one of them
         let in_use = |d: &Driver| used.as_ref().map(|u| d.running && u.contains(&d.id));
         // who has the device: the added driver, or one of ours it was to stand in for
@@ -261,11 +283,11 @@ impl<W: World> Engine<W> {
             store::KEPT => !d.running,
             store::OFF_BAD => d.running,
             _ => false,
-        });
+        }) || s.left_out.as_ref().is_some_and(|l| l.back);
         json!({
             "v": 1, "written": now_rfc3339(), "ready": why.is_none(), "why_not": why, "restart_needed": restart,
             "this_start": if trial { "trial" } else { "normal" }, "drivers": drivers,
-            "notice": s.notice, "notice_new": s.notice.is_some() && s.notice_session == s.session, "session": s.session,
+            "notice": s.notice, "notice_new": s.notice.is_some() && s.notice_session == s.session, "session": s.session, "left_out": s.left_out,
             "builtin": left_out.as_ref().map(|l| self.builtin(s, l)).unwrap_or_default(),
         })
     }
@@ -665,12 +687,15 @@ impl<W: World> Engine<W> {
         tell("writing");
         let _changes = self.changing();
         let _held = self.quiet()?;
+        if let Some((_, base)) = &new {
+            if sha256(&self.installed()?) != *base {
+                return bad("update-waiting");
+            }
+        }
         let runs = s.drivers[i].running;
+        let since = std::mem::replace(&mut s.drivers[i].since, now_rfc3339());
         s.drivers[i].state = store::REMOVING.into();
         s.drivers[i].removed_from = s.kept.clone().filter(|_| was == store::KEPT);
-        s.drivers[i].since = now_rfc3339();
-        // first that it is being removed: a start that finds this and the old collection keeps the driver
-        self.save(&s)?;
         let mut after = s.clone();
         if was == store::KEPT {
             after.kept = new.as_ref().map(|(xkc, _)| sha256(xkc));
@@ -678,25 +703,30 @@ impl<W: World> Engine<W> {
         if !runs {
             after.drivers.remove(i);
         }
+        // how it will be, on the drive first: without room for that nothing is begun, and the driver stays kept
         let next = self.prepare(&after)?;
-        let changed = (|| -> Result<(), Bad> {
-            if was != store::KEPT {
-                return Ok(());
-            }
-            match &new {
+        // then that it is being removed: a start that finds this and the old collection keeps the driver
+        self.save(&s)?;
+        if was == store::KEPT {
+            let done = match &new {
                 Some((xkc, base)) => {
-                    if sha256(&self.installed()?) != *base {
-                        return bad("update-waiting");
-                    }
                     let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
                     self.boot().put(KEPT, xkc, base, &names.join(", ")).map_err(boot_fault)
                 }
                 None => self.boot().off(KEPT).map_err(no_esp),
+            };
+            if let Err(e) = done {
+                let _ = fs::remove_file(&next);
+                // The next start still has it: it is kept, and "remove" can be asked for again. If the record can't be
+                // read, or is the new one in spite of the error, the next start decides (Store::new_start).
+                if s.kept.is_some() && self.boot().record(KEPT).ok().flatten().map(|r| r.sha256) == s.kept {
+                    s.drivers[i].state = was;
+                    s.drivers[i].since = since;
+                    s.drivers[i].removed_from = None;
+                    self.save(&s)?;
+                }
+                return Err(e);
             }
-        })();
-        if let Err(e) = changed {
-            let _ = fs::remove_file(&next);
-            return Err(e);
         }
         let _ = self.boot().tidy();
         self.done(&next, &after);
@@ -754,7 +784,12 @@ impl<W: World> Engine<W> {
         let todo = s.new_start(&Start {
             session: &session, now: &now, with, base: &base, ended_well: self.ended_well(&s.session.clone()),
             trial: boot.record(TRIAL).map_err(no_esp)?, kept: boot.record(KEPT).map_err(no_esp)?,
+            left_out: boot.starts().map_err(no_esp)?.and_then(|r| Some((why_out(&r)?, r.left_out().into_iter().map(Into::into).collect()))),
         });
+        // it can take a minute after a login until all is read, and the PC can be off again by then
+        if s.left_out.as_ref().is_some_and(|l| l.new) {
+            self.publish_early(&s)?;
+        }
         // all that takes long comes before the changes. Joining unpacks the parts too, which writes this list.
         if !self.list_is_current() && !todo.join_again {
             let _ = self.unpacked();
@@ -904,6 +939,48 @@ impl<W: World> Engine<W> {
         self.changing()
     }
 
+    /// The loader knows that this start is good.
+    pub fn boot_is_closed(&self) -> Result<bool, Bad> {
+        Ok(self.boot().starts().map_err(no_esp)?.is_some_and(|r| !r.is_open()))
+    }
+
+    /// Somebody could use this start: the loader need not leave anything out of the next one. `going_down`: there is no
+    /// time to wait for others.
+    pub fn close_start(&self, going_down: bool) -> Result<bool, Bad> {
+        // most often there is nothing to write, and then nobody has to be kept waiting
+        if self.boot_is_closed()? {
+            return Ok(false);
+        }
+        let busy = || Bad("busy", json!({}));
+        if going_down {
+            // what is being changed ends first, and may still want the partition
+            let _changes = self.changing();
+            let _held = self.world.hold_boot_briefly().ok_or_else(busy)?;
+            return self.boot().close_start().map_err(no_esp);
+        }
+        let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = self.world.hold_boot().ok_or_else(busy)?;
+        let _changes = self.changing();
+        self.boot().close_start().map_err(no_esp)
+    }
+
+    /// The next start uses all drivers again, also those that stay out after two bad starts.
+    pub fn use_all(&self, peer: &Peer) -> Answer {
+        self.admin(peer)?;
+        self.new_start()?;
+        let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.load();
+        let Some(l) = s.left_out.as_mut().filter(|l| l.why != "was") else { return bad("all-in-use") };
+        (l.back, l.new) = (true, false);
+        let _held = self.world.hold_boot().ok_or(Bad("busy", json!({})))?;
+        let changes = self.changing();
+        self.boot().use_all().map_err(no_esp)?;
+        self.remember(&s)?;
+        drop(changes);
+        self.publish(&s)?;
+        self.answer(&s)
+    }
+
     /// macOS is up and stays up.
     pub fn good_start(&self) -> Result<(), Bad> {
         let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
@@ -925,6 +1002,17 @@ impl<W: World> Engine<W> {
                 let _ = fs::remove_dir_all(e.path());
             }
         }
+    }
+}
+
+/// Why this start is without some drivers, None when it has all. "was": the last one was without them.
+fn why_out(r: &Starts) -> Option<&'static str> {
+    match r.safe() {
+        Safe::Trial => Some("was"),
+        _ if r.left_out().is_empty() => None,
+        Safe::Once => Some("once"),
+        Safe::Stay => Some("stay"),
+        _ => Some("panics"),
     }
 }
 

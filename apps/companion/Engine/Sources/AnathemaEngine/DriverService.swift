@@ -49,6 +49,17 @@ public struct DriverState: Decodable, Sendable, Equatable {
         /// The names of the others the same happened to. Absent when there are none.
         public var more: [String]?
     }
+    /// What this start does without, because starts before it went wrong.
+    public struct LeftOut: Decodable, Sendable, Equatable {
+        /// `once`, `stay` (until somebody turns them on) or `panics`.
+        public var why: String
+        public var drivers: [String]
+        /// The names of the drivers a person added.
+        public var added: [String]?
+        public var new: Bool?
+        /// They were turned on again, from the next restart.
+        public var back: Bool?
+    }
     public var v: Int
     public var ready: Bool
     public var whyNot: String?
@@ -59,6 +70,7 @@ public struct DriverState: Decodable, Sendable, Equatable {
     /// The start the service wrote this in.
     public var session: String?
     public var builtin: [BuiltIn]?
+    public var leftOut: LeftOut?
 
     /// The state inside the answer to `try`, `keep`, `remove` or `cancel`.
     public static func parse(answer: Data) -> DriverState? {
@@ -89,6 +101,8 @@ public struct DriverState: Decodable, Sendable, Equatable {
         state.notice?.name = noticed
         let others = state.notice?.more?.map(shown)
         state.notice?.more = others
+        let sitting = state.leftOut?.added?.map(shown)
+        state.leftOut?.added = sitting
         return state
     }
 }

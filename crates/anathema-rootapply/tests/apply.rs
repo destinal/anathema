@@ -314,11 +314,11 @@ fn applies_like_apply_sh() {
         assert!(tree.join(format!("System/Library/{j}.plist")).exists(), "{j} is off");
     }
     // Bluetooth's job: our x86_64 program, which becomes Apple's bluetoothd when an adapter is there and holds its names otherwise
-    let stub = fs::read(tree.join("Library/Anathema/anathema-btstub")).unwrap();
+    let stub = fs::read(tree.join("usr/libexec/anathema-bluetooth")).unwrap();
     assert_eq!(stub[..8], [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
     let job = Value::from_file(tree.join(format!("{ld}/com.anathema.btstub.plist"))).unwrap();
     let job = job.as_dictionary().unwrap();
-    assert_eq!(job["ProgramArguments"].as_array().unwrap()[0].as_string(), Some("/Library/Anathema/anathema-btstub"));
+    assert_eq!(job["ProgramArguments"].as_array().unwrap()[0].as_string(), Some("/usr/libexec/anathema-bluetooth"));
     // bluetoothd runs as root; the program gives root up by itself when it stays. It has to come back after bluetoothd
     assert!(!job.contains_key("UserName") && !job.contains_key("GroupName"));
     assert_eq!((job["RunAtLoad"].as_boolean(), job["KeepAlive"].as_boolean()), (Some(true), Some(true)));
@@ -544,6 +544,7 @@ fn applies_like_apply_sh() {
     assert_eq!(m["/usr/libexec/init_featureflags"], (0, 0, 0o755));
     assert_eq!(m["/Library/Anathema/anathema-bootfix"], (0, 0, 0o755));
     assert_eq!(m["/Library/Anathema/anathema-datavol"], (0, 0, 0o755));
+    assert_eq!(m["/usr/libexec/mantashutdownhelper"], (0, 0, 0o755));
     assert_eq!(m["/System/Library/LaunchDaemons/com.anathema.bootfix.plist"], (0, 0, 0o644));
     assert_eq!(m["/Library/Anathema"], (0, 0, 0o755));
     assert_eq!(m["/Library/Anathema/anathema-battery-empty"], (0, 0, 0o755));
@@ -562,7 +563,7 @@ fn applies_like_apply_sh() {
     assert!(m.contains_key("/System/Library/CoreServices/UAUPlugins.off/ScreenTimeUAU.bundle/Contents/file"));
     assert!(!m.contains_key("/System/Library/CoreServices/UAUPlugins/ScreenTimeUAU.bundle"));
     assert!(m.contains_key("/System/Library/LaunchDaemons/com.apple.bluetoothd.plist.off"));
-    assert_eq!(m["/Library/Anathema/anathema-btstub"], (0, 0, 0o755));
+    assert_eq!(m["/usr/libexec/anathema-bluetooth"], (0, 0, 0o755));
     let clcat = "/System/iOSSupport/System/Library/Frameworks/OpenCL.framework";
     for p in [clcat.to_string(), format!("{clcat}/Libraries"), format!("{clcat}/Libraries/libxldcpuengine.dylib")] {
         assert_eq!(m[p.as_str()], (0, 0, 0o755), "{p}");

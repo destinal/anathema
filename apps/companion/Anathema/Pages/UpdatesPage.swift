@@ -68,7 +68,7 @@ struct UpdatesPage: View {
 
             if let earlier = model.facts.earlier {
                 Section("Something Broke?") {
-                    Row(title: "Go back to before the last update", about: "Your files stay. This PC restarts to finish.") {
+                    Row(title: "Go back to before the last update", about: "Your files stay. This PC restarts by itself to finish.") {
                         AskButton(title: "Go Back…", question: "Go back to before the last update?", about: Self.goingBack(to: earlier, model.facts), yes: "Go Back") { model.undoUpdate() }
                             .disabled(!model.canGoBack)
                     }
@@ -176,6 +176,20 @@ struct UpdatesPage: View {
         case .never:
             top("Look for updates", model.lastCheck.map { "Last checked: \($0.spoken)" } ?? "This PC hasn't looked yet.") {
                 Button("Check Now") { model.checkAgain() }
+            }
+        case .newer where model.facts.newerOut?.refused == true:
+            // no way to the page: what lies there may not be the project's
+            top("A newer version is out", "This app couldn't make sure that Anathema \(model.facts.newerOut?.version ?? "") really comes from the Anathema project, so it won't install it. Nothing was changed. Try again later.") {
+                Button("Check Now") { model.checkAgain() }
+            }
+        case .newer:
+            top("A newer version is out", "Anathema \(model.facts.newerOut?.version ?? "") can't be installed from here. See the release notes.") {
+                VStack(alignment: .trailing) {
+                    if let page = model.facts.newerOut?.page {
+                        Button("Open Release Notes…") { openURL(page) }.buttonStyle(.borderedProminent)
+                    }
+                    Button("Check Now") { model.checkAgain() }
+                }
             }
         case .partly:
             top("No newer version of this app",

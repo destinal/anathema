@@ -25,6 +25,17 @@ import Testing
         }
     }
 
+    @Test func aVersionThatCantBeInstalledIsNotCalledUpToDate() async {
+        let page = URL(string: "https://github.com/summythq/anathema/releases")!
+        for refused in [false, true] {
+            let (model, _) = real(UpdateAnswer(systemChecked: true, newerOut: NewerOut(version: "0.3.0", page: page, refused: refused)))
+            model.checkAgain()
+            await until("looked") { model.lastCheck != nil }
+            #expect(model.updatesTop == .newer)
+            #expect(model.updates.isEmpty)
+        }
+    }
+
     @Test func readingThePCAgainKeepsWhatWasFound() async {
         let newer = Newer(version: "0.3.0", page: URL(string: "https://github.com/summythq/anathema/releases")!, notes: [], bytes: 5)
         let (model, source) = real(UpdateAnswer(app: newer))

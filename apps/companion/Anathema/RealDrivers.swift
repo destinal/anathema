@@ -38,13 +38,12 @@ extension RealSource {
     private func show(on facts: inout PCFacts) {
         facts.driverOffers = offers
         facts.driverListFailed = listFailed
-        if let why = Self.systemTooOld(facts.system) { facts.driversNotReady = why }
+        if Self.systemTooOld(facts.system) != nil { facts.driversNotReadyCode = "system-too-old" }
     }
 
     /// What is added and what comes with Anathema, as the service left it in its state file. A file that can't be
     /// read changes nothing.
     func readDrivers(_ model: PCModel) {
-        guard driversOffered else { return }
         model.facts.administrator = Self.isAdministrator
         show(on: &model.facts)
         model.facts.noDriverService = !drivers.isThere
@@ -52,7 +51,13 @@ extension RealSource {
     }
 
     func apply(_ state: DriverState, to facts: inout PCFacts) {
-        facts.driversNotReady = Self.systemTooOld(facts.system) ?? (state.ready ? nil : DriverTrouble.sentence(state.whyNot ?? ""))
+        // said on every PC, also while adding drivers isn't offered
+        facts.driversLeftOut = state.leftOut.map {
+            DriversLeftOut(why: $0.why, drivers: $0.drivers, added: $0.added ?? [], back: $0.back == true)
+        }
+        leftOutIsNew = state.leftOut?.new == true
+        guard driversOffered else { return }
+        facts.driversNotReadyCode = Self.systemTooOld(facts.system) != nil ? "system-too-old" : state.ready ? nil : state.whyNot ?? ""
         facts.driverRestartNeeded = state.restartNeeded
         let dates = ISO8601DateFormatter()
         facts.addedDrivers = state.drivers.map { driver in
@@ -191,7 +196,7 @@ extension RealSource {
                     let fault = error as? DriverFault ?? DriverFault("internal")
                     // the password window was closed: back to the question, nothing said
                     if fault.code == "cancelled" { model.lookingAt = .found(file) }
-                    else { model.lookingAt = Self.failed(fault) }
+                    else { model.lookingAt = Self.failed(fault, canGoBack: model.facts.earlier != nil) }
                 }
             }
         case .keepDriver(let driver):
@@ -202,6 +207,8 @@ extension RealSource {
             else { change(["do": "remove", "id": driver.id], password: !driver.state.isOff, model) }
         case .readDriverNotice(let n):
             defaults.set(n, forKey: "driverNoticeRead")
+        case .useAllDrivers:
+            change(["do": "use-all"], password: false, model)
         case .restartForDrivers:
             restart(model)
         default:
@@ -209,8 +216,8 @@ extension RealSource {
         }
     }
 
-    static func failed(_ fault: DriverFault) -> LookingAt {
-        let why = refusal(fault.refused)?.sentence ?? DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb)
+    static func failed(_ fault: DriverFault, canGoBack: Bool = false) -> LookingAt {
+        let why = refusal(fault.refused)?.sentence ?? DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb, canGoBack: canGoBack)
         var details = [fault.code, fault.detail].compactMap { $0 }.joined(separator: ": ")
         if let names = fault.refused?.names ?? fault.names { details += "\n" + names.joined(separator: "\n") }
         return .failed(title: "The driver couldn't be added. Nothing was changed.", sentence: why, details: details)
@@ -235,7 +242,7 @@ extension RealSource {
             } catch {
                 let fault = error as? DriverFault ?? DriverFault("internal")
                 if fault.code != "cancelled" {
-                    model.facts.driverProblem = DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb)
+                    model.facts.driverProblem = DriverTrouble.sentence(fault.code, neededMB: fault.neededMb, freeMB: fault.freeMb, canGoBack: model.facts.earlier != nil)
                 }
             }
         }

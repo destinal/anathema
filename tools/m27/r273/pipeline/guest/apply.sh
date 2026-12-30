@@ -42,7 +42,7 @@ off $LD/com.apple.BlueTool.plist
 # (../../btstub) holds it and answers "nothing here". In /System, so that the name is there before WindowServer first asks.
 # root runs these, so only root may own the folder and its parents: Homebrew takes over /usr/local
 /bin/mkdir -p $MP/Library/Anathema && /usr/sbin/chown 0:0 $MP/Library/Anathema && /bin/chmod 755 $MP/Library/Anathema || exit 1
-inst $W/anathema-btstub $MP/Library/Anathema/anathema-btstub 755 0:0
+inst $W/anathema-btstub $MP/usr/libexec/anathema-bluetooth 755 0:0
 inst $W/com.anathema.btstub.plist $LD/com.anathema.btstub.plist 644 0:0
 inst $W/com.anathema.bluetool.plist $LD/com.anathema.bluetool.plist 644 0:0
 # A silent sound output (../../nosound), shown only while there is no other: without any, macOS's own Podcasts crashes at Play.
@@ -140,6 +140,7 @@ fi
 say "== boot-time fixes (anathema-bootfix)"
 inst $W/anathema-bootfix.sh $MP/Library/Anathema/anathema-bootfix 755 0:0
 inst $W/anathema-datavol.sh $MP/Library/Anathema/anathema-datavol 755 0:0
+inst $W/anathema-unmount-fat.sh $MP/usr/libexec/mantashutdownhelper 755 0:0
 inst $W/com.anathema.bootfix.plist $LD/com.anathema.bootfix.plist 644 0:0
 say "== shut down in order when a laptop battery is empty"
 # keep our helper in /Library/Anathema

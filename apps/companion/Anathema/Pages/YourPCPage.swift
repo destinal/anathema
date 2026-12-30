@@ -8,6 +8,12 @@ struct YourPCPage: View {
     var body: some View {
         Form {
             if let graphics = model.facts.graphics { GraphicsNote(record: graphics) }
+            if let out = model.facts.driversLeftOut {
+                LeftOutNote(out: out)
+                if let problem = model.facts.driverProblem {
+                    Section { Row(title: problem, symbol: "exclamationmark.triangle.fill", color: .orange) { Button("OK") { model.facts.driverProblem = nil } } }
+                }
+            }
             if let setup = model.cardSetup {
                 Section {
                     Row(title: setup.step == .added ? "Restart to finish setting up" : "Finish setting up your \(setup.parts)",

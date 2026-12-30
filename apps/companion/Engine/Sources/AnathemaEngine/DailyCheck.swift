@@ -36,6 +36,16 @@ public struct UpdateNotes {
     /// Whether the daily check has anything to do now. launchd starts it far more often than once a day.
     public func wantsLook(at now: Date) -> Bool { automatic && tells && isDue(at: now) }
 
+    /// "Update All" was pressed and began with the app: the app that opens next does the rest without another press.
+    public func goOn(at date: Date) { defaults.set(date, forKey: "updateAllGoesOn") }
+
+    /// Once only, and soon after the press: nobody expects it hours later.
+    public func goesOn(at now: Date) -> Bool {
+        guard let pressed = defaults.object(forKey: "updateAllGoesOn") as? Date else { return false }
+        defaults.removeObject(forKey: "updateAllGoesOn")
+        return pressed <= now && now.timeIntervalSince(pressed) < 600
+    }
+
     /// "app-0.1.4": the person saw this one, on the Updates page or in a message.
     public func told(_ name: String) -> Bool { (defaults.stringArray(forKey: "toldVersions") ?? []).contains(name) }
 

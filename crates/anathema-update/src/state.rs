@@ -62,6 +62,10 @@ impl Paths {
     pub fn revoked_serial(&self) -> PathBuf {
         self.abs("/Library/Anathema/revoked-serial")
     }
+    /// Whose the space on the boot partition was before the helper wrote to it (`anathema_fat::Space`). Root only.
+    pub fn boot_space(&self) -> PathBuf {
+        self.abs("/Library/Anathema/boot-space")
+    }
     /// The installed app's version. Info.plist in /Applications can be edited by admins, so it is not trusted.
     pub fn app_version(&self) -> PathBuf {
         self.abs("/Library/Anathema/app-version")

@@ -27,15 +27,26 @@ static inline bool btpick_board(const char *id, long len) {
 
 // bluetoothd ends itself when it can't use what is there, and launchd would start it again for good: about every 15 s, each
 // time with a burst of work and log lines. After TRIES short runs in a row with the same adapters the stub answers until
-// another adapter comes.
-enum { BTPICK_SHORT = 120, BTPICK_TRIES = 4 }; // seconds (some of its failed starts take 90), runs
+// another adapter comes, or a rest is over: a PC that was only too busy to answer in time must not lose Bluetooth until its
+// next start. Then one try; if that is short too, a rest twice as long.
+enum { BTPICK_SHORT = 120, BTPICK_TRIES = 4, BTPICK_REST = 600, BTPICK_REST_MAX = 3600 }; // seconds (some of its failed starts take 90), runs, seconds
 
 struct btpick {
 	uint64_t adapters; // which ones were there: a sum over their registry ids, which are never used twice
 	uint64_t started;  // seconds since the start of the PC
-	uint32_t fails;    // short runs in a row
-	uint32_t given_up;
+	uint32_t fails;    // short runs in a row; TRIES: at rest since `started`
+	uint32_t given_up; // how often in a row
 };
+
+// at rest: seconds until the next try; else 0
+static inline uint64_t btpick_left(const struct btpick *b, uint64_t now) {
+	if (b->fails < BTPICK_TRIES) return 0;
+	uint64_t rest = BTPICK_REST, over;
+	for (uint32_t i = 1; i < b->given_up && rest < BTPICK_REST_MAX; i++) rest *= 2;
+	if (rest > BTPICK_REST_MAX) rest = BTPICK_REST_MAX;
+	over = b->started + rest;
+	return over > now ? over - now : 0;
+}
 
 // `was`: as left by the run before, all 0 = none. true: start bluetoothd. *was becomes what to leave for the next run.
 static inline bool btpick_start(struct btpick *was, uint64_t adapters, uint64_t now) {
@@ -43,9 +54,12 @@ static inline bool btpick_start(struct btpick *was, uint64_t adapters, uint64_t 
 	if (!same) *was = (struct btpick){ 0 };
 	if (!adapters) return false;
 	was->adapters = adapters;
-	if (was->given_up) return false;
-	was->fails = same && now - was->started < BTPICK_SHORT ? was->fails + 1 : 0;
+	if (btpick_left(was, now)) return false;
+	if (was->fails >= BTPICK_TRIES) was->fails = BTPICK_TRIES - 1; // rested: one try
+	else if (same && now - was->started < BTPICK_SHORT) was->fails++;
+	else was->fails = was->given_up = 0;
 	was->started = now ? now : 1;
-	was->given_up = was->fails >= BTPICK_TRIES;
-	return !was->given_up;
+	if (was->fails < BTPICK_TRIES) return true;
+	was->given_up++;
+	return false;
 }

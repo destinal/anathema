@@ -46,15 +46,18 @@ struct DriverRefusal: Equatable, Hashable {
 
 /// Why something couldn't be done, when the reason is this PC or this moment and not the file.
 enum DriverTrouble {
-    static func sentence(_ code: String, neededMB: Int? = nil, freeMB: Int? = nil) -> String {
+    static func sentence(_ code: String, neededMB: Int? = nil, freeMB: Int? = nil, canGoBack: Bool = false) -> String {
         switch code {
         case "descriptions-full": "There is no room for another driver. Remove one first."
         case "password": "The password wasn't accepted. Try again."
         case "not-admin": "Only an administrator of this PC can add, keep or remove drivers."
         case "check-first": "Too much time has passed since the file was looked at. Add it again."
         case "trial-running": "Another driver is on trial. Keep or remove that one first."
+        case "system-too-old": "Anathema has to be updated first. Then drivers can be added to this PC."
         case "no-parts": "This installation can't add drivers. A new installation of Anathema can, but installing erases the drive, so save your files first."
-        case "parts-other": "Drivers can't be added to this installation right now. Nothing was changed. Tell us in Report."
+        case "parts-other": canGoBack
+            ? "The last update came without the files for adding drivers. To add one, open General, then Software Update, and choose Go Back."
+            : "The files for adding drivers are missing from this version of Anathema. Tell us in Report."
         case "no-room":
             if let neededMB, let freeMB { "There isn't enough room on the startup partition: it takes \(neededMB) MB, and \(freeMB) MB are free." }
             else { "There isn't enough room on the startup partition." }
@@ -85,7 +88,7 @@ struct DriverNotice: Equatable {
         case "trial-failed": "This PC didn't start with \(name), so the driver is off."
         case "off-bad-starts": "This PC had trouble starting twice, so \(names) \(one ? "is" : "are") off."
         case "off-after-update":
-            reason == "parts-other" ? "The update turned off \(names)." : "The update turned off \(names), because \(one ? "it doesn't" : "they don't") fit the new version."
+            reason == "parts-other" ? "The update turned off \(names), because it came without the files for adding drivers." : "The update turned off \(names), because \(one ? "it doesn't" : "they don't") fit the new version."
         case "set-aside":
             one ? "Anathema now comes with its own driver in place of \(names), so the one you added is off."
                 : "Anathema now comes with its own drivers in place of \(names), so the ones you added are off."
@@ -190,7 +193,8 @@ struct AddedDriver: Identifiable, Equatable {
         case .trialOver: "Off, because nobody chose to keep it. To try it again, add the file again."
         case .trialFailed: "Off, because this PC didn't start with it."
         case .offAfterUpdate:
-            if let reason, let why = DriverRefusal.sentences[reason] { "Off since the last update. \(why)" }
+            if reason == "parts-other" { "Off since the last update. Once drivers can be added again, add the file again." }
+            else if let reason, let why = DriverRefusal.sentences[reason] { "Off since the last update. \(why)" }
             else { "Off since the last update. To try it again, add the file again." }
         case .setAside: "Off, because Anathema now comes with its own driver for this."
         case .off: "Off."
@@ -320,6 +324,7 @@ extension PCModel {
     func tryDriver(_ file: DriverFile) { if file.usable, driverOnTrial == nil { source.perform(.tryDriver(file), on: self) } }
     func keepDriver(_ driver: AddedDriver) { source.perform(.keepDriver(driver), on: self) }
     func removeDriver(_ driver: AddedDriver) { source.perform(.removeDriver(driver), on: self) }
+    func useAllDrivers() { source.perform(.useAllDrivers, on: self) }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
     func readDriverNotice() {
         guard let notice = facts.driverNotice else { return }
@@ -339,4 +344,32 @@ enum LookingAt: Identifiable, Equatable {
     /// The service is at work: its step, and then what came of it.
     case adding(DriverFile, step: String), ready(DriverFile), failed(title: String, sentence: String, details: String)
     var id: String { "sheet" }
+}
+
+/// Drivers this start does without, because the PC didn't get as far as the desktop before.
+struct DriversLeftOut: Equatable {
+    var why: String
+    var drivers: [String]
+    var added: [String] = []
+    var back = false
+
+    /// They stay off until a person turns them on.
+    var stay: Bool { why == "stay" }
+
+    /// This start has them all: the last one was without, and nobody was told then.
+    var over: Bool { why == "was" }
+
+    var title: String { over ? "All drivers are in use again" : stay ? "Some drivers are off" : "This start is without some drivers" }
+
+    var about: String {
+        var what = drivers.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+        if !added.isEmpty { what += ". It is also without \(added.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))), which you added" }
+        if back { return "Restart, and all drivers are used again." }
+        return switch why {
+        case "once": "The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for \(what). The next restart uses them again. If that one goes wrong too, they stay off until you turn them on."
+        case "was": "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it. If this start goes wrong too, they stay off until you turn them on."
+        case "stay": "Twice this PC didn't get as far as the desktop with all drivers, and without some it did. The drivers for \(what) are off until you turn them on."
+        default: "macOS stopped several times in a row while it was starting. This start leaves out the drivers for \(what). The next restart uses them again."
+        }
+    }
 }

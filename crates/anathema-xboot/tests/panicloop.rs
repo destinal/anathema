@@ -57,7 +57,7 @@ impl Pc {
     /// One start. `run` says how it ends for these boot arguments.
     fn start(&mut self, run: impl Fn(&str, u32) -> Option<String>) -> (String, String) {
         let (mut log, last) = (String::new(), self.panic.take());
-        let out = check(self, last.as_deref(), true, &mut log);
+        let out = check(self, last.as_deref(), Start::Usual, &mut log);
         let args = out.with_args(ARGS);
         assert_eq!(out.any(), args != ARGS);
         self.starts += 1;
@@ -154,7 +154,7 @@ fn a_panic_that_names_nobody_leaves_the_graphics_out() {
     let run = |a: &str, n: u32| (!has(a, "anfb=0")).then(|| panic(n, "", 1));
     pc.without(3, run);
     let (args, _) = pc.start(run);
-    assert_eq!(args, "-v keepsyms=1 debug=0x14e nvc_accel=2 kernel_stack_pages=8 nvc=0 anfb=0 anx_off=radeon,hsw");
+    assert_eq!(args, "-v keepsyms=1 debug=0x14e nvc_accel=2 kernel_stack_pages=8 nvc=0 anfb=0 anametal=0 anx_off=radeon,hsw");
 }
 
 #[test]
@@ -191,13 +191,13 @@ fn the_same_panic_is_counted_once() {
     let text = panic(1, "nvclean", 1);
     let mut log = String::new();
     for _ in 0..8 {
-        assert!(!check(&mut pc, Some(&text), true, &mut log).any());
+        assert!(!check(&mut pc, Some(&text), Start::Usual, &mut log).any());
     }
     assert!(pc.record().starts_with("panics=1\n"));
     // and a start without the driver stays one
-    check(&mut pc, Some(&panic(2, "nvclean", 1)), true, &mut log);
+    check(&mut pc, Some(&panic(2, "nvclean", 1)), Start::Usual, &mut log);
     for _ in 0..3 {
-        assert!(check(&mut pc, Some(&panic(3, "nvclean", 1)), true, &mut log).any());
+        assert!(check(&mut pc, Some(&panic(3, "nvclean", 1)), Start::Usual, &mut log).any());
     }
 }
 
@@ -206,14 +206,14 @@ fn updates_and_test_collections_have_their_own_way_back() {
     let mut pc = Pc::default();
     let mut log = String::new();
     for n in 0..9 {
-        assert!(!check(&mut pc, Some(&panic(n, "nvclean", 1)), false, &mut log).any());
+        assert!(!check(&mut pc, Some(&panic(n, "nvclean", 1)), Start::Counted, &mut log).any());
     }
     assert_eq!(pc.writes, 0);
     // a count from before the update is no part of a later loop
-    check(&mut pc, Some(&panic(10, "nvclean", 1)), true, &mut log);
-    check(&mut pc, Some(&panic(11, "nvclean", 1)), true, &mut log);
-    check(&mut pc, None, false, &mut log);
-    assert!(!check(&mut pc, Some(&panic(12, "nvclean", 1)), true, &mut log).any());
+    check(&mut pc, Some(&panic(10, "nvclean", 1)), Start::Usual, &mut log);
+    check(&mut pc, Some(&panic(11, "nvclean", 1)), Start::Usual, &mut log);
+    check(&mut pc, None, Start::Counted, &mut log);
+    assert!(!check(&mut pc, Some(&panic(12, "nvclean", 1)), Start::Usual, &mut log).any());
 }
 
 #[test]
@@ -260,9 +260,9 @@ fn drivers_left_out_by_hand_stay_out() {
     let mut pc = Pc::default();
     let mut log = String::new();
     for n in 0..2 {
-        check(&mut pc, Some(&panic(n, "msk", 1)), true, &mut log);
+        check(&mut pc, Some(&panic(n, "msk", 1)), Start::Usual, &mut log);
     }
-    let out = check(&mut pc, Some(&panic(3, "msk", 1)), true, &mut log);
+    let out = check(&mut pc, Some(&panic(3, "msk", 1)), Start::Usual, &mut log);
     assert_eq!(out.with_args("-v anx_off=ix nvc=1"), "-v nvc=1 anx_off=msk,ix");
     // a command line that would be cut off says nothing right
     let long = "x".repeat(1015);
@@ -327,26 +327,379 @@ fn every_driver_at_once_fits() {
     assert_eq!(DRIVERS.iter().map(|d| d.0).collect::<BTreeSet<_>>().len(), DRIVERS.len(), "a name twice");
 }
 
-/// The names are the ones the drivers ask for, and no security or platform driver is among them.
+/// Our kexts that a start keeps, and why. A kext that is neither here nor in `DRIVERS` fails the test below: a driver
+/// nobody can leave out is one that no safe start gets rid of.
+const KEPT: [(&str, &str); 18] = [
+    ("AnathemaACPIPlatform", "the PC's tables, power off"),
+    ("AnathemaAMDGPIO", "a laptop's touchpad"),
+    ("AnathemaAMFI", "security"),
+    ("AnathemaAXEN", "not shipped"),
+    ("AnathemaCPPC", "speed of the processor"),
+    ("AnathemaDriveGuard", "drives"),
+    ("AnathemaI2CHID", "a laptop's touchpad"),
+    ("AnathemaPS2", "keyboard"),
+    ("AnathemaPVSCSI", "drives"),
+    ("AnathemaPlatform", "the PC itself"),
+    ("AnathemaRAID", "drives"),
+    ("AnathemaSandbox", "security"),
+    ("AnathemaUSBConsole", "a developer's tool"),
+    ("AnathemaUSBMap", "keyboard and mouse"),
+    ("AnathemaVMD", "drives"),
+    ("AnathemaWiFi", "AnxWiFi80211 ships instead of it"),
+    // they work for a screen's driver, and go with all of those by anametal=0
+    ("AnathemaAccel", "anametal"),
+    ("AnathemaMetalNub", "anametal"),
+];
+
+/// Every kext of ours can be left out by a switch that it asks for itself, or it stands in `KEPT`. No security or platform
+/// driver can be left out.
 #[test]
 fn the_pinned_drivers_know_these_switches() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/kext");
-    let mut text = String::new();
-    for dir in std::fs::read_dir(&root).expect("Run: git submodule update --init").flatten() {
-        for sub in ["", "src", "src/kext"] {
-            for f in std::fs::read_dir(dir.path().join(sub)).into_iter().flatten().flatten() {
-                if f.path().extension().is_some_and(|e| e == "cpp") {
-                    text += &std::fs::read_to_string(f.path()).unwrap_or_default();
-                }
+    fn sources(dir: &std::path::Path, text: &mut String) {
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
+            let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if f.is_dir() && !["test", "tests", "tools", "probe"].contains(&name.as_str()) {
+                sources(&f, text);
+            } else if f.extension().is_some_and(|e| e == "cpp") {
+                *text += &std::fs::read_to_string(&f).unwrap_or_default();
             }
         }
     }
-    for (name, _, _) in DRIVERS {
-        let asks = match OWN_SWITCH.iter().find(|o| o.0 == name) {
-            Some((_, switch)) => format!("boot_arg(\"{}\"", switch.trim_end_matches('=')),
-            None => format!("anxOff(\"{name}\")"),
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/kext");
+    let mut left: BTreeSet<&str> = DRIVERS.iter().map(|d| d.0).collect();
+    let mut kept: BTreeSet<&str> = KEPT.iter().map(|k| k.0).collect();
+    for dir in std::fs::read_dir(&root).expect("Run: git submodule update --init").flatten().map(|d| d.path()) {
+        let Some(info) = ["Info.plist", "src/kext/Info.plist"].iter().find_map(|i| std::fs::read_to_string(dir.join(i)).ok()) else { continue };
+        let folder = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let mut text = String::new();
+        sources(&dir, &mut text);
+        let asks = |arg: &str| text.contains(&format!("boot_arg(\"{arg}\"")) || text.contains(&format!("boot_argn(\"{arg}\""));
+        if let Some((k, why)) = KEPT.iter().find(|k| k.0 == folder) {
+            kept.remove(k);
+            assert!(*why != "anametal" || asks(why), "{folder} doesn't ask {why}");
+            continue;
+        }
+        let name = DRIVERS.iter().map(|d| d.0).find(|d| info.contains(&format!("<string>net.summyt.anathema.{d}</string>")));
+        let name = name.unwrap_or_else(|| panic!("{folder} is neither in DRIVERS (panicloop.rs) nor in KEPT: no safe start can leave it out"));
+        left.remove(name);
+        let ok = match OWN_SWITCH.iter().find(|o| o.0 == name) {
+            Some((_, switch)) => asks(switch.trim_end_matches('=')),
+            None => text.contains(&format!("anxOff(\"{name}\")")),
         };
-        assert!(text.contains(&asks) || text.contains(&asks.replace("boot_arg(", "boot_argn(")), "{name}: no driver asks {asks}");
-        assert!(!["amfi", "sandbox", "platform", "acpiplatform", "vmd", "pvscsi", "raid", "driveguard"].contains(&name));
+        assert!(ok, "{folder} is in DRIVERS as {name}, but doesn't ask whether it is left out");
+        assert!(!["amfi", "sandbox", "platform", "acpi", "vmd", "pvscsi", "raid", "driveguard"].contains(&name));
     }
+    assert!(left.is_empty() && kept.is_empty(), "no such kext: {left:?} {kept:?}");
+}
+
+/// Metal goes with the last graphics driver, whoever turned it on: on virtio-gpu it would stay on without AnathemaFB.
+#[test]
+fn without_graphics_drivers_metal_is_off_too() {
+    const OFF: &str = "anfb=0 anametal=0 anx_off=";
+    for (by_hand, stays) in [
+        ("-v anametal=2 anaiop=1 anvgpu3d=1", "-v"),
+        ("anametal=1 keepsyms=1", "keepsyms=1"),
+        ("-v", "-v"),
+        // virtio-gpu, its screen driver already off by hand
+        ("-v anfb=0 anametal=1", "-v"),
+        // others that only begin like them
+        ("-v anametalx=1 xanaiop=1", "-v anametalx=1 xanaiop=1"),
+    ] {
+        let mut pc = Watched::new();
+        pc.start(|_| End::Open);
+        let out = check(&mut pc.0, None, Start::Usual, &mut String::new());
+        let args = out.with_args(by_hand);
+        assert!(args.starts_with(&format!("{stays} nvc=0 {OFF}")), "{by_hand}: {args}");
+        for a in ["anametal=", "anfb="] {
+            assert_eq!(args.split(' ').filter(|t| t.starts_with(a)).count(), 1, "{args}");
+        }
+        assert!(out.on_screen().contains(METAL_OFF) && pc.get().left_out().contains(&METAL_OFF));
+        // with the drivers it is back as it was
+        assert_eq!(LeaveOut::default().with_args(by_hand), by_hand);
+    }
+    // one driver less is no reason to take Metal from the others
+    let mut pc = Pc::default();
+    let mut out = LeaveOut::default();
+    for n in 0..3 {
+        out = check(&mut pc, Some(&panic(n, "nvclean", 1)), Start::Usual, &mut String::new());
+    }
+    assert_eq!(out.with_args("anametal=1"), "anametal=1 nvc=0");
+    assert_eq!(Record::parse(pc.record().as_bytes()).unwrap().left_out(), ["NVIDIA graphics"]);
+}
+
+// ---- starts that hung or stayed black, with a system that closes good ones
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Good,
+    /// hung, stayed black, or the power went before anybody used it
+    Open,
+    Panic,
+}
+
+/// A PC whose running system closes starts. Each letter is one start: '-' with all drivers, 'X' without the added ones, 'p' without some.
+struct Watched(Pc);
+
+impl Watched {
+    fn new() -> Watched {
+        let mut pc = Pc::default();
+        pc.files.insert(RECORD.into(), Record::default().closed().text().into());
+        Watched(pc)
+    }
+    fn get(&self) -> Record {
+        Record::parse(&self.0.files[RECORD]).unwrap()
+    }
+    fn close(&mut self) {
+        let r = self.get().closed().text();
+        self.0.files.insert(RECORD.into(), r.into());
+    }
+    fn begin(&mut self, start: Start) -> (char, String) {
+        let (mut log, last) = (String::new(), self.0.panic.take());
+        let args = check(&mut self.0, last.as_deref(), start, &mut log).with_args(ARGS);
+        self.0.starts += 1;
+        let kind = if args == ARGS { '-' } else if args.contains("hda,re,") { 'X' } else { 'p' };
+        assert!(kind != 'X' || !["usb1", "usb2", "sd"].iter().any(|d| args.split([',', ' ', '=']).any(|a| a == *d)), "{args}");
+        (kind, args)
+    }
+    fn start(&mut self, end: impl Fn(&str) -> End) -> char {
+        let (kind, args) = self.begin(Start::Usual);
+        match end(&args) {
+            End::Good => self.close(),
+            End::Open => {}
+            End::Panic => self.0.panic = Some(panic(self.0.starts, "nvclean", 1)),
+        }
+        kind
+    }
+    fn starts(&mut self, n: usize, end: impl Fn(&str) -> End + Copy) -> String {
+        (0..n).map(|_| self.start(end)).collect()
+    }
+}
+
+fn hangs_with_hda(args: &str) -> End {
+    if args.contains("hda") { End::Good } else { End::Open }
+}
+
+#[test]
+fn a_driver_that_hangs_is_out_after_one_bad_start_and_for_good_after_two() {
+    let mut pc = Watched::new();
+    assert_eq!(pc.starts(9, hangs_with_hda), "-X-XXXXXX");
+    // somebody turns them on, and it still hangs
+    let on = pc.get().all_on().text();
+    pc.0.files.insert(RECORD.into(), on.into());
+    assert_eq!(pc.starts(5, hangs_with_hda), "-X-XX");
+    // or it was repaired
+    let on = pc.get().all_on().text();
+    pc.0.files.insert(RECORD.into(), on.into());
+    assert_eq!(pc.starts(5, |_| End::Good), "-----");
+}
+
+#[test]
+fn one_bad_start_costs_one_start_without_the_drivers() {
+    let mut pc = Watched::new();
+    assert_eq!(pc.starts(3, |_| End::Good), "---");
+    assert_eq!(pc.start(|_| End::Open), '-');
+    assert_eq!(pc.starts(6, |_| End::Good), "X-----");
+}
+
+#[test]
+fn a_hang_the_drivers_are_not_to_blame_for_ends_with_all_of_them() {
+    let mut pc = Watched::new();
+    assert_eq!(pc.starts(9, |_| End::Open), "-X-------");
+    // once it starts again, a later hang is looked at afresh
+    assert_eq!(pc.starts(2, |_| End::Good), "--");
+    assert_eq!(pc.starts(5, hangs_with_hda), "-X-XX");
+}
+
+#[test]
+fn a_panic_is_counted_as_a_panic_only() {
+    let nvidia = |a: &str| if has(a, "nvc=0") { End::Good } else { End::Panic };
+    // the rule for panics alone, with the open mark each of them leaves: the same as without the mark
+    assert_eq!((Watched::new().starts(8, nvidia), Pc::default().without(8, bad_nvidia)), ("---p-p-p".into(), "---X-X-X".into()));
+    // one panic, then good starts: nothing is ever left out
+    let mut pc = Watched::new();
+    pc.start(|_| End::Panic);
+    assert_eq!(pc.starts(4, |_| End::Good), "----");
+    // a hang, then a panic when they are tried again: that is the second bad start, and no count of panics goes on
+    let mut pc = Watched::new();
+    assert_eq!((pc.start(|_| End::Open), pc.start(|_| End::Good), pc.start(|_| End::Panic)), ('-', 'X', '-'));
+    assert_eq!(pc.starts(3, |_| End::Good), "XXX");
+    assert_eq!(pc.get().safe(), Safe::Stay);
+    assert!(String::from_utf8(pc.0.files[RECORD].clone()).unwrap().starts_with("panics=0\n"));
+}
+
+#[test]
+fn a_panic_text_still_in_memory_does_not_hide_a_hang() {
+    let mut pc = Watched::new();
+    let old = panic(1, "nvclean", 1);
+    pc.0.panic = Some(old.clone());
+    assert_eq!(pc.start(|_| End::Open), '-');
+    pc.0.panic = Some(old);
+    assert_eq!(pc.start(|_| End::Good), 'X');
+}
+
+/// It panics without the added drivers too: they are not the cause, and all of them come back at once.
+#[test]
+fn a_panic_in_the_start_without_them_clears_the_drivers() {
+    let mut pc = Watched::new();
+    assert_eq!((pc.start(|_| End::Open), pc.start(|_| End::Panic)), ('-', 'X'));
+    assert_eq!(pc.start(|_| End::Open), '-');
+    assert_eq!(pc.get().safe(), Safe::Spent);
+    assert_eq!(pc.starts(3, |_| End::Open), "---");
+}
+
+/// The added drivers are out for good, and one that is still used panics: the count of three goes on for it.
+#[test]
+fn the_rule_for_panics_goes_on_while_the_drivers_stay_out() {
+    let mut pc = Watched::new();
+    pc.starts(4, hangs_with_hda);
+    let usb = |args: &str| args.split([',', ' ', '=']).any(|a| a == "usb1");
+    let mut without = Vec::new();
+    for _ in 0..5 {
+        let last = pc.0.panic.take();
+        let args = check(&mut pc.0, last.as_deref(), Start::Usual, &mut String::new()).with_args(ARGS);
+        assert!(args.contains("hda,re,"), "{args}");
+        pc.0.starts += 1;
+        without.push(usb(&args));
+        if usb(&args) { pc.close() } else { pc.0.panic = Some(panic(pc.0.starts, "usb1", 1)) }
+    }
+    assert_eq!(without[..4], [false, false, false, true]);
+}
+
+/// Drivers somebody added sit out the one start only; later their own count decides.
+#[test]
+fn added_drivers_sit_out_one_start() {
+    let mut pc = Watched::new();
+    let mut out = || {
+        let o = check(&mut pc.0, None, Start::Usual, &mut String::new());
+        (o.any(), o.without_added())
+    };
+    // nobody closes any of them: usual, without, all again
+    assert_eq!([out(), out(), out()], [(false, false), (true, true), (false, false)]);
+    let mut pc = Watched::new();
+    pc.starts(4, hangs_with_hda);
+    let o = check(&mut pc.0, None, Start::Usual, &mut String::new());
+    assert!(o.any() && !o.without_added());
+}
+
+/// Every order of ends, seven starts long: nothing alternates for ever, and nobody stays without drivers by one bad start.
+#[test]
+fn every_order_of_ends() {
+    let ends = [End::Good, End::Open, End::Panic];
+    let mut seen = 0;
+    for n in 0..3usize.pow(7) {
+        let order: Vec<End> = (0..7).map(|i| ends[n / 3usize.pow(i) % 3]).collect();
+        let mut pc = Watched::new();
+        let kinds: Vec<char> = order.iter().map(|e| pc.start(|_| *e)).collect();
+        for i in 1..7 {
+            if pc.0.files[RECORD].len() != 512 {
+                panic!("{order:?}");
+            }
+            // a start without them all has a bad one right before it, or two with them
+            if kinds[i] == 'X' && order[i - 1] == End::Good {
+                let bad = (0..i).filter(|j| kinds[*j] != 'X' && order[*j] != End::Good).count();
+                assert!(bad >= 2, "{order:?} {kinds:?}");
+            }
+            // one hang after a good start with all of them: the next one is without
+            let fresh = i == 1 || (order[i - 2] == End::Good && kinds[i - 2] == '-' && kinds[i - 1] == '-' && !order[..i - 1].contains(&End::Panic) && order[..i - 1].iter().all(|e| *e == End::Good));
+            if fresh && order[i - 1] == End::Open {
+                assert_eq!(kinds[i], 'X', "{order:?} {kinds:?}");
+            }
+        }
+        // whatever came before: good starts settle on one kind, after at most one more try
+        let after = pc.starts(5, |_| End::Good);
+        assert!(["-----", "X----", "p----", "XXXXX"].contains(&after.as_str()) , "{order:?} {kinds:?} {after}");
+        assert_eq!(after == "XXXXX", pc.get().safe() == Safe::Stay);
+        // and with a hang that has nothing to do with the drivers they settle too
+        let mut pc2 = Watched::new();
+        for e in &order {
+            pc2.start(|_| *e);
+        }
+        let after = pc2.starts(8, |_| End::Open);
+        assert!(after.ends_with("----") || after.ends_with("XXXX"), "{order:?} {after}");
+        seen += 1;
+    }
+    assert_eq!(seen, 2187);
+}
+
+#[test]
+fn an_older_system_never_closes_a_start_so_none_is_held_against_it() {
+    let mut pc = Pc::default();
+    assert_eq!(pc.without(9, |_, _| None), "---------");
+    assert_eq!(pc.writes, 0);
+    // the same record as the first version wrote it: no word about closing
+    let old = "panics=0\nout=\nworked=\nseen=\npad=";
+    let old = format!("{old}{}\nend\n", ".".repeat(507 - old.len()));
+    pc.files.insert(RECORD.into(), old.into());
+    assert_eq!(pc.without(4, |_, _| None), "----");
+}
+
+#[test]
+fn updates_trials_and_test_starts_are_never_bad_ones() {
+    for start in [Start::Counted, Start::Test] {
+        let mut pc = Watched::new();
+        for _ in 0..5 {
+            assert_eq!(pc.begin(start).0, '-');
+        }
+        assert_eq!(pc.starts(3, |_| End::Good), "---", "{start:?}");
+    }
+    // what somebody has to turn on by hand stays out through an update, and a test start is as the developer wrote it
+    let mut pc = Watched::new();
+    pc.starts(5, hangs_with_hda);
+    assert_eq!((pc.begin(Start::Counted).0, pc.begin(Start::Test).0, pc.begin(Start::Counted).0), ('X', '-', 'X'));
+    assert_eq!(pc.start(hangs_with_hda), 'X');
+}
+
+/// The write is one sector, but nobody knows every controller: a half of it is a normal start with everything.
+#[test]
+fn half_a_write_is_a_normal_start() {
+    let mut pc = Watched::new();
+    let mut texts = vec![pc.0.files[RECORD].clone()];
+    for _ in 0..5 {
+        pc.start(hangs_with_hda);
+        texts.push(pc.0.files[RECORD].clone());
+        texts.push(pc.get().closed().text().into());
+    }
+    let mut torn = 0;
+    for (old, new) in texts.iter().flat_map(|a| texts.iter().map(move |b| (a, b))) {
+        for cut in 0..512 {
+            let mixed: Vec<u8> = [&new[..cut], &old[cut..]].concat();
+            // whole up to its sum: only the filling is mixed
+            if mixed == *old || Record::parse(&mixed) == Record::parse(new) {
+                continue;
+            }
+            // at most the start of one, which says nothing about closing
+            assert!(Record::parse(&mixed).is_none_or(|r| r.safe() == Safe::No && r.is_open()), "{}", String::from_utf8_lossy(&mixed));
+            let mut pc = Watched::new();
+            pc.0.files.insert(RECORD.into(), mixed);
+            assert_eq!(pc.begin(Start::Usual).0, '-');
+            assert_eq!(pc.begin(Start::Usual).0, '-');
+            torn += 1;
+        }
+    }
+    assert!(torn > 1000, "{torn}");
+}
+
+#[test]
+fn a_partition_that_takes_no_writes() {
+    let mut pc = Watched::new();
+    pc.0.read_only = true;
+    assert_eq!(pc.starts(5, |_| End::Open), "-----");
+    // turned off for good is not a count: it needs no write
+    let mut pc = Watched::new();
+    pc.starts(5, hangs_with_hda);
+    pc.0.read_only = true;
+    assert_eq!(pc.starts(3, |_| End::Open), "XXX");
+}
+
+#[test]
+fn the_words_on_the_screen() {
+    let mut pc = Watched::new();
+    pc.start(hangs_with_hda);
+    let mut say = || check(&mut pc.0, None, Start::Usual, &mut String::new()).on_screen();
+    let once = say();
+    assert!(once.contains("sound") && once.contains("Wi-Fi") && once.contains("The next restart uses them again"), "{once}");
+    let mut pc = Watched::new();
+    pc.starts(3, hangs_with_hda);
+    let stay = check(&mut pc.0, None, Start::Usual, &mut String::new()).on_screen();
+    assert!(stay.contains("anathema-driver use-all") && !stay.contains("http"), "{stay}");
 }

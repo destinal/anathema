@@ -29,7 +29,7 @@ cut -f2 "$WORK/aot/list.tsv" | while read -r f; do cp "$WORK/aot/$f" "$D/aot/"; 
 cp "$WORK/aot/list.tsv" "$D/aot/"; cp -R "$WORK/aot/MenuBarAgent.app" "$D/aot/"
 python3 "$P/gen_wallpaper_index.py" "$D/Index.plist" >&2
 cp "$P/guest/apply.sh" "$D/apply.sh"
-cp "$P/guest/anathema-bootfix.sh" "$P/guest/anathema-datavol.sh" "$P/guest/com.anathema.bootfix.plist" "$D/"
+cp "$P/guest/anathema-bootfix.sh" "$P/guest/anathema-datavol.sh" "$P/guest/anathema-unmount-fat.sh" "$P/guest/com.anathema.bootfix.plist" "$D/"
 cp "$P/guest/anathema-battery-empty.sh" "$P/guest/net.summyt.anathema.battery-empty.plist" "$P/guest/anathema-sleep-switch.sh" "$P/guest/net.summyt.anathema.sleep-switch.plist" "$D/"
 cp "$P/guest/anathema-wifi-return" "$P/guest/net.summyt.anathema.wifi-return.plist" "$D/"
 cp "$P/guest/anathema-brightness" "$P/guest/net.summyt.anathema.brightness.plist" "$D/"

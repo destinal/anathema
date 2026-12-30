@@ -15,7 +15,11 @@ pub mod blockdev;
 #[cfg(unix)]
 pub mod boxes;
 pub mod clean;
+#[cfg(unix)]
+pub mod down;
 pub mod drivers;
+#[cfg(unix)]
+pub mod firmware;
 pub mod esp;
 #[cfg(unix)]
 pub mod helpers;

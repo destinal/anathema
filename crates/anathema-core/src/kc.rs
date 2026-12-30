@@ -807,10 +807,11 @@ fn spare_collection(a: &Path) -> Result<()> {
 }
 
 /// A PC with the card of a new driver: the loader's net under updates (anathema-xboot's update.rs) holds the first starts.
-/// If three of them do not reach macOS, it puts the collection without the new drivers in place. At the first one that
-/// does, the companion's helper turns the file into `update-undo`, and that collection is the spare.
+/// If three of them do not reach macOS, it puts the collection without the new drivers in place. At the first one in which
+/// somebody logs in, the companion's helper turns the file into `update-undo`, and that collection is the spare.
 /// With a driver that draws the screen the count begins at two: one failed start, and the next one is a desktop drawn
-/// without the card. A person in front of a dark screen does not try three times.
+/// without the card. A person in front of a dark screen does not try three times. A power cut looks the same, so the
+/// helper has the drivers tried once more after that (anathema-update, `drivers_once_more`).
 fn way_back(a: &Path, tried: &Path, untried: &str) -> Result<()> {
     fs::copy(tried, a.join("xkc.bin.prev"))?;
     let v = anathema_rootapply::SYSTEM_VERSION;

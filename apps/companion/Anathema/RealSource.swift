@@ -31,6 +31,8 @@ final class RealSource: PCSource {
     /// The driver service's own request that is under way.
     var call: DriverCall?
     var askedAboutDrivers = false
+    /// The drivers this start does without were not said yet when the app opened.
+    var leftOutIsNew = false
     /// The tests put their own in place of these.
     var cardProgram: () -> CardProgram = { CardProgram() }
     var online: () -> Bool = { CardProgram.online }
@@ -69,7 +71,7 @@ final class RealSource: PCSource {
         self.ask = ask ?? { await updates.check(app: $0, system: $1) }
     }
 
-    private var notes: UpdateNotes { UpdateNotes(defaults) }
+    var notes: UpdateNotes { UpdateNotes(defaults) }
     var lastChecked: Date? { notes.lastChecked }
     /// "Automatic Updates". On until somebody turns it off.
     var automatic: Bool { notes.automatic }
@@ -85,7 +87,13 @@ final class RealSource: PCSource {
         if let app = model.components.first(where: { $0.name == "Anathema App" }) { installing.confirm(app.installed) }
         model.facts.graphics = graphics
         if let answer { show(answer, on: model) }
-        if automatic, !looked { Task { await look(model, byItself: true) } }
+        let goesOn = notes.goesOn(at: .now)
+        if automatic || goesOn, !looked {
+            Task {
+                await look(model, byItself: true)
+                if goesOn { goOn(model) }
+            }
+        }
         if !automatic { lookDaily() }
         guard again == nil else { return }
         again = Task { [weak self, weak model] in
@@ -127,6 +135,7 @@ final class RealSource: PCSource {
         facts.checkFailed = answer.failed
         facts.checkedNow = true
         facts.systemChecked = answer.systemChecked
+        facts.newerOut = answer.newerOut
         facts.components.removeAll { $0.name == "Anathema" }
         for i in facts.components.indices {
             let name = facts.components[i].name
@@ -185,6 +194,7 @@ final class RealSource: PCSource {
             var f = PCFacts()
             f.checkedNow = false
             f.systemChecked = false
+            f.newerOut = nil
             f.kind = PCKind(chassis: r.chassis, battery: battery)
             f.name = r.name ?? PCFacts.unnamed
             f.drive = r.drive

@@ -19,12 +19,12 @@ extension RealSource {
 
     /// A question or news about a driver is why the app was opened: it starts on that page.
     func showAQuestion(_ model: PCModel) {
-        if model.facts.driverNotice != nil || model.driverOnTrial?.state == .trying { model.go(.drivers) }
+        if model.facts.driverNotice != nil || leftOutIsNew || model.driverOnTrial?.state == .trying { model.go(.drivers) }
     }
 
     /// Why no driver can be added to this system, in words. Nil when the system is new enough, or there is none to ask about.
     static func systemTooOld(_ system: String?) -> String? {
         guard let system, !DriverSystem.isNewEnough(system) else { return nil }
-        return "Anathema has to be updated first. Then drivers can be added to this PC."
+        return DriverTrouble.sentence("system-too-old")
     }
 }

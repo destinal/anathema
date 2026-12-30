@@ -120,6 +120,7 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(DriverNotice(n: 1, code: "off-bad-starts", name: "A", more: ["B", "C"]).sentence == "This PC had trouble starting twice, so A, B, and C are off.")
         #expect(DriverNotice(n: 1, code: "off-after-update", name: "A", more: ["B"]).sentence == "The update turned off A and B, because they don't fit the new version.")
         #expect(DriverNotice(n: 1, code: "off-after-update", name: "A").sentence == "The update turned off A, because it doesn't fit the new version.")
+        #expect(DriverNotice(n: 1, code: "off-after-update", name: "A", reason: "parts-other").sentence == "The update turned off A, because it came without the files for adding drivers.")
     }
 
     @Test func aTrialThatWorkedOrFailedIsListedAndNotInUse() throws {
@@ -396,7 +397,7 @@ nonisolated private final class Steps: @unchecked Sendable {
         let model = offering(fake.service, release: released)
         await model.openDrivers()
         model.facts.administrator = true
-        model.facts.driversNotReady = nil
+        model.facts.driversNotReadyCode = nil
         model.look(at: model.offers(withTest: false)[0])
         await until("the answer") { if case .found = model.lookingAt { true } else { false } }
         guard case .found(let file) = model.lookingAt else { return (nil, fake) }

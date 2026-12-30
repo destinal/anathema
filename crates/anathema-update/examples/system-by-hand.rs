@@ -24,6 +24,7 @@ fn main() {
         login_list: &|| (),
         pmset: &|_| None,
         apps: AppSide { boxed: &anathema_update::boxes::in_use, folders: &anathema_update::boxes::folders, running: &anathema_update::boxes::running, ..anathema_update::system::NO_BOXES },
+        cards: anathema_update::firmware::NO_CARDS,
     };
     let t = Instant::now();
     let r = match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
