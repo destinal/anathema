@@ -789,6 +789,9 @@ What `btfw_qca.c` sends to a QCA6174 or QCA9377 follows Fuchsia's `src/connectiv
 > (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 > OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+What it sends to a WCN6855 or WCN785x was written from this project's own description of what goes over the wire, made by somebody else than
+the author of the driver; no code of others is in it. `qca2066-*.bin` are the files of linux-firmware's `qca/QCA2066`, renamed, not changed.
+
 ## Cranelift (m27aot's experimental backend)
 
 `tools/m27/aot` can be built with the cargo feature `cranelift` (off by default). It then links Cranelift 0.138
