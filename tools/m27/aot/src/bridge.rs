@@ -657,6 +657,8 @@ pub enum Kind {
     /// CoreMIDI calls that pass a MIDIPacketList or take a read proc or block for one (see MIDI): the packets of a
     /// list are 4-byte aligned on arm64 and packed on x86_64 (rt/aot_abi.c aot_midi)
     Midi(u8),
+    /// CoreMedia calls that take or return a class table, whose layout differs (rt/aot_abi.c aot_cm_class; its `how`)
+    CmClass(u8),
     /// registers callbacks that x86 code calls for a struct returned in memory (SRET_CALLBACKS): functions of the image
     /// among x0..x7 become native adapters that take the hidden result argument (rt aot_sret_callbacks), then a
     /// generic call
@@ -1440,6 +1442,9 @@ const MIDI: &[(&str, u8)] = &[
     ("MIDISend", 0),
 ];
 
+/// CoreMedia calls that hand over a CMBaseVTable (aot_cm_class's `how`)
+const CM_CLASS: &[(&str, u8)] = &[("CMBaseObjectGetVTable", 0), ("CMDerivedObjectCreate", 1)];
+
 /// Imports whose callback arguments return a struct in memory, which x86 callers pass as a hidden first argument and
 /// arm64 ones in x8. SpotlightIndex's path filter (mds): a 32-byte result; entered the generic way the filter took the
 /// result buffer for its object and mds crashed in objc_msgSend on every user query.
@@ -1449,6 +1454,9 @@ pub fn classify(name: &str) -> Kind {
     let b = base(name);
     if let Some(&(_, how)) = MIDI.iter().find(|e| e.0 == b) {
         return Kind::Midi(how);
+    }
+    if let Some(&(_, how)) = CM_CLASS.iter().find(|e| e.0 == b) {
+        return Kind::CmClass(how);
     }
     match b {
         "objc_msgSend" => return Kind::MsgSend(Dispatch::Plain),
@@ -1778,6 +1786,7 @@ fn pointer_enc(name: &str) -> Option<String> {
         Kind::GetImp(how) => format!("!I{how}"),
         Kind::Jit(how) => format!("!J{how}"),
         Kind::Midi(how) => format!("!m{how}"),
+        Kind::CmClass(how) => format!("!c{how}"),
         Kind::SslCipher(how) => format!("!s{how}"),
         Kind::Gss(args) => format!("!g{args}"),
         Kind::GssSet(how) => format!("!G{how}"),
@@ -1790,7 +1799,7 @@ fn pointer_enc(name: &str) -> Option<String> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_swiftxi(cpu_t *c, u64 target, u32 how);\nvoid aot_call_next(cpu_t *c, u64 target, u32 how);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_get_imp(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\nvoid aot_call_swiftpkxi(cpu_t *c, u64 target, const unsigned short *pk, u32 n, u32 how);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_swiftxi(cpu_t *c, u64 target, u32 how);\nvoid aot_call_next(cpu_t *c, u64 target, u32 how);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_get_imp(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_cm_class(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\nvoid aot_call_swiftpkxi(cpu_t *c, u64 target, const unsigned short *pk, u32 n, u32 how);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -1883,6 +1892,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::Midi(how) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_midi(c, (u64)t_{i}, {how}); }}", quote(name));
+            }
+            Kind::CmClass(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_cm_class(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::RetExt(e) => {
                 let ext = ext_c(e);
@@ -2367,6 +2379,10 @@ mod va_tests {
         assert!(FMT_FAMILY.windows(2).all(|w| w[0].0 < w[1].0));
         // CoreMIDI packet lists: arm64 spaces the packets out to 4 bytes
         assert!(matches!(classify("_MIDISend"), Kind::Midi(0)));
+        // CoreMedia class tables: 4-byte version on x86_64, 8-byte on arm64
+        assert!(matches!(classify("_CMBaseObjectGetVTable"), Kind::CmClass(0)));
+        assert!(matches!(classify("_CMDerivedObjectCreate"), Kind::CmClass(1)));
+        assert_eq!(pointer_enc("_CMBaseObjectGetVTable").as_deref(), Some("!c0"));
         // GSS-API: OIDs, sets and channel bindings are packed on x86_64 only
         assert!(matches!(classify("_gss_test_oid_set_member"), Kind::GssSet(2)));
         assert!(matches!(classify("_gss_oid_equal"), Kind::Gss(0x11)));

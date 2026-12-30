@@ -2326,6 +2326,101 @@ void aot_gss_set(cpu_t *c, u64 target, u32 how) {
     c->x[0] = bad ? 13u << 16 : 0; /* GSS_S_FAILURE */
 }
 
+/* ---- CoreMedia class tables ----
+ * CMBaseVTable is {reserved, CMBaseClass *, the derived class's own pointers...}. CMBaseClass is pack(4) and starts with a
+ * CMBaseClassVersion, which the SDK (CMBase.h) makes 4 bytes on x86_64 and 8 on arm64: derivedStorageSize and the method
+ * pointers behind it lie 4 bytes further on arm64 (layout: WebKit's CMBaseObjectSPI.h). Read with the wrong one, a method
+ * is two halves of two pointers: AirPlayUIAgent called 0x7ff8 at every restart. So the program gets a table of its own layout
+ * for a native class, CoreMedia one of its own for the program's class, and each side gets its own table back. Tables stay
+ * for the process: objects point to them. A derived class (`unsigned long version` in MediaToolbox's) is the same on both. */
+#define CM_WORDS 16 /* of the vtable: its length isn't known, the known ones have 3 or 4 */
+#define CM_EQ 32
+typedef struct cm_tab {
+    struct cm_tab *next;
+    u64 src, nv; /* the table this was made from */
+    int arm;     /* that one is the program's */
+    u64 v[CM_WORDS], made[CM_WORDS];
+    u8 c[80], cls[80] __attribute__((aligned(16)));
+} cm_tab;
+static cm_tab *cm_tabs;
+static pthread_mutex_t cm_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* `equal` returns a Boolean: x86 sets al only, arm64 callers read all of w0 */
+static u64 cm_eq[CM_EQ];
+#define CM_EQ1(n) static u64 cm_eq##n(u64 a, u64 b) { return ((u8 (*)(u64, u64))cm_eq[n])(a, b); }
+#define CM_EQ8(X, d) X(d##0) X(d##1) X(d##2) X(d##3) X(d##4) X(d##5) X(d##6) X(d##7)
+#define CM_EQALL(X) CM_EQ8(X, ) CM_EQ8(X, 1) CM_EQ8(X, 2) X(8) X(9) X(18) X(19) X(28) X(29) X(30) X(31)
+CM_EQALL(CM_EQ1)
+#define CM_EQP(n) [n] = cm_eq##n,
+static u64 (*const cm_eqf[CM_EQ])(u64, u64) = { CM_EQALL(CM_EQP) };
+
+/* `equal` for the other side; under cm_mu */
+static u64 cm_equal(u64 f, int arm) {
+    if (!f) return 0;
+    for (int i = 0; i < CM_EQ; i++) {
+        if ((u64)cm_eqf[i] == f) return arm ? cm_eq[i] : f;
+        if (!arm && (!cm_eq[i] || cm_eq[i] == f)) {
+            cm_eq[i] = f;
+            return (u64)cm_eqf[i];
+        }
+    }
+    return f;
+}
+static int cm_same(const cm_tab *t) {
+    const u64 *v = (const u64 *)t->src;
+    return v[0] == t->v[0] && v[1] == t->v[1] && !memcmp((const void *)v[1], t->c, t->arm ? 64 : 60); /* up to setProperty: every version has it */
+}
+static u64 cm_find(u64 v, int arm) {
+    for (cm_tab *t = __atomic_load_n(&cm_tabs, __ATOMIC_ACQUIRE); t; t = t->next) {
+        if (t->arm == arm && t->src == v && cm_same(t)) return (u64)t->made;
+        if (t->arm != arm && (u64)t->made == v) return t->src;
+    }
+    return 0;
+}
+/* The table for the other side of vtable v, which is the program's (arm) or a native one. */
+static u64 cm_other(cpu_t *c, u64 v, int arm) {
+    u64 r;
+    if (!v || !((const u64 *)v)[1]) return v;
+    if ((r = cm_find(v, arm))) return r;
+    cm_tab *t = aot_kept_calloc(c, 1, sizeof *t);
+    if (!t) abort();
+    t->src = v;
+    t->arm = arm;
+    if (aot_peek(v, t->v, sizeof t->v)) t->nv = CM_WORDS;
+    else while (t->nv < CM_WORDS && aot_peek(v + 8 * t->nv, &t->v[t->nv], 8)) t->nv++;
+    memcpy(t->made, t->v, sizeof t->made);
+    u64 cls = t->v[1], from = arm ? 8 : 4, to = 12 - from;
+    if (!aot_peek(cls, t->c, from + 72)) memcpy(t->c, (const void *)cls, from + 56); /* version 1 ends with setProperty */
+    memcpy(t->cls, t->c, 4);
+    memcpy(t->cls + to, t->c + from, 72);
+    t->made[1] = (u64)t->cls;
+    pthread_mutex_lock(&cm_mu);
+    if ((r = cm_find(v, arm))) {
+        pthread_mutex_unlock(&cm_mu);
+        aot_kept_free(c, t);
+        return r;
+    }
+    u64 eq;
+    memcpy(&eq, t->cls + to + 8, 8);
+    eq = cm_equal(eq, arm);
+    memcpy(t->cls + to + 8, &eq, 8);
+    t->next = cm_tabs;
+    __atomic_store_n(&cm_tabs, t, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&cm_mu);
+    return (u64)t->made;
+}
+
+/* CMBaseObjectGetVTable (0), CMDerivedObjectCreate(allocator, vtable, class id, &object) (1) */
+void aot_cm_class(cpu_t *c, u64 target, u32 how) {
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    if (how == 1) c->x[1] = cm_other(c, c->x[1], 1);
+    aot_call_generic(c, target);
+    if (how == 0) c->x[0] = cm_other(c, c->x[0], 0);
+}
+
 /* ---- CoreMIDI packet lists ----
  * MIDIPacket ({u64 timeStamp; u16 length; u8 data[]}, pack(4): 10 bytes before the data) is the same on both, but in a
  * MIDIPacketList the next packet starts right after the data on x86_64 and at the next 4-byte boundary on arm64
@@ -2752,6 +2847,7 @@ static void aot_call_special(cpu_t *c, u64 target, csig_cache *cc) {
     case 'I': aot_get_imp(c, target, n[0]); break;
     case 'J': aot_jit_call(c, target, n[0]); break;
     case 'm': aot_midi(c, target, n[0]); break;
+    case 'c': aot_cm_class(c, target, n[0]); break;
     case 's': aot_ssl_cipher(c, target, n[0]); break;
     case 'g': aot_gss(c, target, n[0]); break;
     case 'G': aot_gss_set(c, target, n[0]); break;
