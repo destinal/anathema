@@ -3,7 +3,7 @@
 mod common;
 use anathema_fat::{places, Fat};
 use anathema_update::esp::EspOpener;
-use anathema_update::updater::{open_fs, Outcome, Updater};
+use anathema_update::updater::{arm_retry, open_fs, Outcome, Updater};
 use common::image::{start, Image};
 use common::rawfat::{first, RawFat, GONE};
 use common::*;
@@ -218,6 +218,36 @@ fn no_cut_leaves_a_folder_full_of_old_bytes() {
     assert!(a > 3 && b > 3, "the folders grew {a} and {b} times");
     let (a, b) = update_cut(Fat32, image, [3, 9].into_iter(), &mut |_, _, _| {});
     assert!(a + b > 0);
+}
+
+/// The same where a driver that was left out gets one more start (src/again.rs): its three new names go into a folder that
+/// got its room before, not into one that `fatfs` lengthens with a cluster it empties afterwards.
+#[test]
+fn a_driver_tried_once_more_does_not_fill_the_folder_with_old_bytes() {
+    let with: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+    let (mut grew, mut seen) = (0, 0);
+    for (kind, levels) in [(Fat16, &[0, 5, 10, 15][..]), (Fat32, &[0, 8])] {
+        for &n in levels {
+            let before = image(kind);
+            others(&before, ANATHEMA, n);
+            old_bytes(&before);
+            let without = snapshot(&before)["anathema/xkc.bin"].clone();
+            let op = Opener::new(before.deep_clone());
+            arm_retry(&op, "one", "AnathemaRadeon", &with).unwrap();
+            assert_eq!(snapshot(&op.mem)["anathema/xkc.bin"], with);
+            grew += usize::from(long(&op.mem, ANATHEMA) > long(&before, ANATHEMA));
+            seen += cuts_of(&before, &op, &mut |at, m, _| {
+                let at = &format!("{kind:?}, {n} others, {at}");
+                no_old_names(at, m);
+                start(&mut Image(m.clone()));
+                updater(&Env::new(), &Opener::new(m.clone()), "two").confirm();
+                no_old_names(at, m);
+                let now = &snapshot(m)["anathema/xkc.bin"];
+                assert!(*now == with || *now == without, "{at}: the collection is neither of the two");
+            });
+        }
+    }
+    assert!(grew > 1 && seen > 100, "the folder grew {grew} times, {seen} cuts");
 }
 
 /// What fsck.fat, which nobody here wrote, says about an image. It changes nothing.
