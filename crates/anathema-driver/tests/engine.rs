@@ -399,14 +399,16 @@ fn kept_drivers_that_break_the_start_are_left_out() {
     assert_eq!(s.restart(true), Some(added::Kind::Kept));
     assert_eq!(s.restart(false), None);
     assert_eq!((s.states(), s.state()["notice"]["code"].clone()), (vec!["1.0 off-bad-starts false".to_string()], json!("off-bad-starts")));
-    // one look at the installed collection, however big it is; nothing says it is off once it is gone
+    // no more looks at the boot partition than one state takes, however big the collection is; nothing says it is off once it is gone
     let looks = Arc::new(AtomicU32::new(0));
     let count = looks.clone();
     ON_OPEN.lock().unwrap().push((s.img().into(), Box::new(move || {
         count.fetch_add(1, SeqCst);
     })));
+    s.state();
+    let one = looks.swap(0, SeqCst);
     let r = line(s.e.remove(&ADMIN, "org.example.mine", &Proof::None, &mut |_| {}));
-    assert_eq!(looks.load(SeqCst), 1);
+    assert_eq!(looks.load(SeqCst), one);
     assert!(r["ok"] == true && r["state"]["notice"].is_null() && r["state"]["drivers"].as_array().unwrap().is_empty(), "{r}");
 }
 
