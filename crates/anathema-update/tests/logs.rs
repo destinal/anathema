@@ -43,12 +43,14 @@ fn both_logs_are_handed_to_the_asker_alone_and_the_boot_partition_is_not_written
     let r = Rig::new(&[
         ("anathema/boot.log", b"anathema-xboot boot log\n"),
         ("anathema-install-log/installer.log", b"installed\n"),
+        ("anathema/panic.txt", b"panic(cpu 0 caller 0x1): test\n"),
         ("anathema/report.txt", b"not asked for"),
     ]);
     let me = fs::metadata(r.env.root()).unwrap().uid();
     let outcomes = r.ask("1-a.json");
     assert_eq!(outcomes[0], Outcome::Done);
-    assert_eq!(r.index(), json!({"request": "1-a.json", "files": ["boot.log", "installer.log"], "read": true}));
+    assert_eq!(r.index(), json!({"request": "1-a.json", "files": ["boot.log", "panic.log", "installer.log"], "read": true}));
+    assert_eq!(fs::read(r.out().join("panic.log")).unwrap(), b"panic(cpu 0 caller 0x1): test\n");
     assert_eq!(fs::read(r.out().join("boot.log")).unwrap(), b"anathema-xboot boot log\n");
     assert_eq!(fs::read(r.out().join("installer.log")).unwrap(), b"installed\n");
     assert!(!r.out().join("report.txt").exists());
