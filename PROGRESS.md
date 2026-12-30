@@ -78,8 +78,13 @@ These were in the status table before. They have been tried in QEMU and on the m
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-30
+
+- 18 pull requests by Jason-V-hub are in the drivers of the 0.2.0 branch (destinal/anathema-drivers #27, #44 to #49, #51 to #61), and #16 with the two XTX entries of 12-29 here. Noticeable: colour changes without a graphics driver only touch the rows that changed; the display's picture is given back only when it is the one that was shown; picture rows that could not be mapped keep the picture before instead of turning black (our correction on top of #49); the USB 2 driver no longer trips the undefined behaviour check that made the "Host tests" job red. The rest are tests and checks for Radeon cards, off by default. The host tests of the joined tree pass (NVIDIA timing check on simulated Turing cards: one waiting-time limit is red, 24 s instead of 12 s for one of four programs flooding the card; it is red without these merges too, it came with our 4b6a8eae, and #63 cures it, not merged yet) and the changed kexts build. Not started in macOS with this exact set yet.
+
 ### 2026-12-29
 
+- [One-boot XTX preservation experiment](docs/gpu-development.md#one-boot-xtx-preservation-experiment) in a separate `xtx-bar32` build. Tested with synthetic PCI and display data. No native boot of this version.
 - [Optional XTX BAR32 records](docs/gpu-development.md#check-the-xtx-memory-window-in-a-loader-log) compare the allocation before the PCI survey and after ReBAR handling. Tested with synthetic PCI functions and the driver checker. No boot on hardware with this change.
 - The Mac build check now leaves AnathemaRadeon to Linux. Its build script requires Linux. The [Radeon host tests](https://github.com/destinal/anathema-drivers/blob/67ab8e4a759d62d4fe528beb3c1718660678082b/.github/workflows/radeon.yml) run separately.
 

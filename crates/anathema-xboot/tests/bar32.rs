@@ -95,6 +95,23 @@ fn matches_driver_records() {
 }
 
 #[test]
+fn xtx_on_the_first_bus_has_no_upstream_bridge_evidence() {
+    let mut bus = fixture();
+    // Include the parent on bus 2, then start the range at the card itself.
+    let routed = sample(&mut bus, 2, 3).unwrap();
+    let first = sample(&mut bus, 3, 3);
+    assert_eq!(first, Err("no upstream bridge evidence"));
+    assert_eq!(
+        report(first, Ok(routed), GOP),
+        "BAR32 failed before PCI survey: no upstream bridge evidence\n"
+    );
+
+    // A child with a missing parent fails at a different point in the walk.
+    bus.0.remove(&((2, 0, 0), 0));
+    assert_eq!(sample(&mut bus, 2, 3), Err("missing upstream bridge"));
+}
+
+#[test]
 fn incomplete_or_ambiguous_assignments() {
     let bridge = (2, 0, 0);
     for (at, off, value) in [
@@ -170,4 +187,175 @@ fn never_claim_preservation_after_change_or_unknown_picture() {
         check(report(sample(&mut bus, 0, 3), sample(&mut changed, 0, 3), GOP));
     }
     check(report(Err("missing MCFG"), sample(&mut bus, 0, 3), GOP));
+}
+
+#[test]
+fn preservation_requires_a_test_build_and_one_shot_arguments() {
+    let args = "anxbar32keep=1 npci=0x1000 anxpci64=1";
+    assert_eq!(preserve::requested(args, false), Ok(false));
+    assert_eq!(preserve::requested(args, true), Ok(cfg!(feature = "xtx-bar32")));
+    for arg in [
+        "",
+        "anxbar32log=1",
+        "anxbar32keep=0",
+        "anxbar32keep=10",
+        "noanxbar32keep=1",
+    ] {
+        assert_eq!(preserve::requested(arg, true), Ok(false));
+    }
+    let full = format!("{args} {}", "a".repeat(1023 - args.len() - 1));
+    assert_eq!(preserve::requested(&full, true), Ok(cfg!(feature = "xtx-bar32")));
+    for invalid in [
+        &format!("{full}a"),
+        "anxbar32keep=1 a\0 npci=0x1000 anxpci64=1",
+        "anxbar32keep=1 npci=0x1000 anxpci64=1 npci",
+        "anxbar32keep=1",
+        "anxbar32keep=1 npci=0x3000 anxpci64=1",
+        "anxbar32keep=1 npci=0x1000 anxpci64=1 anxrebar=0",
+        "anxbar32keep=1 npci=0x1000 anxpci64=1 anxbar32keep=0",
+        "anxbar32keep=1 npci=0x1000 anxpci64=1 npci=0x3000",
+    ] {
+        assert_eq!(preserve::requested(invalid, true).is_err(), cfg!(feature = "xtx-bar32"));
+    }
+}
+
+#[test]
+fn trial_keeps_only_the_validated_function() {
+    use anathema_xboot::pci64::{survey, survey_with_bar32};
+    let mut bus = fixture();
+    // The XTX also supports 256 MiB, which the ordinary survey predicts.
+    bus.0.insert((CARD, 0x104), (1 << 19) | (1 << 12));
+    let keep = sample(&mut bus, 0, 3).unwrap();
+    let normal = survey(&mut bus, 0, 3);
+    assert_eq!(survey_with_bar32(&mut bus, 0, 3, None), normal);
+    assert!(normal.too_large.is_empty());
+    assert_eq!(normal.needs[0].align, 256 << 20);
+    // BAR2 without a size entry would normally invoke the sizing callback.
+    // Bus::size panics on any such request.
+    bus.0.insert((CARD, 0x108), 0xf20);
+    let trial = survey_with_bar32(&mut bus, 0, 3, Some(&keep));
+    assert_eq!(trial.too_large, [(CARD, 0, 0x1000000000, 1 << 35)]);
+    assert_eq!(trial.needs[0].align, 1 << 35);
+    assert_eq!(preserve::skip(&keep, CARD, 0x744c1002), Ok(true));
+    for id in [0x13c01002, 0x2f0410de] {
+        assert_eq!(preserve::skip(&keep, (1, 0, 0), id), Ok(false));
+        assert!(preserve::skip(&keep, CARD, id).is_err());
+    }
+    assert!(preserve::skip(&keep, (1, 0, 0), 0x744c1002).is_err());
+    bus.0.insert((CARD, 0x108), 0x820);
+    assert!(sample(&mut bus, 0, 3).is_err());
+}
+
+fn with_610m() -> Bus {
+    let mut bus = fixture();
+    bus.0.insert((CARD, 0x10c), 1 << 5);
+    for port in [(2, 0, 0), (0, 1, 0)] {
+        bus.0.insert((port, 0x2c), 0x18);
+        bus.0.insert((port, 0x24), 0x00110001);
+    }
+    for (off, value) in [(0, 0x13c01002), (4, 6), (8, 0x03000000), (0x10, 0xb000000c), (0x14, 8)] {
+        bus.0.insert(((1, 0, 0), off), value);
+    }
+    for (off, value) in [
+        (0, 0x12341022),
+        (4, 2),
+        (8, 0x06040000),
+        (12, 0x10000),
+        (0x18, 0x10100),
+        (0x24, 0xbff1b001),
+        (0x28, 8),
+        (0x2c, 8),
+    ] {
+        bus.0.insert(((0, 2, 0), off), value);
+    }
+    bus
+}
+
+#[test]
+fn trial_refuses_a_610m_on_the_first_bus_even_with_a_routed_xtx() {
+    let mut bus = with_610m();
+    // Move only the display function to the root, keeping its GOP and BARs.
+    for ((at, off), value) in bus.0.clone() {
+        if at == (1, 0, 0) {
+            bus.0.remove(&(at, off));
+            bus.0.insert(((0, 3, 0), off), value);
+        }
+    }
+    let keep = sample(&mut bus, 0, 3).unwrap();
+    let fb = GOP.unwrap();
+    assert_eq!(
+        preserve::display(&mut bus, 0, 3, &keep, (0, 0, 3, 0), fb, fb.1),
+        Err("no upstream bridge evidence")
+    );
+}
+
+#[test]
+fn require_the_actual_610m_picture_and_decode_path() {
+    let mut bus = with_610m();
+    let keep = sample(&mut bus, 0, 3).unwrap();
+    let loc = (0, 1, 0, 0);
+    let fb = GOP.unwrap();
+    let display = |bus: &mut Bus, location, picture, len| preserve::display(bus, 0, 3, &keep, location, picture, len);
+    let good = display(&mut bus, loc, fb, fb.1).unwrap();
+    for invalid in [(0, 3, 0, 0), (1, 1, 0, 0), (0, 4, 0, 0), (0, 1, 32, 0), (0, 1, 0, 8)] {
+        assert!(display(&mut bus, invalid, fb, fb.1).is_err());
+    }
+    assert!(display(&mut bus, loc, fb, fb.1 - 1).is_err());
+    assert!(display(&mut bus, loc, (fb.0 + 4096, fb.1), fb.1).is_err());
+    assert!(display(&mut bus, loc, fb, (256 << 20) + 1).is_err());
+    for (at, off, value) in [
+        ((1, 0, 0), 4, 0),
+        ((1, 0, 0), 0x10, 0xb0000004),
+        ((0, 2, 0), 4, 0),
+        ((0, 2, 0), 0x18, 0),
+        ((1, 1, 0), 0, 0x13c01002),
+    ] {
+        let mut bad = bus.clone();
+        bad.0.insert((at, off), value);
+        assert!(display(&mut bad, loc, fb, fb.1).is_err());
+    }
+    bus.0.insert(((0, 2, 0), 0x24), 0xbfe1b001);
+    assert_ne!(display(&mut bus, loc, fb, fb.1).unwrap(), good);
+    bus.0.insert(((1, 0, 0), 0x10), 12);
+    bus.0.insert(((1, 0, 0), 0x14), 0x10);
+    bus.0.insert(((0, 2, 0), 0x24), 0xfff10001);
+    bus.0.insert(((0, 2, 0), 0x28), 0x10);
+    bus.0.insert(((0, 2, 0), 0x2c), 0x17);
+    assert!(display(&mut bus, loc, (0x1000000000, fb.1), fb.1).is_err());
+}
+
+#[test]
+fn gop_geometry_is_checked_before_converting_to_boot_args() {
+    assert_eq!(preserve::picture_bytes(1024, 768, 1024), Some(3 << 20));
+    assert_eq!(preserve::picture_bytes(1024, 768, 1088), Some(1088 * 768 * 4));
+    for (w, h, s) in [(0, 1, 1), (1, 0, 1), (2, 1, 1), (1, 1, usize::MAX), (1, 1, 1 << 30)] {
+        assert!(preserve::picture_bytes(w, h, s).is_none());
+    }
+}
+
+#[test]
+fn doorbells_must_fit_and_stay_separate() {
+    let mut bus = with_610m();
+    let keep = sample(&mut bus, 0, 3).unwrap();
+    assert_eq!(preserve::doorbell_end(&keep), Ok(0x1800200000));
+    for (at, off, value) in [
+        (CARD, 0x108, 0xf20),
+        (CARD, 0x10c, 0),
+        (CARD, 0x110, 0x202),
+        (CARD, 0x18, 0x10000c),
+        ((0, 1, 0), 0x24, 0x10001),
+    ] {
+        let mut bad = bus.clone();
+        bad.0.insert((at, off), value);
+        let changed = sample(&mut bad, 0, 3).unwrap();
+        assert!(preserve::doorbell_end(&changed).is_err());
+        assert_ne!(keep, changed);
+    }
+    // A picture beginning within BAR2 used to pass a start-address-only check.
+    bus.0.insert(((1, 0, 0), 0x10), 0x10000c);
+    bus.0.insert(((1, 0, 0), 0x14), 0x18);
+    bus.0.insert(((0, 2, 0), 0x24), 0x0ff10001);
+    bus.0.insert(((0, 2, 0), 0x28), 0x18);
+    bus.0.insert(((0, 2, 0), 0x2c), 0x18);
+    assert!(preserve::display(&mut bus, 0, 3, &keep, (0, 1, 0, 0), (0x1800100000, 3 << 20), 3 << 20).is_err());
 }

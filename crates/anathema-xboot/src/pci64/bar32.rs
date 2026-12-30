@@ -6,7 +6,7 @@ use super::{functions, Bdf, Function, Pci};
 use crate::rebar::{self, Config};
 use alloc::{format, string::String, vec::Vec};
 
-const WIDTH: u64 = 1 << 35;
+pub(super) const WIDTH: u64 = 1 << 35;
 const XTX: u32 = 0x744c1002;
 
 pub fn requested(args: &str) -> bool {
@@ -16,16 +16,17 @@ pub fn requested(args: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Sample {
-    card: Bdf,
-    base: u64,
+    pub(super) card: Bdf,
+    pub(super) base: u64,
     bridges: Vec<(Bdf, u64, u64)>,
     command: u16,
     bar2: u64,
+    pub(super) bar2_bytes: Option<u64>,
     bar5: u32,
     attributes: (u32, u32),
 }
 
-fn bar0(c: &mut dyn Config) -> Result<u64, &'static str> {
+fn windows(c: &mut dyn Config) -> Result<(u64, Option<u64>), &'static str> {
     // Match the C8 board used for the reference measurement. A shared PCI
     // device ID alone does not identify an XTX.
     if c.read32(0) != XTX || !rebar::is_display(c) || c.read32(8) as u8 != 0xc8 || c.read32(0x2c) != 0x79011eae {
@@ -40,11 +41,25 @@ fn bar0(c: &mut dyn Config) -> Result<u64, &'static str> {
         return Err("invalid ReBAR length");
     }
     let mut seen = false;
+    let mut doorbells = None;
+    let mut seen_bar2 = false;
     for i in 0..count {
         let offset = at + 8 + i * 8;
         let control = c.read32(offset);
         if control & 7 > 5 {
             return Err("invalid ReBAR index");
+        }
+        // Logging can describe boards without a BAR2 size. Preservation
+        // needs a unique, supported doorbell range to exclude from the GOP.
+        if control & 7 == 2 {
+            let code = (control >> 8) & 63;
+            let sizes = c.read32(offset - 4);
+            doorbells = if !seen_bar2 && sizes != u32::MAX && code < 28 && sizes & (1 << (4 + code)) != 0 {
+                Some(1u64 << (20 + code))
+            } else {
+                None
+            };
+            seen_bar2 = true;
         }
         if control & 7 != 0 {
             continue;
@@ -60,7 +75,7 @@ fn bar0(c: &mut dyn Config) -> Result<u64, &'static str> {
     if !seen || low & 15 != 12 || base == 0 || base % WIDTH != 0 || base.checked_add(WIDTH).is_none() {
         return Err("missing or invalid 64-bit prefetchable BAR0");
     }
-    Ok(base)
+    Ok((base, doorbells))
 }
 
 pub fn sample(pci: &mut dyn Pci, first: u8, last: u8) -> Result<Sample, &'static str> {
@@ -71,7 +86,7 @@ pub fn sample(pci: &mut dyn Pci, first: u8, last: u8) -> Result<Sample, &'static
         return Err("multiple 1002:744c functions");
     }
     let mut c = Function(pci, card);
-    let base = bar0(&mut c)?;
+    let (base, bar2_bytes) = windows(&mut c)?;
     let command = c.read32(4) as u16;
     if command == u16::MAX || command & 2 == 0 {
         return Err("XTX memory decode unavailable");
@@ -92,13 +107,36 @@ pub fn sample(pci: &mut dyn Pci, first: u8, last: u8) -> Result<Sample, &'static
         return Err("inconsistent XTX configuration");
     }
 
+    let bridges = route(pci, &all, first, card, base, base + WIDTH)?;
+    Ok(Sample {
+        card,
+        base,
+        bridges,
+        command,
+        bar2,
+        bar2_bytes,
+        bar5,
+        attributes: (low & 15, reg & 15),
+    })
+}
+
+type Hop = (Bdf, u64, u64);
+
+fn route(
+    pci: &mut dyn Pci,
+    all: &[(Bdf, bool)],
+    first: u8,
+    card: Bdf,
+    base: u64,
+    end: u64,
+) -> Result<Vec<Hop>, &'static str> {
     // Follow secondary buses toward the root, checking the complete inclusive
     // range at each hop. Strictly decreasing bus numbers bound the walk.
     let mut bridges = Vec::new();
     let mut bus = card.0;
     while bus > first {
         let mut parent = None;
-        for &(at, bridge) in &all {
+        for &(at, bridge) in all {
             if !bridge || pci.read32(at, 8) >> 16 != 0x0604 {
                 continue;
             }
@@ -117,8 +155,8 @@ pub fn sample(pci: &mut dyn Pci, first: u8, last: u8) -> Result<Sample, &'static
             }
             let hi = (u64::from(upper) << 32) | u64::from(win & 0xfff00000) | 0xfffff;
             let cmd = pci.read32(at, 4) as u16;
-            if cmd == u16::MAX || cmd & 2 == 0 || win & 0xf000f != 0x10001 || lo > base || hi < base + WIDTH - 1 {
-                return Err("bridge does not forward BAR0");
+            if cmd == u16::MAX || cmd & 2 == 0 || win & 0xf000f != 0x10001 || lo > base || hi < end - 1 {
+                return Err("bridge does not forward the full range");
             }
             parent = Some((at, lo, hi));
         }
@@ -129,16 +167,10 @@ pub fn sample(pci: &mut dyn Pci, first: u8, last: u8) -> Result<Sample, &'static
     if bridges.is_empty() {
         return Err("no upstream bridge evidence");
     }
-    Ok(Sample {
-        card,
-        base,
-        bridges,
-        command,
-        bar2,
-        bar5,
-        attributes: (low & 15, reg & 15),
-    })
+    Ok(bridges)
 }
+
+pub mod preserve;
 
 pub fn report(
     before: Result<Sample, &'static str>,
