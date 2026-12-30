@@ -61,9 +61,6 @@ extension RealSource {
 
     func apply(_ state: DriverState, to facts: inout PCFacts) {
         // said on every PC, also while adding drivers isn't offered
-        facts.driversLeftOut = state.leftOut.map {
-            DriversLeftOut(why: $0.why, drivers: $0.drivers, added: $0.added ?? [], back: $0.back == true)
-        }
         leftOutIsNew = state.leftOut?.new == true
         guard driversOffered else { return }
         facts.driversNotReadyCode = Self.systemTooOld(facts.system) != nil ? "system-too-old" : state.ready ? nil : state.whyNot ?? ""
@@ -88,6 +85,11 @@ extension RealSource {
             return AddedDriver(file: file, state: kind, added: driver.since.flatMap(dates.date) ?? .now,
                                running: driver.running, reason: driver.reason, inUse: driver.inUse,
                                instead: driver.deviceHas.flatMap { $0.id == driver.id ? nil : $0.name })
+        }
+        facts.driversLeftOut = state.leftOut.map {
+            var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, added: $0.added ?? [], back: $0.back == true)
+            out.stayOff = facts.addedDrivers.filter { $0.state == .leftOut }
+            return out
         }
         facts.builtInDrivers = (state.builtin ?? []).map { driver in
             let by = state.drivers.first { $0.id == driver.replacedBy }
@@ -128,6 +130,27 @@ extension RealSource {
             return file
         } catch {
             file.verdict = .refused(DriverRefusal(code: "damaged"))
+            return file
+        }
+    }
+
+    /// The added driver that is off, looked at again from what the service kept of it.
+    func inspect(again added: AddedDriver) async -> DriverFile {
+        var file = added.file
+        let call = DriverCall()
+        self.call = call
+        do {
+            if await lookForService() { throw DriverFault("no-answer") }
+            let answer = try await drivers.ask(["do": "check-again", "id": added.file.identifier], call: call)
+            guard let check = DriverCheck.parse(answer) else { throw DriverFault("internal") }
+            return Self.file(from: check, fileName: added.file.fileName)
+        } catch let fault as DriverFault {
+            file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code == "bad-request" ? "update-first" : fault.code,
+                                                                                 said: DriverTrouble.sentence(fault.code)))
+            file.unanswered = fault.code == "no-answer"
+            return file
+        } catch {
+            file.verdict = .refused(DriverRefusal(code: "internal"))
             return file
         }
     }

@@ -140,6 +140,8 @@ protocol PCSource: AnyObject {
     func inspect(_ url: URL) async -> DriverFile
     /// The same for one of the signed release, which is downloaded first.
     func inspect(_ offer: DriverOffer) async -> DriverFile
+    /// The same for an added driver that was switched off.
+    func inspect(again driver: AddedDriver) async -> DriverFile
     /// The driver page is shown: read what is added and get the list. `again` after "Try Again".
     func openDrivers(_ model: PCModel, again: Bool) async
     /// Gives up looking at a file.

@@ -401,6 +401,28 @@ impl<W: World> Engine<W> {
         self.look_at(peer, &l.file, &l.name, l.files, Some(l.listing))
     }
 
+    /// "check" again for an added driver that was switched off, from the bytes that are already here. Nothing comes back
+    /// by this: it takes "try", with the password, for one start. One of a signed release is not taken this way: it is
+    /// offered in the list, where the release is checked again.
+    pub fn check_again(&self, peer: &Peer, name: &str) -> Answer {
+        self.admin(peer)?;
+        self.new_start()?;
+        let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.load();
+        let Some(i) = s.find(name, &[store::OFF_BAD]).filter(|i| s.drivers[*i].listed.is_none()) else { return bad("unknown-driver") };
+        let d = &s.drivers[i];
+        let kext = Self::kext_in(&self.dir.join("added").join(&d.sha256))?;
+        let mut files = Files::default();
+        for (path, data) in crate::files::from_folder(&kext).map_err(|n| internal(n.code))?.iter() {
+            files.add(path, data.clone()).map_err(|n| internal(n.code))?;
+        }
+        if files.digest() != d.sha256 {
+            return bad("check-first");
+        }
+        let folder = kext.file_name().and_then(|n| n.to_str()).ok_or_else(|| internal("the driver is gone"))?;
+        self.look_at(peer, &d.file, folder, files, None)
+    }
+
     /// What a driver is and whether it fits, and its bytes kept for "try". Under the lock `work`.
     fn look_at(&self, peer: &Peer, file: &str, name: &str, files: Files, listed: Option<Listing>) -> Answer {
         let p = self.unpacked()?;

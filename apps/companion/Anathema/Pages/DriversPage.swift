@@ -470,6 +470,15 @@ struct LeftOutNote: View {
                     Button("Turn On") { withAnimation { model.useAllDrivers() } }.disabled(model.changingDriver != nil)
                 }
             }
+            if out.back {
+                ForEach(out.stayOff) { driver in
+                    if let again = model.tryingAgain(driver) {
+                        Row(title: "“\(driver.file.name)” is still off", about: "Turning on didn't bring it back.", symbol: "puzzlepiece.extension", color: .orange) {
+                            Button("Try Again…", action: again)
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -341,6 +341,27 @@ extension PCModel {
         }
     }
 
+    /// How an added driver that is off is tried again: as the one the list has now, or from what was added. Either way
+    /// the person sees what it is and adds it themselves. None when a listed one isn't in the list.
+    func tryingAgain(_ driver: AddedDriver) -> (() -> Void)? {
+        guard canAddDrivers, driverOnTrial == nil, changingDriver == nil else { return nil }
+        if let offer = offers(withTest: true).first(where: { $0.driver.file == driver.file.fileName }) {
+            return can(.tryListed) ? { self.look(at: offer) } : nil
+        }
+        guard !driver.file.fromAnathema else { return nil }
+        return {
+            switch self.lookingAt {
+            case .reading, .adding, .ready: return
+            default: break
+            }
+            self.lookingAt = .reading(driver.file.name)
+            Task {
+                let file = await self.source.inspect(again: driver)
+                self.found(file)
+            }
+        }
+    }
+
     /// What came of looking at a file or an offer.
     private func found(_ file: DriverFile) {
         // the page stops offering what can't be done now
@@ -390,6 +411,8 @@ struct DriversLeftOut: Equatable {
     var drivers: [String]
     var added: [String] = []
     var back = false
+    /// Added drivers that turning on doesn't bring back.
+    var stayOff: [AddedDriver] = []
 
     /// They stay off until a person turns them on.
     var stay: Bool { why == "stay" }
@@ -402,7 +425,11 @@ struct DriversLeftOut: Equatable {
     var about: String {
         var what = drivers.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
         if !added.isEmpty { what += ". It is also without \(added.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))), which you added" }
-        if back { return "Restart, and all drivers are used again." }
+        if back {
+            if stayOff.isEmpty { return "Restart, and all drivers are used again." }
+            let names = stayOff.map { "“\($0.file.name)”" }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+            return "Restart, and the other drivers are used again. \(names), which you added, \(stayOff.count == 1 ? "stays" : "stay") off: this PC had trouble with \(stayOff.count == 1 ? "it" : "them")."
+        }
         return switch why {
         case "once": "The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for \(what). The next restart uses them again. If that one goes wrong too, they stay off until you turn them on."
         case "was": "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it. If this start goes wrong too, they stay off until you turn them on."

@@ -2027,3 +2027,26 @@ fn a_power_cut_between_the_steps_of_turning_the_drivers_on() {
         assert_eq!(s.states(), ["1.0 kept true"], "{esp} {next}");
     }
 }
+
+/// Turning on doesn't bring an added driver back that broke the start: it is looked at again and added by a person.
+#[test]
+fn a_driver_that_is_off_is_checked_again_from_what_was_added() {
+    let s = system("again");
+    s.try_it(&s.mine("1.0"));
+    s.restart(false);
+    s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    assert_eq!(line(s.e.check_again(&ADMIN, "org.example.mine"))["code"], "unknown-driver");
+    s.restart(true);
+    s.restart(true);
+    s.restart(false);
+    assert_eq!(s.states(), ["1.0 off-bad-starts false"]);
+    let user = Peer { uid: 502, admin: false, sandboxed: false };
+    assert_eq!(line(s.e.check_again(&user, "org.example.mine"))["code"], "not-admin");
+    let c = line(s.e.check_again(&ADMIN, "org.example.mine"));
+    assert!(c["ok"] == true && c["refused"].is_null() && c["drivers"][0]["name"] == "My Driver", "{c}");
+    // nothing came back by looking
+    assert_eq!(s.states(), ["1.0 off-bad-starts false"]);
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert!(t["ok"] == true && t["state"]["restart_needed"] == true, "{t}");
+    assert_eq!(s.states(), ["1.0 waiting-for-restart false"]);
+}

@@ -111,6 +111,7 @@ fn ask<W: World>(e: &Engine<W>, peer: &Peer, head: &Value, input: &mut dyn Read,
             firmware::add(e, &firmware::List::ours(), Path::new("/"), (0, 0), peer, &sent, &proof(head)?, tell)
         }
         "try" => e.try_it(peer, word(head, "sha256")?, &proof(head)?, tell),
+        "check-again" => e.check_again(peer, word(head, "id")?),
         "keep" => e.keep(peer, word(head, "id")?, &proof(head)?, tell),
         "remove" => e.remove(peer, word(head, "id")?, &proof(head)?, tell),
         "cancel" => e.cancel(peer),
