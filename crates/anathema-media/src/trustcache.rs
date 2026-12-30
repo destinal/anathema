@@ -669,7 +669,7 @@ fn scan_file(rel: &str, d: &[u8], aot: &Aot, orig_root: Option<&(impl Originals 
 }
 
 /// The trust cache of a finished system tree, and the per-slice report. `aot` is the payload's m27aot outputs, found
-/// in the tree by cdhash wherever the install step put them (m27-apply moves some aside, e.g. KeyboardSetupAssistant,
+/// in the tree by cdhash wherever the install step put them (m27-apply moves some aside,
 /// and puts a wrapper script at others, e.g. init_featureflags); `orig_root` is the source tree (the extracted 27.3
 /// system) that patched Apple binaries are compared with. A Mach-O at an m27aot path that is not that output, or
 /// a dyld that is not listed, means the build is not what this list claims: an error, not a quiet omission.
