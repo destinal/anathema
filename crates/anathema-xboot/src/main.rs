@@ -781,6 +781,11 @@ mod uefi_app {
         }
     }
 
+    fn bar32_sample() -> Result<pci64::bar32::Sample, &'static str> {
+        let (ecam, first, last) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0).ok_or("no segment 0 MCFG")?;
+        pci64::bar32::sample(&mut EcamPci { ecam, first }, first, last)
+    }
+
     /// End of the RAM below 4 GiB, and what the memory map has besides RAM and devices
     fn memory_below_4g() -> (u64, Vec<pci64::Range>) {
         let Ok(mm) = boot::memory_map(MemoryType::LOADER_DATA) else { return (0, Vec::new()) };
@@ -2637,6 +2642,8 @@ mod uefi_app {
             with
         };
         let args = left_out.with_args(&args);
+        // Observe the assignment before the PCI survey and again after the ordinary ReBAR policy.
+        let bar32 = pci64::bar32::requested(&args).then(bar32_sample);
         // a graphics card that the firmware put above 4 GiB and that has no room below: macOS may leave it there
         let mut pci64_note = String::from("pci64: no MCFG, not checked");
         // BARs too large for macOS: address, size
@@ -3806,6 +3813,11 @@ mod uefi_app {
             } else {
                 note("rebar: no MCFG, display cards not checked");
             }
+        }
+        if let Some(before) = bar32 {
+            let report = pci64::bar32::report(before, bar32_sample(), gop_fb);
+            com1(&report);
+            hw.push_str(&report);
         }
         // nothing to be done here, so at least say it while the screen still works
         let too_large_card = rebar::hold_picture(&too_large_bars, gop_fb);
