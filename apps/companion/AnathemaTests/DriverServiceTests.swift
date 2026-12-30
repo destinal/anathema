@@ -396,6 +396,7 @@ nonisolated private final class Steps: @unchecked Sendable {
         var service = service
         service.stateFile = samples.appending(path: "state-none.json")
         let real = source(service)
+        real.serviceGrace = .zero
         real.getDrivers = { release }
         real.hardware = {
             var pc = PCHardware()
@@ -561,6 +562,14 @@ nonisolated private final class Steps: @unchecked Sendable {
         await none.openDrivers()
         #expect(none.facts.noDriverService && none.facts.driversNotReady == nil)
         #expect(none.facts.driverOffers != nil && !none.offersTestSwitch)
+    }
+
+    @Test func aServiceThatComesUpLaterIsNotCalledSilent() async {
+        let looks = Steps()
+        let late: @Sendable () async -> Bool = { looks.add("look"); return looks.seen.count == 3 }
+        #expect(await answersWithin(.seconds(5), every: .milliseconds(10), late))
+        #expect(looks.seen.count == 3)
+        #expect(await !answersWithin(.milliseconds(50), every: .milliseconds(10)) { false })
     }
 
     /// It can stop answering while the page is open.

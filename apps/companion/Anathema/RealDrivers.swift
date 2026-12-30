@@ -8,7 +8,8 @@ extension RealSource {
     func openDrivers(_ model: PCModel, again: Bool) async {
         guard driversOffered else { return }
         readDrivers(model)
-        let silent = await lookForService()
+        // a person who asks again is told at once, the page that opens by itself waits for the service to come up
+        let silent = await lookForService(within: again ? .zero : serviceGrace)
         show(on: &model.facts)
         // no state file yet: the service knows, a guess would not
         if drivers.isThere, !silent, drivers.state() == nil, let answer = try? await drivers.ask(["do": "state"]),
@@ -38,8 +39,9 @@ extension RealSource {
     }
 
     /// Whether the service is there to be asked but doesn't answer. Without a socket there is none, which is said differently.
-    private func lookForService() async -> Bool {
-        serviceSilent = drivers.isThere ? !(await drivers.answers()) : false
+    private func lookForService(within grace: Duration = .zero) async -> Bool {
+        let drivers = drivers
+        serviceSilent = drivers.isThere ? !(await answersWithin(grace) { await drivers.answers() }) : false
         return serviceSilent
     }
 
