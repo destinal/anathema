@@ -34,10 +34,7 @@ fn clang(dir: &Path, name: &str, src: &str, cxx: bool, extra: &[&str]) -> Option
 }
 
 fn tmpdir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("kextld-test-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    support::temp_dir(&format!("kextld-{tag}"))
 }
 
 const MAIN_C: &str = r#"
