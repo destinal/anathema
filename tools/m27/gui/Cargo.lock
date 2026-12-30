@@ -37,7 +37,7 @@ version = "0.1.0"
 
 [[package]]
 name = "anathema-installer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anathema-mediapack",
  "anathema-xboot",

@@ -91,7 +91,7 @@ const DRIVER_PLIST: &str = include_str!("../data/net.summyt.anathema.driver.plis
 /// (45-companion.sh), the companion app (make-app.sh) and the release scripts read it here. A release is an
 /// installer with this very version (installer-release.yml, pack-from-bundle.sh). An older number would offer a fresh
 /// installation an older update; a newer one, and it would never be offered the next.
-pub const SYSTEM_VERSION: &str = "0.2.0";
+pub const SYSTEM_VERSION: &str = "0.2.1";
 /// The first version whose kext collection has the list of system programs (#269). It stays when SYSTEM_VERSION goes on.
 /// Loaders from then on refuse a collection without the list, so updates with boot files are not for older
 /// installations: tools/release/system-update.sh takes its floor for --min-from from here. It is also the first version

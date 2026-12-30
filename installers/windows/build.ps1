@@ -3,7 +3,7 @@
   Builds the Anathema USB installer for Windows (x64) and zips it.
 
 .EXAMPLE
-  .\build.ps1 -Flash ..\..\target\release\anathema-flash.exe -Out dist -Version 0.2.0
+  .\build.ps1 -Flash ..\..\target\release\anathema-flash.exe -Out dist -Version 0.2.1
 
   The output folder gets Anathema-windows-x64-VERSION.zip, and the unpacked app in Anathema-windows-x64-VERSION\.
   A person who unpacks it sees one program, Anathema.exe (Launcher\), the licences and the folder "files" with
@@ -13,7 +13,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Flash,
     [Parameter(Mandatory = $true)][string]$Out,
-    [string]$Version = "0.2.0"
+    [string]$Version = "0.2.1"
 )
 
 $ErrorActionPreference = "Stop"

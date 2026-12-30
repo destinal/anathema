@@ -43,7 +43,7 @@ controller and compare the SHA-256 of the file.
 
 Build `anathema-flash.exe` yourself (the script never runs cargo), then in PowerShell 5.1 or newer:
 
-    .\build.ps1 -Flash ..\..\target\release\anathema-flash.exe -Out dist -Version 0.2.0
+    .\build.ps1 -Flash ..\..\target\release\anathema-flash.exe -Out dist -Version 0.2.1
 
 This runs `dotnet publish App -c Release -r win-x64 --self-contained true -p:WindowsPackageType=None
 -p:PublishSingleFile=false`, publishes the app into `files\`, takes out the folders of languages it has no words in and the two programs of .NET and

@@ -52,6 +52,7 @@ Marked "New", slow (no 802.11n or faster, no 6 GHz). The firmware these cards ne
 | Qualcomm WCN6855 | AnxWiFi80211 | Tried on a model only | |
 | Realtek RTL8852AE, RTL8852CE | AnxWiFi80211 | Tried on a model only | An earlier version joined a network on a real PC with an RTL8852CE. |
 | Realtek RTL8821CE, 8822BE, 8822CE, 8723DE, 8723BE | AnxWiFi80211 | Tried on a model only | In macOS only with simulated RTL8821CE, 8822CE (WPA2 and WPA3) and 8723BE (WPA2). The 8822BE and 8723DE have not been tried in macOS at all. |
+| USB sticks with a Realtek RTL8822BU, RTL8821CU or RTL8822CU | AnxWiFi80211 | Tried on a model only | A simulated RTL8822BU joined a WPA3 network from System Settings. Joining again after it was pulled out is not proven. The other two only in tests of the code. |
 | Atheros AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565 | AnxWiFi80211 | Tried on a model only | The driver loads in macOS and was tested on a made-up card; it has not joined a network yet. No firmware needed. |
 | Bluetooth controllers on USB of Intel (8087:*), Realtek, MediaTek (MT7921, MT7922, MT7925) and Qualcomm Atheros (AR3012) | AnathemaBTFirmware | Tried on a model only | Only loads their firmware. Bluetooth is switched off in installations: no Bluetooth devices work. |
 | Other Intel cards older than the AC 9260, Realtek RTL8851BE, 8852BE, 8922AE | none | Not supported | The hardware check says so. A driver for Intel 7260, 3160, 7265 (the 7265D too), 8260 and 8265 is there but switched off: it has only met simulated cards. The boot argument `anxwifi_7000=1` (7260, 3160, 7265) or `anxwifi_8000=1` (8260, 8265) switches it on. Intel 3165, 3166 and 3168 have no driver. |
@@ -75,6 +76,7 @@ Keep a USB keyboard and mouse at hand. Gestures have been seen on a simulated to
 | Keyboard and touchpad over PS/2 | AnathemaPS2 | Works on a real PC | One HP laptop, with an earlier version. Two laptops reported dead keyboards with 0.1.2. |
 | Touchpad over HID on I2C (Intel and AMD) | AnathemaI2CHID | Works on a real PC | One HP laptop, with an earlier version. Touch screens on a model only: a second tap on the same spot left the pointer behind; the click itself was right. Cured in 1.2.8. |
 | Interrupts of AMD laptops' touchpads | AnathemaAMDGPIO | Tried on a model only | AMD laptops have not been seen with it. |
+| Built-in trackpad of the MacBookAir7,2 | AnathemaUSBTrackpad | Not supported | Written, but no real trackpad has met it yet. |
 | Battery, lid and brightness | AnathemaPlatform | Tried on a model only | QEMU models of the battery, the charger and the lid. |
 | Faster AMD clocks | AnathemaCPPC | Not supported | |
 
