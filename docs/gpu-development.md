@@ -123,6 +123,23 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
 
 The last line should say `FAIL 0`. The name of lavapipe's file differs between distributions; look in `/usr/share/vulkan/icd.d`.
 
+## Check the XTX memory window in a loader log
+
+The optional boot argument `anxbar32log=1` asks the loader to sample PCI segment 0 before its PCI survey and
+again after the usual Resizable BAR handling. It adds the results to the serial output and `boot.log`.
+The diagnostic reads configuration registers only. It leaves the boot decision and the ordinary resizing
+policy alone. A card that the loader shrinks to 256 MiB will therefore fail the 32 GiB comparison.
+The existing `anxrebar=0` switch disables shrinking for **all** display cards. The diagnostic never sets it.
+
+The reference board is a single 1002:744c revision C8 with subsystem 1eae:7901. The success records require
+an unchanged 32 GiB BAR0, enabled memory decoding, matching upstream bridge windows and a known boot
+framebuffer range outside BAR0. They do not identify the display owner or verify GPU execution.
+A missing record is inconclusive. A `BAR32 failed` line gives the reason the comparison failed.
+
+Run `cargo test -p anathema-xboot --test bar32` for synthetic cases. To compare a saved log with a registry
+report from the same boot, use the [driver checker](https://github.com/destinal/anathema-drivers/tree/agent/drivers-020/AnathemaRadeon/tests/bar32)
+in report mode. The OS may move a 32 GiB window while keeping its size. Keep full boot logs private.
+
 ## Test in QEMU, without a card of its own
 
 Make an installer image with your parts. `Anathema.app` comes from the newest image on the
