@@ -119,7 +119,17 @@ methods and passes each `Notify()` on: the device's nub sends `kIOACPIMessageDev
 argument, to its drivers' `message()` and to whoever registered for general interest. GPEs that a device's `_PRW` names
 for waking stay off, except those of the embedded controller, the lid and the buttons. `M27_LAPTOP=1` puts the boot-arg
 on the stick; without it nothing of this runs, because no real firmware's event methods have been tried yet. Not there:
-embedded controller queries (off unless `anec_query=<ms>`), GPIO-signalled ACPI events (`_AEI`). Method arguments may be packages (`_DSM` takes one).
+GPIO-signalled ACPI events (`_AEI`). Method arguments may be packages (`_DSM` takes one).
+
+### Events of the embedded controller
+
+Without any boot-arg, `AnathemaEC` asks the controller every 100 ms whether it has an event and runs the firmware's
+`_Qxx` method for it, at most 20 a second (`anec_query=<ms>` sets the interval, `anec_query=0` turns it off). Many
+laptops keep "charger connected" in a variable that only such a method writes: while nobody ran it, macOS went on
+showing the charger after it was pulled. What the method then says with `Notify()` (brightness keys, sleep button) is
+still passed on only with `anacpi_events=1`. An event that the controller drops without telling its number is lost;
+the next one puts the charger right. Tested in QEMU (`acpi-ec,stored=on`); no log yet from a real laptop of another
+maker than ASUS, where it was already the default.
 
 ### Power button
 
@@ -176,8 +186,7 @@ whose touchpad has a `GpioInt` instead of an I/O APIC interrupt is polled. Synap
 
 `AnathemaPlatform` holds all of it, because the 27.3 KDK has no x86 `AppleACPIPlatform` and Apple's
 `AppleACPIEC` and `AppleACPIButtons` exist only as Tahoe binaries, which this work does not add. All of it follows
-`Notify()`. It polls without ACPI events, and on a machine with an embedded controller as well, because `_Qxx` queries
-are not handled.
+`Notify()`. It polls without `anacpi_events=1`, and on a machine with an embedded controller as well.
 
 - `AnathemaEC` serves the embedded controller address space to the firmware's AML, so each vendor's own
   `_BST`/`_BIX` code reads the battery. No per-model offsets. Still never run.
