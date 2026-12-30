@@ -204,6 +204,7 @@ final class RealSource: PCSource {
             f.noTemperature = "Anathema can't read this PC's temperature yet."
             f.otherSystems = r.otherSystems
             f.hardware = (r.processor.map { [Part.processor($0)] } ?? []) + r.parts.map(part)
+            f.chipsInUse = r.chipsInUse
             f.anathema = r.anathema
             f.macOS = r.macOS
             f.system = r.system

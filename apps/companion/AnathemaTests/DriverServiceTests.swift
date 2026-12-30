@@ -393,6 +393,24 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(model.otherOffers(withTest: false).map(\.driver.name) == ["Wireless"])
     }
 
+    /// A row under "Parts That Need a Driver" says its chip, and a chip macOS already uses doesn't sit there.
+    @Test func aDriverForAWorkingChipIsNotListedAsNeeded() async {
+        let model = offering(FakeService(answer: nil).service, release: released)
+        await model.openDrivers()
+        model.situation = .fine
+        model.hardware = []
+        #expect(model.looseOffers(withTest: false).map(\.chips) == ["14e4:4359"])
+        #expect(model.spareOffers(withTest: false).isEmpty)
+        // a second chip of a kind has no row of its own
+        model.facts.chipsInUse = ["pci:14e4:4359"]
+        #expect(model.looseOffers(withTest: false).isEmpty)
+        #expect(model.spareOffers(withTest: false).map(\.driver.name) == ["Wireless"])
+        model.facts.chipsInUse = []
+        model.hardware = [Part.wifi("Broadcom", .works).with(id: "pci:14e4:4359")]
+        #expect(model.needs(withTest: false).isEmpty && model.looseOffers(withTest: false).isEmpty)
+        #expect(model.spareOffers(withTest: false).map(\.driver.name) == ["Wireless"])
+    }
+
     /// The app can be updated before the system is. Its driver manager can add nothing to an older one.
     @Test func anOlderSystemIsOfferedNothingAndToldSo() async {
         for (system, fine) in [("0.1.5", false), ("0.1", false), ("0.2", true), ("0.2.0", true), ("0.3.1", true)] {

@@ -20,6 +20,7 @@ struct DriversPage: View {
             news
             trial
             needs
+            otherDrivers
             if !model.addedDriversListed.isEmpty {
                 Section("Added by You") {
                     ForEach(model.addedDriversListed) { AddedRow(driver: $0, removing: $removing) }
@@ -119,9 +120,9 @@ struct DriversPage: View {
     // MARK: Parts of this PC that need one
 
     private var needs: some View {
-        let needs = model.needs(withTest: withTest), others = model.otherOffers(withTest: withTest)
+        let needs = model.needs(withTest: withTest), loose = model.looseOffers(withTest: withTest)
         return Section {
-            if needs.isEmpty, others.isEmpty {
+            if needs.isEmpty, loose.isEmpty {
                 Row(title: "Every part has a driver", about: idle ? "There's nothing to add on this PC." : "Counting the one you're trying.", symbol: "checkmark.circle.fill", color: .green) {}
             }
             ForEach(needs) { need in
@@ -142,7 +143,7 @@ struct DriversPage: View {
                 }
                 .padding(.vertical, 1)
             }
-            ForEach(others) { OfferRow(offer: $0) }
+            ForEach(loose) { OfferRow(offer: $0, chips: $0.chips) }
             if model.facts.driverListFailed {
                 Row(title: "Couldn't get the list", symbol: "wifi.exclamationmark", color: .gray) {
                     Button("Try Again") { Task { await model.openDrivers(again: true) } }
@@ -157,6 +158,15 @@ struct DriversPage: View {
             }
         } header: { Text("Parts That Need a Driver") } footer: {
             if !idle { Text("Finish trying “\(model.driverOnTrial?.file.name ?? "")” first. One at a time, so it's clear which one caused trouble.") }
+        }
+    }
+
+    @ViewBuilder private var otherDrivers: some View {
+        let spare = model.spareOffers(withTest: withTest)
+        if !spare.isEmpty {
+            Section("Other Drivers for This PC") {
+                ForEach(spare) { OfferRow(offer: $0) }
+            }
         }
     }
 
@@ -231,12 +241,15 @@ struct OfferButton: View {
 /// An offer on a row of its own.
 struct OfferRow: View {
     let offer: DriverOffer
+    /// The chip it's for, where the row is under the parts that need one.
+    var chips: String?
 
     var body: some View {
         HStack(spacing: 10) {
             Tile(symbol: "puzzlepiece.extension.fill", color: .purple, size: 28)
             VStack(alignment: .leading, spacing: 1) {
                 Text(offer.driver.name)
+                if let chips { Text("For \(chips)").font(.subheadline).foregroundStyle(.secondary) }
                 if !offer.driver.about.isEmpty { Text(offer.driver.about).font(.subheadline).foregroundStyle(.secondary) }
             }
             Spacer()

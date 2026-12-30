@@ -109,6 +109,8 @@ struct DriverOffer: Equatable, Identifiable {
     /// The parts it is for, as "pci:14e4:4359". None when it goes by the processor or a part of the board.
     var parts: Set<String> = []
     var id: String { driver.id }
+    /// "14e4:4359", for a chip that has no name here.
+    var chips: String { parts.sorted().map { String($0.drop { $0 != ":" }.dropFirst()) }.joined(separator: ", ") }
 }
 
 /// What the tool found in a file, before anything is added.
@@ -256,6 +258,16 @@ extension PCModel {
     func otherOffers(withTest: Bool) -> [DriverOffer] {
         let shown = Set(needs(withTest: withTest).flatMap(\.drivers).map(\.id))
         return offers(withTest: withTest).filter { !shown.contains($0.id) }
+    }
+    /// Of those, the ones for a chip that has no row of its own and that macOS isn't using: it may need a driver.
+    func looseOffers(withTest: Bool) -> [DriverOffer] {
+        let known = facts.chipsInUse.union(parts.compactMap(\.hardwareID))
+        return otherOffers(withTest: withTest).filter { !$0.parts.isEmpty && $0.parts.isDisjoint(with: known) }
+    }
+    /// The rest: nothing they're for is waiting for a driver.
+    func spareOffers(withTest: Bool) -> [DriverOffer] {
+        let loose = Set(looseOffers(withTest: withTest).map(\.id))
+        return otherOffers(withTest: withTest).filter { !loose.contains($0.id) }
     }
     /// How many more there are with test drivers shown.
     var testDriversForThisPC: Int { offers(withTest: true).filter { $0.driver.level == .test }.count }

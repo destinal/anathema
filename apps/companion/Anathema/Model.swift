@@ -49,6 +49,8 @@ struct PCFacts {
     /// Nil when it isn't known which system starts.
     var startWith: String?
     var hardware: [Part] = []
+    /// The chips macOS is using, as "pci:14e4:4359".
+    var chipsInUse: Set<String> = []
     var unfinished: [NewDriver] = []
     var components: [Component] = []
     /// The version people mean when they say "I have Anathema 0.1.2". Nil on a Mac without Anathema.
