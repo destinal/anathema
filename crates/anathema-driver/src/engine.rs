@@ -169,7 +169,8 @@ impl<W: World> Engine<W> {
         fs::read(self.dir.join("store.json")).ok().and_then(|b| Store::from_disk(&b)).unwrap_or_default()
     }
 
-    fn save(&self, s: &Store) -> Result<(), Bad> {
+    /// Returns the published state: making it reads the whole installed collection, so an answer takes this one.
+    fn save(&self, s: &Store) -> Result<Value, Bad> {
         self.remember(s)?;
         self.publish(s)
     }
@@ -196,12 +197,12 @@ impl<W: World> Engine<W> {
 
     /// What follows from a saved store: the list everybody reads, and the window after login. It reads the whole
     /// installed collection, so what runs at every start calls it without [`Self::changing`]: a shutdown waits for that.
-    fn publish(&self, s: &Store) -> Result<(), Bad> {
+    fn publish(&self, s: &Store) -> Result<Value, Bad> {
         let state = self.state_of(s);
         write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(internal)?, 0o644).map_err(internal)?;
         let news = s.notice.is_some() && s.notice_session == s.session || s.left_out.as_ref().is_some_and(|l| l.new);
         self.world.login_window(news || s.drivers.iter().any(|d| [store::WAITING, store::ON_TRIAL].contains(&d.state.as_str())));
-        Ok(())
+        Ok(state)
     }
 
     /// The news of this start before the installed collection and the devices are looked at: about these it says what was
@@ -694,9 +695,9 @@ impl<W: World> Engine<W> {
             let _changes = self.changing();
             let gone = s.drivers.remove(i);
             s.unsay(&gone);
-            self.save(&s)?;
+            let state = self.save(&s)?;
             self.sweep(&s);
-            return self.answer(&s);
+            return Ok(json!({"state": state}));
         }
         // the collection without it, before anybody types a password. With none left there is nothing to join.
         let rest = if was == store::KEPT { self.kept_kexts(&s, Some(&id))? } else { Vec::new() };
@@ -1036,7 +1037,7 @@ impl<W: World> Engine<W> {
         s.good = true;
         self.remember(&s)?;
         drop(changes);
-        self.publish(&s)
+        self.publish(&s).map(drop)
     }
 
     /// Files of drivers nobody lists any more.
