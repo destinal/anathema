@@ -60,6 +60,8 @@ for name in ("Anathema", "anathema-update-helper"):
     if not has_x86_64(os.path.join(sys.argv[1], name)):
         sys.exit(f"app-update.sh: Contents/MacOS/{name} has no x86_64 slice")
 PY
+# nothing we ship names a folder of the machine that built it
+python3 -I "$(dirname "$0")/check-paths.py" "$app"
 
 # raw Ed25519 signing needs OpenSSL 3 or newer (LibreSSL, the macOS default, cannot do it)
 ver=$(openssl version)

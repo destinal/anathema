@@ -134,6 +134,7 @@ PY
 names=()
 while IFS=$'\t' read -r path name; do
     [ -z "$(find "$path" -type f -links +1)" ] || die "$path has hard linked files"
+    python3 -I "$(dirname "$0")/check-paths.py" "$path"
     # ustar has no extended attributes and no sparse records; COPYFILE_DISABLE stops the ._ files
     COPYFILE_DISABLE=1 tar --format ustar --exclude '._*' --exclude .DS_Store \
         -cf "$out/$name.tar" -C "$(dirname "$path")" "$name"
