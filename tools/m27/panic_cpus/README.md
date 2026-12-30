@@ -69,7 +69,9 @@ Addresses are relative to `0xffffff8000000000`, from the disassembly of xnu-1343
 * A CPU that waits with interrupts off asks for its signals itself: `_kprintf` does, while another CPU
   prints. Then there is no interrupted state. The line says "polled its signals" and
   gives the caller. This matters here: called that way, `_cpu_signal_handler` leaves bit 3 alone
-  (0x40af80), so such a CPU can't answer the wait.
+  (0x40af80), so such a CPU can't answer the wait. On a real PC the loader in the 0.2.0 tree keeps
+  kprintf off COM1 unless `anxserial=1` is set. 0.1.5 and `main` don't: they start with
+  `serial=3 debug=0x14e`, and bit 3 of `debug` sends kprintf to the port.
 * No R line means the CPU answered neither, or its line was lost. That alone doesn't point to the firmware.
 
 ## Limits

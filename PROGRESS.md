@@ -80,7 +80,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-30
 
-- **#430** [Opt-in CPU capture for the wait panic](tools/m27/panic_cpus/), now for the 26C60 kernel that 0.2.0 ships. Host tests of the instructions only, nothing booted, cause still unproven. New from the kernel's code: a CPU that waits for `kprintf`'s lock has interrupts off for up to 0.5 s and polls its signals in a way that skips the one this wait needs, and the wait gives up after about 70 ms at 3.6 GHz. Both panics had `kprintf` output to COM1 allowed (`debug=0x14e`); since e96327dc the loader takes that out on real PCs.
+- **#430** [Opt-in CPU capture for the wait panic](tools/m27/panic_cpus/), now for the 26C60 kernel (macOS 27.3, 26C62). Host tests of the instructions only, nothing booted, cause still unproven. New from the kernel's code: a CPU that waits for `kprintf`'s lock has interrupts off for up to 0.5 s and polls its signals in a way that skips the one this wait needs, and the wait gives up after about 70 ms at 3.6 GHz. Both panics had `kprintf` output to COM1 allowed (`debug=0x14e`); the loader in the 0.2.0 tree takes that out on real PCs (e96327dc), but 0.2.0 isn't released: 0.1.5 and `main` still start with `serial=3 debug=0x14e`.
 
 ### 2026-12-29
 
