@@ -513,8 +513,8 @@ fn a_hang_the_drivers_are_not_to_blame_for_ends_with_all_of_them() {
 #[test]
 fn a_panic_is_counted_as_a_panic_only() {
     let nvidia = |a: &str| if has(a, "nvc=0") { End::Good } else { End::Panic };
-    // the rule for panics alone, with the open mark each of them leaves: the same as without the mark
-    assert_eq!((Watched::new().starts(8, nvidia), Pc::default().without(8, bad_nvidia)), ("---p-p-p".into(), "---X-X-X".into()));
+    // with the mark the second panic in a row that names it is the last one. An older system closes no start: as before
+    assert_eq!((Watched::new().starts(8, nvidia), Pc::default().without(8, bad_nvidia)), ("--pppppp".into(), "---X-X-X".into()));
     // one panic, then good starts: nothing is ever left out
     let mut pc = Watched::new();
     pc.start(|_| End::Panic);
@@ -607,15 +607,19 @@ fn every_order_of_ends() {
         }
         // whatever came before: good starts settle on one kind, after at most one more try
         let after = pc.starts(5, |_| End::Good);
-        assert!(["-----", "X----", "p----", "XXXXX"].contains(&after.as_str()) , "{order:?} {kinds:?} {after}");
+        assert!(["-----", "X----", "p----", "XXXXX", "ppppp", "Xpppp"].contains(&after.as_str()) , "{order:?} {kinds:?} {after}");
         assert_eq!(after == "XXXXX", pc.get().safe() == Safe::Stay);
+        // out for good is only what panicked in two starts of which nobody used one
+        let panics = (0..7).filter(|i| kinds[*i] != 'X' && order[*i] == End::Panic).count();
+        assert!(pc.get().stay_off().is_empty() || panics >= 2, "{order:?} {kinds:?}");
+        assert_eq!(after.ends_with('p'), after != "XXXXX" && !pc.get().stay_off().is_empty());
         // and with a hang that has nothing to do with the drivers they settle too
         let mut pc2 = Watched::new();
         for e in &order {
             pc2.start(|_| *e);
         }
         let after = pc2.starts(8, |_| End::Open);
-        assert!(after.ends_with("----") || after.ends_with("XXXX"), "{order:?} {after}");
+        assert!(after.ends_with("----") || after.ends_with("XXXX") || after.ends_with("pppp"), "{order:?} {after}");
         seen += 1;
     }
     assert_eq!(seen, 2187);
@@ -702,4 +706,174 @@ fn the_words_on_the_screen() {
     pc.starts(3, hangs_with_hda);
     let stay = check(&mut pc.0, None, Start::Usual, &mut String::new()).on_screen();
     assert!(stay.contains("anathema-driver use-all") && !stay.contains("http"), "{stay}");
+}
+
+/// A start of a PC whose driver `kext` panics as long as it is used. `used`: somebody was at the desktop before that.
+fn panics_with(pc: &mut Watched, kext: &str, used: bool) -> bool {
+    let (_, args) = pc.begin(Start::Usual);
+    let out = args.split([',', ' ', '=']).any(|a| a == kext);
+    if out || used {
+        pc.close();
+    }
+    if !out {
+        pc.0.panic = Some(panic(pc.0.starts, kext, 1));
+    }
+    out
+}
+
+fn turn_on(pc: &mut Watched) {
+    let on = pc.get().all_on().text();
+    pc.0.files.insert(RECORD.into(), on.into());
+}
+
+#[test]
+fn the_second_panic_in_a_row_keeps_the_driver_out_until_somebody_turns_it_on() {
+    let mut pc = Watched::new();
+    assert_eq!([0; 6].map(|_| panics_with(&mut pc, "hda", false)), [false, false, true, true, true, true]);
+    assert_eq!((pc.get().stay_off(), pc.get().more_than_off(), pc.get().safe()), (vec!["sound"], false, Safe::No));
+    // turned on, it has two starts again, not one
+    turn_on(&mut pc);
+    assert!(pc.get().stay_off().is_empty());
+    assert_eq!([0; 5].map(|_| panics_with(&mut pc, "hda", false)), [false, false, true, true, true]);
+    // or it was repaired: one failed start after that is the first one
+    turn_on(&mut pc);
+    assert_eq!(pc.starts(3, |_| End::Good), "---");
+    assert!(!panics_with(&mut pc, "hda", false));
+    assert_eq!(pc.starts(3, |_| End::Good), "---");
+}
+
+#[test]
+fn a_good_start_or_an_update_between_two_panics_begins_the_count_again() {
+    let mut pc = Watched::new();
+    for _ in 0..5 {
+        assert!(!panics_with(&mut pc, "hda", false));
+        assert_eq!(pc.start(|_| End::Good), '-');
+    }
+    for _ in 0..5 {
+        assert!(!panics_with(&mut pc, "hda", false));
+        assert_eq!(pc.begin(Start::Counted).0, '-');
+    }
+    // two drivers, one panic each
+    assert!(!panics_with(&mut pc, "hda", false) && !panics_with(&mut pc, "rge", false));
+    assert_eq!(pc.start(|_| End::Good), '-');
+    assert!(pc.get().stay_off().is_empty());
+}
+
+/// Somebody was at the desktop, so these are no failed starts: the older rule alone, one start without it at a time.
+#[test]
+fn panics_after_somebody_used_the_start_keep_nothing_out() {
+    let mut pc = Watched::new();
+    assert_eq!([0; 6].map(|_| panics_with(&mut pc, "hda", true)), [false, false, false, true, false, true]);
+    assert!(pc.get().stay_off().is_empty());
+}
+
+/// Nobody is named. That the graphics are the cause is shown by a start without them that was good.
+#[test]
+fn a_panic_that_names_nobody_needs_the_start_without_as_a_proof() {
+    let mut pc = Watched::new();
+    let mut start = || {
+        let (_, args) = pc.begin(Start::Usual);
+        if has(&args, "nvc=0") { pc.close() } else { pc.0.panic = Some(panic(pc.0.starts, "", 1)) }
+        has(&args, "nvc=0")
+    };
+    assert_eq!([0; 9].map(|_| start()), [false, false, false, true, false, true, true, true, true]);
+    assert!(pc.get().stay_off().contains(&METAL_OFF));
+    // without them it panics too: nothing stays out
+    let mut pc = Watched::new();
+    for _ in 0..12 {
+        let _ = pc.begin(Start::Usual);
+        pc.0.panic = Some(panic(pc.0.starts, "", 1));
+        assert!(pc.get().stay_off().is_empty());
+    }
+}
+
+/// A keyboard, a mouse or a home folder may hang on these: they come back in every second start, as before.
+#[test]
+fn what_a_pc_may_need_never_stays_out() {
+    for kext in ["usb1", "usb2", "sd"] {
+        let mut pc = Watched::new();
+        assert_eq!([0; 8].map(|_| panics_with(&mut pc, kext, false)), [false, false, false, true, false, true, false, true], "{kext}");
+    }
+    // not by a record somebody wrote either
+    let text = Record::default().closed().text();
+    let (what, _) = text.split_once("sum=").unwrap();
+    let what = what.replace("off=\n", "off=usb1,hda\n");
+    let sum = &anathema_xboot::added::hex(&anathema_xboot::trustlist::sha256(what.as_bytes()))[..16];
+    let mut forged = format!("{what}sum={sum}\npad=");
+    forged += &".".repeat(512 - 5 - forged.len());
+    assert_eq!(Record::parse((forged + "\nend\n").as_bytes()).unwrap().stay_off(), ["sound"]);
+}
+
+#[test]
+fn a_second_bad_driver_joins_the_first_and_a_hang_is_judged_apart() {
+    let mut pc = Watched::new();
+    let both = |pc: &mut Watched| {
+        let (_, args) = pc.begin(Start::Usual);
+        let on = |k: &str| !args.split([',', ' ', '=']).any(|a| a == k);
+        match ["hda", "rge"].into_iter().find(|k| on(k)) {
+            Some(k) => pc.0.panic = Some(panic(pc.0.starts, k, 1)),
+            None => pc.close(),
+        }
+        (on("hda"), on("rge"))
+    };
+    let kinds = [0; 6].map(|_| both(&mut pc));
+    assert_eq!(kinds, [(true, true), (true, true), (false, true), (false, true), (false, false), (false, false)]);
+    // a hang: one start without all, then the others are back and these two are not
+    assert_eq!(pc.start(|_| End::Open), 'p');
+    assert_eq!(pc.start(|_| End::Good), 'X');
+    assert!(pc.get().more_than_off());
+    assert_eq!(pc.starts(3, |_| End::Good), "ppp");
+    assert_eq!(pc.get().stay_off().len(), 2);
+    // an update keeps them out as well, a test start is as the developer wrote it
+    assert_eq!((pc.begin(Start::Counted).0, pc.begin(Start::Test).0, pc.begin(Start::Usual).0), ('p', '-', 'p'));
+}
+
+/// A partition that is full or takes no writes: nothing is counted. What stays out already needs no write.
+#[test]
+fn a_driver_stays_out_without_a_write_and_none_is_added() {
+    let mut pc = Watched::new();
+    pc.0.read_only = true;
+    assert_eq!([0; 6].map(|_| panics_with(&mut pc, "hda", false)), [false; 6]);
+    let mut pc = Watched::new();
+    assert_eq!([0; 3].map(|_| panics_with(&mut pc, "hda", false)), [false, false, true]);
+    pc.0.read_only = true;
+    for _ in 0..3 {
+        let out = check(&mut pc.0, None, Start::Usual, &mut String::new());
+        assert!(out.any() && out.on_screen().contains("stay off: sound"));
+    }
+}
+
+/// The power goes in the middle of the write that keeps the driver out: the old record, the new one, or a usual start.
+#[test]
+fn half_a_write_of_the_new_lines_is_a_normal_start() {
+    let mut pc = Watched::new();
+    panics_with(&mut pc, "hda", false);
+    let old = pc.0.files[RECORD].clone();
+    panics_with(&mut pc, "hda", false);
+    let mid = pc.0.files[RECORD].clone();
+    panics_with(&mut pc, "hda", false);
+    let new = pc.0.files[RECORD].clone();
+    for (a, b) in [(&old, &mid), (&mid, &new)] {
+        for cut in 0..512 {
+            let mixed = [&b[..cut], &a[cut..]].concat();
+            let r = Record::parse(&mixed);
+            assert!(r.is_none() || r == Record::parse(a) || r == Record::parse(b), "{cut}");
+        }
+    }
+}
+
+#[test]
+fn the_screen_says_what_stays_off_and_how_to_turn_it_on() {
+    let mut pc = Watched::new();
+    panics_with(&mut pc, "hda", false);
+    panics_with(&mut pc, "hda", false);
+    let last = pc.0.panic.take();
+    let mut log = String::new();
+    let said = check(&mut pc.0, last.as_deref(), Start::Usual, &mut log).on_screen();
+    assert!(said.contains("stopped more than once") && said.contains("stay off: sound.") && said.contains("anathema-driver use-all") && !said.contains("uses them again"), "{said}");
+    assert!(log.contains("Out until somebody turns them on: hda") && !log.contains("uses everything again"), "{log}");
+    // switched off by hand after that: this start is without all, and only the others come back by themselves
+    let said = check(&mut pc.0, None, Start::Usual, &mut String::new()).on_screen();
+    let (first, rest) = said.split_once("uses them again.").unwrap();
+    assert!(first.contains("Wi-Fi") && !first.contains("sound,") && rest.contains("stay off: sound."), "{said}");
 }

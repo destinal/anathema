@@ -37,6 +37,15 @@ enum Snapshots {
             pc.restartForDrivers(); await picture("Drivers trying")
             pc.keepDriver(pc.facts.addedDrivers[0]); pc.tryDriver(files[1]); pc.driverStartedBadly()
             await picture("Drivers kept and left out")
+            let off = Demo(); off.go(.drivers)
+            off.facts.turnedOffDrivers = ["AMD Radeon Graphics"]
+            for (name, admin) in [("Drivers turned off", true), ("Drivers turned off, no administrator", false)] {
+                off.facts.administrator = admin
+                await save(DriversPage().formStyle(.grouped).environment(off).environment(log), CGSize(width: 508, height: 900), after: 0.5, folder, name)
+            }
+            off.facts.administrator = true
+            off.retryDrivers()
+            await save(DriversPage().formStyle(.grouped).environment(off).environment(log), CGSize(width: 508, height: 900), after: 0.5, folder, "Drivers to try again")
             UserDefaults.standard.set(true, forKey: "showTestDrivers")
             let other = Demo(); other.go(.drivers)
             await save(DriversPage().formStyle(.grouped).environment(other).environment(log), CGSize(width: 508, height: 900), after: 0.5, folder, "Drivers with test")

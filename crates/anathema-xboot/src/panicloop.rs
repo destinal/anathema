@@ -3,7 +3,11 @@
 //! good start. A card that is added later, or a loop that begins later, has no such net.
 //!
 //! The panic text of the run before, which is still in RAM, is the only thing that counts: no write on a PC that has no
-//! panics, and nothing for macOS to confirm. The next restart uses everything again, so nobody loses a driver for good.
+//! panics, and nothing for macOS to confirm. The next restart uses everything again.
+//!
+//! Where the running system closes good starts, a driver that is the cause of two failed starts in a row stays out until
+//! somebody turns it on again ([`caused_twice`]). Else it would panic in every second start for ever.
+//!
 //! The drivers are left out by their own switches on the kernel's command line. The files stay as they are, and only
 //! [`DRIVERS`] can be left out: never a security, platform or disk driver.
 
@@ -94,6 +98,10 @@ fn names(set: Set) -> Vec<&'static str> {
     each(set).map(|d| d.1).chain(metal_off(set).then_some(METAL_OFF)).collect()
 }
 
+fn words(set: Set) -> String {
+    names(set).join(", ")
+}
+
 fn sum(of: &[u8]) -> String {
     hex(&sha256(of))[..16].into()
 }
@@ -153,14 +161,18 @@ pub struct Record {
     /// a start was made and nobody has said yet that it was good
     open: bool,
     safe: Safe,
+    /// the last start panicked in these before anybody used it
+    bad: Set,
+    /// the cause of two failed starts in a row: out until somebody turns them on
+    off: Set,
 }
 
 impl Record {
     pub fn text(&self) -> String {
         let safe = SAFE.iter().find(|s| s.1 == self.safe).map_or("no", |s| s.0);
         let mut s = format!(
-            "panics={}\nout={}\nworked={}\nseen={}\nwatch={}\nopen={}\nsafe={safe}\n",
-            self.panics, list(self.out), list(self.worked), self.seen, self.watch as u8, self.open as u8
+            "panics={}\nout={}\nworked={}\nseen={}\nwatch={}\nopen={}\nsafe={safe}\nbad={}\noff={}\n",
+            self.panics, list(self.out), list(self.worked), self.seen, self.watch as u8, self.open as u8, list(self.bad), list(self.off)
         );
         s = format!("{s}sum={}\npad=", sum(s.as_bytes()));
         while s.len() < RECORD_LEN - 5 {
@@ -189,6 +201,9 @@ impl Record {
             watch: get("watch") == Some("1"),
             open: get("open") == Some("1"),
             safe: get("safe").and_then(|v| SAFE.iter().find(|s| s.0 == v)).map_or(Safe::No, |s| s.1),
+            // a record from before these two has neither. What a PC needs is never out for good, whatever stands here
+            bad: set("bad").unwrap_or(0) & all_added(),
+            off: set("off").unwrap_or(0) & all_added(),
         })
     }
 
@@ -216,6 +231,16 @@ impl Record {
         names(self.out)
     }
 
+    /// Those of them that stay out because macOS panicked with them in two starts in a row.
+    pub fn stay_off(&self) -> Vec<&'static str> {
+        names(self.off)
+    }
+
+    /// Whether the start does without others as well, for another reason.
+    pub fn more_than_off(&self) -> bool {
+        self.out & !self.off != 0
+    }
+
     /// Their names in kext ids.
     pub fn left_out_ids(&self) -> Vec<String> {
         each(self.out).map(|d| format!("{ID}{}", d.0)).collect()
@@ -230,9 +255,9 @@ fn off() -> String {
     s + "\n"
 }
 
-/// What this start leaves out, and after what.
+/// What this start leaves out, after what, and which of them stay out because they panicked twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LeaveOut(Set, Safe);
+pub struct LeaveOut(Set, Safe, Set);
 
 impl LeaveOut {
     pub fn any(&self) -> bool {
@@ -279,16 +304,22 @@ impl LeaveOut {
 
     /// For the person in front of the PC, who may have no network now.
     pub fn on_screen(&self) -> String {
-        let drivers = names(self.0).join(", ");
-        match self.1 {
+        const TURN_ON: &str = "To turn them on again, open Anathema in Applications and click Turn On, or type this in Terminal:\n  anathema-driver use-all";
+        let drivers = words(if self.1 == Safe::Stay { self.0 } else { self.0 & !self.2 });
+        if drivers.is_empty() {
+            return format!("macOS stopped more than once while it was starting.\nThe drivers for these are the likely cause, so they stay off: {}.\n{TURN_ON}", words(self.2));
+        }
+        let more = if self.2 == 0 || self.1 == Safe::Stay { String::new() } else { format!("\nThese stay off: {}. {TURN_ON}", words(self.2)) };
+        let text = match self.1 {
             Safe::Once => format!(
                 "The last start of macOS did not get as far as the desktop.\nThis start is without the drivers Anathema added for: {drivers}.\nThere may be no network and no sound. The next restart uses them again."
             ),
             Safe::Stay => format!(
-                "macOS did not get as far as the desktop twice with all drivers, and it did without some.\nThe drivers for these stay off: {drivers}.\nTo turn them on again, open Anathema in Applications and click Turn On, or type this in Terminal:\n  anathema-driver use-all"
+                "Twice macOS did not get as far as the desktop with all drivers, or the PC was turned off before that.\nThe drivers for these stay off: {drivers}.\n{TURN_ON}"
             ),
             _ => format!("macOS stopped several times in a row while it was starting.\nThis start is without the drivers for: {drivers}.\nThe next restart uses them again."),
-        }
+        };
+        text + &more
     }
 }
 
@@ -303,7 +334,7 @@ fn next(old: Option<Record>, panic: Option<&str>, log: &mut String) -> (Option<R
     let seen = sum(panic.as_bytes());
     let old = old.unwrap_or_default();
     if old.seen == seen {
-        let out = LeaveOut(old.out, Safe::No);
+        let out = LeaveOut(old.out, Safe::No, 0);
         return (Some(old), out);
     }
     let names = named(panic);
@@ -322,16 +353,40 @@ fn next(old: Option<Record>, panic: Option<&str>, log: &mut String) -> (Option<R
         let _ = writeln!(log, "panic loop: {panics} of {MOST} starts in a row ended in a panic (in our drivers: {})", list(names));
         Record { panics, out, seen, ..old }
     };
-    let out = LeaveOut(new.out, Safe::No);
+    let out = LeaveOut(new.out, Safe::No, 0);
     (Some(new), out)
+}
+
+/// The drivers that a second failed start in a row can be put down to. Two proofs count: the kernel names the same driver
+/// in both panics, or it panicked with them, not without them, and now with them again. Nobody has used the start (it is
+/// open), and what a PC may need to be used at all is not among them.
+fn caused_twice(old: &Record, panic: &str) -> Set {
+    if !old.open || old.out != 0 {
+        return 0;
+    }
+    let names = named(panic);
+    let worked = if names == 0 || names & old.worked != 0 { old.worked } else { 0 };
+    (names & old.bad | worked) & all_added()
 }
 
 /// The same where the running system closes good starts. One rule judges a start: with a new panic text the count of
 /// panics, else the open mark. A panic while the drivers are tried again is the second bad start with them and nothing else.
 fn next_watched(old: Record, panic: Option<&str>, log: &mut String) -> Record {
+    // what stays out was no part of that start: the rules below judge the others
+    let off = old.off;
+    let old = Record { out: old.out & !off, ..old };
     let text = panic.filter(|p| failed_start(p));
     let new_panic = text.filter(|p| sum(p.as_bytes()) != old.seen);
+    let twice = new_panic.map_or(0, |p| caused_twice(&old, p)) & !off;
+    // only a panic in the very next start is the second one in a row
+    // and it says nothing about drivers that were no part of the start
+    let absent = if matches!(old.safe, Safe::Once | Safe::Stay) { all_added() } else { old.out };
+    let bad = new_panic.filter(|_| old.open).map_or(0, named) & all_added() & !off & !twice & !absent;
     let mut new = match (new_panic, old.safe) {
+        (Some(p), Safe::No | Safe::Spent) if twice != 0 => {
+            let _ = writeln!(log, "panic loop: the second failed start in a row because of {}", list(twice));
+            Record { panics: 0, out: 0, worked: 0, seen: sum(p.as_bytes()), off: off | twice, ..old }
+        }
         (Some(p), Safe::Trial) => Record { panics: 0, out: 0, worked: 0, seen: sum(p.as_bytes()), safe: Safe::Stay, ..old },
         // another driver can panic as well: the count goes on for those that are still used
         (Some(_), Safe::Stay) => next(Some(Record { out: 0, ..old }), new_panic, log).0.unwrap_or_default(),
@@ -363,6 +418,8 @@ fn next_watched(old: Record, panic: Option<&str>, log: &mut String) -> Record {
     if matches!(new.safe, Safe::Once | Safe::Stay) {
         new.out |= all_added();
     }
+    new.out |= new.off;
+    new.bad = bad;
     new
 }
 
@@ -381,17 +438,21 @@ pub fn check(esp: &mut impl Esp, panic: Option<&str>, start: Start, log: &mut St
     let raw = esp.read(RECORD);
     let old = raw.as_deref().and_then(Record::parse);
     let watched = old.clone().filter(|r| r.watch);
-    let stays = watched.as_ref().is_some_and(|r| r.safe == Safe::Stay);
+    // what somebody has to end by hand
+    let stays = watched.as_ref().map_or(LeaveOut::default(), |r| match r.safe {
+        Safe::Stay => LeaveOut(all_added() | r.off, Safe::Stay, r.off),
+        _ => LeaveOut(r.off, Safe::No, r.off),
+    });
     let (new, out) = match (watched, start) {
         (Some(_), Start::Test) => return LeaveOut::default(),
         (Some(r), Start::Usual) => {
             let new = Record { open: true, ..next_watched(r, panic, log) };
-            let out = LeaveOut(new.out, new.safe);
+            let out = LeaveOut(new.out, new.safe, new.off);
             (Some(new), out)
         }
         (Some(r), Start::Counted) => {
-            let (out, safe) = if stays { (all_added(), Safe::Stay) } else { (0, Safe::No) };
-            (Some(Record { panics: 0, out, worked: 0, open: false, safe, ..r }), LeaveOut(out, safe))
+            // an update can bring other drivers: every count begins again
+            (Some(Record { panics: 0, out: stays.0, worked: 0, open: false, safe: stays.1, bad: 0, ..r }), stays)
         }
         (None, Start::Usual) => next(old, panic, log),
         (None, _) => (None, LeaveOut::default()),
@@ -402,13 +463,16 @@ pub fn check(esp: &mut impl Esp, panic: Option<&str>, start: Start, log: &mut St
         None => off(),
     };
     if raw.as_deref() != Some(text.as_bytes()) && (!esp.write(RECORD, text.as_bytes()) || esp.read(RECORD).as_deref() != Some(text.as_bytes())) {
-        // what somebody has to end by hand needs no record to end it
-        let out = if stays { LeaveOut(all_added(), Safe::Stay) } else { LeaveOut::default() };
-        let _ = writeln!(log, "panic loop: {RECORD} can't be written, so nothing is counted and nothing {}left out", if stays { "more " } else { "" });
-        return out;
+        // it needs no record to end that
+        let _ = writeln!(log, "panic loop: {RECORD} can't be written, so nothing is counted and nothing {}left out", if stays.any() { "more " } else { "" });
+        return stays;
     }
     if out.any() {
-        let then = if out.1 == Safe::Stay { "They stay out until somebody turns them on" } else { "The next one uses everything again" };
+        let then = match out {
+            LeaveOut(_, Safe::Stay, _) => "They stay out until somebody turns them on".into(),
+            LeaveOut(_, _, 0) => "The next one uses everything again".into(),
+            LeaveOut(_, _, off) => format!("Out until somebody turns them on: {}", list(off)),
+        };
         let _ = writeln!(log, "panic loop: THIS START IS WITHOUT {}. {then}", list(out.0));
     }
     out

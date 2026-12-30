@@ -64,10 +64,13 @@ pub struct Notice {
 pub struct LeftOut {
     /// "once": the last start never got to a desktop, the next one uses all again. "stay": it was the second one, so they
     /// are out until somebody turns them on. "panics": it stopped several times while it was starting. "was": this start has
-    /// all, the last one was a "once" that ended before the service could tell anybody.
+    /// all, the last one was a "once" that ended before the service could tell anybody. "twice": only those in `off` are out.
     pub why: String,
     /// what they are for, in words for people
     pub drivers: Vec<String>,
+    /// those that macOS panicked with in two starts in a row: out until somebody turns them on, whatever `why` says
+    #[serde(default)]
+    pub off: Vec<String>,
     /// names of the added drivers this start is without as well
     pub added: Vec<String>,
     /// nobody was told before
@@ -102,6 +105,9 @@ pub struct Store {
 /// login: the loader counts such a start as a good one.
 pub const MOST_SUDDEN: u32 = 3;
 
+/// Why the loader left drivers out, which, and which of them stay out after two panics (LeftOut).
+pub type Out = (&'static str, Vec<String>, Vec<String>);
+
 /// What this start shows.
 pub struct Start<'a> {
     pub session: &'a str,
@@ -115,7 +121,7 @@ pub struct Start<'a> {
     /// sha256 of xkc.bin
     pub base: &'a str,
     /// why the loader left drivers out (LeftOut), and which
-    pub left_out: Option<(&'static str, Vec<String>)>,
+    pub left_out: Option<Out>,
 }
 
 /// What has to be done on the boot partition after a new start.
@@ -229,7 +235,7 @@ impl Store {
                     todo.kept_off = true;
                 }
                 // still right, only not used by this start
-                Some(r) if r.base == s.base && (r.tries == 0 || matches!(s.left_out, Some(("once", _)))) => {}
+                Some(r) if r.base == s.base && (r.tries == 0 || matches!(s.left_out, Some(("once", ..)))) => {}
                 _ => todo.join_again = true,
             }
         } else if !has_kept && s.kept.is_some() {
@@ -246,13 +252,19 @@ impl Store {
             self.kept = None;
         }
         let last = self.left_out.take();
-        let known = last.as_ref().is_some_and(|l| l.why == "stay" && !l.back);
-        let told = last.is_some_and(|l| l.why == "once");
-        self.left_out = s.left_out.clone().filter(|(why, _)| *why != "was" || !told).map(|(why, drivers)| LeftOut {
+        // said before, and nothing has changed since
+        let known = |why: &str, off: &[String]| last.as_ref().is_some_and(|l| !l.back && match why {
+            "stay" => l.why == why,
+            "twice" => l.off == off,
+            _ => false,
+        });
+        let told = last.as_ref().is_some_and(|l| l.why == "once");
+        self.left_out = s.left_out.clone().filter(|(why, ..)| *why != "was" || !told).map(|(why, drivers, off)| LeftOut {
             why: why.into(),
+            new: !known(why, &off),
             drivers,
+            off,
             added: self.drivers.iter().filter(|d| why == "once" && d.state == KEPT && !d.running).map(|d| d.name.clone()).collect(),
-            new: why != "stay" || !known,
             back: false,
         });
         for same in news.chunk_by(|a, b| a.0 == b.0) {
