@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
+import re
 import struct
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from unicorn import x86_const as x
 
 import panic_cpus as pc
 
+REPO = Path(__file__).resolve().parents[3]
 BASE = 0x10000000
 TAIL = BASE + 0x608b000
 STACK = 0x20000800
@@ -55,7 +57,7 @@ class Capture(unittest.TestCase):
             self.put(cpu + 0x48, 0x300000008)
             self.put(cpu + 0x54, 1, 4)
             self.put(cpu + 0x58, 0x100000002)
-        for offset, ret in [(8, 0x28fa2e), (0x68, 0x28fe81), (0xb8, 0x2a655c)]:
+        for offset, ret in [(8, 0x28f8de), (0x68, 0x28fd31), (0xb8, 0x2a640c)]:
             self.put(STACK + 0x100 + offset, BASE + ret)
         self.put(STATE, 15)
         self.put(STATE + 0xa0, 2)
@@ -137,7 +139,7 @@ class Capture(unittest.TestCase):
         self.u.mem_write(ARGS + 8, b"-anxcpus\0")
         self.put(STACK + 0x1b8, BASE + 1)
         self.invoke()
-        self.put(STACK + 0x1b8, BASE + 0x2a655c)
+        self.put(STACK + 0x1b8, BASE + 0x2a640c)
         self.put(BASE + 0xe78fb8, 0x13ff48)
         self.invoke()
         self.assertEqual(self.u.mem_read(TAIL, 4096), bytes(4096))
@@ -168,6 +170,37 @@ class Capture(unittest.TestCase):
         with self.assertRaises(ValueError):
             pc.decode(log.replace(b"PC1W:", b"PC1W:" + b"x"*4096))
 
+    def test_report_txt(self):
+        self.invoke()
+        self.invoke(2, 9)
+        raw = self.log()
+        text = raw.split(b"buffer ==\n")[1].split(b"\n== kprintf")[0]
+        # xboot's build_report, which trims the text's end
+        log = b"# Anathema boot report\n\n## Panic text\n```\n" + text.rstrip() + b"\n```\n\n## kprintf, last 80 lines\n"
+        self.assertEqual(pc.decode(log), pc.decode(raw))
+        self.assertFalse(pc.decode(log)[3])
+        self.assertTrue(pc.decode(log[:-60])[3])
+
+    def test_loader_leaves_our_places_alone(self):
+        ours = [(pc.CAVE, pc.CAVE + len(pc.assemble()))] + [(s, s + 5) for s, _ in pc.SITES]
+        taken = []
+        for f in sorted((REPO / "crates/anathema-xboot/src").glob("*.rs")):
+            for word in re.findall(r"0x[0-9a-fA-F_]+", f.read_text(encoding="utf-8")):
+                at = int(word.replace("_", ""), 16)
+                at -= 0xffffff8000000000 if at >= 0xffffff8000000000 else 0
+                taken.append((at, at + 1, f.name))
+        self.assertIn((0xc4d200, 0xc4d201, "patches.rs"), taken)
+        # the boot markers: a site of n bytes and a cave with its code, 34 times
+        b = (REPO / "tools/m27/debian/xmark-273.bin").read_bytes()
+        at = 8
+        for i in range(int.from_bytes(b[4:8], "little")):
+            site, n, _, cave, size = struct.unpack_from("<QB8sQH", b, at)
+            taken += [(site, site + n, f"xmark {i}"), (cave, cave + size, f"xmark {i}")]
+            at += 27 + size
+        self.assertEqual(at, len(b))
+        for lo, hi in ours:
+            self.assertEqual([t for t in taken if t[0] < hi and lo < t[1]], [], hex(lo))
+
     def test_expected_bytes(self):
         with self.assertRaisesRegex(ValueError, "unsupported"):
             pc.instrument(b"wrong")
@@ -181,10 +214,15 @@ class Capture(unittest.TestCase):
                     pc.instrument(image)
             image[address-pc.TEXT] ^= 1
 
-    @unittest.skipUnless(os.getenv("ANATHEMA_KERNEL"), "optional 26C5056a xkernel")
+    @unittest.skipUnless(os.getenv("ANATHEMA_KERNEL"), "optional 26C60 xkernel")
     def test_real_wait_path(self):
         image = Path(os.environ["ANATHEMA_KERNEL"]).read_bytes()
         patched = pc.instrument(image)
+        self.assertEqual(len(patched), len(image))
+        wrong = bytearray(image)
+        wrong[-1] ^= 1
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            pc.instrument(wrong)
         u = self.u
         u.mem_write(BASE + pc.TEXT, bytes(patched[:0xa4e000]))
         for addr, size in [(0xe78de8, 8), (0x10ee9e0, 32), (0x10eeebc, 4)]:
@@ -205,13 +243,13 @@ class Capture(unittest.TestCase):
 
         u.hook_add(uc.UC_HOOK_CODE, clock, begin=BASE + 0x2030c0, end=BASE + 0x2030c0)
         # Rebase the callback pointer in the synthetic low mapping.
-        self.put(BASE + 0x10ee9f8, BASE + 0x28fea0)
-        u.emu_start(BASE + 0x2a6557, BASE + 0xafd18c, count=150000)
-        self.assertEqual(u.reg_read(x.UC_X86_REG_RIP), BASE + 0xafd18c)
+        self.put(BASE + 0x10ee9f8, BASE + 0x28fd50)
+        u.emu_start(BASE + 0x2a6407, BASE + 0xafd05c, count=150000)
+        self.assertEqual(u.reg_read(x.UC_X86_REG_RIP), BASE + 0xafd05c)
         self.assertEqual(pc.decode(self.log())[0][-2:], (TICKS, 0xf000000))
 
         # Enter the two actual handlers and stop at their original callees.
-        for cpu, entry, callee in [(3, 0x40aef0, 0x400590), (9, 0x40ab30, 0x203110)]:
+        for cpu, entry, callee in [(3, 0x40ade0, 0x400480), (9, 0x40aa20, 0x203110)]:
             self.put(CPUS + 4096*cpu + 0x48, 2)
             u.reg_write(x.UC_X86_REG_GS_BASE, CPUS + cpu*4096)
             u.reg_write(x.UC_X86_REG_RSP, STACK)

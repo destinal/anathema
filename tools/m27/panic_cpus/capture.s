@@ -1,9 +1,9 @@
 # Intel syntax, Keystone. These three ten-byte entries replace CALL targets.
 # Tail jumps preserve the original return PCs, stack arguments and alignment.
 call collect
-jmp 0xafd18c
+jmp 0xafd05c
 call collect
-jmp 0x400590
+jmp 0x400480
 call collect
 jmp 0x203110
 
@@ -25,7 +25,7 @@ push r15
 mov r10, [rsp + 0x70]
 sub r10, r11
 
-# Only the old xboot ANXLOG01 layout. Never probe the fixed RAM address
+# Only the xboot ANXLOG01 layout. Never probe the fixed RAM address
 # until the kernel's relocated buffer points there with the expected size.
 lea r14, [r11 + 0x6088000]
 cmp [r11 + 0xe9ab48], r14
@@ -36,18 +36,18 @@ movabs rax, 0x3130474f4c584e41
 cmp [r11 + 0x6000000], rax
 jne done
 add r14, 0x3000
-cmp r10, 0x28fef5
+cmp r10, 0x28fda5
 jne reply
 
 # Only the verified timeout callback -> timeout helper -> wait -> TRR chain.
 # Check each return before looking further up this stack. No frame walk.
-lea rax, [r11 + 0x28fa2e]
+lea rax, [r11 + 0x28f8de]
 cmp [rbp + 8], rax
 jne done
-lea rax, [r11 + 0x28fe81]
+lea rax, [r11 + 0x28fd31]
 cmp [rbp + 0x68], rax
 jne done
-lea rax, [r11 + 0x2a655c]
+lea rax, [r11 + 0x2a640c]
 cmp [rbp + 0xb8], rax
 jne done
 

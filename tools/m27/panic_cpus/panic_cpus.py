@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
-"""Instrument a copy of the #430 xkernel or read a private kernel-prev.log."""
+"""Instrument a copy of the #430 xkernel or read a private kernel-prev.log or report.txt."""
 import argparse
 import hashlib
 from pathlib import Path
 import re
 import struct
 
-# 26C5056a, Mach-O __TEXT starts at file offset 0, KBASE + 0x200000.
-# The portable stick carries the same kernel with the existing csvalid edits.
+# The macOS 27.3 (26C62) kernel, from KDK 26C60. __TEXT starts at file offset 0, KBASE + 0x200000.
 IMAGES = {
-    "1ca826ab553b7a75bc4309705f70131bc29a7fb2f4b720fdfef0687e2bb936da",
-    "6eb1a68429c26e249aed0d0f5bbd3a3444221e499a5586bf55b112823f53ee2e",
+    # as anathema-core writes it, with the _csops edits of kpatch_csvalid.py: sticks and installed systems
+    "eac0e92d04cb498ab38f5dbe3adda11cb6e210040795f7f5a49fc28cad82d878",
+    # as it is in the KDK (KERNEL_SHA256 in anathema-media), which anathema-setup copies unchanged
+    "7c4084c5069889d7a343e49ccc06a91f862f18055096a90e4c30ae90f7d2f8b7",
 }
 TEXT = 0x200000
+# Zero padding behind __TEXT, between two stubs that xboot writes at boot: kprintf (51 bytes from 0xc4d200) and early vm
 CAVE = 0xc4d240
+CAVE_END = 0xc4d700
 SITES = (
-    (0x28fef0, 0xafd18c),  # wait_while_equals32 -> panic
-    (0x40afb9, 0x400590),  # debugger signal -> sync_iss_to_iks
-    (0x40ab58, 0x203110),  # NMI handler -> timestamp
+    (0x28fda0, 0xafd05c),  # wait_while_equals32 -> panic
+    (0x40aea9, 0x400480),  # debugger signal -> sync_iss_to_iks
+    (0x40aa48, 0x203110),  # NMI handler -> timestamp
+)
+# The panic text in kernel-prev.log, and in report.txt (written with xreport)
+SECTIONS = (
+    (b"\n== panic / debug buffer ==\n", b"\n== kprintf (serial) ==\n"),
+    (b"\n## Panic text\n```\n", b"\n```\n"),
 )
 
 
@@ -32,7 +40,7 @@ def assemble():
     asm = "\n".join(line.split("#")[0] for line in src.splitlines())
     ks = keystone.Ks(keystone.KS_ARCH_X86, keystone.KS_MODE_64)
     code = bytes(ks.asm(asm, CAVE)[0])
-    if CAVE + len(code) > 0xc4d700:
+    if CAVE + len(code) > CAVE_END:
         raise ValueError("capture overlaps loader patches")
     for i, (_, target) in enumerate(SITES):
         pc = CAVE + 10*i
@@ -43,7 +51,7 @@ def assemble():
 
 def instrument(image):
     if hashlib.sha256(image).hexdigest() not in IMAGES:
-        raise ValueError("unsupported xkernel, expected the #430 build")
+        raise ValueError("unsupported xkernel, expected the 26C60 kernel of macOS 27.3")
     code = assemble()
     edits = [(CAVE, bytes(len(code)), code)]
     for i, (site, target) in enumerate(SITES):
@@ -66,9 +74,10 @@ def checksum(data):
 
 def decode(log):
     # xboot removes zero bytes, including every unwritten CPU slot.
-    start = b"\n== panic / debug buffer ==\n"
-    end = b"\n== kprintf (serial) ==\n"
+    start, end = next((s for s in SECTIONS if s[0] in log), SECTIONS[0])
     panic, footer, _ = log.rpartition(start)[2].partition(end)
+    if start == SECTIONS[1][0] and footer:
+        panic += b"\n"  # report.txt trims the end of the text
     pos = panic.find(b"\nPC1W:")
     if pos < 0:
         raise ValueError("no PC1 wait record in panic buffer")
@@ -155,7 +164,7 @@ def main():
             with args.log.open("rb") as f:
                 data = f.read(1024 * 1024 + 1)
                 if len(data) > 1024 * 1024:
-                    raise ValueError("oversized kernel-prev.log")
+                    raise ValueError("oversized log")
                 report(data)
     except (OSError, ValueError, ImportError) as e:
         parser.error(str(e))
