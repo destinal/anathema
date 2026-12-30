@@ -95,6 +95,23 @@ fn matches_driver_records() {
 }
 
 #[test]
+fn xtx_on_the_first_bus_has_no_upstream_bridge_evidence() {
+    let mut bus = fixture();
+    // Include the parent on bus 2, then start the range at the card itself.
+    let routed = sample(&mut bus, 2, 3).unwrap();
+    let first = sample(&mut bus, 3, 3);
+    assert_eq!(first, Err("no upstream bridge evidence"));
+    assert_eq!(
+        report(first, Ok(routed), GOP),
+        "BAR32 failed before PCI survey: no upstream bridge evidence\n"
+    );
+
+    // A child with a missing parent fails at a different point in the walk.
+    bus.0.remove(&((2, 0, 0), 0));
+    assert_eq!(sample(&mut bus, 2, 3), Err("missing upstream bridge"));
+}
+
+#[test]
 fn incomplete_or_ambiguous_assignments() {
     let bridge = (2, 0, 0);
     for (at, off, value) in [
@@ -252,6 +269,24 @@ fn with_610m() -> Bus {
         bus.0.insert(((0, 2, 0), off), value);
     }
     bus
+}
+
+#[test]
+fn trial_refuses_a_610m_on_the_first_bus_even_with_a_routed_xtx() {
+    let mut bus = with_610m();
+    // Move only the display function to the root, keeping its GOP and BARs.
+    for ((at, off), value) in bus.0.clone() {
+        if at == (1, 0, 0) {
+            bus.0.remove(&(at, off));
+            bus.0.insert(((0, 3, 0), off), value);
+        }
+    }
+    let keep = sample(&mut bus, 0, 3).unwrap();
+    let fb = GOP.unwrap();
+    assert_eq!(
+        preserve::display(&mut bus, 0, 3, &keep, (0, 0, 3, 0), fb, fb.1),
+        Err("no upstream bridge evidence")
+    );
 }
 
 #[test]
