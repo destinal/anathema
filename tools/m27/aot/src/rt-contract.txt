@@ -23,6 +23,8 @@ aot_swhook.c U _aot_cpu
 aot_swhook.c U _aot_enter_arm
 aot_swhook.c U _aot_is_entry
 aot_swhook.c U _aot_name
+aot_swhook.c U _aot_own_call
+aot_swhook.c U _aot_own_ret
 aot_swhook.c U _aot_peek
 aot_swhook.c U _aot_stubs_hi
 aot_swhook.c U _aot_swdoors
@@ -426,6 +428,8 @@ aot_x86.s T _aot_enter_end
 aot_x86.s T _aot_enter_typed
 aot_x86.s T _aot_enter_typed_end
 aot_x86.s T _aot_gs_read
+aot_x86.s T _aot_own_call
+aot_x86.s T _aot_own_ret
 aot_x86.s T _aot_setjmp
 aot_x86.s T _aot_sjmp_resume
 aot_x86.s T _aot_svc_raw

@@ -182,8 +182,8 @@ static void trial(int on) { CTRY(aot_cpu()) = (u64)on; }
 // for each type anew. So where one of the libraries below works for the program, with no other native code in between, their
 // memory is the program's too. Libraries that look at the fields of a type (SwiftUI) or keep values to themselves (Combine)
 // have the x86_64 layout. The way back to the program's call is on the stack: Apple's libraries keep frame pointers.
-enum { C_NEW, C_CONTAINERS, C_TASKS, C_THREADS, C_XCALL, C_PROGRAM, C_NATIVE };
-extern const u8 aot_xcall_ret[];
+enum { C_NEW, C_CONTAINERS, C_TASKS, C_THREADS, C_XCALL, C_PROGRAM, C_NATIVE, C_OWN };
+extern const u8 aot_xcall_ret[], aot_own_ret[];
 static int code_of(const void *at, int ret) { // ret: a return address
     if (!at) return C_NATIVE;
     int k = swl_code_find((u64)at); // code stays where it is, but for bundles that are unloaded
@@ -193,7 +193,7 @@ static int code_of(const void *at, int ret) { // ret: a return address
     if (dladdr(at, &i) && i.dli_fname) {
         const char *n = strrchr(i.dli_fname, '/');
         n = n ? n + 1 : i.dli_fname;
-        if (translated(at)) k = ret && !memcmp(at, aot_xcall_ret, 14) ? C_XCALL : C_PROGRAM;
+        if (translated(at)) k = ret && !memcmp(at, aot_xcall_ret, 14) ? C_XCALL : ret && !memcmp(at, aot_own_ret, 8) ? C_OWN : C_PROGRAM;
         else if (!strcmp(n, "libswiftCore.dylib") || !strcmp(n, "libswiftSynchronization.dylib")) k = C_CONTAINERS;
         else if (!strcmp(n, "libswift_Concurrency.dylib")) k = C_TASKS;
         else if (!strcmp(n, "libdispatch.dylib") || !strcmp(n, "libsystem_pthread.dylib") || !strcmp(n, "CoreFoundation")) k = C_THREADS;
@@ -208,7 +208,7 @@ static int whose_call_past(const u64 *fr, int tasks) { // tasks: also by way of 
         if (k == C_TASKS && !tasks) return SWL_X86;
         const u64 *up = (const u64 *)(fr[0] & ~(1ull << 60)); // the bit marks a frame of an async function
         if (k == C_NATIVE) return SWL_X86;
-        if (k == C_THREADS || k == C_PROGRAM) return SWL_ARM; // where a job of a task starts (the main actor's: in the run loop); a direct call
+        if (k == C_THREADS || k == C_PROGRAM || k == C_OWN) return SWL_ARM; // where a job of a task starts (the main actor's: in the run loop); a direct call
         if (up <= fr || (u64)up - (u64)fr > 1 << 23 || (u64)up & 7) return SWL_X86;
         if (k == C_XCALL) { // a library's function can also have jumped here at its end: what did the program call?
             k = code_of((const void *)((const xframe *)up[-6])->target, 0);
@@ -302,7 +302,8 @@ static void unview(view *w) {
 }
 
 // A native call of one of a type's value witnesses: its arguments, and how to go on to the witness itself.
-typedef struct vcall { u64 *a, ret; void (*go)(struct vcall *); cpu_t *c; eframe *f; const void *fn; const u64 *frame; } vcall;
+// lo, hi, form: for go_native, where the value is and in which form its fields are, or -1: as the caller of this witness has it.
+typedef struct vcall { u64 *a, ret; void (*go)(struct vcall *); cpu_t *c; eframe *f; const void *fn; const u64 *frame; u64 lo, hi; int form; } vcall;
 
 static const u8 md_at[D_NVW] = {2, 1, 2, 2, 2, 2, 2, 3, 1, 1, 2, 2, 1};
 
@@ -313,8 +314,33 @@ static u64 *nothing_at(u64 dn, u64 md) { return &nothing[(md >> 4 ^ dn * 37) % (
 static int is_nothing(u64 dn, u64 md) { return __atomic_load_n(nothing_at(dn, md), __ATOMIC_RELAXED) == (md ^ dn << 48); }
 static void set_nothing(u64 dn, u64 md) { __atomic_store_n(nothing_at(dn, md), md ^ dn << 48, __ATOMIC_RELAXED); }
 
+// The runtime's compact witness of a type, which one of us has called with a value in the "own" form, calls the witnesses of those
+// fields that have no layout string. Neither the field's address nor the libraries on the stack tell its form then: the caller
+// did (Control Center: SwiftUI destroyed a generic struct, and a field in the x86_64 form was read as an arm64 one). Only for
+// what lies in the value itself: the elements of an array in it are in memory of their own. Returns -1 if it wasn't such a call.
+u64 aot_own_call(u64 a, u64 b, u64 c, u64 d, const void *fn, const vcall *k); // aot_x86.s; keeps k at [rbp-8]
+static int told(vcall *k) {
+    const u64 *fr = k->frame;
+    for (int depth = 0; depth < 16; depth++) {
+        int c = code_of((const void *)fr[1], 1);
+        const u64 *up = (const u64 *)fr[0];
+        if ((c != C_CONTAINERS && c != C_OWN) || up <= fr || (u64)up - (u64)fr > 1 << 23 || (u64)up & 7) return -1;
+        if (c == C_OWN) {
+            const vcall *o = (const vcall *)up[-1];
+            if (k->a[0] - o->lo >= o->hi - o->lo) return -1;
+            if (o->form >= 0) return o->form;
+            up = k->frame = o->frame; // passed on as it was: ask who called that one
+        }
+        fr = up;
+    }
+    return -1;
+}
+
 static void value_witness(vcall *k, int op) {
     const void *md = (const void *)k->a[md_at[op]];
+    u64 size;
+    memcpy(&size, ((const u8 *const *)md)[-1] + 64, 8);
+    k->lo = k->a[0], k->hi = k->lo + size, k->form = -1;
     if (op == D_NOTHING) { k->go(k); return; }
     const swl_type *t = swl_type_of(&env, md);
     if (!swl_wrapped(t)) {
@@ -335,14 +361,19 @@ static void value_witness(vcall *k, int op) {
     if (op == D_IB && flags & NONINLINE) { k->go(k); return; } // the buffer holds a box
     // The form of the value at v, and of the one it is made from. The witness takes and leaves the "own" form.
     int two = op == D_IB || op == D_IC || op == D_AC || op == D_IT || op == D_AT, own = swl_own_is_arm(t);
-    int arm = IN_ARM_STACK(v), from = two && IN_ARM_STACK(k->a[1]);
-    if (!(arm && (from || !two)) && whose_call(k->frame) == SWL_ARM) arm = from = 1;
+    int arm = IN_ARM_STACK(v), from = two && IN_ARM_STACK(k->a[1]), said = told(k);
+    if (said >= 0) {
+        if (verbose && said != (arm ? SWL_ARM : whose_call(k->frame))) say("a field whose form only the value around it tells, slot", md, op);
+        arm = said == SWL_ARM, from = two && arm;
+    }
+    else if (!(arm && (from || !two)) && whose_call(k->frame) == SWL_ARM) arm = 1, from = two; // one value: a[1] is its type
     if (arm && (op == D_GS || op == D_SS) && !IN_ARM_STACK(v) && whose_call_past(k->frame, 0) == SWL_X86 && swl_in_task(t)) {
         if (op == D_GS) k->ret = swl_get_single(t, v, (u32)k->a[1], SWL_X86);
         else swl_store_in_task(t, v, (u32)k->a[1], (u32)k->a[2]);
         count(N_CONVERTED);
         return;
     }
+    k->form = own ? SWL_ARM : SWL_X86; // of the fields whose own witnesses are called: see rewrite_own
     if (arm && own && (from || !two)) { count(N_SKIPPED); k->go(k); return; }
     count(N_CONVERTED);
     int side = arm ? SWL_ARM : SWL_X86;
@@ -365,6 +396,7 @@ static void value_witness(vcall *k, int op) {
     view w;
     if (op == D_DE) {
         VIEW(w, md, &k->a[0], SWL_OWN);
+        k->lo = k->a[0], k->hi = k->lo + size;
         k->go(k);
         if (w.undo == 2) unview(&w); // a destroyed value isn't put back
         return;
@@ -381,7 +413,7 @@ static void value_witness(vcall *k, int op) {
 
 static void go_arm(vcall *k) { aot_enter_arm(k->c, k->f), k->ret = k->f->orax; }
 static void own_witness(cpu_t *c, eframe *f, int op) {
-    vcall k = {f->gpr, 0, go_arm, c, f, NULL, f->rsp - 1}; // aot_enter has saved the caller's frame pointer there
+    vcall k = {f->gpr, 0, go_arm, c, f, NULL, f->rsp - 1, 0, 0, -1}; // aot_enter has saved the caller's frame pointer there
     f->exc = 0, f->pop = 0, f->or12 = f->r12, f->or13 = f->r13, f->or14 = f->r14; // for those answered without going on
     value_witness(&k, op);
     f->orax = k.ret;
@@ -390,10 +422,10 @@ static void own_witness(cpu_t *c, eframe *f, int op) {
 // The runtime's compact value witnesses, with x86_64 values around the arm64 compiler's layout strings. Translated code that
 // calls one through a table has arm64 values already; its calls come from aot_xcall.
 static int started(void);
-static void go_native(vcall *k) { k->ret = ((u64 (*)(u64, u64, u64, u64))k->fn)(k->a[0], k->a[1], k->a[2], k->a[3]); }
+static void go_native(vcall *k) { k->ret = aot_own_call(k->a[0], k->a[1], k->a[2], k->a[3], k->fn, k); }
 static u64 cvw(const void **real, const char *name, int op, u64 *a, const u64 *frame) {
     if (!*real && !(*real = dlsym(RTLD_DEFAULT, name))) abort();
-    vcall k = {a, 0, go_native, NULL, NULL, *real, frame};
+    vcall k = {a, 0, go_native, NULL, NULL, *real, frame, 0, 0, -1};
     if (code_of((const void *)frame[1], 1) == C_XCALL || !started()) go_native(&k);
     else value_witness(&k, op);
     return k.ret;
