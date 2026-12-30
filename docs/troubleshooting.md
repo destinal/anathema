@@ -2,7 +2,7 @@
 
 Find what your screen shows. In each list, try the first thing first.
 
-These pages are about the Anathema installer 0.2.1 (beta). The website has the same answers with pictures: [anathema.summyt.net/help](https://anathema.summyt.net/help/).
+These pages are about the Anathema installer 0.2.0 (beta). The website has the same answers with pictures: [anathema.summyt.net/help](https://anathema.summyt.net/help/).
 
 - [Making the USB drive](#making-the-usb-drive)
 - [While you install](#while-you-install)

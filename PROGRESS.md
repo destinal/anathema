@@ -91,7 +91,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-29
 
-- **0.2.1, joined locally, not released.** On top of 0.2.0's trees. What each part was tested on:
+- **Also in 0.2.0, joined locally, not released.** On top of the parts below. What each part was tested on:
   - Installer and start: a driver that ends in a panic is tried again with room on the boot partition, and a start interrupted by a power cut keeps its records. Host tests, lean macOS in QEMU.
   - m27aot: Perl's own modules load, and an empty Swift enum case has its right number (ScreenSharingLiveActivityAgent crashed at every start, screen sharing was cut off). Journal, Voice Memos and sharingd, whose code changes with it, start in the full desktop in QEMU.
   - Wi-Fi: keys go in the order the cards need. Simulated cards only. Realtek USB sticks (`rtw88` family) are new and have met a simulated RTL8822BU only.
