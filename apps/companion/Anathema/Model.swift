@@ -236,6 +236,8 @@ final class PCModel {
     var notAdded: NotAdded?
     /// The driver file somebody is looking at.
     var lookingAt: LookingAt?
+    /// The added driver that is being kept or removed right now. The service takes one request after the other.
+    var changingDriver: DriverChange?
     /// Set to a system's name to ask about restarting into it.
     var restartInto: String?
     /// Drivers that are switched off, by the part's name, and those that were off at the last start.
