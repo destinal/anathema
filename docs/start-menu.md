@@ -1,6 +1,6 @@
 # How the PC decides what starts
 
-This page is about version 0.2.1 and the small start menu the installer puts on a PC that has another system.
+This page is about version 0.2.0 and the small start menu the installer puts on a PC that has another system.
 
 ## What the PC does on its own
 
