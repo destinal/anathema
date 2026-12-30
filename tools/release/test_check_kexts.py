@@ -21,6 +21,13 @@ def macho(code, bundle_id="net.summyt.anathema.t", moved=0):
     return bytes(body) + struct.pack("<iI", 1024, 3 << 25)
 
 
+def with_class(name, defined=True):
+    """a program with a symbol table: this class, its own or (not defined) another kext's"""
+    names = b"\0__ZN%d%s10gMetaClassE\0" % (len(name), name.encode())
+    head = struct.pack("<8I", 0xFEEDFACF, 0x1000007, 3, 11, 1, 24, 0, 0) + struct.pack("<6I", 2, 24, 56, 1, 72, len(names))
+    return head + struct.pack("<IBBHQ", 1, 0xF if defined else 1, 1 if defined else 0, 0, 0) + names
+
+
 def linked(kexts):
     blob, infos = b"", []
     for name, version, code in kexts:
@@ -52,6 +59,20 @@ class T(unittest.TestCase):
 
     def test_not_built(self):
         self.assertIn("not built now", self.run_check([("AnathemaT", "1.0.14", b"new")], ())[1][0])
+
+    def test_classes(self):
+        self.assertEqual(c.classes(with_class("AnathemaBacklight")), {"AnathemaBacklight"})
+        self.assertEqual(c.classes(with_class("IOFramebuffer", False)), set())
+
+    def test_two_kexts_with_the_same_class(self):
+        two = [("AnathemaT", "1.0.14", b"new"), ("AnathemaU", "1.0.14", b"new")]
+        real, c.classes = c.classes, lambda e: {"AnathemaBacklight"}
+        try:
+            faults = self.run_check(two, two)[1]
+        finally:
+            c.classes = real
+        self.assertEqual(len(faults), 1)
+        self.assertIn("AnathemaBacklight is in AnathemaT too", faults[0])
 
     def test_none_of_ours(self):
         self.assertIn("no kext of ours", self.run_check([])[1][0])
