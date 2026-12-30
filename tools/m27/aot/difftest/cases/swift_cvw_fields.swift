@@ -31,7 +31,7 @@ struct Uses { var n: Node; var p: Part<Int>; var q: Whole }
 struct Over<A> { var a: A; var p: Part<Node??>; var q: Whole?; var r: Part<A> }
 // The same with the value's type word further and further back: a destroy that took the type for a value found one of the type's
 // own witnesses there and read its code as an object (Control Center on a MacBook Air, 12-29).
-struct Room<A, P> { var a: A; var p: P; var any: Any?? }
+struct Room<A, P> { var a: A; var p: P; var any: Any??; var more: Any?? } // the nil of an Optional of it lies in any: read wrongly, more isn't retained
 struct Far<P> { var n: Node; var q: Room<Int, P>? } // an Optional has no string: the runtime asks its witnesses, they ask Room's
 func say(_ p: Whole) -> String { "\(partly(p.t)) \(anything(p.any))" }
 func say<A>(_ p: Part<A>) -> String { "\(inner(p.a)) \(partly(p.t)) \(anything(p.any))" }
@@ -81,7 +81,18 @@ func say<A>(_ w: Which<A>) -> String { switch w { case .one(let m): "one " + say
 @inline(never) func far<P>(_ k: Int, _ p: P) {
     for i in 0..<4 {
         let any: () -> Any?? = { if i == 0 { return Any??.some(.none) }; if i == 1 { return Any??.none }; return Any??.some(.some(Node(9))) }
-        round("far \(k) \(i)", { Far(n: Node(8), q: i == 3 ? nil : Room(a: 3, p: p, any: any())) }) { f in f.q.map { "\(f.n.n) \($0.a) \(anything($0.any))" } ?? "no room" }
+        let make = { Far(n: Node(8), q: i == 3 ? nil : Room(a: 3, p: p, any: any(), more: Node(7))) }
+        let show = { (f: Far<P>) in f.q.map { "\(f.n.n) \($0.a) \(anything($0.any)) \(anything($0.more))" } ?? "no room" }
+        round("far \(k) \(i)", make, show)
+        autoreleasepool { // the program's own array, in memory that no address tells from native code's
+            var row = [make(), make()]
+            let same = row
+            row.append(make())
+            print("far \(k) \(i) row", row.map(show), same.map(show))
+            row.removeFirst()
+            print("far \(k) \(i) less", row.map(show), same.count)
+        }
+        print("far \(k) \(i) row alive", alive)
     }
 }
 @main enum Main {
