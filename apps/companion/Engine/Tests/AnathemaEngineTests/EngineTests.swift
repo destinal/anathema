@@ -68,6 +68,14 @@ final class ReadingTests: XCTestCase {
         XCTAssertEqual(parts, [ReadPart(.graphics, "Radeon RX 580", .partly, hardware: "pci:1234:5678"), ReadPart(.cable, "Intel I217-LM", .works, hardware: "pci:1234:5678")])
     }
 
+    func testEveryWorkingChipCountsAsInUseAlsoOneWithoutARow() {
+        var second = part(.wired, .working, "Second port")
+        second.id = "10ec:8125"
+        var slow = part(.graphics, .unaccelerated, "Radeon RX 580")
+        slow.id = "1002:67df"
+        XCTAssertEqual(PCEngine.chipsInUse([part(.wired, .working, "Intel I217-LM"), second, slow]), ["pci:1234:5678", "pci:10ec:8125"])
+    }
+
     func testThePCsNameLeavesOutWhatMakersNeverFilledIn() {
         XCTAssertEqual(PCEngine.productName(("Dell Inc.", "OptiPlex 9020")), "Dell OptiPlex 9020")
         XCTAssertEqual(PCEngine.productName(("LENOVO", "LENOVO ThinkCentre")), "LENOVO ThinkCentre")

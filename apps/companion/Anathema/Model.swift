@@ -49,6 +49,8 @@ struct PCFacts {
     /// Nil when it isn't known which system starts.
     var startWith: String?
     var hardware: [Part] = []
+    /// The chips macOS is using, as "pci:14e4:4359".
+    var chipsInUse: Set<String> = []
     var unfinished: [NewDriver] = []
     var components: [Component] = []
     /// The version people mean when they say "I have Anathema 0.1.2". Nil on a Mac without Anathema.
@@ -59,12 +61,14 @@ struct PCFacts {
     var saves: [Save] = []
     var addedDrivers: [AddedDriver] = []
     var builtInDrivers: [BuiltInDriver] = []
-    /// Nil until the list was downloaded and its signature checked.
-    var driverList: DriverList?
+    /// For this PC, from the signed release. Nil until it was downloaded and its signature checked.
+    var driverOffers: [DriverOffer]?
     var driverListFailed = false
     /// Why this installation can't add drivers: the service's code, and in words. Nil when it can.
     var driversNotReadyCode: String?
-    var driversNotReady: String? { driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) } }
+    var driversNotReady: String? {
+        driverServiceSilent ? DriverTrouble.sentence("no-answer") : driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) }
+    }
     var driverRestartNeeded = false
     /// The names of Anathema's drivers that are turned off because the last starts failed.
     var turnedOffDrivers: [String] = []
@@ -104,6 +108,8 @@ struct PCFacts {
     var graphics: GraphicsRecord?
     /// This PC has nothing that could add a driver.
     var noDriverService = false
+    /// It has, but the driver service doesn't answer.
+    var driverServiceSilent = false
     /// The engine's hardware report, for the copy on Help.
     var details = ""
     /// The installed system's version as install.json has it, for comparing with releases.
@@ -136,6 +142,8 @@ protocol PCSource: AnyObject {
     func usbDrives() async -> [USBDrive]
     /// Looks at a driver file and changes nothing.
     func inspect(_ url: URL) async -> DriverFile
+    /// The same for one of the signed release, which is downloaded first.
+    func inspect(_ offer: DriverOffer) async -> DriverFile
     /// The driver page is shown: read what is added and get the list. `again` after "Try Again".
     func openDrivers(_ model: PCModel, again: Bool) async
     /// Gives up looking at a file.

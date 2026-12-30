@@ -1,3 +1,4 @@
+import AnathemaEngine
 import Foundation
 import Testing
 
@@ -70,15 +71,17 @@ import Testing
     }
     @Test func theListIsComparedWithTheParts() throws {
         let pc = Demo()
-        func names(_ test: Bool) -> [String: [String]] { Dictionary(uniqueKeysWithValues: pc.needs(withTest: test).map { ($0.part.name, $0.drivers.map(\.name)) }) }
+        func names(_ test: Bool) -> [String: [String]] { Dictionary(uniqueKeysWithValues: pc.needs(withTest: test).map { ($0.part.name, $0.drivers.map(\.driver.name)) }) }
         #expect(names(false) == ["Wi-Fi": ["Broadcom Wi-Fi"], "Graphics": []])
         #expect(names(true) == ["Wi-Fi": ["Broadcom Wi-Fi"], "Graphics": ["Intel Graphics"]])
         #expect(pc.needs(withTest: false).first?.part.name == "Wi-Fi" && pc.testDriversForThisPC == 1)
         // another card in the same PC gets nothing meant for this one
         pc.hardware = pc.hardware.map { $0.name == "Wi-Fi" ? $0.with(id: "pci:10ec:c821") : $0 }
+        #expect(names(false)["Wi-Fi"] == [] && names(true)["Wi-Fi"] == [])
+        pc.facts.driverOffers?.append(DriverOffer(driver: ListedDriver(file: "Realtek.kext.tar", name: "Realtek Wi-Fi", version: "0.1", level: .test), parts: ["pci:10ec:c821"]))
         #expect(names(false)["Wi-Fi"] == [] && names(true)["Wi-Fi"] == ["Realtek Wi-Fi"])
         // no list, no offers, and the parts are still named
-        pc.facts.driverList = nil
+        pc.facts.driverOffers = nil
         #expect(names(true) == ["Wi-Fi": [], "Graphics": []])
     }
     @Test func aPartWithAnAddedDriverNeedsNone() {
@@ -95,18 +98,18 @@ import Testing
         pc.restartForDrivers(); pc.tryDriver(fits); pc.driverStartedBadly()
         #expect(open() == ["Graphics", "Wi-Fi"] && pc.addedDriversListed.count == 1)
     }
-    @Test func oneThatIsAddedIsNotOfferedAgain() {
-        let pc = Demo(), need = pc.needs(withTest: false)[0]
-        pc.look(at: need.drivers[0], for: need.part)
-        guard case .found(let file) = pc.lookingAt else { Issue.record("no sheet"); return }
-        #expect(file.listed == need.drivers[0] && pc.part(for: file)?.name == "Wi-Fi")
+    @Test func oneThatIsAddedIsNotOfferedAgain() async {
+        let pc = Demo(), offer = pc.needs(withTest: false)[0].drivers[0]
+        pc.look(at: offer)
+        await until("the sheet") { if case .found = pc.lookingAt { true } else { false } }
+        guard case .found(let file) = pc.lookingAt else { return }
+        #expect(file.listed == offer.driver && file.fromAnathema && pc.part(for: file)?.name == "Wi-Fi")
         pc.tryDriver(file)
-        #expect(pc.needs(withTest: true).allSatisfy { !$0.drivers.contains { $0.id == file.identifier } })
+        #expect(!pc.offers(withTest: true).contains { $0.id == offer.id })
     }
     @Test func addingIsLeftOutWhenTheSourceCant() {
         // the page is there to read; adding takes the driver service, which this Mac hasn't
         let source = RealSource()
-        source.driversOffered = true
         let real = PCModel(source: source)
         #expect(real.allPages.contains(.drivers) && !real.can(.addDrivers) && !real.can(.tryListed))
     }

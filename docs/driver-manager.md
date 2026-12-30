@@ -42,8 +42,8 @@ Answer:
  "warnings":["not-from-anathema"|"older-than-builtin"|"replaces-builtin"|"private-functions"|"other-version"|"same-name", ...],
  "trial_uses_mb":34}
 ```
-`ok:true` with `refused` set = the file was read, but can't be added (don't show an Add button). `anathema` is always false in 0.1.3 (no signed list yet), `signer`
-is text from the file and NOT verified: say "says it is from", never "is from". `not-from-anathema` is always there: always show the warning of section 5.
+`ok:true` with `refused` set = the file was read, but can't be added (don't show an Add button). `anathema` is true only in the answer to `check-listed`, `signer`
+is text from the file and NOT verified: say "says it is from", never "is from". `not-from-anathema` is always there after `check`: show the warning of section 5.
 
 `refused.code`: 
 | code | names | Terminal text |
@@ -63,6 +63,27 @@ is text from the file and NOT verified: say "says it is from", never "is from". 
 | `already-added` | id | Exactly this driver is already in use. |
 | `descriptions-full` | | There is no room for another driver's description. Remove one first. |
 | `cannot-join` | detail | Can't be joined with macOS 27.3's kernel. |
+
+### check-listed (no password, any account)
+A driver of a signed drivers release (tag `drivers-vX.Y.Z`, [companion app](companion-app.md)). Request: `{"v":1,"do":"check-listed","files":[...]}` + the bytes, like `check`, with exactly five files:
+`manifest.json`, `manifest.json.sig` (of the release), `revoked.json`, `revoked.json.sig` (the list of withdrawn updates) and the one driver, `NAME.kext.tar`. Nothing else in the request counts.
+The service itself checks, in this order: both signatures with the release key; that neither the release's version nor the list's serial is older than one it was shown before (`Drivers/seen.json`); that the list
+doesn't withdraw the version; that the tar has the size and SHA-256 of the manifest's entry of that name; that the entry's `macos` builds, when it has any, hold this one; that its `match` rules fit this PC
+(any rule within a kind, every kind that is there; `cpu.features` as `sysctl` names them, in lower case). Then it answers like `check`, with `maker.anathema` true and without `not-from-anathema`,
+and `try` with that `sha256` adds a driver whose `maker.anathema` stays true. A later `check` of the same bytes is anybody's again.
+Its name and version, in this answer (`drivers[0]`) and in the state from then on, are the release's: the entry's `title`, without one the file's name, and its `version`, without one the release's. They come from the checked manifest, never from the request.
+
+| code | meaning | Terminal text |
+|---|---|---|
+| `list-bad` | a signature, a file that is missing or too many, a release that isn't a drivers one, a tar with something else in it | |
+| `list-old` | older than a release or a list this PC was shown | |
+| `list-withdrawn` | the version is withdrawn | |
+| `list-mismatch` | the driver isn't what the manifest names | |
+| `list-other-macos` | not for this macOS build | |
+| `list-other-pc` | no part of this PC matches | |
+A service from before 0.2.0 answers `bad-request` to `check-listed`; the client says that Anathema has to be updated first. The Terminal tool has no command for it.
+
+The optional fields a driver's entry in the release manifest may have, all for people: `level` (`approved`; anything else, and none, is `test`), `title`, `version`, `about`, and `macos` (builds, as `["26C62"]`).
 
 ### try (password)
 `{"v":1,"do":"try","sha256":"...","auth":"<AuthorizationExternalForm, 32 bytes, base64>"}`. sha256 from a `check` by the SAME account since the last start, at most 1 hour ago.
@@ -211,3 +232,5 @@ While something is on trial, or a notice is from this start, the service keeps `
 - 12-27, 10 (addition): `firmware`.
 - 12-27, 11 (addition): the command `anathema-driver firmware`.
 - 12-28, 12 (change, before any release): `--offline`; `--accept-licence` and `firmware-licence` are gone.
+- 12-29, 13 (additions, for 0.2.0): `check-listed`, its `list-*` codes and the manifest's optional fields. `maker.anathema` can be true now, and then `not-from-anathema` is missing from `warnings`.
+- 12-30, 14 (change, before any release): a driver added by `check-listed` carries the release's name and version; `keep` and `remove` take that name too.

@@ -6,6 +6,9 @@ mod support;
 use anathema_driver::engine::{line, Device, Engine, Peer, Proof, World};
 use anathema_driver::files::{from_folder, Files, No};
 use anathema_driver::{boot::Boot, unpack, words};
+use anathema_driver::listed::{Hardware, Pci};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use base64::Engine as _;
 use anathema_kc::{parts, Config};
 use anathema_media::trustcache as tc;
 use anathema_update::blockdev::{Aligned, Dev};
@@ -77,11 +80,18 @@ static MOUNTED: AtomicBool = AtomicBool::new(false);
 /// Set: the partition of the test "slow" gives no answer.
 static SLOW: AtomicBool = AtomicBool::new(false);
 
+/// Run each time the partition of this image is opened: for what happens to the drive in the middle of a request.
+type Hook = (PathBuf, Box<dyn FnMut() + Send>);
+static ON_OPEN: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
 struct Image(PathBuf, Arc<AtomicI64>);
 impl EspOpener for Image {
     fn open(&self) -> Result<Box<dyn Dev>, String> {
         if MOUNTED.load(SeqCst) && self.0.parent().is_some_and(|p| p.to_string_lossy().contains("mounted")) {
             return Err(anathema_update::esp::MOUNTED.into());
+        }
+        for (_, hook) in ON_OPEN.lock().unwrap().iter_mut().filter(|h| h.0 == self.0) {
+            hook();
         }
         while SLOW.load(SeqCst) && self.0.to_string_lossy().contains("slow-look") {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -104,6 +114,7 @@ struct Fake {
     /// set: who asks which drivers run gets no answer, and says here that it asked
     stuck: AtomicBool,
     asking: AtomicBool,
+    hardware: Mutex<Hardware>,
 }
 
 impl World for Fake {
@@ -143,6 +154,20 @@ impl World for Fake {
     fn login_window(&self, on: bool) {
         self.window.store(on, SeqCst);
     }
+    fn hardware(&self) -> Hardware {
+        self.hardware.lock().unwrap().clone()
+    }
+    fn build(&self) -> String {
+        "26C62".into()
+    }
+    fn release_key(&self) -> VerifyingKey {
+        release_key().verifying_key()
+    }
+}
+
+/// The tests' own release key.
+fn release_key() -> SigningKey {
+    SigningKey::from_bytes(&[5; 32])
 }
 
 fn kext(root: &Path, name: &str, id: &str, version: &str, class: &'static str, data: Vec<u8>, import: &'static str) -> PathBuf {
@@ -238,7 +263,7 @@ fn system(tag: &str) -> Sys {
     fatfs::FileSystem::new(f, fatfs::FsOptions::new()).unwrap().root_dir().create_dir("anathema").unwrap();
     put_file(&img, USUAL, &xkc);
     let power = Arc::new(AtomicI64::new(i64::MAX));
-    let world = Fake { esp: Image(img, power.clone()), session: AtomicU32::new(1), args: Mutex::new(String::new()), accepts: AtomicBool::new(true), asked: AtomicU32::new(0), window: AtomicBool::new(false), shared: Mutex::default(), used: Mutex::new(vec!["net.summyt.anathema.re".into()]), stuck: AtomicBool::new(false), asking: AtomicBool::new(false) };
+    let world = Fake { esp: Image(img, power.clone()), session: AtomicU32::new(1), args: Mutex::new(String::new()), accepts: AtomicBool::new(true), asked: AtomicU32::new(0), window: AtomicBool::new(false), shared: Mutex::default(), used: Mutex::new(vec!["net.summyt.anathema.re".into()]), stuck: AtomicBool::new(false), asking: AtomicBool::new(false), hardware: Mutex::new(Hardware { pci: vec![Pci { vendor: 0x10ec, device: 0x8125, subsystem: None }], ..Default::default() }) };
     let e = Engine { dir: d.join("Drivers"), update_pending: d.join("none"), world, work: Mutex::new(()), changes: Mutex::new(()) };
     e.new_start().unwrap();
     Sys { d, e, power }
@@ -416,7 +441,7 @@ fn a_sandboxed_program_gets_nothing() {
             t.spawn(|| anathema_driver::serve::one(&s.e, &Peer { sandboxed, ..ADMIN }, theirs));
             let list: Vec<Value> = files.iter().map(|(p, d)| json!({"path": p, "size": d.len()})).collect();
             writeln!(mine, "{}", json!({"v": 1, "do": what, "id": "x", "sha256": "y", "name": name, "files": list})).unwrap();
-            if what == "check" {
+            if what.starts_with("check") {
                 // the service may stop listening half way
                 let _ = files.iter().try_for_each(|(_, d)| mine.write_all(d));
             }
@@ -426,7 +451,7 @@ fn a_sandboxed_program_gets_nothing() {
             serde_json::from_str::<Value>(all.lines().last().unwrap()).unwrap()
         })
     };
-    for what in ["state", "list", "check", "try", "keep", "remove", "cancel", "report"] {
+    for what in ["state", "list", "check", "check-listed", "try", "keep", "remove", "cancel", "report"] {
         assert_eq!(ask(true, what)["code"], "sandboxed", "{what}");
     }
     assert!(!s.d.join("Drivers/work/staged").exists(), "the upload was taken");
@@ -483,6 +508,27 @@ fn keep_on_a_drive_that_takes_no_writes() {
     assert_eq!(s.states(), ["1.0 trial-over false"]);
 }
 
+/// The same for "keep" of a driver that an update set aside: a full drive must not leave it kept.
+#[cfg(unix)]
+#[test]
+fn keep_of_a_set_aside_driver_on_a_drive_that_takes_no_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = with_kit("nowrite-aside", false);
+    update_to(&s, "1.2");
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.1 set-aside false"]);
+    let dir = s.d.join("Drivers");
+    let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.keep(&ADMIN, "AnathemaRE", &pw(), &mut |_| {}));
+    mode(0o700);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.1 set-aside false"]);
+}
+
 #[test]
 fn a_mounted_boot_partition() {
     let s = system("mounted");
@@ -501,6 +547,9 @@ fn too_big_for_the_collection() {
     let k = kext(&s.d.join("big"), "Big", "org.example.big", "1.0", "", vec![0; (64 << 20) - 0x10000], "_kernel_fn");
     let c = s.check(&k);
     assert_eq!(c["refused"]["code"], "too-big", "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert_eq!(t["refused"]["code"], "too-big", "{t}");
+    assert_eq!(s.e.world.asked.load(SeqCst), 0, "somebody typed the password for nothing");
 }
 
 #[test]
@@ -670,12 +719,14 @@ fn a_removal_whose_tidying_fails_is_still_noted() {
     // the power goes before each of the last writes
     for n in (all - 40).max(0)..all {
         let (ok, _, (there, kept)) = remove_with(n);
-        if !ok && there != old {
+        // the driver is gone from the next start: leftovers are no reason to say that it failed
+        if ok {
+            assert_ne!(there, old, "{n} of {all}");
             assert_eq!(kept, json!(there), "{n} of {all}");
             seen = true;
         }
     }
-    assert!(seen, "no failure after the new record left it noted");
+    assert!(seen, "the tidying never failed after the new record");
 }
 
 #[test]
@@ -1342,6 +1393,382 @@ mod firmware {
     }
 }
 
+// ------------------------------------------------------------- drivers of a signed release
+
+fn tar_of(kext: &Path) -> (String, Vec<u8>) {
+    let name = kext.file_name().unwrap().to_str().unwrap().to_string();
+    let mut t = tar::Builder::new(Vec::new());
+    for (path, data) in from_folder(kext).unwrap().iter() {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        t.append_data(&mut h, format!("{name}/{path}"), &data[..]).unwrap();
+    }
+    (format!("{name}.tar"), t.into_inner().unwrap())
+}
+
+/// A release as `drivers-update.sh` makes it, with one driver, and the list of withdrawn updates.
+struct Release {
+    version: &'static str,
+    serial: u64,
+    withdrawn: &'static str,
+    /// more fields of the driver's entry
+    more: Value,
+}
+
+const RELEASE: Release = Release { version: "1.0.0", serial: 1, withdrawn: "[]", more: Value::Null };
+
+fn signed(data: &[u8], key: &SigningKey) -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD.encode(key.sign(data).to_bytes()).into_bytes()
+}
+
+fn release(r: &Release, kext: &Path, key: &SigningKey) -> Vec<(String, Vec<u8>)> {
+    let (file, tar) = tar_of(kext);
+    let mut entry = json!({"name": file, "target": format!("esp:anathema/drivers/{file}"), "component": "kexts",
+        "sha256": anathema_media::hash::sha256(&tar), "size": tar.len(), "match": {"pci": [{"vendor": "10ec", "device": "8125"}]}});
+    for (k, v) in r.more.as_object().into_iter().flatten() {
+        entry[k] = v.clone();
+    }
+    let manifest = serde_json::to_vec(&json!({"format": 1, "kind": "drivers", "version": r.version, "files": [entry]})).unwrap();
+    let list = format!(r#"{{"format":1,"kind":"revoked","serial":{},"revoked":{{"system":[],"app":[],"drivers":{}}}}}"#, r.serial, r.withdrawn).into_bytes();
+    vec![
+        ("manifest.json.sig".into(), signed(&manifest, key)),
+        ("manifest.json".into(), manifest),
+        ("revoked.json.sig".into(), signed(&list, key)),
+        ("revoked.json".into(), list),
+        (file, tar),
+    ]
+}
+
+impl Sys {
+    /// The same driver as `mine`, under a name a release can have.
+    fn released(&self) -> PathBuf {
+        kext(&self.d.join("released"), "Mine", "org.example.mine", "1.0", "__ZN4Mine10gMetaClassE", vec![0; 0x200], "_kernel_fn")
+    }
+    fn listed(&self, files: &[(String, Vec<u8>)]) -> Value {
+        let mut sent = Files::default();
+        files.iter().for_each(|(n, d)| sent.add(n, d.clone()).unwrap());
+        line(self.e.check_listed(&ADMIN, sent))
+    }
+}
+
+#[test]
+fn only_a_signed_release_makes_a_driver_one_of_ours() {
+    let s = system("listed");
+    let k = s.released();
+    let c = s.listed(&release(&RELEASE, &k, &release_key()));
+    assert!(c["ok"] == true && c["refused"].is_null(), "{c}");
+    assert_eq!((c["maker"]["anathema"].clone(), c["warnings"].clone()), (json!(true), json!(["private-functions"])), "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert_eq!((t["state"]["drivers"][0]["maker"]["anathema"].clone(), t["state"]["drivers"][0]["file"].clone()), (json!(true), json!("Mine.kext.tar")), "{t}");
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+    s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    assert_eq!(s.state()["drivers"][0]["maker"]["anathema"], true);
+    // the same bytes chosen as a file are anybody's again
+    let again = s.check(&k);
+    assert_eq!((again["maker"]["anathema"].clone(), again["warnings"][0].clone()), (json!(false), json!("not-from-anathema")));
+}
+
+#[test]
+fn a_file_after_a_release_keeps_its_warning() {
+    let s = system("after");
+    let k = s.released();
+    assert_eq!(s.listed(&release(&RELEASE, &k, &release_key()))["ok"], true);
+    let t = s.try_it(&k);
+    assert_eq!(t["state"]["drivers"][0]["maker"]["anathema"], false, "{t}");
+}
+
+#[test]
+fn what_is_not_proven_is_refused() {
+    let s = system("unproven");
+    let k = s.released();
+    let good = || release(&RELEASE, &k, &release_key());
+    let changed = |name: &str, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut all = good();
+        f(&mut all.iter_mut().find(|(n, _)| n == name).unwrap().1);
+        s.listed(&all)["code"].clone()
+    };
+    assert_eq!(s.listed(&release(&RELEASE, &k, &SigningKey::from_bytes(&[6; 32])))["code"], "list-bad");
+    for name in ["manifest.json", "revoked.json"] {
+        assert_eq!(changed(name, &|d| d.push(b' ')), "list-bad", "{name}");
+    }
+    assert_eq!(changed("Mine.kext.tar", &|d| d[600] ^= 1), "list-mismatch");
+    let without: Vec<_> = good().into_iter().filter(|(n, _)| n != "revoked.json").collect();
+    assert_eq!(s.listed(&without)["code"], "list-bad");
+    // a driver the list doesn't name, and a second one
+    let mut two = good();
+    two.push(("Other.kext.tar".into(), b"x".to_vec()));
+    assert_eq!(s.listed(&two)["code"], "list-bad");
+    let mut other = good();
+    other.last_mut().unwrap().0 = "Other.kext.tar".into();
+    assert_eq!(s.listed(&other)["code"], "list-mismatch");
+    for (r, code) in [
+        (Release { withdrawn: r#"["1.0.0"]"#, ..RELEASE }, "list-withdrawn"),
+        (Release { more: json!({"macos": ["27A1"]}), ..RELEASE }, "list-other-macos"),
+    ] {
+        assert_eq!(s.listed(&release(&r, &k, &release_key()))["code"], code);
+    }
+    *s.e.world.hardware.lock().unwrap() = Hardware::default();
+    assert_eq!(s.listed(&good())["code"], "list-other-pc");
+    assert!(fs::read_dir(s.d.join("Drivers/work/staged")).into_iter().flatten().next().is_none(), "nothing waits for a try");
+}
+
+#[test]
+fn an_older_release_or_list_does_not_come_back() {
+    let s = system("back");
+    let k = s.released();
+    let ask = |version, serial| s.listed(&release(&Release { version, serial, ..RELEASE }, &k, &release_key()));
+    assert_eq!(ask("1.2.0", 3)["ok"], true);
+    assert_eq!(ask("1.1.9", 3)["code"], "list-old");
+    assert_eq!(ask("1.2.0", 2)["code"], "list-old");
+    assert_eq!(ask("1.2.0", 3)["ok"], true);
+    assert_eq!(ask("1.10.0", 4)["ok"], true);
+}
+
+/// A driver of a release has one name and one version wherever people read them: the release's.
+#[test]
+fn a_listed_driver_keeps_the_releases_name_and_version() {
+    let s = system("named");
+    let k = s.released();
+    let r = Release { more: json!({"title": "My Network", "version": "9.1"}), ..RELEASE };
+    let c = s.listed(&release(&r, &k, &release_key()));
+    assert_eq!((&c["drivers"][0]["name"], &c["drivers"][0]["version"]), (&json!("My Network"), &json!("9.1")), "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    let named = |d: &Value| assert_eq!((&d["name"], &d["version"]), (&json!("My Network"), &json!("9.1")), "{d}");
+    named(&t["state"]["drivers"][0]);
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+    assert_eq!(line(s.e.keep(&ADMIN, "My Network", &pw(), &mut |_| {}))["ok"], true);
+    s.restart(false);
+    named(&s.state()["drivers"][0]);
+    // the name its file has still means it, as for one added before
+    let r = line(s.e.remove(&ADMIN, "Mine", &pw(), &mut |_| {}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    // a release that names none: the file's name and the release's version
+    let c = s.listed(&release(&Release { version: "1.0.1", ..RELEASE }, &k, &release_key()));
+    assert_eq!((&c["drivers"][0]["name"], &c["drivers"][0]["version"]), (&json!("Mine"), &json!("1.0.1")), "{c}");
+}
+
+/// What a driver manager from before wrote down has no name of a release, and is not forgotten for that.
+#[test]
+fn a_record_without_a_releases_name_still_loads() {
+    let s = system("old-record");
+    let old = r#"{"session":"S1","drivers":[{"id":"org.example.mine","name":"Mine","version":"1.0","file":"Mine.kext.tar","sha256":"ab","anathema":true,"state":"kept","running":true}]}"#;
+    fs::write(s.d.join("Drivers/store.json"), old).unwrap();
+    let d = s.state()["drivers"][0].clone();
+    assert_eq!((&d["name"], &d["version"], &d["state"]), (&json!("Mine"), &json!("1.0"), &json!("kept")), "{d}");
+}
+
+/// The app's own word for a driver is not asked for, and a service that is older says it doesn't know the request.
+#[cfg(unix)]
+#[test]
+fn over_the_socket() {
+    use std::os::unix::net::UnixStream;
+    let s = system("socket-listed");
+    let k = s.released();
+    let ask = |what: &str| {
+        let files = release(&RELEASE, &k, &release_key());
+        let (mut mine, theirs) = UnixStream::pair().unwrap();
+        std::thread::scope(|t| {
+            t.spawn(|| anathema_driver::serve::one(&s.e, &ADMIN, theirs));
+            let list: Vec<Value> = files.iter().map(|(p, d)| json!({"path": p, "size": d.len()})).collect();
+            writeln!(mine, "{}", json!({"v": 1, "do": what, "files": list, "anathema": true})).unwrap();
+            let _ = files.iter().try_for_each(|(_, d)| mine.write_all(d));
+            let mut all = String::new();
+            mine.shutdown(std::net::Shutdown::Write).ok();
+            mine.read_to_string(&mut all).ok();
+            serde_json::from_str::<Value>(all.lines().last().unwrap()).unwrap()
+        })
+    };
+    let c = ask("check-listed");
+    assert_eq!((c["ok"].clone(), c["maker"]["anathema"].clone()), (json!(true), json!(true)), "{c}");
+    assert_eq!(ask("check-of-tomorrow")["code"], "bad-request");
+}
+
+/// A drive that is really full, not one that only refuses writes: a small volume of its own for the driver manager.
+#[cfg(target_os = "macos")]
+struct FullDrive(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl FullDrive {
+    fn new(s: &mut Sys) -> FullDrive {
+        let run = |program: &str, args: &[&std::ffi::OsStr]| assert!(std::process::Command::new(program).args(args).status().unwrap().success(), "{program} {args:?}");
+        let (image, at) = (s.d.join("small.dmg"), s.d.join("small"));
+        run("/usr/bin/hdiutil", &["create".as_ref(), "-quiet".as_ref(), "-size".as_ref(), "8m".as_ref(), "-fs".as_ref(), "HFS+".as_ref(), "-volname".as_ref(), "full".as_ref(), image.as_ref()]);
+        run("/usr/bin/hdiutil", &["attach".as_ref(), "-quiet".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), at.as_ref(), image.as_ref()]);
+        let drive = FullDrive(at.clone());
+        run("/bin/cp", &["-R".as_ref(), s.e.dir.as_ref(), at.join("Drivers").as_ref()]);
+        s.e.dir = at.join("Drivers");
+        fill(&at);
+        drive
+    }
+    /// The same with room left, for now.
+    fn roomy(s: &mut Sys) -> FullDrive {
+        let drive = FullDrive::new(s);
+        drive.free();
+        drive
+    }
+    fn free(&self) {
+        fs::remove_file(self.0.join("fill")).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fill(at: &Path) {
+        let mut fill = fs::File::create(at.join("fill")).unwrap();
+        let mut piece = 1 << 20;
+        while piece > 0 {
+            if fill.write_all(&vec![1; piece]).is_err() {
+                piece /= 2;
+            }
+        }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FullDrive {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/usr/bin/hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.0).status();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn keep_on_a_full_drive() {
+    let mut s = system("reallyfull");
+    s.try_it(&s.mine("1.0"));
+    s.restart(false);
+    let drive = FullDrive::new(&mut s);
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}));
+    assert_eq!(r["code"], "disk-full", "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    drive.free();
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.0 trial-over false"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn keep_of_a_set_aside_driver_on_a_full_drive() {
+    let mut s = with_kit("reallyfull-aside", false);
+    update_to(&s, "1.2");
+    assert_eq!(s.restart(false), None);
+    let drive = FullDrive::new(&mut s);
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.keep(&ADMIN, "AnathemaRE", &pw(), &mut |_| {}));
+    assert_eq!(r["code"], "disk-full", "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    drive.free();
+    assert_eq!(s.restart(false), None);
+    assert_eq!(s.states(), ["1.1 set-aside false"]);
+}
+
+// ------------------------------------------------------------- "remove" and a drive that takes nothing more
+
+/// A driver that waits for its restart, or a kept one.
+#[cfg(unix)]
+fn to_remove(tag: &str, kept: bool) -> Sys {
+    let s = system(tag);
+    assert_eq!(s.try_it(&s.mine("1.0"))["ok"], true);
+    if kept {
+        s.restart(false);
+        s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    }
+    s
+}
+
+/// "remove" says it couldn't: then the boot partition is as it was.
+#[cfg(unix)]
+fn refused_and_untouched(s: &Sys) -> Value {
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.remove(&ADMIN, "org.example.mine", &pw(), &mut |_| {}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(fs::read(s.img()).unwrap() == before, "the boot partition was written: {r}");
+    r
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_on_a_drive_that_takes_no_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    for (tag, kept) in [("rm-nowrite-waiting", false), ("rm-nowrite-kept", true)] {
+        let s = to_remove(tag, kept);
+        let dir = s.d.join("Drivers");
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        refused_and_untouched(&s);
+        mode(0o700);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn remove_on_a_full_drive() {
+    for (tag, kept) in [("rm-full-waiting", false), ("rm-full-kept", true)] {
+        let mut s = to_remove(tag, kept);
+        let _drive = FullDrive::new(&mut s);
+        assert_eq!(refused_and_untouched(&s)["code"], "disk-full", "{tag}");
+    }
+}
+
+/// The drive fills up after "remove" has begun: once the boot partition is changed, the answer says so.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_drive_fills_while_a_driver_is_removed() {
+    let mut s = to_remove("rm-fills", true);
+    s.restart(false);
+    let drive = FullDrive::roomy(&mut s);
+    let (at, state) = (drive.0.clone(), s.e.dir.join("state.json"));
+    let mut done = false;
+    ON_OPEN.lock().unwrap().push((s.img().into(), Box::new(move || {
+        if !done && fs::read_to_string(&state).is_ok_and(|t| t.contains("removing")) {
+            done = true;
+            fill(&at);
+        }
+    })));
+    let before = fs::read(s.img()).unwrap();
+    let r = line(s.e.remove(&ADMIN, "org.example.mine", &pw(), &mut |_| {}));
+    assert!(fs::read(s.img()).unwrap() != before, "{r}");
+    assert_eq!(r["ok"], true, "the boot partition was changed: {r}");
+    drive.free();
+    assert_eq!(s.restart(false), None);
+    assert!(s.states().is_empty());
+}
+
+/// What `tools/release/drivers-update.sh` really makes, signed by it with the tests' key, so that the script and the
+/// service can't drift apart.
+#[cfg(unix)]
+#[test]
+fn a_release_made_by_the_script_is_taken() {
+    use std::process::Command;
+    // LibreSSL, macOS' own, can't sign with Ed25519
+    let version = Command::new("openssl").arg("version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if !version.strip_prefix("OpenSSL ").and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major >= 3) {
+        eprintln!("skipped: needs OpenSSL 3 or newer");
+        return;
+    }
+    let s = system("script");
+    let k = s.released();
+    // the key's bytes behind the fixed start of an Ed25519 key in PKCS#8
+    let der: Vec<u8> = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20].into_iter().chain(release_key().to_bytes()).collect();
+    let (key, spec, out) = (s.d.join("key.pem"), s.d.join("spec.json"), s.d.join("release"));
+    fs::write(&key, format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", base64::engine::general_purpose::STANDARD.encode(der))).unwrap();
+    fs::write(&spec, serde_json::to_vec(&json!([{"kext": k, "match": {"pci": [{"vendor": "10ec", "device": "8125"}]},
+        "level": "approved", "title": "My Network", "version": "1.0", "about": "Wired.", "macos": ["26C62"]}])).unwrap()).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/drivers-update.sh");
+    let made = Command::new("bash").arg(script).arg("1.0.0").arg(&out).arg(&key).arg(&spec).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let list = br#"{"format":1,"kind":"revoked","serial":1,"revoked":{"system":[],"app":[],"drivers":[]}}"#.to_vec();
+    let mut files: Vec<(String, Vec<u8>)> = ["manifest.json", "manifest.json.sig", "Mine.kext.tar"].map(|n| (n.into(), fs::read(out.join(n)).unwrap())).into();
+    files.push(("revoked.json.sig".into(), signed(&list, &release_key())));
+    files.push(("revoked.json".into(), list));
+    let c = s.listed(&files);
+    assert!(c["ok"] == true && c["refused"].is_null() && c["maker"]["anathema"] == true, "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert_eq!(t["state"]["drivers"][0]["maker"]["anathema"], true, "{t}");
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+}
+
 // ---------------------------------------------------- a start that never got to a desktop
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1634,4 +2061,94 @@ fn a_left_out_driver_gets_one_more_start() {
     assert!(start_after(&s, Some(&panic_in(3, "hda")), Went::Hung).is_empty());
     assert!(start_after(&s, Some(&panic_in(4, "hda")), Went::Good).is_empty());
     assert!(start(&s, Went::Good).is_empty());
+}
+
+/// Two bad starts were made, the drivers stay out, and "use all" is asked for while something is wrong. An error means that
+/// the boot partition is as it was, and an answer that it is changed.
+#[test]
+fn turning_the_drivers_on_is_done_or_not_done() {
+    let s = with_a_kept_driver("safe-whole");
+    for w in [Went::Good, Went::Good, Went::Hung, Went::Good, Went::Hung, Went::Good] {
+        start(&s, w);
+    }
+    assert_eq!(s.state()["left_out"]["why"], "stay");
+    let (dir, files) = (s.d.join("Drivers"), ["store.json", "state.json"]);
+    let memory = files.map(|f| fs::read(dir.join(f)).unwrap());
+    fs::copy(s.img(), s.d.join("esp.saved")).unwrap();
+    let old = || {
+        fs::copy(s.d.join("esp.saved"), s.img()).unwrap();
+        files.iter().zip(&memory).for_each(|(f, b)| fs::write(dir.join(f), b).unwrap());
+    };
+    let record = || Boot(&s.e.world.esp).read(panicloop::RECORD).unwrap().unwrap();
+    let before = record();
+    s.power.store(i64::MAX, SeqCst);
+    assert_eq!(line(s.e.use_all(&ADMIN))["ok"], true);
+    let (writes, after) = (i64::MAX - s.power.load(SeqCst), record());
+    assert!(writes > 0 && before != after && Boot(&s.e.world.esp).starts().unwrap().unwrap().left_out().is_empty());
+
+    // no room on macOS's drive for one of the files, or the boot partition takes no more than so many writes
+    let no_room = [".store.next.tmp", ".store.json.tmp", ".state.json.tmp"].map(|f| (f, i64::MAX));
+    let (mut done, mut not_done) = (0, 0);
+    for (full, writes) in no_room.into_iter().chain((0..writes).map(|n| ("", n))) {
+        old();
+        if !full.is_empty() {
+            fs::create_dir(dir.join(full)).unwrap();
+        }
+        s.power.store(writes, SeqCst);
+        let r = line(s.e.use_all(&ADMIN));
+        s.power.store(i64::MAX, SeqCst);
+        if !full.is_empty() {
+            fs::remove_dir(dir.join(full)).unwrap();
+        }
+        let what = format!("{full} {writes}: {r}");
+        assert!(!dir.join("store.next").exists(), "{what}");
+        if r["ok"] == true {
+            assert!(record() == after && r["state"]["left_out"]["back"] == true, "an answer, but not done: {what}");
+            assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null(), "{what}");
+            done += 1;
+        } else {
+            assert!(record() == before, "an error, but done: {what}");
+            let l = s.state()["left_out"].clone();
+            assert!(l["why"] == "stay" && l["back"] != true, "{what}: {l}");
+            // and it can be asked for again
+            assert_eq!(line(s.e.use_all(&ADMIN))["ok"], true, "{what}");
+            not_done += 1;
+        }
+    }
+    assert!(done > 0 && not_done > 0, "{done} {not_done}");
+}
+
+/// The power goes between two steps of "use all". The next start goes by the boot partition alone, and says what is true.
+#[test]
+fn a_power_cut_between_the_steps_of_turning_the_drivers_on() {
+    let s = with_a_kept_driver("safe-steps");
+    for w in [Went::Good, Went::Good, Went::Hung, Went::Good, Went::Hung, Went::Good] {
+        start(&s, w);
+    }
+    let dir = s.d.join("Drivers");
+    let took = |to: &str| {
+        fs::copy(s.img(), s.d.join(format!("esp.{to}"))).unwrap();
+        ["store.json", "state.json"].map(|f| fs::read(dir.join(f)).unwrap())
+    };
+    let old = took("old");
+    assert_eq!(line(s.e.use_all(&ADMIN))["ok"], true);
+    let new = took("new");
+    // the boot partition, the service's memory, the list, and whether the prepared memory is still there
+    for (esp, store, state, next) in [
+        ("old", &old, &old, true), ("new", &old, &old, true), ("new", &old, &old, false), ("new", &new, &old, false), ("new", &new, &new, false),
+    ] {
+        fs::copy(s.d.join(format!("esp.{esp}")), s.img()).unwrap();
+        fs::write(dir.join("store.json"), &store[0]).unwrap();
+        fs::write(dir.join("state.json"), &state[1]).unwrap();
+        if next {
+            fs::write(dir.join("store.next"), &new[0]).unwrap();
+        }
+        let (out, l) = (start(&s, Went::Good), s.state()["left_out"].clone());
+        if esp == "old" {
+            assert!(!out.is_empty() && l["why"] == "stay" && l["back"] != true, "{out:?} {l}");
+        } else {
+            assert!(out.is_empty() && l.is_null(), "{out:?} {l}");
+        }
+        assert_eq!(s.states(), ["1.0 kept true"], "{esp} {next}");
+    }
 }
