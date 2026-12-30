@@ -289,9 +289,63 @@ fn explode(l: Lay) -> Arg2 {
 }
 type Arg2 = Result<Vec<Piece>, Arg>;
 
-fn param(t: &N, out: &mut Vec<Arg>) {
+/// The references in a value whose impossible values stand for cases of its own (`K??`, an enum's empty cases): offset and
+/// how many; the offset an Optional around the value takes its nil from (None: from somewhere else).
+type Held = (Vec<(u32, u8)>, Option<u32>);
+
+fn held(t: &N) -> Held {
+    let at = |o: u32| (vec![(o, 0)], Some(o));
     match t {
-        N::Tuple(v) => v.iter().for_each(|t| param(t, out)),
+        N::Nominal('C', ..) => at(0),
+        N::Existential(p, true) if p.is_empty() => at(0),
+        N::Bound(n, _) if matches!(**n, N::Nominal('C', ..)) => at(0),
+        N::Bound(n, args) if path(n) == "Swift.Optional" && args.len() == 1 => {
+            let (mut v, main) = held(&args[0]);
+            v.iter_mut().filter(|e| Some(e.0) == main).for_each(|e| e.1 = e.1.saturating_add(1));
+            (v, main)
+        }
+        N::Bound(n, _) if matches!(path(n).as_str(), "Swift.Array" | "Swift.Dictionary" | "Swift.Set") => at(0),
+        N::Nominal(..) => {
+            let name = path(t);
+            if name == "Swift.String" {
+                return at(8);
+            }
+            let Ok(i) = private::HELD.binary_search_by(|e| e.0.cmp(&name)) else { return (vec![], None) };
+            let e = private::HELD[i];
+            (e.1.iter().map(|&(o, n)| (o as u32, n)).collect(), e.2.map(|o| o as u32))
+        }
+        _ => (vec![], None),
+    }
+}
+
+/// Which of the pieces `explode` makes of `l` are such a reference with a value the two processors number differently:
+/// from the second one on (swiftxi.rs). None for a type that may go by address (Lay::Either): what its library makes and
+/// reads itself is right already, and a program that numbered one word of it differently would hand that on in memory.
+fn numbered(t: &N, l: &Lay) -> Vec<usize> {
+    let Lay::Is { fields, .. } = l else { return vec![] };
+    let refs: Vec<u32> = held(t).0.into_iter().filter(|e| e.1 >= 2).map(|e| e.0).collect();
+    if refs.is_empty() || explode(l.clone()).is_ok_and(|v| v == [(8, false)] && fields.len() > 1) {
+        return vec![];
+    }
+    // a reference fills its 8 bytes, so nothing shares its piece
+    let mut starts: Vec<u32> = vec![];
+    let mut last = None;
+    for &(o, _, fp) in fields {
+        let unit = (!fp).then_some(o / 8);
+        if fp || unit != last {
+            starts.push(o);
+        }
+        last = unit;
+    }
+    (0..starts.len()).filter(|&k| refs.contains(&starts[k])).collect()
+}
+
+/// Such references among the arguments, by their number in Sig::args.
+type Marks = Vec<usize>;
+
+fn param(t: &N, out: &mut Vec<Arg>, marks: &mut Marks) {
+    match t {
+        N::Tuple(v) => v.iter().for_each(|t| param(t, out, marks)),
         N::InOut(_) => out.push(Arg::Is((8, false))),
         // the type of a struct or enum is known without a value
         N::Metatype(t) => match &**t {
@@ -301,16 +355,29 @@ fn param(t: &N, out: &mut Vec<Arg>) {
             N::Bound(..) => out.push(Arg::Is((8, false))),
             t => out.push(Arg::Unknown(format!("type of {t:?}"))),
         },
-        t => match explode(lay(t)) {
-            Ok(v) if v == [(8, false)] && guessed(t).is_some() => out.push(Arg::Address(guessed(t).unwrap())),
-            Ok(v) => out.extend(v.into_iter().map(Arg::Is)),
-            Err(a) => out.push(a),
-        },
+        t => {
+            let l = lay(t);
+            let refs = numbered(t, &l);
+            let n = out.len();
+            match explode(l) {
+                Ok(v) if v == [(8, false)] && guessed(t).is_some() => out.push(Arg::Address(guessed(t).unwrap())),
+                Ok(v) => {
+                    marks.extend(refs.into_iter().map(|k| n + k));
+                    out.extend(v.into_iter().map(Arg::Is));
+                }
+                Err(a) => out.push(a),
+            }
+        }
     }
 }
 
 /// What the function an import names takes, in order. None: not a plain Swift function.
 pub fn signature(name: &str) -> Option<Sig> {
+    parts(name).map(|p| p.0)
+}
+
+/// signature(), the references in it that references() is about, and the result registers that hold such a one.
+fn parts(name: &str) -> Option<(Sig, Marks, u8)> {
     let n = demangle(name)?;
     let (mut n, mut is_static, mut acc, mut thunk) = (&n, false, None, 0);
     loop {
@@ -338,7 +405,7 @@ pub fn signature(name: &str) -> Option<Sig> {
     if notes.contains(&Note::Async) {
         return None;
     }
-    let mut args = vec![];
+    let (mut args, mut marks) = (vec![], vec![]);
     // two or more results that go to memory: their addresses come first (a single one is in x8 and rax)
     if let N::Tuple(v) = result {
         if !matches!(acc, Some('s' | 'M' | 'r')) {
@@ -355,11 +422,11 @@ pub fn signature(name: &str) -> Option<Sig> {
     }
     match acc {
         Some('M' | 'r') => args.push(Arg::Is((8, false))),
-        Some('s') => param(result, &mut args),
+        Some('s') => param(result, &mut args, &mut marks),
         _ => {}
     }
     if *params != N::Empty {
-        param(params, &mut args);
+        param(params, &mut args, &mut marks);
     }
     // a struct's method takes the struct's own pieces last, unless it changes it: then its address is in x20, as an
     // object always is
@@ -374,7 +441,72 @@ pub fn signature(name: &str) -> Option<Sig> {
         }
     }
     let throws = notes.contains(&Note::Throws) as u16;
-    Some(Sig { args, tail: 4 + thunk + throws + (*generic).min(64) as u16 })
+    let res = if matches!(acc, Some('s' | 'M' | 'r')) { 0 } else { returned(result) };
+    Some((Sig { args, tail: 4 + thunk + throws + (*generic).min(64) as u16 }, marks, res))
+}
+
+/// Which of x0..x3 bring such a reference back. A result that comes in memory after all leaves nothing in them.
+fn returned(t: &N) -> u8 {
+    let (mut l, mut refs) = (vec![], vec![]);
+    param(t, &mut l, &mut refs);
+    // more than four pieces come in memory
+    if l.len() > 4 {
+        return 0;
+    }
+    let (mut x, mut mask) = (0, 0);
+    for (i, a) in l.iter().enumerate() {
+        let Arg::Is(p) = a else { return 0 };
+        if refs.contains(&i) {
+            mask |= 1 << x;
+        }
+        x += !p.1 as u32;
+    }
+    mask
+}
+
+/// The argument registers (bit k: arm x(k)) and result registers of a call that hold a reference whose value may be the
+/// second or a later "impossible" one, which the two processors number differently (swiftxi.rs). `a` is what settled the
+/// call's layout: where a type may go by address or in pieces, only registers that hold the reference either way count.
+pub fn references(name: &str, a: &Answer) -> (u8, u8) {
+    let Some((sig, marks, res)) = parts(name) else { return (0, 0) };
+    if marks.is_empty() {
+        return (0, res);
+    }
+    // every way the arguments up to the last such one can go: the pieces of each
+    let last = *marks.iter().max().unwrap();
+    let mut ways: Vec<Vec<Vec<Piece>>> = vec![vec![]];
+    for (i, arg) in sig.args.iter().enumerate() {
+        let of: Vec<Vec<Piece>> = match arg {
+            Arg::Is(p) => vec![vec![*p]],
+            Arg::Address(_) => vec![vec![(8, false)]],
+            Arg::OneOf(v) => v.clone(),
+            Arg::Either(v) => vec![vec![(8, false)], v.clone()],
+            Arg::Unknown(_) if i > last => return registers(&ways, &marks, last).map_or((0, res), |m| (m, res)),
+            Arg::Unknown(_) => return (0, res),
+        };
+        ways = ways.iter().flat_map(|w| of.iter().map(move |p| w.iter().cloned().chain([p.clone()]).collect())).collect();
+        if ways.len() > 64 {
+            return (0, res);
+        }
+    }
+    let layout = |w: &Vec<Vec<Piece>>| named_layout(&Sig { args: w.iter().flatten().map(|p| Arg::Is(*p)).collect(), tail: sig.tail }).0;
+    match a {
+        Answer::Plain => ways.retain(|w| plain(&layout(w))),
+        // the calls may have shown fewer words behind the arguments
+        Answer::Packed(l) => ways.retain(|w| layout(w).starts_with(l) || l.starts_with(&layout(w))),
+        Answer::Open(_) => {}
+    }
+    (registers(&ways, &marks, last).unwrap_or(0), res)
+}
+
+/// The registers that hold a marked reference in all of these ways. One that holds the value's address in some of them may
+/// count: only small numbers are ever changed.
+fn registers(ways: &[Vec<Vec<Piece>>], marks: &Marks, last: usize) -> Option<u8> {
+    let one = |w: &Vec<Vec<Piece>>| {
+        let ints = w.iter().enumerate().take(last + 1).flat_map(|(i, v)| v.iter().filter(|p| !p.1).map(move |_| i)).take(8);
+        ints.enumerate().filter(|(_, i)| marks.contains(i)).fold(0u8, |m, (x, _)| m | 1 << x)
+    };
+    ways.iter().map(one).reduce(|a, b| a & b)
 }
 
 /// The least and the most stack words a call of `name` can have; (0, 0) for what isn't a plain Swift function.
@@ -793,14 +925,19 @@ mod tests {
         assert!(at.iter().all(|&(o, z)| l.iter().filter(|e| e.1 < REG && o <= e.1 && e.1 + e.2 <= o + z).map(|e| e.2).sum::<u16>() == z));
     }
 
-    /// WidgetNowPlayingInfo.init: the metadata leaves open whether a ContentID goes by address or in three pieces; the call says
-    /// pieces.
+    /// WidgetNowPlayingInfo.init: a ContentID goes in three pieces, as its call says: it is an enum without a symbol for a
+    /// case's number, so its library may not change it. Of a struct the metadata leaves that open; then the call settles it.
     #[test]
     fn address_or_pieces() {
         let s = signature("$s18PodcastsFoundation20WidgetNowPlayingInfoV16currentEpisodeID02isE018predictedStartDate0k10CompletionM013timeRemaining8duration022showPlayerArtworkUntilM0AcA07ContentI0OSg_Sb0B00M0VSgAQSdSgArQtcfC").unwrap();
+        let Answer::Packed(named) = from_name(&s) else { panic!() };
+        assert_eq!(s.args[..3], [Arg::Is((8, false)), Arg::Is((8, false)), Arg::Is((1, false))]);
+        let open = [Arg::Either(vec![(8, false), (8, false), (1, false)])].into_iter().chain(s.args[3..].iter().cloned()).collect();
+        let s = Sig { args: open, tail: s.tail };
         assert!(matches!(from_name(&s), Answer::Open(_)));
         let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 8), (8, 1), (16, 8)])]) else { panic!() };
         assert_eq!(l[..5], [(0, REG + 6, 8), (1, REG + 7, 8), (2, 0, 8), (3, 8, 1), (4, 16, 8)]);
+        assert_eq!(named[..5], l[..5]);
         // nothing seen: the address
         assert_eq!(from_calls(&s, &[st(&[(0, 8)])]), Answer::Plain);
     }
@@ -894,9 +1031,27 @@ mod tests {
         assert_eq!(signature("$s1M1fyySi_S7iSbtYaF"), None);
     }
 
+    /// Which registers hold a reference whose "impossible" values stand for cases (swiftxi.rs)
+    #[test]
+    fn numbered_references() {
+        let refs = |n: &str| references(n, &from_name(&signature(n).unwrap()));
+        // f(Int, String??) -> String??: the String's object word, not the Int; one Optional is nil at 0 on both
+        assert_eq!(refs("$s4Test1fySSSgSgSi_SSSgSgtF"), (0b100, 0b10));
+        assert_eq!(refs("$s4Test1fySSSgSi_SSSgtF"), (0, 0));
+        // f(Request, Int): a String and two empty cases; f(DeviceIdentifier?, Bool): one empty case and the Optional's
+        assert_eq!(refs("$s4Test1fyy11ActivityKit11SceneTargetO7RequestO_SitF").0, 0b10);
+        assert_eq!(refs("$s4Test1fyy11ActivityKit16DeviceIdentifierOSg_SbtF").0, 0b10);
+        assert_eq!(refs("$s4Test1fyy11ActivityKit16DeviceIdentifierO_SbtF").0, 0);
+        // a type its library may still change comes and goes by address: no register of it is converted
+        assert_eq!(refs("$s11AppStoreKit0B3TabV10identifierAC10IdentifierOvg"), (0, 0));
+        // a type nobody knows in front of it: no guess
+        assert_eq!(refs("$s4Test1fyy7Nowhere3FooV_11ActivityKit11SceneTargetO7RequestOtF").0, 0);
+    }
+
     #[test]
     fn tables_are_sorted() {
         assert!(db::TYPES.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(private::HELD.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(db::RESILIENT.windows(2).all(|w| w[0] < w[1]) && db::OBJECT_PROTOCOLS.windows(2).all(|w| w[0] < w[1]));
     }
 }

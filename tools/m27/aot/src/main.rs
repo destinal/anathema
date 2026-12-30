@@ -823,6 +823,23 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    if what == "--dump-swift-refs" {
+        // imports whose bridge converts references with numbered "impossible" values (swiftxi.rs): the argument and result
+        // registers, and what the name says
+        let m = macho::Macho::parse(data)?;
+        let p = cfg::Program::build(&m);
+        callsites::swift_calls(&m, &p).iter().for_each(|(n, c)| drop(bridge::note_swift(n, &c.all)));
+        for n in m.imports.iter().map(|i| i.name.as_str()).collect::<std::collections::BTreeSet<_>>() {
+            let (kind, how) = match bridge::classify(n) {
+                bridge::Kind::SwiftXi(how) => ("registers", how),
+                bridge::Kind::SwiftPk(_, how) if how != 0 => ("packed", how),
+                _ => continue,
+            };
+            let old = swiftxi::xi_call(n).map_or(0, |x| x.how());
+            println!("{kind}\t{how:#x}\t{old:#x}\t{}", n.trim_start_matches('_'));
+        }
+        return Ok(());
+    }
     if what == "--dump-boundary-calls" {
         // calls of imports without a typed bridge whose arguments look like more than the register mapping carries
         // (callsites::Boundary): one line per import, the calls, the first one's address and what it shows
@@ -1058,7 +1075,7 @@ fn real_main() -> Result<(), String> {
                 build_rt_dir = Some(args[i + 1].clone());
                 i += 1
             }
-            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-calls-near" | "--dump-async" | "--dump-stack-args" | "--dump-packed-calls" | "--dump-blocks" | "--dump-boundary-calls" | "--dump-swift-calls" | "--dump-swift-types" | "--dump-fp-calls" | "--dump-variadic-sends" => {
+            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-calls-near" | "--dump-async" | "--dump-stack-args" | "--dump-packed-calls" | "--dump-blocks" | "--dump-boundary-calls" | "--dump-swift-calls" | "--dump-swift-refs" | "--dump-swift-types" | "--dump-fp-calls" | "--dump-variadic-sends" => {
                 dump = Some((args[i].clone(), args[i + 1].clone()));
                 i += 1
             }

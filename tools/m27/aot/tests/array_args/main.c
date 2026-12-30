@@ -30,6 +30,7 @@ int aot_is_entry(u64 t) { return 0; }
 int aot_is_go(void) { return 0; }
 void aot_go_leave(cpu_t *c) {}
 void aot_call_vaint(cpu_t *c, u64 t, u32 n) { abort(); }
+void aot_call_swiftpk(cpu_t *c, u64 t, const unsigned short *p, u32 n) { abort(); }
 mach_port_t mach_task_self(void) { return 0; }
 int mach_vm_read_overwrite(mach_port_t t, mach_vm_address_t a, mach_vm_size_t n, mach_vm_address_t d, mach_vm_size_t *g) { memcpy((void *)d, (void *)a, n); *g = n; return 0; }
 void *_Block_copy(const void *b) { return (void *)b; }
