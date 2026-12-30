@@ -27,6 +27,8 @@ pub mod helpers;
 pub mod hold;
 pub mod home;
 #[cfg(unix)]
+pub mod keyboard_setup;
+#[cfg(unix)]
 pub mod layer;
 pub mod logs;
 #[cfg(unix)]

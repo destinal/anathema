@@ -187,6 +187,39 @@ class LoginPicture(unittest.TestCase):
             self.assertEqual(re.search(name + r': &str = "([^"]+)"', rust)[1], getattr(s, name))
 
 
+class Assistant(unittest.TestCase):
+    """Keyboard Setup Assistant: aside up to 0.2.0, brought back by the helper, so an update sees it in its place."""
+    PROGRAM = "/Contents/MacOS/KeyboardSetupAssistant"
+
+    def disk(self, *places, program="a"):
+        d = types.SimpleNamespace(files={"/usr/bin/x": ("f", 0o755, 1, "x")}, folders={"/usr/bin"}, lies={})
+        for p in places:
+            d.files.update({p + "/Contents/Info.plist": ("f", 0o644, 5, "i"), p + self.PROGRAM: ("f", 0o755, 9, program)})
+            d.folders |= {p, p + "/Contents", p + "/Contents/MacOS"}
+        return d
+
+    def test_it_is_where_the_helper_puts_it(self):
+        old, older, new = self.disk(s.KSA_OFF), self.disk(s.KSA), self.disk(s.KSA, program="b")
+        s.assistant([old, older], new)
+        self.assertEqual(old.files, older.files)
+        self.assertEqual(old.folders, older.folders)
+        self.assertEqual({q for q in new.files if new.files[q] != old.files.get(q)}, {s.KSA + self.PROGRAM})
+        self.assertEqual(s.homeless([old, older], new), {})
+        # it is read from where it still lies on that disk
+        self.assertEqual(old.lies[s.KSA + self.PROGRAM], s.KSA_OFF + self.PROGRAM)
+        self.assertEqual(older.lies, {})
+
+    def test_all_else_stays_as_it_is(self):
+        for old, new in (((s.KSA_OFF,), (s.KSA_OFF,)), ((s.KSA_OFF,), ()), ((s.KSA_OFF,), (s.KSA, s.KSA_OFF)), ((s.KSA, s.KSA_OFF), (s.KSA,)), ((), (s.KSA,))):
+            o, n = self.disk(*old), self.disk(*new); was = dict(o.files), set(o.folders)
+            s.assistant([o], n)
+            self.assertEqual((o.files, o.folders), was)
+
+    def test_the_names_are_the_installers(self):
+        with open(os.path.join(s.REPO, "crates/anathema-rootapply/src/lib.rs"), encoding="utf-8") as f: rust = f.read()
+        for name in ("KSA", "KSA_OFF"): self.assertEqual(re.search(rf'pub const {name}: &str = "([^"]+)"', rust)[1], getattr(s, name))
+
+
 class Started(unittest.TestCase):
     def disk(self, *more):
         with tempfile.NamedTemporaryFile("w", suffix=".tsv") as f:
@@ -318,7 +351,7 @@ class Settings(unittest.TestCase):
     def test_there_needs_a_name(self):
         with tempfile.TemporaryDirectory() as d:
             f = os.path.join(d, "settings.txt")
-            for rule, bad in (("there", True), ("bring", True), ("once", True), ("person", False)):
+            for rule, bad in (("there", True), ("bring", True), ("once", True), ("helper", False), ("person", False)):
                 with open(f, "w") as o: o.write(f"{SHOP}\t*\t{rule}\n")
                 if bad: self.assertRaises(SystemExit, s.rules, f)
                 else: self.assertEqual(s.rules(f), {})
