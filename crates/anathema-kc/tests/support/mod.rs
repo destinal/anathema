@@ -207,12 +207,53 @@ pub fn fat(slices: &[(u32, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// A unique empty temporary directory for one test.
+/// A unique empty temporary directory for one test. It is removed when the test's thread ends, so also after a
+/// panic; `ANATHEMA_KEEP_TMP=1` keeps it for debugging. A killed test run can't clean up.
 pub fn temp_dir(tag: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     let d = std::env::temp_dir().join(format!("anathema-kc-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
+    MADE.with(|m| m.borrow_mut().0.push(d.clone()));
     d
+}
+
+struct Made(Vec<std::path::PathBuf>);
+
+thread_local!(static MADE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Made(Vec::new())) });
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        if std::env::var_os("ANATHEMA_KEEP_TMP").is_some() {
+            return;
+        }
+        for d in &self.0 {
+            // many tests clean up themselves
+            if std::fs::symlink_metadata(d).is_ok() && std::fs::remove_dir_all(d).is_err() {
+                allow_removal(d);
+                if let Err(e) = std::fs::remove_dir_all(d) {
+                    eprintln!("left behind: {}: {e}", d.display());
+                }
+            }
+        }
+    }
+}
+
+/// Gives the owner back the write permission a test took from folders below `d`. Links are not followed.
+fn allow_removal(d: &std::path::Path) {
+    let Ok(m) = std::fs::symlink_metadata(d) else { return };
+    if !m.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = m.permissions();
+        p.set_mode(p.mode() | 0o700);
+        let _ = std::fs::set_permissions(d, p);
+    }
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        allow_removal(&e.path());
+    }
 }

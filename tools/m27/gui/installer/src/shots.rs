@@ -14,6 +14,13 @@ pub struct Stage {
     pub sim: Arc<Sim>,
 }
 
+/// The backend's threads hold the simulated PC for as long as the process runs, so its own `drop` never comes.
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.sim.remove_dir();
+    }
+}
+
 impl std::ops::Deref for Stage {
     type Target = Runner;
     fn deref(&self) -> &Runner {

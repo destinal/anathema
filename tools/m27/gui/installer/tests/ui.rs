@@ -2645,3 +2645,25 @@ fn a_connection_that_comes_later_closes_the_gap() {
     st.app.backend.send(Cmd::NetAuto);
     st.wait("the gap to close", |s| s.gaps == Gaps::default()).unwrap();
 }
+
+/// The simulated PC's folder must be gone when its test is over, a failed one too: /tmp is memory on the test machines.
+#[test]
+fn a_failed_test_leaves_no_folder_of_the_simulated_pc() {
+    use anathema_installer::platform::Platform;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let test = std::thread::spawn(move || {
+        let st = stage("");
+        let d = st.sim.temp_dir();
+        let locked = d.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), b"x").unwrap();
+        let mut mode = std::fs::metadata(&locked).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&locked, mode).unwrap();
+        tx.send(d).unwrap();
+        panic!("on purpose");
+    });
+    assert!(test.join().is_err());
+    let d = rx.recv().unwrap();
+    assert!(!d.exists(), "left behind: {}", d.display());
+}

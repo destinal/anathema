@@ -299,9 +299,40 @@ impl Sim {
     }
 }
 
+impl Sim {
+    /// Removes the simulated PC's folder, unless `ANATHEMA_KEEP_TMP` is set (debugging).
+    pub(crate) fn remove_dir(&self) {
+        if std::env::var_os("ANATHEMA_KEEP_TMP").is_some() {
+            return;
+        }
+        if std::fs::remove_dir_all(&self.dir).is_err() {
+            allow_removal(&self.dir);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Gives the owner back the write permission a test took from folders below `d`. Links are not followed.
+fn allow_removal(d: &std::path::Path) {
+    let Ok(m) = std::fs::symlink_metadata(d) else { return };
+    if !m.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = m.permissions();
+        p.set_mode(p.mode() | 0o700);
+        let _ = std::fs::set_permissions(d, p);
+    }
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        allow_removal(&e.path());
+    }
+}
+
 impl Drop for Sim {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.remove_dir();
     }
 }
 
@@ -774,7 +805,10 @@ impl Platform for Sim {
         note("creating the partitions");
         self.pause(1.0);
         let work = self.dir.join("work");
-        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        match std::fs::create_dir(&work) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.to_string().into()),
+            _ => {}
+        }
         Ok(Target { disk: disk.clone(), layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into(), place: place.clone(), numbers: [1, 2, 3], unique: [[1; 16], [2; 16], [3; 16]] })
     }
     fn scratch_used(&self, _target: &Target) -> u64 {
