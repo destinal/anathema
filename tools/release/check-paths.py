@@ -6,7 +6,8 @@ Fails when something we are about to ship names a folder of the machine that bui
 tree, or anybody's /home/NAME/, /Users/NAME/ or C:\\Users\\NAME\\. Looks into folders, tar, zip, gzip, zstd, xz,
 cpio and squashfs files, our disk images (FAT at 1 MiB), the initramfs and kernel inside an .efi and a kernel's packed
 code; a container it cannot open is a failure, not a pass. Firmware of other makers names their own build folders and
-may not be changed: under a "firmware" name only our own folders count.
+may not be changed: under a "firmware" name, and in the licence notices the image carries for it (LICENSES/macos-*),
+only our own folders count.
 --skip-inside leaves out what lies under PREFIX inside an archive or image (a Linux distribution's own files).
 Exit 0: clean. 1: paths found. 2: could not look."""
 import argparse, collections, gzip, lzma, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, zipfile
@@ -202,7 +203,8 @@ def walk(path, shown, inner, opts, out):
 
 def look(data, shown, opts, out):
     found = hits(data, opts.texts)
-    if "firmware" in shown.lower():
+    # firmware-file.py names the makers' notices macos-*; Qualcomm's for the QCA6390 quotes a build folder of theirs
+    if "firmware" in shown.lower() or re.search(r"/LICENSES/macos-[^/]+$", shown):
         found = [f for f in found if f[0] == "own folder"]
     if found:
         out[shown].extend(found)
