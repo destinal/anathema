@@ -149,6 +149,13 @@ struct DriverFile: Identifiable, Equatable {
     var usable: Bool { if case .refused = verdict { false } else { true } }
 }
 
+struct DriverChange: Equatable {
+    /// The added driver's id.
+    let id: String
+    /// What happens at the moment, in words.
+    var step: String
+}
+
 struct AddedDriver: Identifiable, Equatable {
     enum State: Equatable {
         /// Added, and starts working with the next start.
@@ -354,9 +361,9 @@ extension PCModel {
     func stopLooking() { if case .reading = lookingAt { source.stopLooking() } }
 
     func tryDriver(_ file: DriverFile) { if file.usable, driverOnTrial == nil { source.perform(.tryDriver(file), on: self) } }
-    func keepDriver(_ driver: AddedDriver) { source.perform(.keepDriver(driver), on: self) }
-    func removeDriver(_ driver: AddedDriver) { source.perform(.removeDriver(driver), on: self) }
-    func useAllDrivers() { source.perform(.useAllDrivers, on: self) }
+    func keepDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.keepDriver(driver), on: self) } }
+    func removeDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.removeDriver(driver), on: self) } }
+    func useAllDrivers() { if changingDriver == nil { source.perform(.useAllDrivers, on: self) } }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
     func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
     func readDriverNotice() {
