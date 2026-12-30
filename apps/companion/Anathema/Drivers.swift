@@ -362,7 +362,7 @@ extension PCModel {
     func tryDriver(_ file: DriverFile) { if file.usable, driverOnTrial == nil { source.perform(.tryDriver(file), on: self) } }
     func keepDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.keepDriver(driver), on: self) } }
     func removeDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.removeDriver(driver), on: self) } }
-    func useAllDrivers() { source.perform(.useAllDrivers, on: self) }
+    func useAllDrivers() { if changingDriver == nil { source.perform(.useAllDrivers, on: self) } }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
     func readDriverNotice() {
         guard let notice = facts.driverNotice else { return }

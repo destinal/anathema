@@ -258,7 +258,7 @@ extension RealSource {
     /// `of`: the row that says how far it is.
     private func change(_ request: [String: any Sendable], of driver: AddedDriver? = nil, password: Bool, _ model: PCModel) {
         model.facts.driverProblem = nil
-        model.changingDriver = driver.map { DriverChange(id: $0.id, step: Self.changeStep("")) }
+        if let driver { model.changingDriver = DriverChange(id: driver.id, step: Self.changeStep("")) }
         Task {
             defer { if driver != nil { model.changingDriver = nil } }
             do {

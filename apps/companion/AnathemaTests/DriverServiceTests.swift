@@ -362,6 +362,7 @@ nonisolated private final class Steps: @unchecked Sendable {
         await until("the step") { model.changingDriver?.step.hasPrefix("Putting your other drivers together") == true }
         // a second click changes nothing while it runs
         model.keepDriver(AddedDriver(file: DriverFile(name: "Other", identifier: "org.other", version: "1", fileName: "", maker: nil, bytes: 1, verdict: .unknown), state: .trying, added: .now))
+        model.useAllDrivers()
         #expect(model.changingDriver?.id == kept.id)
         fake.letGo()
         await until("the end") { model.changingDriver == nil }

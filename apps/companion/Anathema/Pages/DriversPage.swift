@@ -467,7 +467,7 @@ struct LeftOutNote: View {
         Section {
             Row(title: out.title, about: out.about, symbol: out.over ? "checkmark.circle.fill" : "exclamationmark.triangle.fill", color: out.over ? .green : .orange) {
                 if out.stay, !out.back, model.facts.administrator {
-                    Button("Turn On") { withAnimation { model.useAllDrivers() } }
+                    Button("Turn On") { withAnimation { model.useAllDrivers() } }.disabled(model.changingDriver != nil)
                 }
             }
         }
