@@ -95,8 +95,9 @@ fn size_later(c: &mut dyn Config, bar: u8) -> Option<u64> {
     Some(small.map_or(now, |s| s.min(now)))
 }
 
-pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
-    let mut out = Survey::default();
+pub mod bar32;
+
+fn functions(pci: &mut dyn Pci, first: u8, last: u8) -> Vec<(Bdf, bool)> {
     let mut found: Vec<(Bdf, bool)> = Vec::new();
     for b in first..=last {
         for d in 0..32 {
@@ -115,6 +116,18 @@ pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
             }
         }
     }
+    found
+}
+
+pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
+    survey_with_bar32(pci, first, last, None)
+}
+
+/// The trial's XTX has a known 32 GiB allocation. Do not toggle its memory
+/// decode to size companion BARs. Other functions still go through the survey.
+pub fn survey_with_bar32(pci: &mut dyn Pci, first: u8, last: u8, keep: Option<&bar32::Sample>) -> Survey {
+    let mut out = Survey::default();
+    let found = functions(pci, first, last);
     // buses behind each bridge, nothing if the firmware left it without
     let behind = |pci: &mut dyn Pci, at: Bdf| {
         let r = pci.read32(at, 0x18);
@@ -152,6 +165,14 @@ pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
         let Some(card) = family.iter().map(|f| f.0).find(|&f| rebar::is_display(&mut Function(pci, f))) else { continue };
         let mut sizes: Vec<u64> = Vec::new();
         for &(f, bridge) in &family {
+            if let Some(s) = keep.filter(|s| s.card == f) {
+                sizes.push(bar32::WIDTH);
+                if let Some(bytes) = s.bar2_bytes {
+                    sizes.push(bytes);
+                }
+                out.too_large.push((f, 0, s.base, bar32::WIDTH));
+                continue;
+            }
             let mut n = 0u8;
             while n < if bridge { 1 } else { 5 } {
                 let reg = 0x10 + 4 * n as u16;
@@ -182,7 +203,7 @@ pub fn survey(pci: &mut dyn Pci, first: u8, last: u8) -> Survey {
     }
     // a device without memory decode whose BAR lies in no window of a bridge on the root bus
     for &(at, _) in found.iter().filter(|f| !f.1 && bridges.iter().any(|b| (b.0..=b.1).contains(&f.0 .0))) {
-        if pci.read32(at, 4) & 2 != 0 {
+        if keep.is_some_and(|s| s.card == at) || pci.read32(at, 4) & 2 != 0 {
             continue;
         }
         let mut n = 0;

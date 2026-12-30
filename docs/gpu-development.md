@@ -123,6 +123,52 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
 
 The last line should say `FAIL 0`. The name of lavapipe's file differs between distributions; look in `/usr/share/vulkan/icd.d`.
 
+## Check the XTX memory window in a loader log
+
+The optional boot argument `anxbar32log=1` asks the loader to sample PCI segment 0 before its PCI survey and
+again after the usual Resizable BAR handling. It adds the results to the serial output and `boot.log`.
+The diagnostic reads configuration registers only. It leaves the boot decision and the ordinary resizing
+policy alone. A card that the loader shrinks to 256 MiB will therefore fail the 32 GiB comparison.
+The existing `anxrebar=0` switch disables shrinking for **all** display cards. The diagnostic never sets it.
+
+The reference board is a single 1002:744c revision C8 with subsystem 1eae:7901. The success records require
+an unchanged 32 GiB BAR0, enabled memory decoding, matching upstream bridge windows and a known boot
+framebuffer range outside BAR0. They do not identify the display owner or verify GPU execution.
+A missing record is inconclusive. A `BAR32 failed` line gives the reason the comparison failed.
+
+Run `cargo test -p anathema-xboot --test bar32` for synthetic cases. To compare a saved log with a registry
+report from the same boot, use the [driver checker](https://github.com/destinal/anathema-drivers/tree/agent/drivers-020/AnathemaRadeon/tests/bar32)
+in report mode. The OS may move a 32 GiB window while keeping its size. Keep full boot logs private.
+
+## One-boot XTX preservation experiment
+
+This is for a separate test image with a PCI stack that accepts a 32 GiB window. The loader cannot
+verify that OS support. A stock kernel collection can lose the device or fail to boot. This change
+does not install a loader, patch the OS or change the boot menu. Keep the normal boot files intact.
+
+The default build omits the preservation path. Even a test build ignores preservation requests in
+the stable arguments. The loader must have consumed the one-shot `xargs-try.txt` and that trial's
+argument line must contain exactly one each of `anxbar32keep=1`, `anxpci64=1` and `npci=0x1000`.
+Omit `anxrebar`. The logging switch alone never enables preservation. The trial includes logging.
+
+The firmware must already have assigned the reference XTX a 32 GiB BAR0. The trial checks its
+doorbell window and bridge route and excludes that function from sizing writes and shrinking.
+The selected GOP must resolve to the single 610M and start at its enabled BAR0, above 4 GiB.
+The loader checks the GOP buffer and upstream route. These do not measure total shared memory.
+
+The trial runs the usual resizing policy for other display cards before USB handoff. It checks the
+XTX and the selected picture on both sides of that step. A mismatch stops the trial before USB
+handoff. A peer may already have changed size. The later BAR32 readback is diagnostic only.
+The OS may still move the assignment. Neither the aperture size nor the readback proves GPU execution.
+
+Build and test without booting or installing anything.
+
+```sh
+cargo test --locked -p anathema-xboot --test bar32
+cargo test --locked -p anathema-xboot --features xtx-bar32 --test bar32
+CARGO_TARGET_DIR=target/xtx-trial tools/build-loader.sh --locked --features xtx-bar32
+```
+
 ## Test in QEMU, without a card of its own
 
 Make an installer image with your parts. `Anathema.app` comes from the newest image on the

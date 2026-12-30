@@ -39,6 +39,9 @@ fn service() -> Vec<u8> {
 
 const PARTS: &str = "Library/Anathema/Drivers/parts/parts.tgz";
 const FIRMWARE: &str = "Library/Anathema/Firmware/macos.firmware";
+/// small pictures of the wallpapers, in a folder of Apple's that no version before 0.2.0 has
+const PICTURES: &str = "System/Library/Desktop Pictures/.thumbnails";
+const PICTURE: [&str; 2] = ["Big Sur Road.heic", "Hello Blue.heic"];
 
 fn sha(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
@@ -94,7 +97,7 @@ impl Mac {
         let dir = tempfile::tempdir().unwrap();
         // macOS's temp folder is behind a link
         let r = dir.path().canonicalize().unwrap();
-        for d in ["private/var/root/Library/Preferences", "Library/Preferences/FeatureFlags/Domain", "usr/bin", "usr/libexec", "Library/Anathema", "Users/ada/Library/Keychains", "Users/Shared"] {
+        for d in ["private/var/root/Library/Preferences", "Library/Preferences/FeatureFlags/Domain", "usr/bin", "usr/libexec", "Library/Anathema", "System/Library/Desktop Pictures", "Users/ada/Library/Keychains", "Users/Shared"] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
         let v = "0.1.3";
@@ -106,6 +109,11 @@ impl Mac {
             fs::write(laid.join(p), text).unwrap();
         }
         let mut files = Vec::new();
+        fs::create_dir_all(laid.join(PICTURES)).unwrap();
+        for p in PICTURE {
+            fs::write(laid.join(PICTURES).join(p), p).unwrap();
+            files.push(Part { was: None, path: format!("/{PICTURES}/{p}"), old: vec![], new: Some(sha(p.as_bytes())), mode: 0o644, own: false });
+        }
         for i in 0..N {
             let (o, n) = (format!("old {i}"), format!("new {i}"));
             fs::write(r.join(format!("usr/bin/p{i}")), &o).unwrap();
@@ -224,6 +232,7 @@ impl Mac {
         all.push(!self.root().join("usr/libexec/gone").exists());
         all.push(self.root().join(PARTS).exists());
         all.push(self.root().join(FIRMWARE).exists());
+        all.extend(PICTURE.map(|p| self.root().join(PICTURES).join(p).exists()));
         if !self.no_progress {
             all.extend(self.progress());
         }
@@ -431,6 +440,134 @@ fn the_folders_of_driver_parts_and_firmware_come_and_go() {
         assert!(!drivers.join("parts").exists());
         assert_eq!((drivers.exists(), firmware.exists()), (added, added));
     }
+}
+
+/// 0.2.0 has the small pictures of System Settings' Wallpaper page, in a folder that no version before has.
+#[test]
+fn the_folder_of_the_wallpapers_small_pictures_comes_and_goes() {
+    for added in [false, true] {
+        let m = Mac::new();
+        let d = m.root().join(PICTURES);
+        assert!(!d.exists());
+        m.ready();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!(fs::metadata(&d).unwrap().mode() & 0o777, 0o755);
+        for p in PICTURE {
+            assert_eq!(fs::read_to_string(d.join(p)).unwrap(), p);
+            assert_eq!(fs::metadata(d.join(p)).unwrap().mode() & 0o777, 0o644);
+        }
+        if added {
+            fs::write(d.join("theirs"), "").unwrap();
+        }
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert_eq!(m.version("undone"), "old");
+        assert_eq!(d.exists(), added);
+        assert!(d.parent().unwrap().exists());
+    }
+}
+
+/// The folder may be there: of an update that was given up or taken back, or because the person has added something.
+#[test]
+fn a_folder_of_small_pictures_that_is_there_already() {
+    let refused = |m: &Mac| m.run("a", None, |s| s.ready(&m.parts)).0.unwrap().unwrap_err();
+    // with the very file that comes and one of somebody else's: both are there after an undo too
+    let m = Mac::new();
+    let d = m.root().join(PICTURES);
+    fs::create_dir(&d).unwrap();
+    fs::write(d.join(PICTURE[0]), PICTURE[0]).unwrap();
+    fs::write(d.join("theirs"), "theirs").unwrap();
+    m.ready();
+    m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+    assert_eq!(m.version("after"), "new");
+    m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+    assert!(d.join(PICTURE[0]).exists() && !d.join(PICTURE[1]).exists());
+    assert_eq!(fs::read_to_string(d.join("theirs")).unwrap(), "theirs");
+    // another file under the name
+    let m = Mac::new();
+    let d = m.root().join(PICTURES);
+    fs::create_dir(&d).unwrap();
+    fs::write(d.join(PICTURE[0]), "another").unwrap();
+    assert!(refused(&m).contains("there already"));
+    assert_eq!(fs::read_to_string(d.join(PICTURE[0])).unwrap(), "another");
+    // a link in its place or on the way to it: nothing is written where it leads
+    for on_the_way in [false, true] {
+        let m = Mac::new();
+        let (d, away) = (m.root().join(PICTURES), m.root().join("Users/Shared"));
+        if on_the_way {
+            fs::remove_dir(d.parent().unwrap()).unwrap();
+            symlink(&away, d.parent().unwrap()).unwrap();
+        } else {
+            symlink(&away, &d).unwrap();
+        }
+        assert!(refused(&m).contains("folder is not where it should be"));
+        assert_eq!(fs::read_dir(&away).unwrap().count(), 0);
+    }
+    // a file in its place
+    let m = Mac::new();
+    fs::write(m.root().join(PICTURES), "x").unwrap();
+    assert!(refused(&m).contains(PICTURES));
+}
+
+/// Between making the folders and the files, and at any other change of getting ready: the old version goes on, and the
+/// next try gets there.
+#[test]
+fn a_cut_at_every_change_of_getting_ready() {
+    let all = {
+        let m = Mac::new();
+        m.run("a", None, |s| s.ready(&m.parts).unwrap()).1
+    };
+    let mut alone = 0;
+    for n in 0..all {
+        let m = Mac::new();
+        assert!(m.run("a", Some(n), |s| s.ready(&m.parts).unwrap()).0.is_none());
+        let d = m.root().join(PICTURES);
+        if d.exists() {
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "cut before change {n} of {all}");
+            alone += 1;
+        }
+        starts(&m, BootFiles::Old);
+        assert_eq!(m.version("cut"), "old", "cut before change {n} of {all}");
+        m.ready();
+        m.run("b", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!(m.version("again"), "new", "cut before change {n} of {all}");
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert!(!d.exists(), "cut before change {n} of {all}");
+    }
+    assert!(alone > 0);
+}
+
+/// A disk that gets full at any point of getting ready: said, the old version goes on, and with room again it works.
+/// Needs a small disk of its own: `unshare -rm sh -c 'mount -t tmpfs -o nr_inodes=500 x DIR; TMPDIR=DIR PROGRAM --ignored a_full_disk'`
+#[test]
+#[ignore = "fills the disk of TMPDIR"]
+fn a_full_disk_while_getting_ready() {
+    let (mut without, mut alone) = (0, 0);
+    for free in 0.. {
+        let m = Mac::new();
+        let d = m.root().join(PICTURES);
+        let fill = m.root().join("fill");
+        fs::create_dir(&fill).unwrap();
+        let n = (0..1_000_000).find(|i| fs::write(fill.join(i.to_string()), "").is_err()).unwrap();
+        (0..free).for_each(|i| fs::remove_file(fill.join((n - 1 - i).to_string())).unwrap());
+        let done = m.run("a", None, |s| s.ready(&m.parts)).0.unwrap();
+        fs::remove_dir_all(&fill).unwrap();
+        assert_eq!(m.version("full"), "old", "{free} free");
+        if d.exists() {
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        }
+        if done.is_ok() {
+            break;
+        }
+        assert!(done.unwrap_err().contains("No space left"));
+        if d.exists() { alone += 1 } else { without += 1 }
+        starts(&m, BootFiles::Old);
+        m.ready();
+        m.run("b", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!(m.version("again"), "new", "{free} free");
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert!(!d.exists());
+    }
+    assert!(without > 0 && alone > 0, "{without} without the folder, {alone} with it");
 }
 
 #[test]

@@ -127,12 +127,17 @@ const DRIVER_FILES: [&str; 3] = ["/Library/Anathema/Drivers/parts/parts.tgz", "/
 /// a card that is put in later starts without a download.
 const FIRMWARE_FILES: [&str; 2] = ["/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt"];
 
+/// The small pictures of the wallpapers on System Settings' Wallpaper page, there since 0.2.0: Apple's, each Mac takes them
+/// from Apple's download.
+const THUMBNAILS: &str = "/System/Library/Desktop Pictures/.thumbnails";
+
 /// The only folders an update makes, for the files right in them; an outer one first.
-const FOLDERS: [&str; 3] = ["/Library/Anathema/Drivers", "/Library/Anathema/Drivers/parts", "/Library/Anathema/Firmware"];
+const FOLDERS: [&str; 4] = ["/Library/Anathema/Drivers", "/Library/Anathema/Drivers/parts", "/Library/Anathema/Firmware", THUMBNAILS];
 
 /// Those that have to be there for one of these files.
 fn folders<'a>(files: impl Iterator<Item = &'a str> + Clone) -> impl DoubleEndedIterator<Item = &'static str> {
-    FOLDERS.into_iter().filter(move |d| files.clone().any(|p| (DRIVER_FILES.contains(&p) || FIRMWARE_FILES.contains(&p)) && Path::new(p).starts_with(d)))
+    let one = |p: &str| DRIVER_FILES.contains(&p) || FIRMWARE_FILES.contains(&p) || Path::new(p).parent() == Some(Path::new(THUMBNAILS));
+    FOLDERS.into_iter().filter(move |d| files.clone().any(|p| one(p) && Path::new(p).starts_with(d)))
 }
 
 /// What this helper takes away by itself when it finds it: the programs root ran from /usr/local and the installer
@@ -690,8 +695,12 @@ impl System<'_> {
         let dir = self.prepared(&parts.version);
         let root = fs::canonicalize(self.paths.system("/")).map_err(fe)?;
         for d in folders(parts.files.iter().filter(|p| p.new.is_some()).map(|p| p.path.as_str())) {
-            let d = self.paths.system(d);
+            let (name, d) = (d, self.paths.system(d));
             if fs::symlink_metadata(&d).is_err() {
+                // the same as for a file: a link on the way would lead somewhere else
+                if fs::canonicalize(d.parent().unwrap()).ok() != Some(root.join(name[1..].rsplit_once('/').unwrap().0)) {
+                    return Err(format!("{name}: its folder is not where it should be"));
+                }
                 (self.before_write)();
                 fs::create_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
                 fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).map_err(fe)?;
