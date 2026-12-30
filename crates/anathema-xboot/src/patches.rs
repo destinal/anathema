@@ -70,7 +70,7 @@ pub const KPUTC_SITE_PA: u64 = 0xab_fabb;
 pub const KPUTC_SITE_BYTES: [u8; 7] = [0x48, 0x8b, 0x15, 0xce, 0xce, 0x59, 0x00];
 pub const PE_KPUTC_PA: u64 = 0x105_c990;
 // zero padding at the end of __TEXT on 27.3 (0xc4d200..0xc4d700); the loader's other users of that page start
-// at 0xc4d700
+// at 0xc4d700. tools/m27/panic_cpus fills what is behind this cave in its diagnostic kernels
 pub const KPUTC_CAVE_PA: u64 = 0xc4_d200;
 
 // applied only when \\anathema\\xpatch-amd exists or on AuthenticAMD CPUs: the kernel's cpu
