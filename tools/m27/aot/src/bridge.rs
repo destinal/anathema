@@ -61,6 +61,8 @@ const VA_INT: &[(&str, usize)] = &[
     // same shape (reference or unique id instead of the pid; by_uniqueid has one more fixed argument)
     ("sandbox_check_by_reference", 3),
     ("sandbox_check_by_uniqueid", 4),
+    // perl's XSUB.h: (key, interpreter or CV, file, [items, ax,] api version, module version); see perl.rs
+    ("Perl_xs_handshake", 3),
 ];
 
 const RECT: &str = "{CGRect={CGPoint=dd}{CGSize=dd}}";
