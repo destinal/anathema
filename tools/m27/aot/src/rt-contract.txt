@@ -313,6 +313,7 @@ aot_abi.c T _aot_call_swiftpkxi
 aot_abi.c T _aot_call_swiftxi
 aot_abi.c T _aot_call_vafmt
 aot_abi.c T _aot_call_valist
+aot_abi.c T _aot_cm_class
 aot_abi.c T _aot_enter_typed_c
 aot_abi.c T _aot_ffi_call
 aot_abi.c T _aot_ffi_closure_alloc
