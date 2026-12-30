@@ -96,6 +96,12 @@ fn ask<W: World>(e: &Engine<W>, peer: &Peer, head: &Value, input: &mut dyn Read,
             tell("checking");
             e.check(peer, &name, sent)
         }
+        "check-listed" => {
+            tell("receiving");
+            let (_, sent) = Files::receive(head, input).map_err(|n| Bad(if n.code == "too-big" { "too-big" } else { "bad-request" }, json!({"detail": n.names.join(" ")})))?;
+            tell("checking");
+            e.check_listed(peer, sent)
+        }
         "firmware" => {
             // before 75 MB are taken from somebody who may not add them
             e.admin(peer)?;

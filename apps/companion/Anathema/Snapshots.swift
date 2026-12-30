@@ -41,7 +41,8 @@ enum Snapshots {
             let other = Demo(); other.go(.drivers)
             await save(DriversPage().formStyle(.grouped).environment(other).environment(log), CGSize(width: 508, height: 900), after: 0.5, folder, "Drivers with test")
             UserDefaults.standard.removeObject(forKey: "showTestDrivers")
-            other.look(at: other.needs(withTest: true)[0].drivers[0], for: other.needs(withTest: true)[0].part)
+            other.look(at: other.needs(withTest: true)[0].drivers[0])
+            while other.lookingAt?.isReading == true { try? await Task.sleep(for: .milliseconds(20)) }
             for (i, looking) in [other.lookingAt!, .found(files[2]), .found(files[4])].enumerated() {
                 await save(DriverSheet(looking: looking).environment(other), nil, after: 0.4, folder, "Drivers sheet \(i + 1)")
             }

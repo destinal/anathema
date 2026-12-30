@@ -31,7 +31,12 @@ public struct DriverState: Decodable, Sendable, Equatable {
         public var reason: String?
         public var running: Bool
         public var since: String?
+        /// Whether a part of this PC is using it. Nil when that isn't known.
+        public var inUse: Bool?
+        /// Who runs the part in this start: this driver, or the one it was to stand in for.
+        public var deviceHas: Holder?
     }
+    public struct Holder: Decodable, Sendable, Equatable { public var id, name: String }
     public struct BuiltIn: Decodable, Sendable, Equatable {
         public var id, name, version: String
         public var inUse: Bool?
@@ -62,6 +67,8 @@ public struct DriverState: Decodable, Sendable, Equatable {
     public var thisStart: String?
     public var drivers: [Added]
     public var notice: Notice?
+    /// The start the service wrote this in.
+    public var session: String?
     public var builtin: [BuiltIn]?
     public var leftOut: LeftOut?
 
@@ -72,6 +79,12 @@ public struct DriverState: Decodable, Sendable, Equatable {
         return parse(data)
     }
 
+    /// The driver that waited to be tried and that the answer to `try` says was pushed out, if one was.
+    public static func replacedWaiting(answer: Data) -> String? {
+        let said = try? JSONSerialization.jsonObject(with: answer) as? [String: Any]
+        return (said?["replaced_waiting"] as? String).map(shown)
+    }
+
     /// Nil for anything but a whole answer of version 1.
     public static func parse(_ data: Data) -> DriverState? {
         guard var state = try? DriverService.decoder.decode(DriverState.self, from: data), state.v == 1 else { return nil }
@@ -79,6 +92,8 @@ public struct DriverState: Decodable, Sendable, Equatable {
             var d = $0; d.name = shown(d.name); d.version = shown(d.version); d.file = shown(d.file)
             let signer = d.maker?.signer.map(shown)
             d.maker?.signer = signer
+            let holder = d.deviceHas.map { Holder(id: $0.id, name: shown($0.name)) }
+            d.deviceHas = holder
             return d
         }
         state.builtin = state.builtin?.map { var b = $0; b.name = shown(b.name); b.version = shown(b.version); return b }
@@ -162,6 +177,8 @@ public final class DriverCall: @unchecked Sendable {
 public struct DriverService: Sendable {
     public var socketPath: String
     public var stateFile: URL
+    /// How long the service has to say anything at all, for `answers`.
+    public var patience: Duration = .seconds(5)
 
     public init(socketPath: String = "/var/run/net.summyt.anathema.driver.sock",
                 stateFile: URL = URL(filePath: "/Library/Anathema/Drivers/state.json")) {
@@ -184,6 +201,21 @@ public struct DriverService: Sendable {
     public func state() -> DriverState? {
         guard let data = try? Data(contentsOf: stateFile), data.count < 1 << 20 else { return nil }
         return DriverState.parse(data)
+    }
+
+    /// Whether something answers behind the socket. It is asked for something it turns down at once, so nothing is read for
+    /// it and no other request is waited for. Refused, closed without a word and silence all mean no.
+    public func answers() async -> Bool {
+        let call = DriverCall(), limit = patience
+        let tired = Task { try await Task.sleep(for: limit); call.cancel() }
+        defer { tired.cancel() }
+        do {
+            _ = try await ask(["do": "hello"], call: call)
+            return true
+        } catch {
+            // the codes of this side for a connection that came to nothing; any other one is the service's answer
+            return (error as? DriverFault).map { !["internal", "cancelled"].contains($0.code) } ?? false
+        }
     }
 
     public struct File: Sendable, Equatable {

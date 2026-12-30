@@ -1,4 +1,5 @@
 #if DEBUG
+import AnathemaEngine
 import SwiftUI
 
 /// The made up PC: a model on a source that knows nothing real. The tests, the previews and the Demo menu use it.
@@ -79,7 +80,7 @@ final class DemoSource: PCSource {
             BuiltInDriver(name: "Sound", about: "Realtek and other sound chips", version: "0.1.2", running: true),
             BuiltInDriver(name: "Touchpads", about: "Touchpads in laptops", version: "0.1.2", running: false),
         ]
-        f.driverList = DriverList.read(Self.driverList)
+        f.driverOffers = Self.offers
         return (f, .fine)
     }
 
@@ -92,14 +93,22 @@ final class DemoSource: PCSource {
         DriverFile(name: "\($0.code).kext", identifier: "org.example.\($0.code)", version: "1.0", fileName: "\($0.code).zip", maker: nil, bytes: 100_000, verdict: .refused($0))
     }
 
-    /// In the form the real list has.
-    static let driverList = Data(#"""
-    {"format": 1, "drivers": [
-      {"id": "org.example.bcmwifi", "name": "Broadcom Wi-Fi", "version": "0.4", "maker": "Example Maker", "about": "Connects to WPA2 networks. Sleep isn't finished.", "licence": "BSD-3-Clause", "macos": "26C62", "hardware": ["pci:14e4:4359", "pci:14e4:43a0"], "level": "approved", "tested": [{"pc": "Dell OptiPlex 9020", "hardware": "pci:14e4:4359"}, {"pc": "ThinkPad T440p", "hardware": "pci:14e4:4359"}], "checkedBy": ["Reader One", "Reader Two"], "folder": "drivers/bcmwifi"},
-      {"id": "org.example.hd4600", "name": "Intel Graphics", "version": "0.2", "maker": "Example Maker", "about": "Smooth animations and a second screen.", "licence": "BSD-3-Clause", "macos": "26C62", "hardware": ["pci:8086:0412", "pci:8086:0416"], "level": "test", "tested": [{"pc": "Dell OptiPlex 9020", "hardware": "pci:8086:0412"}], "checkedBy": ["Reader One"], "folder": "drivers/hd4600"},
-      {"id": "org.example.rtl8821", "name": "Realtek Wi-Fi", "version": "0.1", "maker": "Somebody", "about": "Finds networks.", "licence": "BSD-3-Clause", "macos": "26C62", "hardware": ["pci:10ec:c821"], "level": "test", "tested": [], "checkedBy": ["Reader One"], "folder": "drivers/rtl8821"}
-    ]}
-    """#.utf8)
+    static let offers = [
+        DriverOffer(driver: ListedDriver(file: "BroadcomWiFi.kext.tar", name: "Broadcom Wi-Fi", version: "0.4", about: "Connects to WPA2 networks. Sleep isn't finished.", bytes: 1_800_000),
+                    parts: ["pci:14e4:4359", "pci:14e4:43a0"]),
+        DriverOffer(driver: ListedDriver(file: "IntelGraphics.kext.tar", name: "Intel Graphics", version: "0.2", about: "Smooth animations and a second screen.", level: .test, bytes: 9_400_000),
+                    parts: ["pci:8086:0412", "pci:8086:0416"]),
+    ]
+
+    func inspect(_ offer: DriverOffer) async -> DriverFile {
+        try? await Task.sleep(for: .milliseconds(700))
+        let part = first.facts.hardware.first { $0.hardwareID.map(offer.parts.contains) == true }
+        var file = DriverFile(name: offer.driver.name, identifier: "org.example.\(offer.driver.file)", version: offer.driver.version, fileName: offer.driver.file,
+                              maker: nil, bytes: Int64(offer.driver.bytes), verdict: part.map { .fits($0.model) } ?? .unknown)
+        file.listed = offer.driver
+        file.fromAnathema = true
+        return file
+    }
 
     func inspect(_ url: URL) async -> DriverFile {
         try? await Task.sleep(for: .milliseconds(700))

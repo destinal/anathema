@@ -17,6 +17,8 @@ public struct PCReading: Sendable, Equatable {
     public var memoryUsed: Int64?
     public var drive: Int64?
     public var parts: [ReadPart] = []
+    /// Every chip that works, as "pci:14e4:4359", also one that has no row of its own in `parts`.
+    public var chipsInUse: Set<String> = []
     public var macOS: String?
     /// The installed system, as people are told it. Nil on a Mac without Anathema.
     public var anathema: String?
@@ -72,6 +74,7 @@ public enum PCEngine {
         r.drive = startDriveSize()
         r.parts = parts(from: Parts.all(snapshot))
         fillFromMac(&r.parts)
+        r.chipsInUse = chipsInUse(Parts.all(snapshot))
         r.macOS = info.macOSVersion == SystemInfo.unknown ? nil : info.macOSVersion
         r.anathema = info.install.map { InstallInfo.shown($0.system) }
         r.system = info.install?.system
@@ -84,6 +87,12 @@ public enum PCEngine {
 
     // MARK: parts
 
+    static func chipsInUse(_ all: [Part]) -> Set<String> {
+        Set(all.filter { $0.state == .working }.map(hardwareID))
+    }
+
+    private static func hardwareID(_ part: Part) -> String { "\(part.bus.lowercased()):\(part.id)" }
+
     /// One row per kind the app shows. Of several chips the one that works best speaks for the kind.
     static func parts(from all: [Part]) -> [ReadPart] {
         func best(_ kind: PartKindName, _ as_: ReadPart.Kind) -> ReadPart? {
@@ -93,7 +102,7 @@ public enum PCEngine {
                 case .unaccelerated: .partly
                 case .unsupported: .notYet
                 }
-                return ReadPart(as_, part.bus == "USB" ? "USB adapter" : part.name, state, hardware: "\(part.bus.lowercased()):\(part.id)")
+                return ReadPart(as_, part.bus == "USB" ? "USB adapter" : part.name, state, hardware: hardwareID(part))
             }.min { $0.state.rawValue < $1.state.rawValue }
         }
         return [best(.graphics, .graphics), best(.wifi, .wifi), best(.wired, .cable), best(.sound, .sound),

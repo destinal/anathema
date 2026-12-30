@@ -2,6 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- anathema-driver's window after login opens the app for its question only when this says there is a page for it. -->
+	<key>AnathemaDriversPage</key>
+	<integer>1</integer>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Anathema asks macOS to restart after an update is installed.</string>
 	<key>NSAppTransportSecurity</key>

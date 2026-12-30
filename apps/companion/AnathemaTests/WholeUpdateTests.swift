@@ -57,6 +57,7 @@ import Testing
         let model = PCModel(source: source)
         var reading = PCReading()
         (reading.system, reading.anathema, reading.drivers, reading.macOS) = ("0.1.3", "0.1.3", "0.1.3", "27.3")
+        reading.loader = "0.1.3"
         model.facts = RealSource.facts(from: reading, appVersion: "0.1.3")
         model.situation = .fine
         source.loaded(model)
