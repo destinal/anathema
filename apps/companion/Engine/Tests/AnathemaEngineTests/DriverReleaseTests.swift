@@ -84,6 +84,35 @@ final class DriverReleaseTests: XCTestCase {
         } catch {}
     }
 
+    /// The file arrived, and it isn't what was signed: not the connection's fault. A connection that fails stays one.
+    func testADamagedDownloadIsToldApartFromNoNetwork() async throws {
+        let feed = Feed()
+        try release(feed)
+        let drivers = PCDrivers(updates: feed.updates)
+        let found = await drivers.newest()
+        let listed = try XCTUnwrap(found)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("release-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func code(_ from: PCDrivers) async -> String? {
+            do { _ = try await from.download(listed.drivers[0], of: listed, into: folder); return nil }
+            catch { return (error as? DriverFault)?.code ?? "not the file" }
+        }
+        let good = feed.files
+        // one byte changed, too short, too long, another signature
+        for (name, bytes) in [("Net.kext.tar", Data("A driver's tar".utf8)), ("Net.kext.tar", Data("a driver".utf8)),
+                              ("Net.kext.tar", driver + Data("x".utf8)), ("manifest.json.sig", Data("AAAA".utf8))] {
+            feed.files = good
+            feed.files["drivers-v1.0.0/\(name)"] = bytes
+            let said = await code(drivers)
+            XCTAssertEqual(said, "damaged-download", "\(name), \(bytes.count) bytes")
+        }
+        feed.files = good
+        var offline = feed.updates
+        offline.downloads = DownloadTransport { _ in throw URLError(.notConnectedToInternet) }
+        let unreachable = await code(PCDrivers(updates: offline))
+        XCTAssertEqual(unreachable, "not the file")
+    }
+
     func testMatchRules() {
         var pc = PCHardware()
         pc.pci = [.init(vendor: "10ec", device: "8125", subsystem: "1043:87d7")]

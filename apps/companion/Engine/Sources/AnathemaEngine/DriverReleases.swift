@@ -68,10 +68,19 @@ public struct PCDrivers: Sendable {
         return release
     }
 
-    /// Downloads this one driver into the new folder `dir`. Returns what the driver service is sent.
+    /// Downloads this one driver into the new folder `dir`. Returns what the driver service is sent. What arrived and
+    /// isn't what was signed is a `DriverFault` "damaged-download": nothing is wrong with the connection then.
     public func download(_ driver: ListedDriver, of release: DriverRelease, into dir: URL) async throws -> [DriverService.File] {
-        _ = try await stager.stage(assets: release.assets, expectedVersion: release.version, installed: nil, kind: SystemUpdate.driversKind,
-                                   into: dir, only: [driver.file]) { _ in }
+        do {
+            _ = try await stager.stage(assets: release.assets, expectedVersion: release.version, installed: nil, kind: SystemUpdate.driversKind,
+                                       into: dir, only: [driver.file]) { _ in }
+        } catch let error as StageError {
+            switch error {
+            case .signature, .manifest, .versionMismatch, .hashMismatch, .sizeMismatch, .tooLarge:
+                throw DriverFault("damaged-download", detail: error.technical)
+            default: throw error
+            }
+        }
         try release.cleared?.write(into: dir)
         return try [SystemUpdate.manifestName, SystemUpdate.signatureName, RevocationList.listName, RevocationList.signatureName, driver.file].map { name in
             let url = dir.appendingPathComponent(name)

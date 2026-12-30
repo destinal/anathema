@@ -417,6 +417,20 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(file?.usable == false && file?.fromAnathema == false)
     }
 
+    @Test func aDamagedDownloadDoesNotBlameTheInternet() async {
+        let damaged = "The file from Anathema is damaged. Try again later."
+        let network = "It couldn't be downloaded. Check your internet connection and try again."
+        for (thrown, sentence) in [(DriverFault("damaged-download") as any Error, damaged), (URLError(.notConnectedToInternet), network)] {
+            let model = offering(FakeService(answer: nil).service, release: released)
+            (model.source as! RealSource).downloadDriver = { _, _, _ in throw thrown }
+            await model.openDrivers()
+            guard let offer = model.offers(withTest: false).first else { Issue.record("no offer"); return }
+            let file = await model.source.inspect(offer)
+            guard case .refused(let why) = file.verdict else { Issue.record("not refused"); return }
+            #expect(why.sentence == sentence)
+        }
+    }
+
     @Test func anOlderServiceSaysAnathemaHasToBeUpdated() async {
         let (file, _) = await looked(at: #"{"v":1,"ok":false,"code":"bad-request","detail":"unknown request check-listed"}"#, expect: 0)
         guard case .refused(let why) = file?.verdict else { Issue.record("not refused"); return }

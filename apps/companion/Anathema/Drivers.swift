@@ -27,6 +27,7 @@ struct DriverRefusal: Equatable, Hashable {
         "cannot-join": "It can't be fitted into this version of macOS.",
         "update-first": "Anathema has to be updated first. Then this driver can be tried.",
         "download": "It couldn't be downloaded. Check your internet connection and try again.",
+        "damaged-download": "The file from Anathema is damaged. Try again later.",
         "list-bad": "It couldn't be checked that this driver is from Anathema, so nothing was added.",
         "list-old": "This PC has seen a newer list of drivers. Try again later.",
         "list-withdrawn": "This driver was withdrawn.",
@@ -49,6 +50,7 @@ enum DriverTrouble {
     static func sentence(_ code: String, neededMB: Int? = nil, freeMB: Int? = nil, canGoBack: Bool = false) -> String {
         switch code {
         case "descriptions-full": "There is no room for another driver. Remove one first."
+        case "damaged-download": "The file from Anathema is damaged. Try again later."
         case "password": "The password wasn't accepted. Try again."
         case "not-admin": "Only an administrator of this PC can add, keep or remove drivers."
         case "check-first": "Too much time has passed since the file was looked at. Add it again."
