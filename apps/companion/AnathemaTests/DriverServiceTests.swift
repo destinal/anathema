@@ -331,6 +331,23 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(await asking.value == "cancelled")
     }
 
+    /// The service's whole answer about a file it can't unpack: nothing but the reason.
+    @Test func aFileThatCannotBeUnpackedSaysWhy() async throws {
+        let zip = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).zip")
+        try Data("no zip".utf8).write(to: zip)
+        defer { try? FileManager.default.removeItem(at: zip) }
+        for code in ["damaged", "several", "none", "not-a-driver", "too-big"] {
+            let answer = #"{"v":1,"ok":true,"sha256":null,"drivers":[],"refused":{"code":"\#(code)","count":1,"names":["a reason"]}}"#
+            let fake = FakeService(answer: Data((answer + "\n").utf8), expect: 6)
+            let file = await source(fake.service).inspect(zip)
+            guard case .refused(let why) = file.verdict else { Issue.record("\(code): not refused"); continue }
+            #expect(why.code == code && why.sentence == DriverRefusal.sentences[code] && !file.usable)
+            #expect(file.name == zip.lastPathComponent)
+        }
+        // one that isn't refused has to say everything
+        #expect(DriverCheck.parse(Data(#"{"v":1,"ok":true,"sha256":null,"drivers":[],"refused":null}"#.utf8)) == nil)
+    }
+
     @Test func aFileThatIsNoDriverIsNotSent() async throws {
         let text = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).txt")
         try Data("hello".utf8).write(to: text)
