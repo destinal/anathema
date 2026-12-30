@@ -676,8 +676,9 @@ static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int gen
             *(k->how == HOW_X86 || (k->how == HOW_OWN && k->t->form == FORM_X86) ? &x86 : k->how == HOW_ARM || k->t->form == FORM_ARM ? &arm : &mixed) += 1;
         }
         // The witnesses about inhabitants are always the program's, which go by arm64 rules for the fields the compiler knew.
-        if (arm || mixed || (string && known)) {
-            int apart = t->kind == K_PROD || (t->kind == K_MULTI && !t->s[0].ncommon && !t->s[1].ncommon); // no tag inside the payload
+        // By a string the runtime copies an empty Optional of a dependent type as plain bytes, too: nobody else would convert it.
+        int apart = t->kind == K_PROD || (t->kind == K_MULTI && !t->s[0].ncommon && !t->s[1].ncommon); // no tag inside the payload
+        if (arm || mixed || (string && (known || (x86 && apart && (!e->can_wrap || e->can_wrap(md)))))) {
             if ((!apart && (x86 || mixed || string)) || (e->can_wrap && !e->can_wrap(md))) return bad(SWL_MIXED);
             t->form = !arm && !mixed ? FORM_X86 : apart ? FORM_MIXED : FORM_ARM, t->wrapped = 1;
         }
