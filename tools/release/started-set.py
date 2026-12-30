@@ -100,7 +100,7 @@ def homeless(before_all, new):
 def apples(q, mode, start):
     """Is this new file one that each Mac takes from Apple's package? Only a picture right in that folder; that it is the one
     in the package shows when the trial makes it, and check-kit.py compares the hashes."""
-    return os.path.dirname(q) == THUMBNAILS and mode == 0o644 and start[4:8] == b"ftyp"
+    return os.path.dirname(q) == THUMBNAILS and mode == 0o644 and (start[4:8] == b"ftyp" or start[:3] == b"\xff\xd8\xff")  # HEIC, JPEG
 
 
 def another_kind(was, n):

@@ -270,7 +270,7 @@ class Folders(unittest.TestCase):
         self.assertEqual({a or s.THUMBNAILS for a, _ in made}, {os.path.dirname(q) for q in s.PARTS + s.FIRMWARE} | {"/Library/Anathema/Drivers", s.THUMBNAILS})
 
     def test_only_pictures_right_in_it_come_from_apple(self):
-        for q, mode, first, good in (("/a b.heic", 0o644, b"\0\0\0\x24ftypheic", True), ("/a.heic", 0o755, b"\0\0\0\x24ftypheic", False), ("/x/a.heic", 0o644, b"\0\0\0\x24ftypheic", False),
+        for q, mode, first, good in (("/a b.heic", 0o644, b"\0\0\0\x24ftypheic", True), ("/a.jpg", 0o644, b"\xff\xd8\xff\xe0\0\x10JF", True), ("/a.heic", 0o755, b"\0\0\0\x24ftypheic", False), ("/x/a.heic", 0o644, b"\0\0\0\x24ftypheic", False),
                                      ("/a", 0o644, b"\xcf\xfa\xed\xfe", False), ("/a", 0o644, b"\xca\xfe\xba\xbe", False), ("/a", 0o644, b"#!/bin/sh", False)):
             self.assertEqual(s.apples(s.THUMBNAILS + q, mode, first), good, (q, mode, first))
         self.assertFalse(s.apples("/System/Library/Desktop Pictures/a.heic", 0o644, b"\0\0\0\x24ftypheic"))
