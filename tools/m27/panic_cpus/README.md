@@ -32,7 +32,7 @@ For a test boot
    checksum and stops at the changed one.
 
 After a panic, let the PC start **the same loader** again, with no power-off and no other system in
-between. Then save `kernel-prev.log` (or `report.txt`) from `\anathema` before another start
+between. Then save `kernel-prev.log` (or `report.txt`, or `panic.txt` if your loader writes one) from `\anathema` before another start
 replaces it, and run
 
 ```sh

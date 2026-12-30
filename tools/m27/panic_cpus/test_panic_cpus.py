@@ -200,6 +200,18 @@ class Capture(unittest.TestCase):
         self.assertFalse(pc.decode(log)[3])
         self.assertTrue(pc.decode(log[:-60])[3])
 
+    def test_panic_txt(self):
+        self.invoke()
+        self.invoke(2, 9)
+        raw = self.log()
+        text = raw.split(b"buffer ==\n")[1].split(b"\n== kprintf")[0]
+        # xboot's panic_report: a heading, the trimmed text, one line end
+        log = b"# Anathema: the last kernel panic\nSaved by anathema-xboot 0.2.0.\n\n" + text.strip() + b"\n"
+        self.assertEqual(pc.decode(log), pc.decode(raw))
+        self.assertFalse(pc.decode(log)[3])
+        self.assertTrue(pc.decode(log[:-1])[3])
+        self.assertTrue(pc.decode(log[:-60])[3])
+
     def test_loader_leaves_our_places_alone(self):
         ours = [(pc.CAVE, pc.CAVE + len(pc.assemble()))] + [(s, s + 5) for s, _ in pc.SITES]
         taken = []

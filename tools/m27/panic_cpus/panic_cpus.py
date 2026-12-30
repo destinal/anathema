@@ -27,6 +27,7 @@ SECTIONS = (
     (b"\n== panic / debug buffer ==\n", b"\n== kprintf (serial) ==\n"),
     (b"\n## Panic text\n```\n", b"\n```\n"),
 )
+PANIC_TXT = b"# Anathema: the last kernel panic\n"
 
 
 def branch(site, target, opcode=0xe8):
@@ -78,6 +79,8 @@ def decode(log):
     panic, footer, _ = log.rpartition(start)[2].partition(end)
     if start == SECTIONS[1][0] and footer:
         panic += b"\n"  # report.txt trims the end of the text
+    if log.startswith(PANIC_TXT):
+        panic, footer = log, log.endswith(b"\n")  # panic.txt is nothing but this text, up to its last line
     pos = panic.find(b"\nPC1W:")
     if pos < 0:
         raise ValueError("no PC1 wait record in panic buffer")
