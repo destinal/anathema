@@ -61,7 +61,7 @@ mod uefi_app {
     };
     use core::fmt::Write;
     use anathema_xboot::patches::{
-        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, f16c_patches, patches_out_of_place, intel_needs_cpuid_spoof, spoof_model, intel_low_power, core_count_patches, LOW_POWER_PATCHES, HASWELL, WESTMERE, intel_takes_msr_patches, intel_topology, tsc_leaf15_patch, IntelCpu, IntelTopology, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
+        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, f16c_patches, patches_out_of_place, intel_needs_cpuid_spoof, spoof_model, intel_low_power, core_count_patches, LOW_POWER_PATCHES, HASWELL, WESTMERE, intel_takes_msr_patches, intel_topology, tsc_leaf15_patch, IntelCpu, IntelTopology, amd_topology_from_cpuid, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
         commpage_enter_blob_fits, loadkexts_blob_fits, patch_tsc_ratio_site,
         relocate_marker_cave_in_place, relocate_placeholder, COMMPAGE_ENTER_PLACEHOLDER,
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, qtn_wait_ms, write_qtn_mailbox, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
@@ -482,25 +482,10 @@ mod uefi_app {
     }
 
     fn read_amd_topology() -> AmdTopology {
-        use core::arch::x86_64::{__cpuid, __cpuid_count};
-        let max = __cpuid(0x8000_0000).eax;
-        let threads = if max >= 0x8000_0008 { (__cpuid(0x8000_0008).ecx & 0xff) + 1 } else { 1 };
-        let per_core = if max >= 0x8000_001e { (__cpuid(0x8000_001e).ebx >> 8 & 0xff) + 1 } else { 1 };
-        // leaf 0x8000001d lists the caches like intel's leaf 4: take the one of the highest level
-        let (mut level, mut llc) = (0, 1);
-        if max >= 0x8000_001d {
-            for i in 0..8 {
-                let eax = __cpuid_count(0x8000_001d, i).eax;
-                if eax & 0x1f == 0 {
-                    break;
-                }
-                if eax >> 5 & 7 >= level {
-                    level = eax >> 5 & 7;
-                    llc = (eax >> 14 & 0xfff) + 1;
-                }
-            }
-        }
-        amd_topology(threads, per_core, llc)
+        amd_topology_from_cpuid(|leaf, sub| {
+            let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+            [r.eax, r.ebx, r.ecx, r.edx]
+        })
     }
 
 
@@ -2832,8 +2817,9 @@ mod uefi_app {
         };
         if let Some(t) = topo {
             println!(
-                "amd cpu detected: {} cores, {} threads, {} threads per last level cache",
-                t.cores, t.threads, t.llc_threads
+                "amd cpu detected: {} cores, {} threads, {} threads per last level cache{}",
+                t.cores, t.threads, t.llc_threads,
+                if t.id_threads == t.threads { "" } else { ", no cache leaf: every thread counts as a core with its own" }
             );
         }
         let want_intel_spoof = intel_unknown;
