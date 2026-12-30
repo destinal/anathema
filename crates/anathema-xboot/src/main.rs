@@ -45,6 +45,8 @@ mod uefi_app {
     use anathema_xboot::{commpage, tsc};
     use anathema_xboot::twin;
     use anathema_xboot::pci64;
+    #[cfg(feature = "xtx-bar32")]
+    use anathema_xboot::pci64::bar32::preserve;
     use anathema_xboot::rebar::{self, Config as _};
     use anathema_xboot::screens;
     use anathema_xboot::xhci;
@@ -784,6 +786,65 @@ mod uefi_app {
     fn bar32_sample() -> Result<pci64::bar32::Sample, &'static str> {
         let (ecam, first, last) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0).ok_or("no segment 0 MCFG")?;
         pci64::bar32::sample(&mut EcamPci { ecam, first }, first, last)
+    }
+
+    #[cfg(feature = "xtx-bar32")]
+    fn stop_bar32(reason: &str) -> Status {
+        let stop = stops::Stop {
+            happened: "The one-time XTX memory test stopped before USB handoff.",
+            todo: &["Restart with the normal boot files. The test arguments have already been consumed."],
+        };
+        fail(&stop, &alloc::format!("BAR32 STOP: {reason}"))
+    }
+
+    #[cfg(feature = "xtx-bar32")]
+    #[derive(Clone, Copy)]
+    struct TrialGop {
+        handle: uefi::Handle,
+        width: usize,
+        height: usize,
+        stride: usize,
+        format: uefi::proto::console::gop::PixelFormat,
+        capacity: usize,
+    }
+
+    // Reopen the same GOP used for boot_args.Video. Unlike the normal boot
+    // display hint, this check must never borrow another handle's PCI path.
+    #[cfg(feature = "xtx-bar32")]
+    fn bar32_picture(
+        keep: &pci64::bar32::Sample,
+        selected: Option<TrialGop>,
+        expected_path: Option<&[u8]>,
+        fb: Option<(u64, u64)>,
+    ) -> Result<preserve::Display, &'static str> {
+        use uefi::proto::console::gop::GraphicsOutput;
+        let TrialGop { handle, width, height, stride, format, capacity } = selected.ok_or("no boot picture")?;
+        let path = raw_device_path(handle).and_then(|p| anathema_xboot::dt::display_pci_path(&p)).ok_or("no GOP PCI path")?;
+        if Some(path.as_slice()) != expected_path {
+            return Err("boot display path changed");
+        }
+        let mut matches = boot::find_handles::<PciIoLocation>().map_err(|_| "no PCI handles")?.into_iter()
+            .filter(|&h| raw_device_path(h).as_deref() == Some(path.as_slice()));
+        let card = matches.next().ok_or("no PCI handle for GOP")?;
+        if matches.next().is_some() {
+            return Err("ambiguous GOP path");
+        }
+        let mut io = protocol::<PciIoLocation>(card).ok_or("no PCI protocol")?;
+        let location = pci_location_and_segment(&mut io).ok_or("no GOP PCI location")?;
+        let mut gop = protocol::<GraphicsOutput>(handle).ok_or("GOP missing at readback")?;
+        let info = gop.current_mode_info();
+        if info.resolution() != (width, height) || info.stride() != stride ||
+            info.pixel_format() != format {
+            return Err("GOP mode changed or unsupported");
+        }
+        let mut frame = gop.frame_buffer();
+        let used = preserve::picture_bytes(width, height, stride).ok_or("invalid GOP geometry")?;
+        let picture = (frame.as_mut_ptr() as u64, used);
+        if fb != Some(picture) || frame.size() != capacity {
+            return Err("GOP framebuffer moved");
+        }
+        let (ecam, first, last) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0).ok_or("no segment 0 MCFG")?;
+        preserve::display(&mut EcamPci { ecam, first }, first, last, keep, location, picture, frame.size() as u64)
     }
 
     /// End of the RAM below 4 GiB, and what the memory map has besides RAM and devices
@@ -2643,14 +2704,39 @@ mod uefi_app {
         };
         let args = left_out.with_args(&args);
         // Observe the assignment before the PCI survey and again after the ordinary ReBAR policy.
+        #[cfg(not(feature = "xtx-bar32"))]
         let bar32 = pci64::bar32::requested(&args).then(bar32_sample);
+        #[cfg(not(feature = "xtx-bar32"))]
+        let keep: Option<&pci64::bar32::Sample> = None;
+        #[cfg(feature = "xtx-bar32")]
+        let trial = match preserve::requested(&args, trial_args) {
+            Ok(value) => value,
+            Err(reason) => return stop_bar32(reason),
+        };
+        #[cfg(feature = "xtx-bar32")]
+        let bar32 = (trial || pci64::bar32::requested(&args)).then(bar32_sample);
+        #[cfg(feature = "xtx-bar32")]
+        let keep = match &bar32 {
+            Some(Ok(s)) if trial => {
+                if let Err(reason) = preserve::doorbell_end(s) {
+                    return stop_bar32(reason);
+                }
+                Some(s)
+            }
+            Some(Err(reason)) if trial => return stop_bar32(reason),
+            _ => None,
+        };
         // a graphics card that the firmware put above 4 GiB and that has no room below: macOS may leave it there
         let mut pci64_note = String::from("pci64: no MCFG, not checked");
         // BARs too large for macOS: address, size
         let mut too_large_bars: Vec<(u64, u64)> = Vec::new();
         let args = match acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
             Some((ecam, first, last)) => {
-                let survey = pci64::survey(&mut EcamPci { ecam, first }, first, last);
+                let mut pci = EcamPci { ecam, first };
+                let survey = match keep {
+                    Some(s) => pci64::survey_with_bar32(&mut pci, first, last, Some(s)),
+                    None => pci64::survey(&mut pci, first, last),
+                };
                 too_large_bars.extend(survey.too_large.iter().map(|b| (b.2, b.3)));
                 let (ram_end, reserved) = memory_below_4g();
                 let ecam = (ecam, ecam + ((last - first) as u64 + 1 << 20) - 1);
@@ -3472,6 +3558,10 @@ mod uefi_app {
         let gdtr_pa = tables + 6 * 4096 + 0x40;
 
         // boot_args staged in memory, patched with the memory map after boot services end
+        #[cfg(feature = "xtx-bar32")]
+        if trial && preserve::requested(&args, trial_args) != Ok(true) {
+            return stop_bar32("final kernel command line does not carry the BAR32 policy");
+        }
         let mut ba = init_boot_args(
             &args,
             dt_pa,
@@ -3485,6 +3575,8 @@ mod uefi_app {
         let mut fb_note = String::from("framebuffer: no graphics output protocol found");
         // the boot framebuffer (address, bytes): the BAR1 shrink below must not cut it off
         let mut gop_fb: Option<(u64, u64)> = None;
+        #[cfg(feature = "xtx-bar32")]
+        let mut trial_gop = None;
         checkpoint!("memory layout ready; querying graphics");
         let mut gop_note = String::new();
         // uefi framebuffer -> boot_args.Video so the kernel's console draws on the real screen
@@ -3567,6 +3659,14 @@ mod uefi_app {
                 let stride = info.stride();
                 let blt_only = info.pixel_format() == uefi::proto::console::gop::PixelFormat::BltOnly;
                 let fb = gop_framebuffer_base(blt_only, || gop.frame_buffer().as_mut_ptr() as u64);
+                #[cfg(feature = "xtx-bar32")]
+                if trial {
+                    use uefi::proto::console::gop::PixelFormat;
+                    if !matches!(info.pixel_format(), PixelFormat::Rgb | PixelFormat::Bgr)
+                        || preserve::picture_bytes(w, hgt, stride).is_none() {
+                        return stop_bar32("no usable linear GOP mode");
+                    }
+                }
                 if !blt_only {
                     gop_fb = Some((fb, stride as u64 * hgt as u64 * 4));
                 }
@@ -3578,6 +3678,13 @@ mod uefi_app {
                     hgt as u32,
                     args.split_whitespace().any(|a| a == "-v"),
                 ) {
+                    #[cfg(feature = "xtx-bar32")]
+                    if trial {
+                        trial_gop = Some(TrialGop {
+                            handle: h, width: w, height: hgt, stride,
+                            format: info.pixel_format(), capacity: gop.frame_buffer().size(),
+                        });
+                    }
                     // the loader's own band and marker caves address the framebuffer with 32 bits
                     if fb < 0x1_0000_0000 {
                         unsafe {
@@ -3737,6 +3844,83 @@ mod uefi_app {
             copies_note.push_str(&checked);
         }
         hw.push_str(&copies_note);
+        // Ordinary boots still run this after USB handoff. The one-shot test
+        // skips only the verified XTX. Other cards keep their usual handling.
+        let mut handle_bars = |hw: &mut String| -> Result<(), &'static str> {
+            let mut note = |s: &str| {
+                println!("{}", s);
+                com1(s);
+                com1("\n");
+                hw.push_str(s);
+                hw.push('\n');
+            };
+            note(&pci64_note);
+            if args.split_whitespace().any(|a| a == "anxrebar=0") {
+                note("rebar: off (anxrebar=0), display cards left as the firmware set them");
+            } else if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
+                let cards = unsafe { rebar::displays(ecam, first, last) };
+                if cards.is_empty() {
+                    note("rebar: no display card");
+                }
+                for (b, d, f, at) in cards {
+                    let mut c = unsafe { rebar::Ecam::new(at) };
+                    let id = c.read32(0);
+                    #[cfg(feature = "xtx-bar32")]
+                    if let Some(s) = keep {
+                        if preserve::skip(s, (b, d, f), id)? {
+                            continue;
+                        }
+                    }
+                    let name = alloc::format!("rebar {:02x}:{:02x}.{} {:04x}:{:04x}", b, d, f, id & 0xffff, id >> 16);
+                    let Some(entries) = rebar::entries(&mut c) else {
+                        note(&alloc::format!("{}: no resizable BAR capability, left alone", name));
+                        continue;
+                    };
+                    for e in entries {
+                        // no timer callback may touch the card (the console draws through this BAR) while its decode
+                        // is off; nothing in shrink allocates or calls the firmware
+                        let outcome = {
+                            let _tpl = unsafe { boot::raise_tpl(boot::Tpl::HIGH_LEVEL) };
+                            rebar::shrink(&mut c, e, gop_fb)
+                        };
+                        note(&alloc::format!("{}: {}", name, rebar::describe(e.bar, &outcome)));
+                        #[cfg(feature = "xtx-bar32")]
+                        if trial && matches!(outcome, rebar::Outcome::Failed { restored: false, .. }) {
+                            return Err("a peer GPU failed to restore its BAR");
+                        }
+                        if let Some(size) = outcome.stays().filter(|_| outcome.too_large()) {
+                            too_large_bars.push((rebar::bar_base(&mut c, e.bar), size));
+                        }
+                    }
+                }
+            } else {
+                note("rebar: no MCFG, display cards not checked");
+            }
+            Ok(())
+        };
+        // Only the one-shot run handles peers early. A failed check must be
+        // able to return to firmware before it loses its USB controllers.
+        #[cfg(feature = "xtx-bar32")]
+        if let Some(s) = keep {
+            let check = || {
+                if &bar32_sample()? != s {
+                    return Err("XTX allocation changed");
+                }
+                bar32_picture(s, trial_gop, display_dp.as_deref(), gop_fb)
+            };
+            let before = match check() {
+                Ok(display) => display,
+                Err(reason) => return stop_bar32(reason),
+            };
+            if let Err(reason) = handle_bars(&mut hw) {
+                return stop_bar32(reason);
+            }
+            match check() {
+                Ok(after) if after == before => {}
+                Ok(_) => return stop_bar32("610M display route changed"),
+                Err(reason) => return stop_bar32(reason),
+            }
+        }
         // take the usb controllers from the firmware's smm legacy support, like OpenCore's ReleaseUsbOwnership
         let mut xhcis = xhci::Xhcis::default();
         if fs.read(cstr16!("\\anathema\\no-usb-handoff")).is_ok() {
@@ -3770,49 +3954,9 @@ mod uefi_app {
             println!("usb handoff: no MCFG, skipped");
             hw.push_str("usb handoff: no MCFG, skipped\n");
         }
-        // display cards with a BAR over 256 MiB (resizable BAR on): macOS's PCI configurator takes none over 1 GiB and
-        // places all below 4 GiB, so it is shrunk to 256 MiB at the same address (rebar.rs). Last thing before the
-        // hand-over: the firmware's boot screen is up and stays where it is. anxrebar=0 leaves the BARs as they are.
-        {
-            let mut note = |s: &str| {
-                println!("{}", s);
-                com1(s);
-                com1("\n");
-                hw.push_str(s);
-                hw.push('\n');
-            };
-            note(&pci64_note);
-            if args.split_whitespace().any(|a| a == "anxrebar=0") {
-                note("rebar: off (anxrebar=0), display cards left as the firmware set them");
-            } else if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
-                let cards = unsafe { rebar::displays(ecam, first, last) };
-                if cards.is_empty() {
-                    note("rebar: no display card");
-                }
-                for (b, d, f, at) in cards {
-                    let mut c = unsafe { rebar::Ecam::new(at) };
-                    let id = c.read32(0);
-                    let name = alloc::format!("rebar {:02x}:{:02x}.{} {:04x}:{:04x}", b, d, f, id & 0xffff, id >> 16);
-                    let Some(entries) = rebar::entries(&mut c) else {
-                        note(&alloc::format!("{}: no resizable BAR capability, left alone", name));
-                        continue;
-                    };
-                    for e in entries {
-                        // no timer callback may touch the card (the console draws through this BAR) while its decode
-                        // is off; nothing in shrink allocates or calls the firmware
-                        let outcome = {
-                            let _tpl = unsafe { boot::raise_tpl(boot::Tpl::HIGH_LEVEL) };
-                            rebar::shrink(&mut c, e, gop_fb)
-                        };
-                        note(&alloc::format!("{}: {}", name, rebar::describe(e.bar, &outcome)));
-                        if let Some(size) = outcome.stays().filter(|_| outcome.too_large()) {
-                            too_large_bars.push((rebar::bar_base(&mut c, e.bar), size));
-                        }
-                    }
-                }
-            } else {
-                note("rebar: no MCFG, display cards not checked");
-            }
+        if keep.is_none() {
+            // Without a preservation request no function is excluded.
+            let _ = handle_bars(&mut hw);
         }
         if let Some(before) = bar32 {
             let report = pci64::bar32::report(before, bar32_sample(), gop_fb);

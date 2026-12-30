@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+# Dedicated test images only. A one-shot argument is also required.
+xtx-bar32 = []
+
 [lib]
 name = "anathema_xboot"
 path = "src/lib.rs"
