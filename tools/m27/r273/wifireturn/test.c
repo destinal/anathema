@@ -12,8 +12,8 @@ void *_NSConcreteGlobalBlock[32];
 static double t;	// the clock
 static struct { double at; void *info; void (*f)(void *); int used; } later[4096];
 static struct { double at; int leaves; } plan[4096];
-static int plans, runs, logs, consumed;
-static double run_at[4096], end, came;
+static int plans, runs, logs, consumed, started;
+static double run_at[4096], start_at[4096], end, came;
 static struct { Matched f; void *info; } on[2];	// [0] arrivals, [1] leaving
 static jmp_buf done;
 static int there, asked_first;
@@ -44,6 +44,11 @@ void dispatch_after_f(unsigned long long when, queue_t q, void *info, void (*f)(
 void xpc_set_event_stream_handler(const char *s, queue_t q, void (^h)(void *)) { consumed = !strcmp(s, "com.apple.iokit.matching"); h(0); }
 unsigned long long clock_gettime_nsec_np(int c) { CHECK(c == 8); return t * 1e9; }
 int posix_spawn(int *pid, const char *path, const void *a, const void *b, char *const argv[], char *const envp[]) {
+	if (!strcmp(path, "/bin/launchctl")) {	// never "-k", which would end the new one again
+		CHECK(!strcmp(argv[1], "kickstart") && !strcmp(argv[2], "system/com.apple.airportd") && !argv[3] && !envp[0]);
+		start_at[started++] = t;
+		return 0;
+	}
 	CHECK(!strcmp(path, "/usr/bin/killall") && !strcmp(argv[4], "airportd") && !argv[5] && !envp[0]);
 	run_at[runs++] = t;
 	return 0;
@@ -62,10 +67,13 @@ void dispatch_main(void) {
 	}
 }
 
-static void start(int already) { plans = runs = logs = 0; there = already; t = 5; end = 1e6; memset(&w, 0, sizeof w); memset(later, 0, sizeof later); }
+static void start(int already) { plans = runs = logs = started = 0; there = already; t = 5; end = 1e6; memset(&w, 0, sizeof w); memset(later, 0, sizeof later); }
 static void out(double at) { plan[plans].at = at; plan[plans++].leaves = 1; }
 static void in(double at) { plan[plans].at = at; plan[plans++].leaves = 0; }
-static void go(void) { if (!setjmp(done)) job(); CHECK(consumed && logs == runs); }
+static void go(void) { if (!setjmp(done)) job(); CHECK(consumed && logs == runs);
+	CHECK(started == runs);			// one start for each end, when the old one is surely gone (launchd waits 5 s)
+	for (int i = 0; i < runs; i++) CHECK(start_at[i] > run_at[i] + 5 && start_at[i] < run_at[i] + 10);
+}
 
 int main(void) {
 	start(1); go(); CHECK(runs == 0);			// the first start, interface there first
