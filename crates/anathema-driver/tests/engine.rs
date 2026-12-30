@@ -845,7 +845,7 @@ fn a_power_cut_at_every_write() {
         let _ = fs::remove_dir_all(b);
         assert!(std::process::Command::new("cp").arg("-R").arg(a).arg(b).status().unwrap().success());
     };
-    let mut cuts = 0;
+    let (mut cuts, mut swept) = (0, 0);
     let steps: [(&str, &dyn Fn(&Sys) -> bool); 5] = [
         ("try", &|s| s.try_it(&k1)["ok"] == true),
         ("keep", &|s| s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).is_ok()),
@@ -864,6 +864,7 @@ fn a_power_cut_at_every_write() {
         let back = || {
             copy(&saved, &dir);
             fs::copy(s.d.join("esp.saved"), &img).unwrap();
+            let _ = fs::remove_file(s.d.join("boot-space"));
             s.e.world.session.store(session, SeqCst);
             *s.e.world.args.lock().unwrap() = before.clone();
         };
@@ -889,6 +890,11 @@ fn a_power_cut_at_every_write() {
             }
             let r = s.try_it(&k1);
             assert!(r["ok"] == true || r["code"] == "refused" || r["code"] == "trial-running", "{what}, cut after {n}: {r}");
+            if r["ok"] == true {
+                let lost = anathema_fat::Fat::open(s.e.world.esp.open().unwrap()).unwrap().lost();
+                assert_eq!(lost, Ok(0), "{what}, cut after {n} of {all}: the space of a collection stays in use");
+                swept += 1;
+            }
             back();
         }
         s.power.store(i64::MAX, SeqCst);
@@ -897,7 +903,7 @@ fn a_power_cut_at_every_write() {
             s.restart(false);
         }
     }
-    assert!(cuts > 200, "{cuts}");
+    assert!(cuts > 200 && swept > 100, "{cuts}, {swept}");
 }
 #[test]
 fn archives() {

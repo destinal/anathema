@@ -3,9 +3,8 @@
 //! collection is written and read back before the record names it, and a record is one sector written over in place.
 
 use anathema_media::hash::sha256;
-use anathema_update::blockdev::Dev;
 use anathema_update::esp::EspOpener;
-use anathema_update::updater::{open_fs, remove_if, whole, Root};
+use anathema_update::updater::{open_fs, remove_if, whole, Root, Untouched};
 use anathema_xboot::added::{self, Record, KEPT, PLACES, RECORD_LEN, TRIAL};
 use anathema_xboot::panicloop;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -23,34 +22,6 @@ pub enum Fault {
 impl From<String> for Fault {
     fn from(s: String) -> Self {
         Fault::Other(s)
-    }
-}
-
-/// Reading the free space makes the FAT library write it down: not on a partition nobody allowed us to change yet.
-struct Untouched<'a>(&'a dyn EspOpener);
-struct Unwritten(Box<dyn Dev>);
-impl EspOpener for Untouched<'_> {
-    fn open(&self) -> Result<Box<dyn Dev>, String> {
-        Ok(Box::new(Unwritten(self.0.open()?)))
-    }
-}
-impl std::io::Read for Unwritten {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(b)
-    }
-}
-impl Seek for Unwritten {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(to)
-    }
-}
-impl Write for Unwritten {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.seek(SeekFrom::Current(b.len() as i64))?;
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -178,9 +149,13 @@ impl Boot<'_> {
     /// Puts `xkc` into the free place and names it in `path`, with no start counted yet.
     pub fn put(&self, path: &str, xkc: &[u8], base: &str, names: &str) -> Result<(), Fault> {
         // what a power cut left half removed would share its space with the new file
-        if let Err(e) = self.0.open().and_then(anathema_fat::Fat::open).and_then(|mut f| f.mend()) {
-            return Err(Fault::Other(e));
-        }
+        let mut fat = self.0.open().and_then(anathema_fat::Fat::open)?;
+        fat.mend()?;
+        // The folder grows before the new names are written, in an order that a cut may stop anywhere. Failing is no
+        // reason to stop: writing them says better what is wrong
+        let new: usize = [PLACES[0], PLACES[1], TRIAL, KEPT].iter().map(|p| anathema_fat::places(p)).sum();
+        let _ = fat.room("anathema", new, &mut || self.0.settle());
+        drop(fat);
         // a waiting trial may point at the place that is written now
         self.off(TRIAL)?;
         let place = self.free_place()?;

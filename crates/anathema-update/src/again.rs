@@ -15,9 +15,17 @@ pub fn arm_retry(esp: &dyn EspOpener, session: &str, names: &str, with: &[u8]) -
     if exists(&root, PENDING)? || exists(&root, ROLLED_BACK)? {
         return Err("another start on trial is waiting".into());
     }
+    drop(root);
+    fs.unmount().map_err(fe)?;
+    // the folder grows before the new names are written, in an order that a cut may stop anywhere
+    let prev = format!("{KEXT_COLLECTION}.prev");
+    let places = [WAITING, &prev, PENDING].iter().map(|p| anathema_fat::places(p)).sum();
+    anathema_fat::Fat::open(esp.open()?)?.room("anathema", places, &mut || esp.settle())?;
+    let fs = open_fs(esp)?;
+    let root = fs.root_dir();
     let without = whole(&root, KEXT_COLLECTION).ok_or("the installed collection cannot be read")?;
     write_checked(&root, with, WAITING)?;
-    write_checked(&root, &without, &format!("{KEXT_COLLECTION}.prev"))?;
+    write_checked(&root, &without, &prev)?;
     drop_record(&root, [KEXT_COLLECTION].into_iter())?;
     let version = anathema_rootapply::SYSTEM_VERSION;
     let sha = hex(&Sha256::digest(with));

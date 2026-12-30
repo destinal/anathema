@@ -83,7 +83,7 @@ impl<W: World> Engine<W> {
         let boot = self.boot();
         let before = boot.starts().map_err(no_esp)?;
         boot.use_all().map_err(no_esp)?;
-        if let Err(e) = arm_retry(self.world.esp(), &self.world.session(), &names, &xkc) {
+        if let Err(e) = self.change(|b| arm_retry(b.0, &self.world.session(), &names, &xkc)) {
             // nothing is tried, so nothing changes. If this fails too, the drivers are in use again, which was asked for
             if let Some(r) = before {
                 let _ = boot.put_starts(&r);

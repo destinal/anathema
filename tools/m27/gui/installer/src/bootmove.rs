@@ -8,7 +8,7 @@
 use crate::efi;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const FALLBACK: &str = "EFI/BOOT/BOOTX64.EFI";
 /// the loader beside the start menu, where the updater looks for it
@@ -78,14 +78,49 @@ pub fn unread_settings(on: &str, old: bool, macos: bool, known: &KnownBy) -> Str
     format!("unread={}\nwhy={}\ndefault={}\n{ids}", if on.trim().is_empty() { "A drive" } else { &on }, if old { "old" } else { "read" }, if macos { "macos" } else { "ask" })
 }
 
-/// A file that is whole or not there: written beside, flushed, read back, then given its name.
+/// The name a file of ours has while it is written. The second number is worked out from the first, so a name that some
+/// other program happened to choose does not fit, and one that fits is ours however little of the file was written.
+fn beside_name(n: u16) -> String {
+    let check = format!("anathema writes {n:04x}").bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("anathema-{n:04x}{check:08x}.new")
+}
+
+fn is_beside_name(name: &str) -> bool {
+    name.get(9..13).and_then(|n| u16::from_str_radix(n, 16).ok()).is_some_and(|n| beside_name(n) == name)
+}
+
+/// Removes what a power cut left of `put`. Up to 0.2.0 its file was called PUT.NEW, which anybody could choose: that one
+/// goes only when it is our loader or our start menu.
+fn tidy(root: &Path) -> Vec<String> {
+    let mut said = vec![];
+    for folder in ["EFI/BOOT", "EFI/Anathema", "anathema"] {
+        for e in fs::read_dir(root.join(folder)).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let earlier = || name == "PUT.NEW" && fs::read(e.path()).is_ok_and(|b| is_our_loader(&b) || is_menu(&b));
+            if e.file_type().is_ok_and(|t| t.is_file()) && (is_beside_name(&name) || earlier()) && fs::remove_file(e.path()).is_ok() {
+                said.push(format!("{folder}/{name}, left half written by a power cut, was removed"));
+            }
+        }
+    }
+    said
+}
+
+/// A file that is whole or not there: written beside, flushed, read back, then given its name. A name that is taken is
+/// passed over, never written to.
 fn put(root: &Path, to: &str, bytes: &[u8]) -> Result<(), String> {
     let to = root.join(to);
     let dir = to.parent().expect("a file in a folder");
     fs::create_dir_all(dir).map_err(|e| format!("making a folder: {e}"))?;
-    let beside: PathBuf = dir.join("PUT.NEW");
-    let write = || -> std::io::Result<()> {
-        let mut f = fs::File::create(&beside)?;
+    let new = |n| {
+        let beside = dir.join(beside_name(n));
+        match fs::File::create_new(&beside) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            made => Some(made.map(|f| (f, beside))),
+        }
+    };
+    let failed = |e: std::io::Error| format!("writing {}: {e}", to.display());
+    let (mut f, beside) = (0..16).find_map(new).ok_or_else(|| format!("writing {}: files of another program have all the names for it. Remove them from this folder", to.display()))?.map_err(failed)?;
+    let mut write = || -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         if fs::read(&beside)? != bytes {
@@ -94,7 +129,10 @@ fn put(root: &Path, to: &str, bytes: &[u8]) -> Result<(), String> {
         fs::rename(&beside, &to)?;
         fs::File::open(dir)?.sync_all()
     };
-    write().map_err(|e| format!("writing {}: {e}", to.display()))
+    write().map_err(|e| {
+        let _ = fs::remove_file(&beside);
+        failed(e)
+    })
 }
 
 /// Our loader says who it is: its log prefix, and the UTF-16 path of the kernel it loads.
@@ -167,6 +205,7 @@ fn place(root: &Path, vars: &Path, menu: &[u8], settings: String, entries: impl 
         return Err("our loader is not on this boot partition. Nothing was changed".into());
     }
     let mut said: Vec<String> = efi::snapshot(vars).into_iter().map(|l| format!("before: {l}")).collect();
+    said.extend(tidy(root));
     let saved = root.join(SAVED);
     if let Some(o) = order(vars).filter(|_| !saved.exists()) {
         let text: Vec<String> = o.iter().map(|n| format!("{n:04X}")).collect();
@@ -202,6 +241,7 @@ pub fn move_back(root: &Path, vars: &Path, esp: Esp) -> Result<Vec<String>, Stri
         return Err(format!("there is another system's file at {FALLBACK}. Nothing was changed"));
     }
     let mut said: Vec<String> = efi::snapshot(vars).into_iter().map(|l| format!("before: {l}")).collect();
+    said.extend(tidy(root));
     if !at_fallback {
         copy(root, OWN, FALLBACK)?;
         said.push(format!("the loader was copied to {FALLBACK}: the PC can start this drive by itself again, and may do so first"));
@@ -231,6 +271,7 @@ pub fn move_back(root: &Path, vars: &Path, esp: Esp) -> Result<Vec<String>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const ESP: Esp = Esp { number: 1, first_lba: 2048, sectors: 409_600, unique: [7; 16], label: efi::LABEL };
 
@@ -396,6 +437,75 @@ mod tests {
         assert!(can_start(&root, &vars));
         fs::write(vars.join(efi::entry_file(1)), efi::variable(&ESP.option(efi::LOADER_PATH))).unwrap();
         assert!(can_start(&root, &vars));
+    }
+
+    /// Everything in the folders `put` writes to, with its contents.
+    fn all(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let folders = ["EFI/BOOT", "EFI/Anathema", "anathema"].into_iter().flat_map(|d| fs::read_dir(root.join(d)).into_iter().flatten().flatten());
+        let mut all: Vec<_> = folders.map(|e| (e.path(), fs::read(e.path()).unwrap())).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn the_name_while_writing_is_one_nobody_else_would_use() {
+        let names: std::collections::HashSet<String> = (0..=u16::MAX).map(beside_name).collect();
+        assert_eq!(names.len(), 1 << 16);
+        assert!(names.iter().all(|n| is_beside_name(n) && n.starts_with("anathema-") && n.len() == 25));
+        let one = beside_name(7);
+        let mut others: Vec<String> = ["PUT.NEW", "", "anathema-", "anathema-0007.new", "BOOTX64.EFI.new", "anathema-000700000000.new", "anathema-\u{e4}\u{e4}\u{e4}\u{e4}.new"].map(String::from).into();
+        others.extend([one.to_uppercase(), format!("{one}.old"), format!("x{one}")]);
+        // one character changed, at every place
+        others.extend((0..one.len()).map(|i| format!("{}{}{}", &one[..i], if &one[i..=i] == "0" { "1" } else { "0" }, &one[i + 1..])));
+        assert_eq!(others.iter().filter(|n| is_beside_name(n)).count(), 0);
+    }
+
+    #[test]
+    fn a_file_of_somebody_elses_is_never_written_over() {
+        let (root, vars) = beta1("taken");
+        let theirs = |n: u16| root.join("anathema").join(beside_name(n));
+        fs::write(root.join("EFI/BOOT/PUT.NEW"), b"of another system").unwrap();
+        fs::write(root.join("anathema/anathema-000000000000.new"), b"too").unwrap();
+        let before = all(&root);
+        pick(&root, &vars, false).unwrap();
+        move_back(&root, &vars, ESP).unwrap();
+        assert_eq!(all(&root), before);
+        // even at the very name: the next one is taken, and with none left it stops and says so
+        (0..15).for_each(|n| fs::write(theirs(n), b"theirs").unwrap());
+        super::put(&root, SETTINGS, b"x").unwrap();
+        assert_eq!(fs::read(root.join(SETTINGS)).unwrap(), b"x");
+        assert!(!theirs(15).exists());
+        fs::write(theirs(15), b"theirs").unwrap();
+        let before = all(&root);
+        assert!(super::put(&root, SETTINGS, b"y").unwrap_err().contains("another program"));
+        assert_eq!(all(&root), before);
+    }
+
+    #[test]
+    fn what_a_power_cut_left_of_ours_goes_at_the_next_run() {
+        for back in [false, true] {
+            let (root, vars) = beta1(if back { "leftback" } else { "left" });
+            pick(&root, &vars, false).unwrap();
+            let clean = all(&root);
+            // cut before anything was written, in the middle, and just before it got its name
+            fs::write(root.join("anathema").join(beside_name(0)), b"").unwrap();
+            fs::write(root.join("EFI/BOOT").join(beside_name(0)), &THE_MENU[..9]).unwrap();
+            fs::write(root.join("EFI/Anathema").join(beside_name(1)), loader()).unwrap();
+            fs::write(root.join("EFI/Anathema/PUT.NEW"), loader()).unwrap();
+            fs::write(root.join("EFI/BOOT/PUT.NEW"), THE_MENU).unwrap();
+            if back {
+                move_back(&root, &vars, ESP).unwrap();
+                assert_eq!(all(&root), [(root.join(FALLBACK), loader())]);
+            } else {
+                pick(&root, &vars, false).unwrap();
+                assert_eq!(all(&root), clean);
+            }
+        }
+        // and a write that fails leaves nothing
+        let (root, _) = beta1("fails");
+        fs::create_dir_all(root.join(SETTINGS)).unwrap();
+        assert!(super::put(&root, SETTINGS, b"x").is_err());
+        assert_eq!(fs::read_dir(root.join("anathema")).unwrap().count(), 1);
     }
 
     #[test]

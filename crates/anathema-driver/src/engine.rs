@@ -8,6 +8,7 @@ use anathema_kc::{add, bundles::Bundle, parts};
 use anathema_media::{hash::sha256, plist::Value as Plist, trustcache};
 use anathema_update::esp::EspOpener;
 use anathema_update::state::{now_rfc3339, write_atomic};
+use anathema_update::updater::{give_back, note_space};
 use anathema_xboot::added::{self, KEPT, TRIAL};
 use anathema_xboot::panicloop::{Record as Starts, Safe};
 use serde_json::{json, Map, Value};
@@ -150,6 +151,23 @@ mod again;
 impl<W: World> Engine<W> {
     fn boot(&self) -> Boot<'_> {
         Boot(self.world.esp())
+    }
+
+    /// Every change on the boot partition, with the updater's record of what is free or ours: a cut in the middle of a
+    /// collection leaves tens of megabytes in use that no file has.
+    fn change<T, E>(&self, f: impl FnOnce(Boot) -> Result<T, E>) -> Result<T, E> {
+        let (esp, record) = (self.world.esp(), self.dir.with_file_name("boot-space"));
+        // none of this is a reason not to go on: a driver has to come off a damaged partition too, and it only costs space
+        let _ = esp.open().and_then(anathema_fat::Fat::open).and_then(|mut f| f.mend()).and_then(|_| esp.settle());
+        let _ = give_back(esp, &record);
+        let _ = note_space(esp, &record);
+        let done = f(self.boot());
+        let _ = give_back(esp, &record);
+        done
+    }
+
+    fn put(&self, path: &str, xkc: &[u8], base: &str, names: &str) -> Result<(), Fault> {
+        self.change(|b| b.put(path, xkc, base, names))
     }
 
     fn work_dir(&self, name: &str) -> PathBuf {
@@ -530,10 +548,10 @@ impl<W: World> Engine<W> {
         s.trial = Some(sha256(&xkc));
         // first the memory, then the record: with the record alone a start would have a driver nobody can name
         self.save(&s)?;
-        if let Err(e) = self.boot().put(TRIAL, &xkc, &base, &names) {
+        if let Err(e) = self.put(TRIAL, &xkc, &base, &names) {
             // the record may be there in spite of the error: the driver is forgotten only when it surely isn't, else the
             // next start tells (Store::new_start)
-            if self.boot().off(TRIAL).is_ok() {
+            if self.change(|b| b.off(TRIAL)).is_ok() {
                 s.drivers.retain(|d| d.state != store::WAITING);
                 s.trial = None;
                 self.save(&s)?;
@@ -572,7 +590,7 @@ impl<W: World> Engine<W> {
         // say "nothing was changed" and be right.
         let next = self.dir.join("store.next");
         write_atomic(&next, &s.to_disk().map_err(internal)?, 0o600).map_err(internal)?;
-        if let Err(e) = self.boot().keep_trial() {
+        if let Err(e) = self.change(|b| b.keep_trial()) {
             // the record may be there in spite of the error: then the next start takes it for kept (Store::new_start)
             let _ = fs::remove_file(&next);
             return Err(internal(e));
@@ -596,8 +614,8 @@ impl<W: World> Engine<W> {
             return bad("unknown-driver");
         }
         let _held = self.world.hold_boot().ok_or(Bad("busy", json!({})))?;
-        self.boot().off(TRIAL).map_err(no_esp)?;
-        self.boot().tidy().map_err(no_esp)?;
+        self.change(|b| b.off(TRIAL)).map_err(no_esp)?;
+        self.change(|b| b.tidy()).map_err(no_esp)?;
         s.drivers.retain(|d| d.state != store::WAITING);
         s.trial = None;
         self.save(&s)?;
@@ -662,9 +680,9 @@ impl<W: World> Engine<W> {
             let done = match &new {
                 Some((xkc, base)) => {
                     let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
-                    self.boot().put(KEPT, xkc, base, &names.join(", ")).map_err(boot_fault)
+                    self.put(KEPT, xkc, base, &names.join(", ")).map_err(boot_fault)
                 }
-                None => self.boot().off(KEPT).map_err(no_esp),
+                None => self.change(|b| b.off(KEPT)).map_err(no_esp),
             };
             if let Err(e) = done {
                 // The next start still has it: it is kept, and "remove" can be asked for again. If the record can't be
@@ -681,7 +699,7 @@ impl<W: World> Engine<W> {
             // before the tidying, which can fail: the record is the new one already
             self.save(&s)?;
         }
-        self.boot().tidy().map_err(no_esp)?;
+        self.change(|b| b.tidy()).map_err(no_esp)?;
         if !runs {
             s.drivers.remove(i);
         }
@@ -816,7 +834,7 @@ impl<W: World> Engine<W> {
         s.drivers[i].since = now_rfc3339();
         let (xkc, base) = self.joined(&s)?;
         let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
-        self.boot().put(KEPT, &xkc, &base, &names.join(", ")).map_err(boot_fault)?;
+        self.put(KEPT, &xkc, &base, &names.join(", ")).map_err(boot_fault)?;
         s.kept = Some(sha256(&xkc));
         self.remember(&s)?;
         drop(changes);
@@ -837,14 +855,14 @@ impl<W: World> Engine<W> {
     fn join_again(&self, s: &mut Store, joined: Option<Result<(Vec<u8>, String), Bad>>, told: bool, now: &str) -> Result<(), Bad> {
         // every kept one was set aside
         let Some(joined) = joined else {
-            self.boot().off(KEPT).map_err(no_esp)?;
+            self.change(|b| b.off(KEPT)).map_err(no_esp)?;
             s.kept = None;
             return Ok(());
         };
         let kept: Vec<Driver> = s.drivers.iter().filter(|d| d.state == store::KEPT).cloned().collect();
         let names: Vec<&str> = kept.iter().map(|d| d.name.as_str()).collect();
         let why = match joined {
-            Ok((xkc, base)) => match self.boot().put(KEPT, &xkc, &base, &names.join(", ")) {
+            Ok((xkc, base)) => match self.put(KEPT, &xkc, &base, &names.join(", ")) {
                 Ok(()) => {
                     s.kept = Some(sha256(&xkc));
                     // the window shows one thing: that a driver was set aside matters more
@@ -859,7 +877,7 @@ impl<W: World> Engine<W> {
             Err(Bad("refused", v)) => v["refused"]["code"].as_str().unwrap_or("parts-other").to_string(),
             Err(Bad(code, _)) => code.to_string(),
         };
-        self.boot().off(KEPT).map_err(no_esp)?;
+        self.change(|b| b.off(KEPT)).map_err(no_esp)?;
         s.kept = None;
         let off: Vec<Driver> = s.kept_become(store::OFF_UPDATE, Some(&why), now).into_iter().map(|(_, d)| d).collect();
         s.say(store::OFF_UPDATE, &off, now);
