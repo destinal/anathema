@@ -257,7 +257,7 @@ extension RealSource {
         case .restartForDrivers:
             restart(model)
         case .retryDrivers:
-            change(["do": "retry"], password: true, model)
+            change(["do": "retry"], row: DriverChange.retry, password: true, model)
         default:
             break
         }
@@ -284,15 +284,16 @@ extension RealSource {
         progress == "building" ? "Putting your other drivers together again. This can take a minute." : step(progress)
     }
 
-    /// `of`: the row that says how far it is.
-    private func change(_ request: [String: any Sendable], of driver: AddedDriver? = nil, password: Bool, _ model: PCModel) {
+    /// `of`, or `row` for what is no added driver: the row that says how far it is.
+    private func change(_ request: [String: any Sendable], of driver: AddedDriver? = nil, row: String? = nil, password: Bool, _ model: PCModel) {
         model.facts.driverProblem = nil
-        if let driver { model.changingDriver = DriverChange(id: driver.id, step: Self.changeStep("")) }
+        let row = driver?.id ?? row
+        if let row { model.changingDriver = DriverChange(id: row, step: Self.changeStep("")) }
         Task {
-            defer { if driver != nil { model.changingDriver = nil } }
+            defer { if row != nil { model.changingDriver = nil } }
             do {
                 let answer = password ? try await changing(request, call: DriverCall(), progress: { step in
-                    Task { @MainActor in model.changingDriver?.step = Self.changeStep(step) }
+                    Task { @MainActor in model.changingDriver?.step = row == DriverChange.retry ? Self.step(step) : Self.changeStep(step) }
                 })
                     : try await drivers.ask(request)
                 take(answer, model)

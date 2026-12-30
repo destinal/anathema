@@ -370,6 +370,29 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(RealSource.changeStep("writing") == RealSource.step("writing"))
     }
 
+    @Test func tryingAgainWaitsAndSaysHowFarItIs() async throws {
+        let file = DriverFile(name: "Mine", identifier: "org.mine", version: "1", fileName: "m.zip", maker: nil, bytes: 1, verdict: .unknown)
+        let kept = AddedDriver(file: file, state: .kept, added: .now)
+        let fake = FakeService(answer: Data((#"{"progress":"building"}"# + "\n").utf8), health: .holds)
+        let model = PCModel(source: source(fake.service))
+        model.facts.administrator = true
+        model.facts.turnedOffDrivers = ["AMD Radeon Graphics"]
+        // not while a driver is kept or removed
+        model.changingDriver = DriverChange(id: kept.id, step: "One moment.")
+        model.retryDrivers()
+        #expect(model.changingDriver?.id == kept.id)
+        model.changingDriver = nil
+        model.retryDrivers()
+        #expect(model.changingDriver == DriverChange(id: DriverChange.retry, step: "One moment."))
+        await until("the step") { model.changingDriver?.step == RealSource.step("building") }
+        // and nothing else while it runs
+        model.removeDriver(kept)
+        model.retryDrivers()
+        #expect(model.changingDriver?.id == DriverChange.retry)
+        fake.letGo()
+        await until("the end") { model.changingDriver == nil }
+    }
+
     @Test func aFileThatIsNoDriverIsNotSent() async throws {
         let text = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).txt")
         try Data("hello".utf8).write(to: text)

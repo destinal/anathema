@@ -150,6 +150,8 @@ struct DriverFile: Identifiable, Equatable {
 }
 
 struct DriverChange: Equatable {
+    /// Trying our own turned-off drivers again: no one row of the added ones.
+    static let retry = "retry"
     /// The added driver's id.
     let id: String
     /// What happens at the moment, in words.
@@ -386,7 +388,7 @@ extension PCModel {
     func removeDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.removeDriver(driver), on: self) } }
     func useAllDrivers() { if changingDriver == nil { source.perform(.useAllDrivers, on: self) } }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
-    func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
+    func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, changingDriver == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
     func readDriverNotice() {
         guard let notice = facts.driverNotice else { return }
         source.perform(.readDriverNotice(notice.n), on: self)

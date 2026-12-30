@@ -138,11 +138,13 @@ struct DriversPage: View {
                 }
             }
         } else if !names.isEmpty {
+            let change = model.changingDriver.flatMap { $0.id == DriverChange.retry ? $0 : nil }
             Section {
                 Row(title: names.map { "“\($0)”" }.formatted(.list(type: .and)) + (names.count == 1 ? " is turned off" : " are turned off"),
-                    about: "The last starts with \(names.count == 1 ? "it" : "them") failed.", symbol: "exclamationmark.triangle.fill", color: .orange) {
+                    about: change?.step ?? "The last starts with \(names.count == 1 ? "it" : "them") failed.", symbol: "exclamationmark.triangle.fill", color: .orange) {
                     if model.canChangeDrivers {
-                        Button("Try Again") { withAnimation { model.retryDrivers() } }.disabled(!idle)
+                        if change != nil { ProgressView().controlSize(.small) }
+                        Button("Try Again") { withAnimation { model.retryDrivers() } }.disabled(!idle || model.changingDriver != nil)
                     }
                 }
             } footer: {
