@@ -77,6 +77,9 @@ class CheckPaths(unittest.TestCase):
         theirs = "/".join(["", "home", "vendor", "fw.c"]).encode()
         self.assertEqual(self.check({"firmware/a.bin": theirs}).returncode, 0)
         self.assertEqual(self.check({"firmware/a.bin": PLANT}).returncode, 1)
+        self.assertEqual(self.check({"LICENSES/macos-ath11k-Notice.txt": theirs}).returncode, 0)
+        self.assertEqual(self.check({"LICENSES/macos-ath11k-Notice.txt": PLANT}).returncode, 1)
+        self.assertEqual(self.check({"LICENSES/linux.txt": theirs}).returncode, 1)
 
     def test_what_cannot_be_opened_is_not_clean(self):
         self.assertEqual(self.check({"a.gz": gzip.compress(CLEAN)[:12]}).returncode, 2)
