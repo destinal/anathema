@@ -80,6 +80,13 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-29
 
+- **0.2.1, joined locally, not released.** On top of 0.2.0's trees. What each part was tested on:
+  - Installer and start: a driver that ends in a panic is tried again with room on the boot partition, and a start interrupted by a power cut keeps its records. Host tests, lean macOS in QEMU.
+  - m27aot: Perl's own modules load, and an empty Swift enum case has its right number (ScreenSharingLiveActivityAgent crashed at every start, screen sharing was cut off). Journal, Voice Memos and sharingd, whose code changes with it, start in the full desktop in QEMU.
+  - Wi-Fi: one limit of 5 seconds for the handshake with every card, so a stronger access point with the same name and another password no longer keeps the PC offline; keys go in the order the cards need. Simulated cards only. Realtek USB sticks (`rtw88` family) are new and have met a simulated RTL8822BU only.
+  - Trackpads on I2C: gestures. In VMs only. AnathemaUSBTrackpad is in the tree and not shipped: it has never met a real one.
+  - AnathemaPlatform 1.3.19: on Macs whose firmware only remembers the brightness (APP0002), the display driver sets the panel's light. Simulated firmware only.
+  - Display colours (AnathemaFB 1.1.32) and `antrim=` for drives that are slow at trim: QEMU and host tests, no real Samsung drive.
 - The Mac build check now leaves AnathemaRadeon to Linux. Its build script requires Linux. The [Radeon host tests](https://github.com/destinal/anathema-drivers/blob/67ab8e4a759d62d4fe528beb3c1718660678082b/.github/workflows/radeon.yml) run separately.
 
 ### 2026-12-28
