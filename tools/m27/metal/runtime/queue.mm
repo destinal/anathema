@@ -1385,6 +1385,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 			failed = true;
 			break;
 		}
+		// test hook: a command buffer labelled as ANATHEMA_METAL_TEST_CUT says was cut off by the driver, one labelled as that with "-never" at
+		// the end never ran, one with "-lost" ended well just before the device was lost
+		static const char *cutLabel = getenv("ANATHEMA_METAL_TEST_CUT");
+		if (cutLabel && self.label && !strncmp(self.label.UTF8String, cutLabel, strlen(cutLabel))) {
+			const char *how = self.label.UTF8String + strlen(cutLabel);
+			_vk->testCut(s.value, !strcmp(how, "-never") ? ECANCELED : !strcmp(how, "-lost") ? 0 : ENODATA);
+			if (!strcmp(how, "-lost")) _vk->lost = true;
+		}
 		if (first) {
 			[AnaFence submitted:self.anaFenceTicket];
 			first = false;
@@ -1515,7 +1523,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 // on the queue's completion queue, in commit order
 - (void)complete:(bool)failed
 {
-	bool timedOut = false;
+	bool timedOut = false, cutOff = false, judged = !failed && _vk->judges();
 	// The watchdog (R4.14.3) ends this command buffer alone: the GPU may only be slow, and what comes after it works
 	// again once it is through (before, one 10 s stall in WindowServer cost the display for good). A frame for an
 	// IOSurface gets longer: until it is there the client keeps showing the last one, which beats an empty one.
@@ -1524,6 +1532,11 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	// on a busy machine)
 	if ((_deferScheduled || !_busySids.empty() || _vk->onProcessor()) && limit < UINT64_MAX / 6)
 		limit *= 6;
+	if (judged && _prologueValue) { // its uploads: without them the rest worked on the wrong bytes
+		AnaVk::Waited w = _vk->waitProgress(_prologueValue, limit);
+		cutOff = w == AnaVk::Waited::CutOff;
+		failed = cutOff || w == AnaVk::Waited::Lost;
+	}
 	for (auto &s : _segs) {
 		if (failed || !s.value)
 			break;
@@ -1534,6 +1547,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 				       (unsigned long long)(limit / 1000000));
 				timedOut = true;
 			}
+			cutOff = w == AnaVk::Waited::CutOff;
 			failed = true;
 			break;
 		}
@@ -1550,8 +1564,11 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 			anaLog("slowest command buffer so far: %u ms from commit to done (encoding %.0f ms, until submitted %.0f ms, then %.0f ms%s)", ms,
 			       (_kEnd - _kStart) * 1000, (_gStart - _kEnd) * 1000, (_gEnd - _gStart) * 1000, _vk->compiling ? ", compiles running" : "");
 	}
-	if (failed || _vk->lost) {
+	if (cutOff)
+		anaLog("the graphics driver cut a command buffer's work off: it ends with an error");
+	if (failed || (_vk->lost && !judged)) { // judged: the driver said of each part that it ended well, whatever happened to the device since
 		_error = timedOut ? anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorTimeout, @"the command buffer did not complete in time")
+		         : cutOff ? anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorTimeout, @"the graphics driver ended the command buffer before it was through")
 		                  : anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorInternal, @"the Vulkan device was lost or the submission failed");
 		for (auto &s : _segs) // waiters on its events must not hang (R4.14.2)
 			for (auto &sig : s.signalsAfter)

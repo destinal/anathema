@@ -192,9 +192,9 @@ public:
 		return timelineNext;
 	}
 	uint64_t completed();
-	// waits for a submission: Done; Lost (the driver said so); Stuck: the whole timeline made no progress for limitNs.
-	// Work still moving, even other queues' ahead of it, is never Stuck.
-	enum class Waited { Done, Lost, Stuck };
+	// waits for a submission: Done; CutOff: the driver ended it before it was through; Lost: it never ran, or the device is gone;
+	// Stuck: the whole timeline made no progress for limitNs. Work still moving, even other queues' ahead of it, is never Stuck.
+	enum class Waited { Done, CutOff, Lost, Stuck };
 	Waited waitProgress(uint64_t value, uint64_t limitNs);
 	// debug: hold the timeline up for a while before the next submission (a submission that waits for a CPU signal
 	// `seconds` later), as a very slow command buffer would, without occupying the GPU
@@ -203,6 +203,13 @@ public:
 	std::atomic<bool> lost{false};
 	uint32_t (*dropped)(void) = nullptr; // how many commands our VMware driver left out for want of the card's memory
 	std::atomic<uint32_t> droppedSeen{0};
+	int (*jobStatus)(VkDevice, VkSemaphore, uint64_t, uint64_t) = nullptr; // drivers.h; without it a lost device spoils all that isn't handled yet
+	int askJob(uint64_t value, uint64_t timeoutNs);
+	void testCut(uint64_t value, int status); // test hook: the driver says this of that submission
+	std::mutex cutLock;
+	std::map<uint64_t, int> cuts;
+	std::atomic<bool> cutting{false};
+	bool judges() const { return jobStatus || cutting; } // can say of each submission how it ended
 	uint64_t watchdogNs = 0; // a command buffer segment not done by then ends with Timeout (R4.14.3)
 
 	// command buffers come from pools that are recycled whole after their work completed
