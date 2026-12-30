@@ -329,7 +329,7 @@ fn every_driver_at_once_fits() {
 
 /// Our kexts that a start keeps, and why. A kext that is neither here nor in `DRIVERS` fails the test below: a driver
 /// nobody can leave out is one that no safe start gets rid of.
-const KEPT: [(&str, &str); 18] = [
+const KEPT: [(&str, &str); 19] = [
     ("AnathemaACPIPlatform", "the PC's tables, power off"),
     ("AnathemaAMDGPIO", "a laptop's touchpad"),
     ("AnathemaAMFI", "security"),
@@ -344,6 +344,8 @@ const KEPT: [(&str, &str); 18] = [
     ("AnathemaSandbox", "security"),
     ("AnathemaUSBConsole", "a developer's tool"),
     ("AnathemaUSBMap", "keyboard and mouse"),
+    // asks for anx_off=usbtrackpad already: into DRIVERS the day it ships
+    ("AnathemaUSBTrackpad", "not shipped"),
     ("AnathemaVMD", "drives"),
     ("AnathemaWiFi", "AnxWiFi80211 ships instead of it"),
     // they work for a screen's driver, and go with all of those by anametal=0
