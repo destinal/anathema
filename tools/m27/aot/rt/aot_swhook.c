@@ -327,7 +327,8 @@ static int told(vcall *k) {
         if ((c != C_CONTAINERS && c != C_OWN) || up <= fr || (u64)up - (u64)fr > 1 << 23 || (u64)up & 7) return -1;
         if (c == C_OWN) {
             const vcall *o = (const vcall *)up[-1];
-            if (k->a[0] - o->lo >= o->hi - o->lo) return -1;
+            u64 size = o->hi - o->lo; // of a copy it asks both: what the source holds, then to fill the target
+            if (k->a[0] - o->lo >= size && k->a[0] - o->a[1] >= size) return -1;
             if (o->form >= 0) return o->form;
             up = k->frame = o->frame; // passed on as it was: ask who called that one
         }
