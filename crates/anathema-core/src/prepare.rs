@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(r.taken(&["/usr/bin/x", &p]), [q]);
         assert!(r.taken(&["/usr/bin/x"]).is_empty() && r.programs(&[&p]).is_empty());
         // the index is made with them, or a Mac would not know where to read
-        let want = |s: &str| from_apple(&serde_json::from_str(s).unwrap()).unwrap();
+        let want = |s: &str| from_apple(&serde_json::from_str(s).unwrap()).unwrap().into_iter().map(str::to_string).collect::<Vec<_>>();
         assert_eq!(want(&format!(r#"{{"translate":{{"usr/bin/x":1}},"apple":["{q}"]}}"#)), ["usr/bin/x", q]);
         assert_eq!(want(r#"{"translate":{"usr/bin/x":1}}"#), ["usr/bin/x"]);
         assert!(from_apple(&serde_json::from_str(r#"{"translate":{},"apple":[1]}"#).unwrap()).is_err());
