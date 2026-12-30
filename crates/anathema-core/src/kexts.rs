@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn a_card_the_driver_leaves_alone_is_not_on_trial() {
         let d = std::env::temp_dir().join(format!("anathema-untried-off-{}", std::process::id()));
-        for k in ["AnathemaHSW", "AnxWiFi80211"] {
+        for k in ["AnathemaHSW", "AnxWiFi80211", "AnathemaRadeon"] {
             fs::create_dir_all(d.join(format!("{k}.kext/Contents"))).unwrap();
             let from = [repo().join(k).join("Info.plist"), repo().join(k).join("src/kext/Info.plist")].into_iter().find(|p| p.is_file()).unwrap();
             fs::copy(from, d.join(format!("{k}.kext/Contents/Info.plist"))).unwrap();
@@ -539,7 +539,9 @@ mod tests {
         }
         assert_eq!(on(&[(0x8086, 0x0416), (0x8086, 0x2723)]), ["AnxWiFi80211"], "one card off, another taken");
         assert_eq!(on(&[(0x8086, 0x095a), (0x8086, 0x0412)]), ["AnathemaHSW"]);
-        assert_eq!(untried_of(all().iter(), &d, None, &[]), ["AnxWiFi80211", "AnathemaHSW"], "an unknown PC");
+        assert_eq!(on(&[(0x1002, 0x1638)]), ["AnathemaRadeon"]);
+        assert!(on(&[(0x1002, 0x1114)]).is_empty(), "the Radeon 860M is left alone, yet on trial");
+        assert_eq!(untried_of(all().iter(), &d, None, &[]), ["AnxWiFi80211", "AnathemaRadeon", "AnathemaHSW"], "an unknown PC");
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -568,7 +570,8 @@ mod tests {
     /// macOS asks a driver only about the ids in its Info.plist.
     #[test]
     fn the_radeon_driver_is_only_for_the_chip_it_ran_on() {
-        assert_eq!(pci_ids("AnathemaRadeon").into_iter().collect::<Vec<_>>(), [(0x1002, 0x1638)]);
+        let off = &all().iter().find(|k| k.name == "AnathemaRadeon").unwrap().off;
+        assert_eq!(pci_ids("AnathemaRadeon").into_iter().filter(|id| !off.contains(id)).collect::<Vec<_>>(), [(0x1002, 0x1638)]);
         let desk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/m27/kext/shared/radeon_desk.h")).unwrap();
         assert!(desk.contains("return vendor == 0x1002 && device == 0x1638;"), "the driver itself takes the screen of other chips too");
         let p = plist_of("AnathemaRadeon");

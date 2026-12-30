@@ -64,6 +64,7 @@
     {"match": {"vendor": 5549, "device": 1029}, "status": "partial", "detail": "VMware's virtual screen (AnathemaFB): drawn by the processor, no 3D; an early version drew the login screen in VMware Workstation 26, the rest was tried on QEMU's copy of this card only, please report"},
     {"match": {"vendor": 4318}, "status": "partial", "detail": "framebuffer only, no acceleration yet"},
     {"match": {"vendor": 4098, "device": 5688}, "status": "partial", "detail": "Radeon of AMD's Ryzen 5000 processors (AnathemaRadeon): new, draws the desktop on a laptop's own screen; tried on one laptop's chip in a virtual machine; no other screens yet; if the screen stays black, start with anx_off=radeon"},
+    {"match": {"vendor": 4098, "device": 4372}, "status": "partial", "detail": "Works, but graphics will be slow. The new driver (AnathemaRadeon) is off here: only with the boot arguments radeon=sdma radeonapps=1 do programs draw with the Radeon 860M, the desktop stays as before. Tried by its author on one laptop."},
     {"match": {"vendor": 4098}, "status": "partial", "detail": "framebuffer only, not tried"}
   ],
   "audio": [
