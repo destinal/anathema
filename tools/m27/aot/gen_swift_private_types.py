@@ -13,8 +13,11 @@ A struct or enum a library may still change is passed by address. Its value witn
 IsAddressableForDependencies for it, and IsIncomplete where the size itself is only known at run time. The first is also
 set for a type with a String or a Data in it, @frozen or not. In a library built for library evolution (it exports
 method descriptors or dispatch thunks) such a type gets "~" and its pieces: an address or those, the calls have to tell.
+An enum tells itself: one the library may still change exports a symbol for the number of each case ("...WC"), one that is
+@frozen has none and goes in pieces (of 1,900 enums in 27.3 only SwiftUI.Edge, @frozen, has them all the same).
 The other types go in pieces; a struct is taken apart field by field and has to come out at the offsets and the size of its metadata.
-What can't be worked out gets "?" and isn't listed. CHECK=1 compares with src/swift_types_db.rs, which comes from
+What can't be worked out gets "?" and isn't listed. HELD says where a type that goes in pieces keeps a reference whose
+impossible values stand for cases of its own (src/swiftxi.rs). CHECK=1 compares with src/swift_types_db.rs, which comes from
 the public interfaces, and writes nothing.
 """
 import bisect, glob, mmap, os, re, struct, sys
@@ -235,6 +238,8 @@ def nested(s):
 SCALARS = {"Swift." + n: l for l, ns in {"b": "Bool", "w": "Int UInt Int64 UInt64", "l": "Int32 UInt32", "h": "Int16 UInt16", "c": "Int8 UInt8",
            "d": "Double", "f": "Float", "wp": "String", "ww": "Duration", "q": "ObjectIdentifier OpaquePointer"}.items() for n in ns.split()}
 metadata, known, evolving, flagged, text = {}, {}, set(), set(), {}
+# the mangled name of an enum's metadata, and those of the enums with a symbol for a case's number
+symbol, numbered = {}, set()
 
 def fields_of(d):
     f = rel(d + 16)
@@ -284,7 +289,8 @@ def work_out(d):
     l = "?" if flags & 0xFF > 7 else ints(size, spare) if get("I", d)[0] & 31 == 18 else pieces(d, va, size)
     # a library whose compiler didn't set the flag yet says nothing by its absence (GeoToolbox)
     module = named(d).split(".")[0]
-    if (flags & ADDRESSABLE or module not in flagged) and (not module or module in evolving):
+    frozen = get("I", d)[0] & 31 == 18 and get("II", d + 20) != (0, 0) and d in symbol and symbol[d] not in numbered
+    if (flags & ADDRESSABLE or module not in flagged) and (not module or module in evolving) and not frozen:
         # more than four pieces go by address too
         return "@" if l == "@" or size > 32 else "?" if l == "?" else "~" + l.strip("~")
     return l
@@ -310,6 +316,132 @@ def pieces(d, va, size):
         out += l
     return ("~" if either else "") + out if layout(out)[0] == size else "?"
 
+# how many impossible values a reference has
+REF = 0x7fffffff
+insides = {}
+
+def inside(d):
+    """Where a type keeps references whose impossible values it uses for cases of its own: ({byte offset: how many}, the
+    offset an Optional around it would take one more from (None: elsewhere), how many it could still take). None: not known."""
+    if d not in insides:
+        insides[d] = None
+        insides[d] = look_inside(d)
+    return insides[d]
+
+def one_more(t, n=1):
+    if t is None:
+        return None
+    slots, main, spare = t
+    if spare < n:
+        return slots, None, 254
+    if main is not None:
+        slots = {**slots, main: slots[main] + n}
+    return slots, main, spare - n
+
+def label(parts):
+    """Whether these are one identifier, with its length in front."""
+    m = all(isinstance(p, str) for p in parts) and re.fullmatch(r"(\d+)(\D.*)", "".join(parts))
+    return m and int(m[1]) == len(m[2])
+
+def inside_field(va):
+    """inside() for a field's type, from its mangled name. None: not one of the easy ones."""
+    e, o = place(va)
+    m, start, parts = e[3], o, []
+    while m[o]:
+        c = m[o]
+        if 1 <= c <= 0x17:
+            at = va + o - start + 1
+            parts.append((c, at + get("i", at)[0]))
+            o += 5
+        elif 0x18 <= c <= 0x1F:
+            return None
+        else:
+            parts.append(chr(c))
+            o += 1
+    # the one named value of an enum's case: a tuple of one
+    if parts[-2:] == ["_", "t"]:
+        k = next((k for k in range(1, len(parts) - 2) if label(parts[k:-2])), 0)
+        if not k:
+            return None
+        parts = parts[:k]
+    n = 0
+    while len(parts) >= 2 and parts[-2:] == ["S", "g"]:
+        parts, n = parts[:-2], n + 1
+    if not parts:
+        return None
+    s = "".join(p if isinstance(p, str) else "\x01" for p in parts)
+    ref, plain = ({0: 0}, 0, REF), ({}, None, 0)
+    if isinstance(parts[0], tuple):
+        c, t = parts[0]
+        d = ptr(t) if c == 2 else t if c == 1 else 0
+        if not d:
+            return None
+        kind = get("I", d)[0] & 31
+        if kind == 16 and (len(parts) == 1 or s[1] == "y" and s[-1] == "G"):
+            r = ref
+        elif kind in (17, 18) and len(parts) == 1:
+            r = inside(d)
+        else:
+            return None
+    elif re.fullmatch(r"S[ahD].*G|S[ay].*G", s) and nested(s) or re.fullmatch(r"So\d+\w+C", s) or s == "yXl":
+        r = ref
+    elif s == "SS":
+        r = ({8: 0}, 8, REF)
+    elif s == "Sb":
+        r = ({}, None, 254)
+    elif s in ("SV", "Sv", "SO"):
+        r = ({}, None, 1)
+    elif s in ("Si", "Su", "Sd", "Sf") or s in STDLIB:
+        r = plain
+    else:
+        return None
+    for _ in range(n):
+        r = one_more(r)
+    return r
+
+def look_inside(d):
+    va = metadata.get(d)
+    kind = get("I", d)[0] & 31
+    if kind == 18:
+        a, empty = get("II", d + 20)
+        payloads = a & 0xffffff
+        f = rel(d + 16)
+        if payloads == 0:
+            return {}, None, 254
+        if not f:
+            return None
+        ps = []
+        for i in range(get("I", f + 12)[0]):
+            t = rel(f + 16 + 12 * i + 4)
+            if t:
+                ps.append(({0: 0}, 0, REF) if get("I", f + 16 + 12 * i)[0] & 1 else inside_field(t))
+        if len(ps) != payloads or None in ps:
+            return None
+        if payloads == 1:
+            return one_more(ps[0], empty)
+        out = {}
+        for p in ps:
+            for k, v in p[0].items():
+                out[k] = max(v, out.get(k, 0))
+        return out, None, 0
+    if va is None:
+        return None
+    n, vector = get("II", d + 20)
+    fields = fields_of(d)
+    if len(fields) != n:
+        return None
+    offs = get(f"{n}I", va + 8 * vector) if n else ()
+    out, main, most = {}, None, 0
+    for off, t in zip(offs, fields):
+        r = inside_field(t)
+        if r is None:
+            return None
+        slots, m, spare = r
+        out.update({off + k: v for k, v in slots.items()})
+        if spare > most:
+            most, main = spare, None if m is None else off + m
+    return out, main, most
+
 def public():
     text = open(os.path.join(HERE, "src/swift_types_db.rs")).read()
     part = lambda name: text[text.index("pub const " + name):].split("];")[0]
@@ -332,6 +464,9 @@ for base, path in images():
             if name[-2:] in ("Tj", "Tq"):
                 m = re.match(r"_\$s(\d+)", name)
                 evolving.add(name[m.end():m.end() + int(m[1])] if m else "Swift")
+            elif name.endswith("WC"):
+                # the enum's name is a prefix that ends in O
+                numbered.update(name[:i + 1] for i, c in enumerate(name) if c == "O")
             elif name.endswith("Mp"):
                 n = context(va)
                 if n in want:
@@ -339,6 +474,7 @@ for base, path in images():
             elif re.search(r"[VO]N$", name) and get("Q", va)[0] in (0x200, 0x201):
                 d = ptr(va + 8)
                 metadata[d] = va
+                symbol[d] = name[:-1]
                 n = context(d)
                 if get("I", ptr(va - 8) + 80)[0] & ADDRESSABLE:
                     flagged.add(n.split(".")[0])
@@ -367,6 +503,16 @@ print("/// Structs and enums without a public interface, in the letters of swift
 print("pub const TYPES: &[(&str, &str)] = &[")
 for n in sorted(rows):
     print(f'    ("{n}", "{rows[n]}"),')
+print("];\n\n/// Where a type that goes in pieces, all or some of the time, keeps a reference whose impossible values stand for cases of its own:")
+print("/// the offset, and how many. One more in the last field: an Optional around it takes its nil from the reference at that offset.")
+print("pub const HELD: &[(&str, &[(u8, u8)], Option<u8>)] = &[")
+for n in sorted(found):
+    if table[n][:1] in ("@", "?"):
+        continue
+    held = [inside(d) for d in found[n]]
+    if held[0] and all(h == held[0] for h in held) and any(held[0][0].values()):
+        slots, main, _ = held[0]
+        print(f'    ("{n}", &[{", ".join(f"({o}, {min(k, 255)})" for o, k in sorted(slots.items()))}], {"None" if main is None else f"Some({main})"}),')
 print("];\n\n/// Protocols only a class can conform to, and those anything can.")
 for name, bit in (("OBJECT_PROTOCOLS", 0), ("VALUE_PROTOCOLS", 1)):
     print(f"pub const {name}: &[&str] = &[")

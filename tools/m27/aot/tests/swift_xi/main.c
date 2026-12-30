@@ -62,6 +62,9 @@ void aot_call_generic(cpu_t *c, u64 target) {
     c->x[3] = 0x7f0012345670;
 }
 
+static const unsigned short *packed;
+void aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n) { packed = pk + n; aot_call_generic(c, target); }
+
 int main(int argc, char **argv) {
     if (argc > 1) { /* for the comparison with arm64.expected */
         PROBE("Bo", &aot_xi_Bo, 0); PROBE("BO", &aot_xi_BO, 0); PROBE("Bb", &aot_xi_Bb, 0);
@@ -86,7 +89,18 @@ int main(int argc, char **argv) {
     aot_call_swiftxi(c, 0x1234, 0xffff);
     check("a translated callee gets the arm values", seen[0] == 1 && seen[2] == 1 && seen[5] == 2);
     check("and its results stay", c->x[0] == 2 && c->x[2] == 4);
+    /* the same for a call with packed stack arguments: ActivityKit's Activity.request has an enum's second empty case in x4 */
+    static const unsigned short pk[] = { 2, 0, 1 };
+    memcpy(c->x, in, sizeof in);
+    c->x[4] = 1;
+    aot_call_swiftpkxi(c, 0x1234, pk, 1, 1 << 4);
+    check("a packed call to a translated callee gets the arm value", packed == pk + 1 && seen[4] == 1);
     entry = 0;
+    memcpy(c->x, in, sizeof in);
+    c->x[4] = 1;
+    aot_call_swiftpkxi(c, 0x1234, pk, 1, 1 << 4 | 1 << 8);
+    check("a packed call converts the reference", seen[4] == 2 && seen[0] == 1 && seen[5] == 2);
+    check("and its result", c->x[0] == 1 && c->x[2] == 4);
     check("odd x86 values (tagged pointers) stay", xi_to_arm(0x7f0012345671) == 0x7f0012345671 && xi_to_arm(3) == 3);
     check("objects stay going out", xi_to_x86(0x7f0012345670) == 0x7f0012345670 && xi_to_x86(0) == 0);
 

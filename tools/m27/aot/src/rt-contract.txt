@@ -302,6 +302,7 @@ aot_abi.c T _aot_call_csig_va
 aot_abi.c T _aot_call_fmt
 aot_abi.c T _aot_call_imp
 aot_abi.c T _aot_call_pairs
+aot_abi.c T _aot_call_swiftpkxi
 aot_abi.c T _aot_call_swiftxi
 aot_abi.c T _aot_call_vafmt
 aot_abi.c T _aot_call_valist
@@ -350,6 +351,7 @@ aot_abi.c U ___memcpy_chk
 aot_abi.c U ___strlcpy_chk
 aot_abi.c U _abort
 aot_abi.c U _aot_call_generic
+aot_abi.c U _aot_call_swiftpk
 aot_abi.c U _aot_call_vaint
 aot_abi.c U _aot_cpu
 aot_abi.c U _aot_err
