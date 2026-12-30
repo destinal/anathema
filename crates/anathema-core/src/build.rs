@@ -526,8 +526,9 @@ pub fn run(a: &Args) -> Result<()> {
     // 26: a laptop's brightness is kept over a restart; 27: the wallpaper thumbnails, FSKit's extensions leave at SIGTERM (cache patch);
     // 28: Apple's Bluetooth service starts through our launcher when an adapter is there;
     // 29: FAT and exFAT volumes are unmounted before launchd stops the programs behind them (the shutdown helper);
-    // 30: the Bluetooth launcher has a place of its own, /usr/libexec/anathema-bluetooth
-    const ROOT_REV: u32 = 30;
+    // 30: the Bluetooth launcher has a place of its own, /usr/libexec/anathema-bluetooth;
+    // 31: a new account's screen saver is one that draws without Metal
+    const ROOT_REV: u32 = 31;
     let installer_stamp = if installed {
         "installed".to_string()
     } else {

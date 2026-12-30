@@ -157,9 +157,11 @@ Choose "Not Now". On a PC without a graphics driver the picture freezes if you t
 
 Already frozen? Hold the power button to turn the PC off. Start it again, then press "Turn Off" in the bar at the top of Safari.
 
-### The screen stays black after the screen saver
+### The screen turns black after some minutes
 
-Restart the PC. Keep the black screen saver on a PC without a graphics driver.
+That is "Hello", the screen saver of an installation made before 0.2.0. It stays black on a PC without a graphics driver and on AMD Radeon. Press a key and type your password. To see something instead, choose "Computer Name" as the screen saver in System Settings. New installations have it already.
+
+Still black after a key? Restart the PC. Without a graphics driver do not choose one of the video screen savers.
 
 ### A black bar stays on the desktop
 
