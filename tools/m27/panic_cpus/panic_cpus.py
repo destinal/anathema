@@ -135,7 +135,9 @@ def report(log):
             print("no snapshot")
         if cpu in replies:
             tag, active, rip, flags, sp, bp, ret1, ret2 = replies[cpu]
-            print(f"  later vector={(tag >> 16) & 0xffff:#x} active={active:#x}", end=" ")
+            vector = (tag >> 16) & 0xffff
+            how = "polled its signals, called from rip" if vector == 0xffff else f"vector={vector:#x}"
+            print(f"  later {how} active={active:#x}", end=" ")
             if (tag >> 32) & 3:
                 print("user mode (registers omitted)")
             else:

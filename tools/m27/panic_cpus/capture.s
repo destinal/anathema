@@ -153,9 +153,10 @@ jne done
 cmp word ptr [r14 + 174], 0x0a21
 jne done
 test rbx, rbx
-jz done
+jz local
 cmp dword ptr [rbx], 0xf
 jne done
+local:
 mov eax, dword ptr gs:[0x20]
 mov r12d, eax
 cmp r12d, 16
@@ -166,6 +167,9 @@ cmp byte ptr [rdi], 0
 jne done
 mov al, 82
 call begin
+test rbx, rbx
+jz polled
+mov r14, rbx
 movzx eax, word ptr [rbx + 0xc0]
 shl rax, 16
 mov ax, [rbx + 0xa0]
@@ -188,8 +192,9 @@ call word64
 
 # A frame is optional. Read only aligned, increasing pairs entirely on
 # the already accessed saved-state page. Never follow a user stack.
-mov r15d, 2
 mov rsi, [rbx + 0xd0]
+frames:
+mov r15d, 2
 frame:
 xor eax, eax
 cmp r13, rsi
@@ -197,7 +202,7 @@ jb empty
 test r13b, 7
 jnz empty
 mov rdx, r13
-xor rdx, rbx
+xor rdx, r14
 cmp rdx, 0x1000
 jae empty
 mov edx, r13d
@@ -211,6 +216,30 @@ call word64
 dec r15d
 jnz frame
 jmp publish
+
+# cpu_signal_handler(NULL): a CPU that waits with interrupts off (kprintf's
+# lock) polls its signals itself. There is no saved state, so name the poller
+# from the handler's own live frame. 0xffff stands in for the vector.
+polled:
+mov r14, rbp
+mov eax, 0x8ffff
+shl rax, 16
+or rax, r12
+call word64
+mov rax, qword ptr gs:[0x10]
+call word64
+mov rax, [rbp + 8]
+call word64
+pushfq
+pop rax
+call word64
+lea rsi, [rbp + 16]
+mov rax, rsi
+call word64
+mov r13, [rbp]
+mov rax, r13
+call word64
+jmp frames
 user:
 mov r15d, 6
 xor eax, eax

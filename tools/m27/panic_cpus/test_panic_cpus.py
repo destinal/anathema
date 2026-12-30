@@ -70,13 +70,13 @@ class Capture(unittest.TestCase):
         self.put(STATE + 0x208, 0x1234)
         self.put(STATE + 0x228, 0x5678)
 
-    def invoke(self, hook=0, cpu=6):
+    def invoke(self, hook=0, cpu=6, state=STATE):
         site, target = pc.SITES[hook]
         u = self.u
         u.reg_write(x.UC_X86_REG_GS_BASE, CPUS + 4096*cpu)
         u.reg_write(x.UC_X86_REG_RSP, STACK)
-        before = [0, STATE if hook else 0xf000000, 0x10000, TICKS, THREAD + 0x74,
-                  STATE if hook == 1 else 0xcafe, STACK + 0x100, 100, 100 + TICKS,
+        before = [0, state if hook else 0xf000000, 0x10000, TICKS, THREAD + 0x74,
+                  state if hook == 1 else 0xcafe, STACK + 0x100, 100, 100 + TICKS,
                   10, 11, 12, 13, 14, 15]
         for reg, value in zip(REGS, before):
             u.reg_write(reg, value)
@@ -130,6 +130,25 @@ class Capture(unittest.TestCase):
         self.assertFalse(errors)
         self.assertEqual(r[9][-2:], (0, 0))
         self.assertEqual(r[4][2:], (0,)*6)
+
+    def test_polled_with_interrupts_off(self):
+        frame = STACK + 0x100
+        self.put(frame, frame + 0x150)
+        self.put(frame + 0x158, 0x1234)
+        self.put(frame + 0x150, 0xdead0000)
+        self.invoke(1, 9, state=0)
+        self.assertEqual(self.u.mem_read(TAIL, 4096), bytes(4096))
+        self.invoke()
+        self.invoke(1, 9, state=0)
+        _, _, r, errors = pc.decode(self.log())
+        self.assertFalse(errors)
+        self.assertEqual(r[9][0], 0x8ffff0009)
+        self.assertEqual(r[9][2], BASE + 0x28f8de)  # what setUp left there as the return address
+        self.assertFalse(r[9][3] & 0x200)
+        self.assertEqual(r[9][4:], (frame + 16, frame + 0x150, 0x1234, 0))
+        with redirect_stdout(io.StringIO()) as out:
+            pc.report(self.log())
+        self.assertIn("polled its signals", out.getvalue())
 
     def test_off_and_wrong_caller(self):
         self.invoke(2, 2)
@@ -188,8 +207,8 @@ class Capture(unittest.TestCase):
             for word in re.findall(r"0x[0-9a-fA-F_]+", f.read_text(encoding="utf-8")):
                 at = int(word.replace("_", ""), 16)
                 at -= 0xffffff8000000000 if at >= 0xffffff8000000000 else 0
-                taken.append((at, at + 1, f.name))
-        self.assertIn((0xc4d200, 0xc4d201, "patches.rs"), taken)
+                taken.append((at, at + 64, f.name))  # longer than any patch of ours nearby
+        self.assertIn((0xc4d200, 0xc4d240, "patches.rs"), taken)
         # the boot markers: a site of n bytes and a cave with its code, 34 times
         b = (REPO / "tools/m27/debian/xmark-273.bin").read_bytes()
         at = 8
@@ -257,6 +276,14 @@ class Capture(unittest.TestCase):
             u.emu_start(BASE + entry, BASE + callee, count=30000)
             self.assertEqual(u.reg_read(x.UC_X86_REG_RIP), BASE + callee)
             self.assertEqual(pc.decode(self.log())[2][cpu][2], BASE + 0x123456)
+
+        # kprintf's wait for its lock calls the handler with NULL (0xabfa77).
+        self.put(CPUS + 4096*5 + 0x48, 2)
+        u.reg_write(x.UC_X86_REG_GS_BASE, CPUS + 5*4096)
+        u.reg_write(x.UC_X86_REG_RSP, STACK)
+        u.emu_start(BASE + 0xabfa75, BASE + 0x400480, count=30000)
+        self.assertEqual(u.reg_read(x.UC_X86_REG_RIP), BASE + 0x400480)
+        self.assertEqual(pc.decode(self.log())[2][5][2], BASE + 0xabfa7c)
 
 
 if __name__ == "__main__":

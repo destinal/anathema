@@ -1,135 +1,89 @@
 # Native wait timeout on 27.3 (#430)
 
-This is a diagnostic for [the single reported panic](https://github.com/summythq/anathema/issues/430).
-The photo identifies CPU 6 as the waiter. The other CPU, its instruction pointer
-and the cause are unknown. There is no new evidence implicating NVClean.
+A diagnostic for [the panic in #430](https://github.com/summythq/anathema/issues/430):
+`wait_while_equals32 timeout` in `task_restartable_ranges_synchronize`, seen twice on one
+Ryzen 5 5500. The photos name the CPU that waited, not the one that didn't answer.
+This tool instruments a private copy of the kernel. If the panic comes back, that copy records
+the state of all CPUs before XNU stops them. It has never been booted.
 
-## Using the diagnostic
+## Using it
 
-No new loader or kext collection is required for the **26C5056a** layout below.
-The boot argument alone cannot instrument a stock kernel. Work on a private
-copy of the matching `xkernel`. From this directory, on the host, run
+From this directory, on the host:
 
 ```sh
 python -m pip install keystone-engine==0.9.2
 python panic_cpus.py patch xkernel xkernel.diag
 ```
 
-The tool accepts only the pinned 26C5056a kernel or the portable stick variant
-of that build. It verifies the whole SHA-256, all three original relative calls
-and zero padding before writing a new file. It refuses current main's 26C60
-kernel. Keep both images private. No command here installs anything to boot media.
+It accepts the kernel of macOS 27.3 (26C62, from KDK 26C60) in the two forms people have: as
+anathema-core writes it (19 bytes of `_csops` changed) and unchanged from the KDK. It checks the
+whole SHA-256, the three calls it redirects and the empty space it fills, and writes a new file.
+Any other kernel is refused, the older 26C5056a too. Keep both images private: they are Apple's
+code. Nothing here installs anything on boot media.
 
-For a future diagnostic boot, the matched set needs the diagnostic copy as
-`xkernel` and the separate space-delimited token `-anxcpus` in its effective
-`xargs.txt` (or trial arguments), within the first 1023 bytes. Leave the
-timeout alone. Without that token the hooks just forward calls without
-recording. Restore the original image to remove the hooks entirely.
+For a test boot
 
-If the panic returns, photograph it first if possible. **Warm restart directly
-into the same loader**, with no power-off or intervening OS. Save a private
-copy of `anathema/kernel-prev.log` before another loader start. Then run
+1. Keep the original `xkernel`. Put the copy in its place in `\anathema`.
+2. Add `-anxcpus` as a word of its own to `xargs.txt` (within the first 1023 bytes). Without
+   it the three hooks record nothing. Don't change the timeout.
+3. Create an empty `\anathema\xreport`. After a panic the PC then restarts by itself and
+   [writes its caches back first](../../../docs/boot-report.md). Without it, press reset: no power-off.
+4. Afterwards put the original `xkernel` back. An update of the whole system compares its
+   checksum and stops at the changed one.
+
+After a panic, let the PC start **the same loader** again, with no power-off and no other system in
+between. Then save `kernel-prev.log` (or `report.txt`) from `\anathema` before another start
+replaces it, and run
 
 ```sh
 python panic_cpus.py read kernel-prev.log
 ```
 
-Keep the log, report and decoded output private. They can contain boot identifiers,
-kernel addresses and saved return addresses. The decoder needs only Python 3.
-A bad wait header is fatal. A damaged CPU row is omitted and reported with
-a nonzero exit. A completely lost row is indistinguishable from an unwritten one.
+Keep the log and the output private, they can contain identifiers and kernel addresses. Reading needs
+only Python 3. A bad header line is fatal. A damaged CPU line is left out and reported with a
+nonzero exit. A line that is completely lost looks like one that was never written.
 
-## What can survive on a PC
+The loader needs its log area for this: with a kext collection that reaches 96 MiB it leaves
+the area off (it says so in `boot.log`), and nothing is recorded. Firmware that clears RAM on a
+restart also loses everything.
 
-Based on [the older loader](https://github.com/summythq/anathema/blob/5539338a/crates/anathema-xboot/src/main.rs)
-and its [layout](https://github.com/summythq/anathema/blob/5539338a/crates/anathema-xboot/src/patches.rs).
-The exact USB loader and reset behavior of this board have not been tested.
+## What the lines mean
 
-* Files already written to the ESP survive power loss. `boot.log` covers the
-  loader up to handoff and can be replaced on the next start. `boot-try.log`
-  preserves a trial's loader log. Neither streams the running kernel's panic.
-* The loader zeroes and reserves RAM at 96 MiB if the collection leaves room.
-  It relocates msgbuf (512 KiB), the panic/debug buffer (16 KiB reserved) and
-  mirrors kprintf (256 KiB), subject to its byte checks. This code path does
-  not require `anxlog=1`. Only the **next** loader reads the magic and saves
-  the nonzero bytes to `kernel-prev.log` on a writable ESP. Missing magic can
-  replace the file with a no-log message. A later stage builds `report.txt`
-  from surviving data. `xreport` adds checkpoints and panic exit hooks that
-  write back caches and reset. It changes boot behavior and is optional here.
-* Firmware memory training, clearing, reuse, a cold boot, a failed ESP write
-  or a hang before reset can defeat recovery. Serial output requires an
-  external recorder. A screen image requires a photo.
-* In this kernel `nvram_paniclog` defaults to 1 (0x405790).
-  `_paniclog_flush_internal` can pack text and call the platform expert.
-  IODTPlatformExpert needs a provider and IODTNVRAM::savePanicInfo at
-  0xa459e0 returns zero. This PC configuration lacks the Apple NVRAM driver.
-  The loader using UEFI variables before handoff gives no persistent kernel
-  panic store. There is no dependable panic variable to recover here.
-* [XNU debug bits](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/debug.h)
-  for `debug=0x14e` are panic serial printing (2), debugger NMI handling
-  (4), kernel printing (8), [KDP ARP](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kdp/kdp_udp.c)
-  (0x40) and the obsolete screen bit (0x100). Actual output depends on the
-  console/debugger. These bits neither force a per-CPU dump nor request
-  panic core transfer (0x400) or panic log transfer (0x2000).
+Addresses are relative to `0xffffff8000000000`, from the disassembly of xnu-13432.61.2~6 RELEASE_X86_64.
 
-## Evidence and interpretation
+* **W**, the wait. `_act_set_ast_reset_pcs` sets the word at thread + 0x76 to 1 (0x2d912d) and calls
+  `_cause_ast_check`. `_task_restartable_ranges_synchronize` then waits on thread + 0x74
+  (0x2a6407). At the panic call (0x28fda0) RSI still holds that address and ECX the value.
+  Three return addresses on the stack make sure it is this wait. Recorded are the thread, its id
+  (+0x728) and last CPU (+0x4c0, then +0x48), and the word again: it can change late.
+* **C**, one line for each of the first 16 CPUs, taken before XNU interrupts them. A CPU whose
+  active thread is the one waited for is marked MATCH. If it is also the last CPU and the word is
+  still 0x10000, that is the strongest evidence. An interrupt raises both the preemption and the
+  interrupt depth (0x203a7b). A preemption depth alone doesn't say whether interrupts were on.
+* Signals (+0x48): bit 3 is set before the interrupt is sent. The handler copies all bits to +0x4c,
+  clears bit 3 (0x40afa6) and calls `_ast_check`, which takes the thread's lock and then clears
+  the word (0x2afbc9). A pending bit can't prove that an interrupt was lost.
+* **R**, what a CPU was doing when XNU's debugger reached it a moment later, by signal
+  (0x40aea9) or NMI (0x40aa48): RIP, flags (IF is bit 9), RSP, RBP and up to two return
+  addresses from the same page. Zero means no usable frame.
+* A CPU that waits with interrupts off asks for its signals itself: `_kprintf` does, while another CPU
+  prints. Then there is no interrupted state. The line says "polled its signals" and
+  gives the caller. This matters here: called that way, `_cpu_signal_handler` leaves bit 3 alone
+  (0x40af80), so such a CPU can't answer the wait.
+* No R line means the CPU answered neither, or its line was lost. That alone doesn't point to the firmware.
 
-Offsets below are relative to `0xffffff8000000000`, from disassembly of
-27.3 xnu-13432.61.2~18 RELEASE_X86_64 on the 26C5056a stick build.
+## Limits
 
-* **W**. The send path (0x2d91af, 0x2d927d) checks the running processor and
-  its active thread, sets the word at thread + 0x76 to 1 and calls 0x40e330.
-  The second pass takes a thread reference, then 0x2a6557 waits on thread
-  + 0x74. The panic call at 0x28fef0 still has the address in RSI and the
-  observed value in ECX. Three checked return PCs identify this specific
-  wait. Recover the thread by subtraction, its TID at +0x728 and last CPU
-  via +0x4c0 then +0x48 (also see `_thread_tid` and
-  `_dtrace_get_thread_last_cpu_id`). Compare the panic word with the later
-  sample. A late acknowledgement or migration can change the answer.
-* **C**. Before entering panic, sample the first 16 `_cpu_data_ptr` entries
-  up to `_real_ncpus`. Compare +0x10 (active thread) against the waited-on
-  thread. A unique MATCH agreeing with last_cpu while 0x10000 is still set
-  is the strongest evidence. Missing or conflicting evidence is inconclusive.
-  The interrupt entry at 0x203a7b increments preemption and interrupt depth.
-  Nonzero IRQ depth suggests interrupt context. Preemption depth alone cannot
-  establish whether interrupts were enabled.
-* CPU signals +0x48 bit 3 is set before the LAPIC send. The signal handler
-  copies signals to +0x4c, clears bit 3 at 0x40b0b6, then enters 0x2afbc0,
-  which takes the thread lock before clearing the acknowledgement at 0x2afd19.
-  Pending, prior and cleared bits are clues. A shared/coalesced bit has no
-  request ID and cannot prove hardware delivery or completion. A debugger
-  reply is a separate event.
-* **R**. XNU's own `_mp_kdp_enter` sends debugger signals and can escalate
-  to NMI. Sample the responder's own saved state at the debugger IPI
-  (0x40afb9) or early NMI call (0x40ab58), before a possible halt.
-  Both keep the frame in RBX. Record vector, active thread and, for kernel
-  mode, RIP, RFLAGS (IF is bit 9), RSP, RBP and up to two return candidates
-  on the same mapped page. Compare the later active thread again. Zero
-  return slots indicate no usable frame. These are later samples. A CPU that
-  never enters either hook cannot supply fresh registers or a stack. Never
-  follow a remote interrupt-state pointer or infer SMM from a missing row.
-
-## Limits and host checks
-
-Three five-byte calls redirect through padding at 0xc4d240, after xboot's
-kprintf stub and before 0xc4d700. Rows use only the last page of the loader's
-panic reservation (0x608b000). Require the relocated base, 0x3000 debug
-size and ANXLOG01 magic. An extended debug buffer disables capture.
-One 256-byte header slot, 16 × 96-byte CPU slots and 16 × 144-byte reply
-slots fit exactly. ASCII survives the loader's NUL removal. Each row has
-an FNV-1a checksum and final marker. One compare-and-exchange claims the
-first record without retry. No lock acquisition, allocation, external
-calls, polling, new IPIs or storage I/O. XNU's original debugger waits
-are unchanged. Flush completed rows and the loader magic when CPUID
-advertises 64-byte CLFLUSH. This cannot guarantee RAM retention.
+The code sits in padding at 0xc4d240, between the loader's kprintf stub and 0xc4d700. The lines
+use the last page of the loader's panic buffer (0x608b000), which XNU doesn't write with its normal
+size of 0x3000. Both that size and the loader's mark are checked first. The capture takes no
+lock, allocates nothing, waits for nothing and sends no interrupts. It flushes its lines from the cache.
 
 ```sh
 python -m pip install unicorn==2.1.4 keystone-engine==0.9.2
 python -m unittest -v
 ```
 
-Set `ANATHEMA_KERNEL` to the matching private input for the optional test.
-It instruments in memory, executes the real wait chain with a synthetic
-clock and runs the two handler entries up to their original callees.
-Unicorn instruction tests do not validate hardware interrupts, firmware
-reset, cache persistence, actual boot or recovery.
+Set `ANATHEMA_KERNEL` to a private `xkernel` for the optional test. It runs the kernel's real wait,
+signal, NMI and kprintf instructions up to the hooks, with a made-up clock. No test here covers real
+interrupts, a firmware restart or a boot.
