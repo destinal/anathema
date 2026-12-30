@@ -19,6 +19,7 @@ void *_NSConcreteGlobalBlock[32];
 static u8 mem[CPU_PRE + sizeof(cpu_t)] __attribute__((aligned(64)));
 cpu_t *aot_cpu(void) { return (cpu_t *)(mem + CPU_PRE); }
 void aot_err(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); }
+const char *aot_env(const char *n) { return getenv(n); }
 int aot_find_fn(u64 pc, void (**fn)(cpu_t *, u32), u32 *entry) { return 0; }
 int aot_is_go(void) { return 0; }
 void aot_go_leave(cpu_t *c) {}

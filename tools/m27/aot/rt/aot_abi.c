@@ -1253,7 +1253,7 @@ static plan *make_plan(u64 self, u64 cls, u64 sel, void *m, u64 imp) {
         if (!simple) p->kind = P_TYPED;
         else if (packed_stack(&p->sig)) {
             p->kind = P_TYPED;
-            if (getenv("M27AOT_PLANLOG")) aot_err("m27aot: packed plan %s %s\n", sn ? sn : "?", enc);
+            if (aot_env("M27AOT_PLANLOG")) aot_err("m27aot: packed plan %s %s\n", sn ? sn : "?", enc);
         }
         else if (p->sig.ret.kind == K_INT && p->sig.ret.size < 4) p->kind = P_RETEXT;
         if (simple && sn && p->kind != P_TYPED) maybe_fmt(p, sn, enc);
@@ -1443,7 +1443,7 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup) {
     plan *p = own ? NULL : get_plan(sup ? 0 : self, cls, k.x[1]);
     aot_args_back(&k, c);
     static int trace = -1;
-    if (trace < 0) trace = getenv("AOT_TRACE") != NULL;
+    if (trace < 0) trace = aot_env("AOT_TRACE") != NULL;
     if (trace) {
         static const char *(*selname)(u64);
         static const char *(*clsname)(u64);
