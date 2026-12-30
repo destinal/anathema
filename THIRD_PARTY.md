@@ -760,6 +760,35 @@ MediaTek's USB ids are from usb.ids 2026.12.25 (GPL-2+ or BSD-3-Clause) and Free
 2001-2009 Maksim Yevmenkin). The firmware files are in no kext and not in this repository.
 A release brings them on the installer's drive: see the "Firmware for macOS" section below.
 
+What `btfw_qca.c` sends to a QCA6174 or QCA9377 follows Fuchsia's `src/connectivity/bluetooth/hci/vendor/atheros`
+(bt-hci-atheros, `device.cc` at commit 28998e617c60), whose notice is at the top of the file too:
+
+> Copyright 2018 The Fuchsia Authors. All rights reserved.
+> Copyright 2019 The Fuchsia Authors.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are
+> met:
+>
+>    * Redistributions of source code must retain the above copyright
+> notice, this list of conditions and the following disclaimer.
+>    * Redistributions in binary form must reproduce the above
+> copyright notice, this list of conditions and the following disclaimer
+> in the documentation and/or other materials provided with the
+> distribution.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+> "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+> LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+> A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+> OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+> SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+> LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+> DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+> THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+> (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+> OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ## Cranelift (m27aot's experimental backend)
 
 `tools/m27/aot` can be built with the cargo feature `cranelift` (off by default). It then links Cranelift 0.138
