@@ -149,6 +149,11 @@ impl Boot<'_> {
         }
     }
 
+    /// Whether the record on the drive says so.
+    pub fn all_on(&self) -> bool {
+        matches!(self.starts(), Ok(Some(r)) if r == r.all_on())
+    }
+
     pub fn off(&self, path: &str) -> Result<(), String> {
         match self.read(path)? {
             None => Ok(()),

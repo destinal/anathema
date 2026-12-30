@@ -979,10 +979,24 @@ impl<W: World> Engine<W> {
         (l.back, l.new) = (true, false);
         let _held = self.world.hold_boot().ok_or(Bad("busy", json!({})))?;
         let changes = self.changing();
-        self.boot().use_all().map_err(no_esp)?;
-        self.remember(&s)?;
+        // As in `keep`: the new memory is on the drive before the boot partition is touched, so that an error always means
+        // that nothing was changed.
+        let next = self.dir.join("store.next");
+        write_atomic(&next, &s.to_disk().map_err(internal)?, 0o600).map_err(internal)?;
+        if let Err(e) = self.boot().use_all() {
+            // the record is one sector, the old or the new one, and can be the new one in spite of the error
+            if !self.boot().all_on() {
+                let _ = fs::remove_file(&next);
+                return Err(no_esp(e));
+            }
+        }
+        // The next start has them all now, whatever fails from here on: it reads that from the boot partition.
+        let saved = fs::rename(&next, self.dir.join("store.json")).is_ok();
+        // publishing reads the whole collection, and a shutdown doesn't wait for that
         drop(changes);
-        self.publish(&s)?;
+        if saved {
+            let _ = self.publish(&s);
+        }
         self.answer(&s)
     }
 

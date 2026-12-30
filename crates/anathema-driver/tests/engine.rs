@@ -1937,3 +1937,93 @@ fn a_power_cut_while_a_start_is_closed_or_the_drivers_are_turned_on() {
     }
     assert!(cuts >= 3, "{cuts}");
 }
+
+/// Two bad starts were made, the drivers stay out, and "use all" is asked for while something is wrong. An error means that
+/// the boot partition is as it was, and an answer that it is changed.
+#[test]
+fn turning_the_drivers_on_is_done_or_not_done() {
+    let s = with_a_kept_driver("safe-whole");
+    for w in [Went::Good, Went::Good, Went::Hung, Went::Good, Went::Hung, Went::Good] {
+        start(&s, w);
+    }
+    assert_eq!(s.state()["left_out"]["why"], "stay");
+    let (dir, files) = (s.d.join("Drivers"), ["store.json", "state.json"]);
+    let memory = files.map(|f| fs::read(dir.join(f)).unwrap());
+    fs::copy(s.img(), s.d.join("esp.saved")).unwrap();
+    let old = || {
+        fs::copy(s.d.join("esp.saved"), s.img()).unwrap();
+        files.iter().zip(&memory).for_each(|(f, b)| fs::write(dir.join(f), b).unwrap());
+    };
+    let record = || Boot(&s.e.world.esp).read(panicloop::RECORD).unwrap().unwrap();
+    let before = record();
+    s.power.store(i64::MAX, SeqCst);
+    assert_eq!(line(s.e.use_all(&ADMIN))["ok"], true);
+    let (writes, after) = (i64::MAX - s.power.load(SeqCst), record());
+    assert!(writes > 0 && before != after && Boot(&s.e.world.esp).starts().unwrap().unwrap().left_out().is_empty());
+
+    // no room on macOS's drive for one of the files, or the boot partition takes no more than so many writes
+    let no_room = [".store.next.tmp", ".store.json.tmp", ".state.json.tmp"].map(|f| (f, i64::MAX));
+    let (mut done, mut not_done) = (0, 0);
+    for (full, writes) in no_room.into_iter().chain((0..writes).map(|n| ("", n))) {
+        old();
+        if !full.is_empty() {
+            fs::create_dir(dir.join(full)).unwrap();
+        }
+        s.power.store(writes, SeqCst);
+        let r = line(s.e.use_all(&ADMIN));
+        s.power.store(i64::MAX, SeqCst);
+        if !full.is_empty() {
+            fs::remove_dir(dir.join(full)).unwrap();
+        }
+        let what = format!("{full} {writes}: {r}");
+        assert!(!dir.join("store.next").exists(), "{what}");
+        if r["ok"] == true {
+            assert!(record() == after && r["state"]["left_out"]["back"] == true, "an answer, but not done: {what}");
+            assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null(), "{what}");
+            done += 1;
+        } else {
+            assert!(record() == before, "an error, but done: {what}");
+            let l = s.state()["left_out"].clone();
+            assert!(l["why"] == "stay" && l["back"] != true, "{what}: {l}");
+            // and it can be asked for again
+            assert_eq!(line(s.e.use_all(&ADMIN))["ok"], true, "{what}");
+            not_done += 1;
+        }
+    }
+    assert!(done > 0 && not_done > 0, "{done} {not_done}");
+}
+
+/// The power goes between two steps of "use all". The next start goes by the boot partition alone, and says what is true.
+#[test]
+fn a_power_cut_between_the_steps_of_turning_the_drivers_on() {
+    let s = with_a_kept_driver("safe-steps");
+    for w in [Went::Good, Went::Good, Went::Hung, Went::Good, Went::Hung, Went::Good] {
+        start(&s, w);
+    }
+    let dir = s.d.join("Drivers");
+    let took = |to: &str| {
+        fs::copy(s.img(), s.d.join(format!("esp.{to}"))).unwrap();
+        ["store.json", "state.json"].map(|f| fs::read(dir.join(f)).unwrap())
+    };
+    let old = took("old");
+    assert_eq!(line(s.e.use_all(&ADMIN))["ok"], true);
+    let new = took("new");
+    // the boot partition, the service's memory, the list, and whether the prepared memory is still there
+    for (esp, store, state, next) in [
+        ("old", &old, &old, true), ("new", &old, &old, true), ("new", &old, &old, false), ("new", &new, &old, false), ("new", &new, &new, false),
+    ] {
+        fs::copy(s.d.join(format!("esp.{esp}")), s.img()).unwrap();
+        fs::write(dir.join("store.json"), &store[0]).unwrap();
+        fs::write(dir.join("state.json"), &state[1]).unwrap();
+        if next {
+            fs::write(dir.join("store.next"), &new[0]).unwrap();
+        }
+        let (out, l) = (start(&s, Went::Good), s.state()["left_out"].clone());
+        if esp == "old" {
+            assert!(!out.is_empty() && l["why"] == "stay" && l["back"] != true, "{out:?} {l}");
+        } else {
+            assert!(out.is_empty() && l.is_null(), "{out:?} {l}");
+        }
+        assert_eq!(s.states(), ["1.0 kept true"], "{esp} {next}");
+    }
+}
