@@ -710,12 +710,14 @@ fn a_removal_whose_tidying_fails_is_still_noted() {
     // the power goes before each of the last writes
     for n in (all - 40).max(0)..all {
         let (ok, _, (there, kept)) = remove_with(n);
-        if !ok && there != old {
+        // the driver is gone from the next start: leftovers are no reason to say that it failed
+        if ok {
+            assert_ne!(there, old, "{n} of {all}");
             assert_eq!(kept, json!(there), "{n} of {all}");
             seen = true;
         }
     }
-    assert!(seen, "no failure after the new record left it noted");
+    assert!(seen, "the tidying never failed after the new record");
 }
 
 #[test]
