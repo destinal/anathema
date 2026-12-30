@@ -3,6 +3,9 @@
 collection is the one in FOLDER (where the kexts were just built, all of them, from the source of this release), and unless every
 kext that data/kexts.json ships is in the collection and, with the files it needs beside it, in the assets DIR.
 
+No two of them may have a class of the same name either: linking does not mind, but the kernel loads only the first. AnathemaFB
+and AnathemaPlatform once both had an AnathemaBacklight, and no machine had our display driver.
+
 Round u's collection held AnathemaACPIPlatform 1.0.13 while the source was at 1.0.14: nobody had rebuilt it, the parts
 folder still had the build of an earlier round. Compared are the name, the version and the program's SHA-256, taken on both
 sides without what linking itself fills in: relocated words, the Mach-O header, kmod_info and the trust list's slot.
@@ -59,6 +62,22 @@ def more_to_skip(m, bundle_id):
     return r + ([(s + 20, 4 + struct.unpack_from("<I", m, s + 16)[0])] if s >= 0 else [])
 
 
+def classes(e):
+    """-> the names of the I/O Kit classes a program defines"""
+    n, o, r = struct.unpack_from("<I", e, 16)[0], 32, set()
+    for _ in range(n):
+        c, s = struct.unpack_from("<II", e, o)
+        if c == 2:
+            at, count, names, _ = struct.unpack_from("<4I", e, o + 8)
+            for i in range(count):
+                name, kind = struct.unpack_from("<IB", e, at + 16 * i)
+                m = re.match(rb"__ZN\d+(\w+)10gMetaClassE\0", e[names + name:names + name + 300]) if kind & 0xE == 0xE else None
+                if m:
+                    r.add(m[1].decode())
+        o += s
+    return r
+
+
 def collection(b):
     """-> {name: (id, version, offset of the program)}"""
     if b[:8] != b"ANAXKC\0\0":
@@ -73,7 +92,7 @@ def collection(b):
 
 
 def check(b, folders):
-    built, faults = {}, []
+    built, faults, owner = {}, [], {}
     for k in sorted(k for f in folders for k in Path(f).glob("*.kext")):
         if k.stem in built:
             faults.append(f"{k.stem}: built twice, in {built[k.stem].parent} and {k.parent}")
@@ -89,7 +108,11 @@ def check(b, folders):
         if (bundle_id, version) != (i["CFBundleIdentifier"], i["CFBundleVersion"]):
             faults.append(f"{name}: the collection has {bundle_id} {version}, just built was {i['CFBundleIdentifier']} {i['CFBundleVersion']}")
             continue
-        m, skip = in_memory((built[name] / "Contents/MacOS" / i["CFBundleExecutable"]).read_bytes())
+        e = (built[name] / "Contents/MacOS" / i["CFBundleExecutable"]).read_bytes()
+        for k in sorted(classes(e)):
+            if owner.setdefault(k, name) != name:
+                faults.append(f"{name}: its class {k} is in {owner[k]} too, the kernel would refuse to load the second one")
+        m, skip = in_memory(e)
         skip += more_to_skip(m, bundle_id)
         if digest(m, skip) != digest(b[at:at + len(m)], skip):
             faults.append(f"{name} {version}: same version, but another program than the one just built")
