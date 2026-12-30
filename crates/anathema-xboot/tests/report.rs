@@ -181,3 +181,20 @@ fn watchdog_fields_fit_between_the_counters_and_the_ring() {
     // panic() takes it as a format string
     assert!(!WATCHDOG_MSG.contains(&b'%'));
 }
+
+#[test]
+fn a_panic_is_kept_without_identifiers_and_any_other_end_is_not() {
+    use anathema_xboot::report::panic_report;
+    let text = b"\0panic(cpu 2 caller 0xffffff80002a51f1): Kernel trap at 0xffffff80009fd4b0, type 6=invalid opcode\n\
+        Panicked task 0xffffff86d2a1: 3 threads: pid 512: perl\nBoot args: -v boot-uuid=1B2C3D4E-0011-2233-4455-66778899AABB\n\
+        Kernel UUID: 0A1B2C3D-0011-2233-4455-66778899AABB\nen0 52:54:00:12:34:56 lost\nSerial Number: C02XX0XXXXXX\nSystem uptime\0\0";
+    let r = panic_report(text, "0.2.0").unwrap();
+    for kept in ["type 6=invalid opcode", "pid 512: perl", "Kernel UUID: <uuid>", "en0 <mac> lost", "System uptime\n"] {
+        assert!(r.contains(kept), "{kept}: {r}");
+    }
+    for gone in ["1B2C3D4E", "0A1B2C3D", "52:54:00", "C02XX0"] {
+        assert!(!r.contains(gone), "{gone}: {r}");
+    }
+    assert_eq!(panic_report(b"Debugger called: <boot>\n", "0.2.0"), None);
+    assert_eq!(panic_report(&[0; 64], "0.2.0"), None);
+}

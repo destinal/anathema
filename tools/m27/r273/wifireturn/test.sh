@@ -23,6 +23,8 @@ restart while it is gone|when.h|s/ || !w->here//
 restart for each look|when.h|s/	w->due = 0;//
 leaving message ignored|wifireturn.c|s/leaving ? leaves(&w, now()) : //
 too early looks count|wifireturn.c|s/if (wait_for(&w, t)) return;//
+nobody starts airportd|wifireturn.c|s/^	dispatch_after_f(.*start_airportd);//
+started while the old one still ends|wifireturn.c|s/ENDED = 6/ENDED = 1/
 launchd's event left lying|wifireturn.c|s/^	xpc_set_event_stream_handler/	if (0) &/
 M
 [ $missed = 0 ] && echo "wifireturn: each rule taken out is noticed"

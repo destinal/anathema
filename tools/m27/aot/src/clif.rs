@@ -4117,12 +4117,17 @@ pub fn bridges(
                 let h = b.k32(how as i64);
                 b.call("aot_midi", &[I64, I64, I32], None, &[b.c, t, h]);
             }),
+            Kind::CmClass(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_cm_class", &[I64, I64, I32], None, &[b.c, t, h]);
+            }),
             Kind::RetExt(e) => Box::new(move |b, _| {
                 let t = b.slot(&ts);
                 b.generic(t);
                 b.ret_ext(e);
             }),
-            Kind::SwiftPk(pk) => {
+            Kind::SwiftPk(pk, how) => {
                 g.swiftpk.push((i, pk));
                 let p = gl::swift_pk(i);
                 let n = pk.len() as i64;
@@ -4130,7 +4135,12 @@ pub fn bridges(
                     let t = b.slot(&ts);
                     let a = b.data(&p);
                     let k = b.k32(n);
-                    b.call("aot_call_swiftpk", &[I64, I64, I64, I32], None, &[b.c, t, a, k]);
+                    if how == 0 {
+                        b.call("aot_call_swiftpk", &[I64, I64, I64, I32], None, &[b.c, t, a, k]);
+                        return;
+                    }
+                    let h = b.k32(how as i64);
+                    b.call("aot_call_swiftpkxi", &[I64, I64, I64, I32, I32], None, &[b.c, t, a, k, h]);
                 })
             }
             Kind::SretX8 => Box::new(move |b, _| {

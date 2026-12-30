@@ -3,7 +3,8 @@
 // When a Wi-Fi card leaves and returns while macOS runs (driver unloaded and loaded, card pulled out and plugged in), macOS 27.3's
 // airportd keeps its connection to the interface that is gone: each request ends in 0xe00002c2 and none reaches the driver. Wi-Fi
 // stays off until airportd starts anew. launchctl kickstart is refused for Apple's own services, so airportd is asked to end
-// (SIGTERM, a fixed command) and launchd starts it again.
+// (SIGTERM, a fixed command). launchd starts it again only when a program asks it something: at once on a desktop, but seen not at
+// all for 85 s without one, with Wi-Fi off all that time. So launchd is asked to start it a little later; if it runs, that does nothing.
 //
 // launchd starts this program when an AnxStaInterface appears, a class that only our driver has, and never on a PC without it.
 // It then stays and waits for IOKit's messages; it never polls, takes no input, and keeps nothing on disk. When: see when.h.
@@ -38,10 +39,25 @@ static queue_t queue;
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 
-static void restart_airportd(void) {
-	static char *const argv[] = { "/usr/bin/killall", "-TERM", "-u", "root", "airportd", 0 }, *const env[] = { 0 };
+static int run(char *const argv[]) {
+	static char *const env[] = { 0 };
 	int pid, status = -1;
 	if (!posix_spawn(&pid, argv[0], 0, 0, argv, env)) waitpid(pid, &status, 0);
+	return status;
+}
+
+enum { ENDED = 6 };	// launchd ends airportd by force 5 s after the request; asked while the old one still ends, it would do nothing
+
+static void start_airportd(void *unused) {
+	static char *const argv[] = { "/bin/launchctl", "kickstart", "system/com.apple.airportd", 0 };
+	int status = run(argv);
+	if (status) syslog(LOG_ERR, "airportd could not be started (%d)", status);
+}
+
+static void restart_airportd(void) {
+	static char *const argv[] = { "/usr/bin/killall", "-TERM", "-u", "root", "airportd", 0 };
+	int status = run(argv);
+	dispatch_after_f(dispatch_time(0, ENDED * 1000000000LL), queue, 0, start_airportd);
 	if (status) syslog(LOG_ERR, "the Wi-Fi interface is back, but airportd was not restarted (%d)", status);
 	else syslog(LOG_NOTICE, "the Wi-Fi interface is back: airportd restarted (%d lately)", w.often);
 }

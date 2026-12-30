@@ -41,6 +41,8 @@ pub struct Kext {
     pub why: String,
     /// pc, card or model: the best thing it has run on
     pub tested: String,
+    /// (vendor, device) its personalities name and it leaves alone without a boot argument
+    pub off: Vec<(u16, u16)>,
 }
 
 impl Kext {
@@ -67,7 +69,12 @@ fn parse(text: &str) -> Result<Vec<Kext>> {
             Some("no") => Ship::No,
             o => bail!("{name}: ship is {o:?}"),
         };
-        Ok(Kext { id: s(e, "id"), ship, net: e["net"] == true, new: e["new"] == true, screen: e["screen"] == true, why: s(e, "why"), tested: s(e, "tested"), name })
+        let card = |c: &Value| {
+            let (v, d) = c.as_str()?.split_once(':')?;
+            Some((u16::from_str_radix(v, 16).ok()?, u16::from_str_radix(d, 16).ok()?))
+        };
+        let off = e["off"].as_array().into_iter().flatten().map(|c| card(c).with_context(|| format!("{name}: \"off\" has {c}, no vendor:device"))).collect::<Result<_>>()?;
+        Ok(Kext { id: s(e, "id"), ship, net: e["net"] == true, new: e["new"] == true, screen: e["screen"] == true, why: s(e, "why"), tested: s(e, "tested"), off, name })
     }).collect()
 }
 
@@ -142,13 +149,17 @@ fn wants(assets: &Path, k: &Kext) -> Vec<Wants> {
 }
 
 /// The drivers on trial ([`Kext::on_trial`]) that will start on this PC, whose cards are `pci` and `classes`; on a PC nobody could ask (None) that is all of
-/// them. Only cards count: a USB adapter that stops the start can be pulled out.
+/// them. A card the driver leaves alone ([`Kext::off`]) doesn't count: nothing of it is on trial there, and a second collection without every driver on
+/// trial would take the others away for it. Only cards count: a USB adapter that stops the start can be pulled out.
 pub fn untried(assets: &Path, pci: Option<&[(u16, u16)]>, classes: &[u32]) -> Vec<&'static str> {
     untried_of(linkable(), assets, pci, classes)
 }
 
 fn untried_of<'a>(list: impl Iterator<Item = &'a Kext>, assets: &Path, pci: Option<&[(u16, u16)]>, classes: &[u32]) -> Vec<&'a str> {
-    let here = |k: &Kext| wants(assets, k).iter().any(|w| pci.is_none_or(|p| w.here(p, classes)));
+    let here = |k: &Kext| {
+        let pci = pci.map(|p| p.iter().copied().filter(|c| !k.off.contains(c)).collect::<Vec<_>>());
+        wants(assets, k).iter().any(|w| pci.as_ref().is_none_or(|p| w.here(p, classes)))
+    };
     list.filter(|k| k.on_trial() && has(assets, &k.name) && here(k)).map(|k| k.name.as_str()).collect()
 }
 
@@ -510,6 +521,42 @@ mod tests {
         }
     }
 
+    /// The HD 4600's driver names four chips it leaves alone without anhsw=1, the Wi-Fi driver the old Intel cards and Wi-Fi 7: every such PC
+    /// counted as one with a driver on trial (2026-12-29, found with the Radeon 860M).
+    #[test]
+    fn a_card_the_driver_leaves_alone_is_not_on_trial() {
+        let d = std::env::temp_dir().join(format!("anathema-untried-off-{}", std::process::id()));
+        for k in ["AnathemaHSW", "AnxWiFi80211", "AnathemaRadeon"] {
+            fs::create_dir_all(d.join(format!("{k}.kext/Contents"))).unwrap();
+            let from = [repo().join(k).join("Info.plist"), repo().join(k).join("src/kext/Info.plist")].into_iter().find(|p| p.is_file()).unwrap();
+            fs::copy(from, d.join(format!("{k}.kext/Contents/Info.plist"))).unwrap();
+        }
+        let on = |pci: &[(u16, u16)]| untried_of(all().iter(), &d, Some(pci), &[0x030000, 0x028000]);
+        assert_eq!(on(&[(0x8086, 0x0412)]), ["AnathemaHSW"], "the HD 4600 of desktops, on by itself");
+        assert_eq!(on(&[(0x8086, 0x2723)]), ["AnxWiFi80211"], "a Wi-Fi card the driver takes");
+        for off in [0x0416, 0x041a, 0x0a16, 0x0d12, 0x095a, 0x24fd, 0x272b] {
+            assert!(on(&[(0x8086, off)]).is_empty(), "{off:04x} is left alone, yet on trial");
+        }
+        assert_eq!(on(&[(0x8086, 0x0416), (0x8086, 0x2723)]), ["AnxWiFi80211"], "one card off, another taken");
+        assert_eq!(on(&[(0x8086, 0x095a), (0x8086, 0x0412)]), ["AnathemaHSW"]);
+        assert_eq!(on(&[(0x1002, 0x1638)]), ["AnathemaRadeon"]);
+        assert!(on(&[(0x1002, 0x1114)]).is_empty(), "the Radeon 860M is left alone, yet on trial");
+        assert_eq!(untried_of(all().iter(), &d, None, &[]), ["AnxWiFi80211", "AnathemaRadeon", "AnathemaHSW"], "an unknown PC");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// "off" in the list and "is off here" in compat.json are the same cards, for every driver on trial that names its cards one by one.
+    #[test]
+    fn the_cards_left_alone_are_those_the_hardware_check_calls_off() {
+        for k in all().iter().filter(|k| k.on_trial() && k.ship != Ship::No) {
+            for (id, _) in pci_matches(&k.name).into_iter().filter(|m| m.1 == u32::MAX) {
+                let (vendor, device) = (id as u16, (id >> 16) as u16);
+                let (_, says) = if k.net { crate::check::network(vendor, device) } else if k.name == "AnathemaSD" { crate::check::card_reader(0xff00, vendor, device) } else { crate::check::gpu(vendor, device) };
+                assert_eq!(k.off.contains(&(vendor, device)), says.contains("is off here"), "{}: {vendor:04x}:{device:04x}: \"off\" in kexts.json, compat.json says: {says}", k.name);
+            }
+        }
+    }
+
     /// What 0.2.0 carries, decided by people: a merge that brings a driver along has to change this line too.
     #[test]
     fn what_this_version_ships() {
@@ -523,7 +570,8 @@ mod tests {
     /// macOS asks a driver only about the ids in its Info.plist.
     #[test]
     fn the_radeon_driver_is_only_for_the_chip_it_ran_on() {
-        assert_eq!(pci_ids("AnathemaRadeon").into_iter().collect::<Vec<_>>(), [(0x1002, 0x1638)]);
+        let off = &all().iter().find(|k| k.name == "AnathemaRadeon").unwrap().off;
+        assert_eq!(pci_ids("AnathemaRadeon").into_iter().filter(|id| !off.contains(id)).collect::<Vec<_>>(), [(0x1002, 0x1638)]);
         let desk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/m27/kext/shared/radeon_desk.h")).unwrap();
         assert!(desk.contains("return vendor == 0x1002 && device == 0x1638;"), "the driver itself takes the screen of other chips too");
         let p = plist_of("AnathemaRadeon");

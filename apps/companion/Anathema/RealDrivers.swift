@@ -67,6 +67,8 @@ extension RealSource {
         guard driversOffered else { return }
         facts.driversNotReadyCode = Self.systemTooOld(facts.system) != nil ? "system-too-old" : state.ready ? nil : state.whyNot ?? ""
         facts.driverRestartNeeded = state.restartNeeded
+        facts.turnedOffDrivers = (state.turnedOff ?? []).map(\.name)
+        facts.driverRetryWaits = state.retryWaits == true
         let dates = ISO8601DateFormatter()
         facts.addedDrivers = state.drivers.map { driver in
             let kind: AddedDriver.State = switch driver.state {
@@ -89,7 +91,7 @@ extension RealSource {
                                instead: driver.deviceHas.flatMap { $0.id == driver.id ? nil : $0.name })
         }
         facts.driversLeftOut = state.leftOut.map {
-            var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, added: $0.added ?? [], back: $0.back == true)
+            var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
             out.stayOff = facts.addedDrivers.filter { $0.state == .leftOut }
             return out
         }
@@ -254,6 +256,8 @@ extension RealSource {
             change(["do": "use-all"], password: false, model)
         case .restartForDrivers:
             restart(model)
+        case .retryDrivers:
+            change(["do": "retry"], password: true, model)
         default:
             break
         }

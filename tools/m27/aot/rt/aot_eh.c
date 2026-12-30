@@ -641,7 +641,7 @@ void aot_eh_rbp_frames(const u8 *saved, int nsaved, void *pers, char *lo, char *
 }
 
 void aot_eh_init(void) {
-    eh_trace = getenv("M27AOT_EH_TRACE") != NULL;
+    eh_trace = aot_env("M27AOT_EH_TRACE") != NULL;
     /* aot_xcall, at its call: the frame is at [rbp-48], its erec holds the rbp of the aot_enter above
      * (efp), and that function's caller is the next frame the unwinder can describe:
      *   CFA = efp + 16, return address at CFA-8, rbp at CFA-16,

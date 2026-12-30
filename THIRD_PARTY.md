@@ -262,6 +262,17 @@ Realtek's firmware (`rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin
 not in this repository. A release brings it on the installer's drive, under the same licence (`LICENCE.rtlwifi_firmware.txt`). A build with
 `RTW88_FW_DIR=dir` embeds it, and a kext or stick handed out that way must carry the licence.
 
+## Linux rtw88, USB part (Wi-Fi driver, Realtek RTL8822BU, RTL8821CU, RTL8822CU)
+
+`tools/m27/kext/AnathemaWiFi/src/rtw88/linux/usb.c` and `usb.h` are from Linux 7.3.8, `drivers/net/wireless/realtek/rtw88`. Both files say
+`SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause` and are used under BSD-3-Clause (`linux/LICENSE.BSD-3-Clause`).
+Copyright (c) 2018-2019 Realtek Corporation. Changed: everything that held Linux' own USB requests is replaced by this project's code
+(`rtw88_usb_os.h`, `rtw88_usb_xnu.cpp`); each file says so at its top. The USB ids come from `rtw8822bu.c`, `rtw8821cu.c` and `rtw8822cu.c`
+of the same folder, same licence.
+
+The firmware (`rtw8822b_fw.bin`, `rtw8821c_fw.bin`, `rtw8822c_fw.bin`) is the one the PCIe cards use: linux-firmware, unchanged, Realtek's
+licence for redistribution, fetched by its hash at build time and not in this repository.
+
 ## FreeBSD's Atheros hardware layer (Wi-Fi drivers, Atheros AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565)
 
 From FreeBSD src (revision cf678cafceed), in `tools/m27/kext/AnathemaWiFi/src/ath9k/hal/`, each file with its own header kept:

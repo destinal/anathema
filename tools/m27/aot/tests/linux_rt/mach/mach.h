@@ -28,6 +28,11 @@ int vm_read_overwrite(mach_port_t, vm_address_t, vm_size_t, vm_address_t, vm_siz
 int thread_get_state(thread_act_t, int, thread_state_t, mach_msg_type_number_t *), thread_suspend(thread_act_t), thread_resume(thread_act_t);
 int task_threads(mach_port_t, thread_act_array_t *, mach_msg_type_number_t *), mach_port_deallocate(mach_port_t, mach_port_t);
 uint64_t mach_absolute_time(void);
+/* glibc has none; -DISSETUGID=1 plays a set-id program */
+#ifndef ISSETUGID
+#define ISSETUGID 0
+#endif
+static inline int issetugid(void) { return ISSETUGID; }
 void *pthread_get_stackaddr_np(pthread_t);
 size_t pthread_get_stacksize_np(pthread_t);
 pthread_t pthread_from_mach_thread_np(mach_port_t);

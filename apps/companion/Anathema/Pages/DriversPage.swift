@@ -18,6 +18,7 @@ struct DriversPage: View {
         @Bindable var model = model
         Form {
             news
+            turnedOff
             trial
             needs
             otherDrivers
@@ -108,13 +109,45 @@ struct DriversPage: View {
                 }
                 .padding(.vertical, 6)
             }
-        } else if model.driversWaitForRestart {
+        } else if model.driversWaitForRestart && !model.facts.driverRetryWaits {
             Section {
                 Row(title: "Restart to finish", about: model.facts.addedDrivers.contains { $0.state == .leaving } ? "Then the driver is gone." : "Then your drivers are on again.",
                     symbol: "arrow.clockwise.circle.fill") {
                     AskButton(title: "Restart Now…", question: "Restart now?", about: "Save your work first.", yes: "Restart") { withAnimation { model.restartForDrivers() } }
                         .buttonStyle(.borderedProminent)
                 }
+            }
+        }
+    }
+
+    // MARK: Turned off after failed starts
+
+    private static let blackScreen = "If the screen stays black, hold the power button until the PC turns off, then turn it on again. It starts without the driver then."
+
+    @ViewBuilder private var turnedOff: some View {
+        let names = model.facts.turnedOffDrivers
+        if model.facts.driverRetryWaits {
+            Section {
+                Row(title: "Restart to try the driver again", about: "It's on for one start. If that one fails, it's turned off again.", symbol: "arrow.clockwise.circle.fill") {
+                    if model.facts.administrator {
+                        AskButton(title: "Restart Now…", question: "Restart now?", about: "Save your work first. " + Self.blackScreen, yes: "Restart") {
+                            withAnimation { model.restartForDrivers() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        } else if !names.isEmpty {
+            Section {
+                Row(title: names.map { "“\($0)”" }.formatted(.list(type: .and)) + (names.count == 1 ? " is turned off" : " are turned off"),
+                    about: "The last starts with \(names.count == 1 ? "it" : "them") failed.", symbol: "exclamationmark.triangle.fill", color: .orange) {
+                    if model.canChangeDrivers {
+                        Button("Try Again") { withAnimation { model.retryDrivers() } }.disabled(!idle)
+                    }
+                }
+            } footer: {
+                Text(model.facts.administrator ? "Try Again sets up one more start. You restart this PC for it. " + Self.blackScreen
+                     : "Only an administrator of this PC can try again.")
             }
         }
     }

@@ -64,6 +64,8 @@ Hold the power button until the PC is off, then turn it on again. That start lea
 
 - Shut that start down or restart it as usual: the next one tries all drivers again. If you never saw the message in the start without them, because you didn't log in, the next start tells you afterwards: "All drivers are in use again".
 - If the start with all drivers fails a second time, they stay out until you say otherwise. Anathema says so after login. To turn them on again, open Anathema in Applications and click Turn On, or type `anathema-driver use-all` in Terminal. Then restart.
+- Did macOS stop with a panic twice in a row while it was starting, both times in the same driver Anathema adds? Then only that driver stays out, from the next start on, until you turn it on in the same way. Everything else is in use. After you turned it on, one failed start is only the first one again. The card reader and the USB 1 and USB 2 drivers never stay out: a keyboard or a disk may need them.
+- You turned the PC off twice before anybody used it? That looks the same as two failed starts. Nothing is lost: the message after login says which drivers are off, and Turn On brings them back.
 - Did the start without them fail too? Then they are not the cause, and all are used again.
 
 It takes one start as failed when nobody logged in, the login window wasn't up for five minutes, and the PC wasn't shut down, restarted or put to sleep in order. What it can't see: a screen that stays black while macOS thinks it shows a picture, if the PC stays on longer than five minutes or somebody logs in blind. Turn it off within five minutes then. A screen that is black after sleep doesn't count either.
@@ -155,9 +157,11 @@ Choose "Not Now". On a PC without a graphics driver the picture freezes if you t
 
 Already frozen? Hold the power button to turn the PC off. Start it again, then press "Turn Off" in the bar at the top of Safari.
 
-### The screen stays black after the screen saver
+### The screen turns black after some minutes
 
-Restart the PC. Keep the black screen saver on a PC without a graphics driver.
+That is "Hello", the screen saver of an installation made before 0.2.0. It stays black on a PC without a graphics driver and on AMD Radeon. Press a key and type your password. To see something instead, choose "Computer Name" as the screen saver in System Settings. New installations have it already.
+
+Still black after a key? Restart the PC. Without a graphics driver do not choose one of the video screen savers.
 
 ### A black bar stays on the desktop
 

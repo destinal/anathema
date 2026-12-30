@@ -111,5 +111,6 @@ cp "$out/BUILD-INFO.txt" "$b/BUILD-INFO.txt"
     done
 } | tee "$out/CHANGED.txt"
 ! grep -q -e UNEXPECTED -e removed: "$out/CHANGED.txt" || { echo "engine-bundle.sh: a file differs that should not" >&2; exit 1; }
+python3 -I "$repo/tools/release/check-paths.py" --forbid "$out/" "$out/new"
 tar --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" -C "$out/new" "$top"
 sha256sum "$out/$name.tar.gz"

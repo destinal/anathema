@@ -175,6 +175,13 @@ Network hardware addresses and UUIDs are replaced, and lines that name serial nu
 can go into a public issue. Read it once before posting anyway. `\anathema\kernel-prev.log` holds the same logs
 unfiltered and is meant for local use only.
 
+## After a kernel panic, without report mode
+
+The kernel restarts the PC within a second. The screen shows no text. The next start of the loader finds the panic text in RAM, saves
+it without identifiers as `\anathema\panic.txt`, says so on the screen for 5 seconds and goes on. Only the next panic replaces the
+file. In macOS it is in the zip of **Save Logs** (Anathema, Help) as `kernel-panic.txt`. macOS itself makes no report and
+shows no window. A PC whose firmware clears its memory at a restart leaves nothing.
+
 ## How it works
 
 The loader moves the kernel's log buffers (`msgbuf`, the panic buffer) and a copy of its `kprintf` output into a
@@ -276,6 +283,13 @@ Whitespace-separated tokens, kernel VAs in hex:
 | `trial`: all of them again | `no` | `stay` | `stay` |
 | `stay`: without them until the user turns them on | `stay` | `stay` | `stay` |
 | `spent`: they were not the cause, all drivers | `no` | `spent` | the rule for panics counts it |
+
+Two more lines are about panics, whatever `safe` says:
+
+- `bad`: the drivers named by the panic of the last start, if nobody had closed that start.
+- `off`: drivers that stay out until the user turns them on. A driver gets there when it is named by the panics of two starts in a row that nobody had closed, or when macOS panicked with it, a start without it was good, and the next one with it panicked again. `sd`, `usb1` and `usb2` never get there.
+
+A start without a new panic, an update and `use-all` empty `bad`; only `use-all` and Turn On (and Try Again for a new driver) empty `off`. A panic in a start that was closed doesn't count for `off`: the rule for panics leaves the driver out of one start after three in a row, as it does with a macOS that closes no starts. If the record can't be written, nothing new is counted or left out, and what is in `off` stays out.
 
 When every graphics driver is left out, that start also gets `anametal=0`, and `anametal=`, `anaiop=` and `anvgpu3d=` from the user's boot arguments are ignored for it. The file with the arguments stays as it is.
 

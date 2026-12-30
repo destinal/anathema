@@ -73,7 +73,11 @@ impl Updater<'_> {
         let mut version = String::new();
         self.log(&format!("{action} requested"));
         self.set("working", action, "", "verify", 0.0, "Checking.");
-        match job(&mut version) {
+        // these write to the boot partition too
+        self.mend();
+        let done = job(&mut version);
+        self.give_back();
+        match done {
             Ok(msg) => {
                 self.log(&format!("{action} done: {msg}"));
                 self.set("done", action, &version, "check", 1.0, &msg);
@@ -226,7 +230,7 @@ impl Updater<'_> {
     }
 
     fn put_drivers(&self, m: &Manifest, wd: &Path, items: &[Item], installed: Option<&str>) -> Result<String, String> {
-        let fs = open_fs(self.esp)?;
+        let fs = open_fs(&crate::updater::Untouched(self.esp))?;
         if exists(&fs.root_dir(), PENDING)? {
             return Err("Restart your Mac before adding drivers.".into());
         }
@@ -260,14 +264,14 @@ impl Updater<'_> {
         // raised before the first write, so drivers can never be on the partition without it
         let old_mark = self.drivers_mark()?;
         self.set_drivers_mark(Some(&m.version))?;
-        let r = self.write_drivers(&fs, m, wd, items, &stale, installed);
-        let r = match r {
-            Ok(()) => fs.unmount().map_err(fe),
-            Err(e) => {
-                drop(fs);
-                Err(e)
-            }
-        };
+        // what this view holds of the folders is about to be old. It only read: nothing of it has to be written
+        drop(fs);
+        let r = self.folder(DRIVERS_DIR).and_then(|()| {
+            self.room(&items.iter().flat_map(|i| ["", ".new", ".prev"].map(|end| format!("{}{end}", path(&i.name)))).collect::<Vec<_>>())?;
+            let fs = open_fs(self.esp)?;
+            self.write_drivers(&fs, m, wd, items, &stale, installed)?;
+            fs.unmount().map_err(fe)
+        });
         // read everything back through a fresh mount, then record it
         let r = r.and_then(|_| {
             self.set("working", "stage-drivers", &m.version, "check", 0.9, "Checking the drivers.");
@@ -308,8 +312,6 @@ impl Updater<'_> {
 
     fn write_drivers(&self, fs: &Fs, m: &Manifest, wd: &Path, items: &[Item], stale: &[String], installed: Option<&str>) -> Result<(), String> {
         let root = fs.root_dir();
-        root.create_dir("anathema").map_err(|e| format!("create anathema: {e}"))?;
-        root.create_dir(DRIVERS_DIR).map_err(|e| format!("create {DRIVERS_DIR}: {e}"))?;
         self.set("working", "stage-drivers", &m.version, "write", 0.4, "Writing the drivers to the boot partition.");
         for i in items {
             let to = path(&i.name);
@@ -417,11 +419,11 @@ impl Updater<'_> {
             proof.push((format!("{WANTED_DIR}/{name}"), fs::read(incoming.join(name)).map_err(fe)?));
         }
         let _ = fs::remove_dir_all(incoming);
+        self.folder(WANTED_DIR)?;
+        proof.push((WANTED_BUILD.to_string(), format!("{}\n", mac.build).into_bytes()));
+        self.room(&proof.iter().flat_map(|(to, _)| [to.clone(), format!("{to}.new")]).collect::<Vec<_>>())?;
         let fs = open_fs(self.esp)?;
         let root = fs.root_dir();
-        root.create_dir("anathema").map_err(|e| format!("create anathema: {e}"))?;
-        root.create_dir(WANTED_DIR).map_err(|e| format!("create {WANTED_DIR}: {e}"))?;
-        proof.push((WANTED_BUILD.to_string(), format!("{}\n", mac.build).into_bytes()));
         for (to, bytes) in &proof {
             write_new(&root, to, bytes)?;
             if sha_of_esp_file(&root, &format!("{to}.new"))? != crate::updater::sha_hex(bytes) {
