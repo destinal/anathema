@@ -371,6 +371,33 @@ pub fn sanitize(text: &str) -> String {
     out
 }
 
+/// On the boot partition: the last kernel panic, to be sent to us. Only the next panic replaces it, a good start does not
+/// (report.txt and kernel-prev.log are written anew at every start, so they are gone once somebody looks for them).
+pub const PANIC_FILE: &str = "\\anathema\\panic.txt";
+const PANIC_MAX: usize = 128 << 10;
+
+/// Did the kernel say itself that it panicked? The buffer holds other debugger text too.
+pub fn is_panic(panic: &str) -> bool {
+    panic.contains("panic(cpu ")
+}
+
+/// What [`PANIC_FILE`] gets after a run that ended in a panic, None after any other. The kernel log is left out: it can
+/// hold names and addresses that `sanitize` does not know.
+pub fn panic_report(panic: &[u8], loader: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(&panic[..panic.len().min(PANIC_MAX)]);
+    is_panic(&text).then(|| {
+        let mut r = String::from("# Anathema: the last kernel panic\nSaved by anathema-xboot ");
+        r.push_str(loader);
+        r.push_str(" at the start after it. Serial numbers, network hardware addresses and unique IDs are taken out.\n\n");
+        r.push_str(sanitize(&text).trim_matches(|c: char| c == '\0' || c.is_whitespace()));
+        r.push('\n');
+        r
+    })
+}
+
+/// For the person in front of the PC, who saw no more than a picture that stood still or a black screen.
+pub const PANIC_NOTICE: &str = "macOS had a serious problem (a kernel panic), so the PC restarted.\nA report was saved. To send it to us, open Anathema in Applications, choose Help and click Save Logs.";
+
 /// The last `n` lines of `text`.
 pub fn tail_lines(text: &str, n: usize) -> &str {
     let mut cut = text.len();

@@ -2137,6 +2137,9 @@ mod uefi_app {
         let _ = writeln!(r, "## How the previous run ended");
         let hook = prev.hdr[16] as usize;
         match hook {
+            0 if anathema_xboot::report::is_panic(&String::from_utf8_lossy(&prev.panic)) => {
+                let _ = writeln!(r, "The kernel panicked and restarted the machine; see the panic text.");
+            }
             0 => {
                 let _ = writeln!(r, "No reset hook ran. The machine reset itself (often a triple fault: a fault while the");
                 let _ = writeln!(r, "kernel could not handle faults yet), or it hung and was switched off.");
@@ -2629,6 +2632,22 @@ mod uefi_app {
         if !try_note.is_empty() {
             println!("{}", try_note.trim_end());
         }
+        // the kernel restarts within a second and what it drew is gone, so its own words are kept for the person here
+        let panicked = prev.as_ref().and_then(|p| anathema_xboot::report::panic_report(&p.panic, env!("CARGO_PKG_VERSION")));
+        if let Some(text) = &panicked {
+            let mut saved = false;
+            with_volume(|v| {
+                saved = anathema_xboot::update::Esp::write(v, anathema_xboot::report::PANIC_FILE, text.as_bytes());
+                saved
+            });
+            let note = if saved { "previous run: kernel panic, saved as \\anathema\\panic.txt\n" } else { "previous run: kernel panic, could not save \\anathema\\panic.txt\n" };
+            print!("{}", note);
+            com1(note);
+            try_note.push_str(note);
+            if saved {
+                println!("\n{}\n", anathema_xboot::report::PANIC_NOTICE);
+            }
+        }
         // after a start that hung, stayed black or panicked again and again: what this one does without (panicloop.rs)
         let left_out = {
             use anathema_xboot::panicloop::{check, Start};
@@ -2650,6 +2669,8 @@ mod uefi_app {
             try_note.push_str(&note);
             if out.any() {
                 println!("\n{}\n", out.on_screen());
+            }
+            if out.any() || panicked.is_some() {
                 boot::stall(core::time::Duration::from_secs(5));
             }
             out

@@ -175,6 +175,13 @@ Network hardware addresses and UUIDs are replaced, and lines that name serial nu
 can go into a public issue. Read it once before posting anyway. `\anathema\kernel-prev.log` holds the same logs
 unfiltered and is meant for local use only.
 
+## After a kernel panic, without report mode
+
+The kernel restarts the PC within a second. The screen shows no text. The next start of the loader finds the panic text in RAM, saves
+it without identifiers as `\anathema\panic.txt`, says so on the screen for 5 seconds and goes on. Only the next panic replaces the
+file. In macOS it is in the zip of **Save Logs** (Anathema, Help) as `kernel-panic.txt`. macOS itself makes no report and
+shows no window. A PC whose firmware clears its memory at a restart leaves nothing.
+
 ## How it works
 
 The loader moves the kernel's log buffers (`msgbuf`, the panic buffer) and a copy of its `kprintf` output into a
