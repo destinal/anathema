@@ -1510,6 +1510,40 @@ fn an_older_release_or_list_does_not_come_back() {
     assert_eq!(ask("1.10.0", 4)["ok"], true);
 }
 
+/// A driver of a release has one name and one version wherever people read them: the release's.
+#[test]
+fn a_listed_driver_keeps_the_releases_name_and_version() {
+    let s = system("named");
+    let k = s.released();
+    let r = Release { more: json!({"title": "My Network", "version": "9.1"}), ..RELEASE };
+    let c = s.listed(&release(&r, &k, &release_key()));
+    assert_eq!((&c["drivers"][0]["name"], &c["drivers"][0]["version"]), (&json!("My Network"), &json!("9.1")), "{c}");
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    let named = |d: &Value| assert_eq!((&d["name"], &d["version"]), (&json!("My Network"), &json!("9.1")), "{d}");
+    named(&t["state"]["drivers"][0]);
+    assert_eq!(s.restart(false), Some(added::Kind::Trial));
+    assert_eq!(line(s.e.keep(&ADMIN, "My Network", &pw(), &mut |_| {}))["ok"], true);
+    s.restart(false);
+    named(&s.state()["drivers"][0]);
+    // the name its file has still means it, as for one added before
+    let r = line(s.e.remove(&ADMIN, "Mine", &pw(), &mut |_| {}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    // a release that names none: the file's name and the release's version
+    let c = s.listed(&release(&Release { version: "1.0.1", ..RELEASE }, &k, &release_key()));
+    assert_eq!((&c["drivers"][0]["name"], &c["drivers"][0]["version"]), (&json!("Mine"), &json!("1.0.1")), "{c}");
+}
+
+/// What a driver manager from before wrote down has no name of a release, and is not forgotten for that.
+#[test]
+fn a_record_without_a_releases_name_still_loads() {
+    let s = system("old-record");
+    let old = r#"{"session":"S1","drivers":[{"id":"org.example.mine","name":"Mine","version":"1.0","file":"Mine.kext.tar","sha256":"ab","anathema":true,"state":"kept","running":true}]}"#;
+    fs::write(s.d.join("Drivers/store.json"), old).unwrap();
+    let d = s.state()["drivers"][0].clone();
+    assert_eq!((&d["name"], &d["version"], &d["state"]), (&json!("Mine"), &json!("1.0"), &json!("kept")), "{d}");
+}
+
 /// The app's own word for a driver is not asked for, and a service that is older says it doesn't know the request.
 #[cfg(unix)]
 #[test]

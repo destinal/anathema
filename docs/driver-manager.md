@@ -71,6 +71,7 @@ The service itself checks, in this order: both signatures with the release key; 
 doesn't withdraw the version; that the tar has the size and SHA-256 of the manifest's entry of that name; that the entry's `macos` builds, when it has any, hold this one; that its `match` rules fit this PC
 (any rule within a kind, every kind that is there; `cpu.features` as `sysctl` names them, in lower case). Then it answers like `check`, with `maker.anathema` true and without `not-from-anathema`,
 and `try` with that `sha256` adds a driver whose `maker.anathema` stays true. A later `check` of the same bytes is anybody's again.
+Its name and version, in this answer (`drivers[0]`) and in the state from then on, are the release's: the entry's `title`, without one the file's name, and its `version`, without one the release's. They come from the checked manifest, never from the request.
 
 | code | meaning | Terminal text |
 |---|---|---|
@@ -232,3 +233,4 @@ While something is on trial, or a notice is from this start, the service keeps `
 - 12-27, 11 (addition): the command `anathema-driver firmware`.
 - 12-28, 12 (change, before any release): `--offline`; `--accept-licence` and `firmware-licence` are gone.
 - 12-29, 13 (additions, for 0.2.0): `check-listed`, its `list-*` codes and the manifest's optional fields. `maker.anathema` can be true now, and then `not-from-anathema` is missing from `warnings`.
+- 12-30, 14 (change, before any release): a driver added by `check-listed` carries the release's name and version; `keep` and `remove` take that name too.

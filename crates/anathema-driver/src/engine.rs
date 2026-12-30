@@ -4,7 +4,7 @@
 use crate::boot::{Boot, Fault, USUAL};
 use crate::files::{Files, No};
 use crate::listed::{self, Hardware};
-use crate::store::{self, Driver, Start, Store};
+use crate::store::{self, Driver, Listing, Start, Store};
 use anathema_kc::{add, bundles::Bundle, parts};
 use anathema_media::{hash::sha256, plist::Value as Plist, trustcache};
 use anathema_update::esp::EspOpener;
@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 /// Next to builtin.json: which parts it was made from.
 const LIST_OF: &str = "builtin.of";
-/// Beside checked bytes: the signed list of ours names them.
+/// Beside checked bytes: what the signed list of ours calls them, as it names them.
 const FROM_US: &str = "listed";
 /// The loader puts the collection below its log.
 const MOST_COLLECTION: usize = (0x600_0000 - 0x200_0000) as usize;
@@ -265,13 +265,13 @@ impl<W: World> Engine<W> {
         // who has the device: the added driver, or one of ours it was to stand in for
         let names = self.builtin_names();
         let name = |id: &String| match s.drivers.iter().find(|d| d.id == *id) {
-            Some(d) => d.name.clone(),
+            Some(d) => d.shown_name().into(),
             None => names.iter().find(|b| b["id"] == id.as_str()).and_then(|b| b["name"].as_str()).unwrap_or(id).to_string(),
         };
         let ours = |d: &Driver| d.instead_of.iter().find(|o| d.running && used.as_ref().is_some_and(|u| u.contains(o))).map(|o| json!({"id": o, "name": name(o)}));
-        let has = |d: &Driver| if in_use(d) == Some(true) { Some(json!({"id": d.id, "name": d.name})) } else { ours(d) };
+        let has = |d: &Driver| if in_use(d) == Some(true) { Some(json!({"id": d.id, "name": d.shown_name()})) } else { ours(d) };
         let drivers: Vec<Value> = s.drivers.iter().map(|d| json!({
-            "id": d.id, "name": d.name, "version": d.version, "file": d.file, "sha256": d.sha256,
+            "id": d.id, "name": d.shown_name(), "version": d.shown_version(), "file": d.file, "sha256": d.sha256,
             "maker": {"anathema": d.anathema, "signer": d.signer, "copyright": d.copyright, "verified": false},
             "replaces_builtin": !d.replaces.is_empty(), "state": d.state, "reason": d.reason, "running": d.running, "in_use": in_use(d), "since": d.since,
             "instead_of": d.instead_of, "device_has": has(d),
@@ -390,7 +390,7 @@ impl<W: World> Engine<W> {
             Err(n) => return Ok(json!({"sha256": null, "drivers": [], "refused": {"code": n.code, "count": n.names.len(), "names": n.names}})),
         };
         let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
-        self.look_at(peer, &file, &name, files, false)
+        self.look_at(peer, &file, &name, files, None)
     }
 
     /// "check" for a driver of a signed release. Only this makes one count as from Anathema.
@@ -398,11 +398,11 @@ impl<W: World> Engine<W> {
         let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         private(&self.dir).map_err(internal)?;
         let l = listed::verify(&self.world.release_key(), &self.dir, &sent, &self.world.hardware(), &self.world.build())?;
-        self.look_at(peer, &l.file, &l.name, l.files, true)
+        self.look_at(peer, &l.file, &l.name, l.files, Some(l.listing))
     }
 
     /// What a driver is and whether it fits, and its bytes kept for "try". Under the lock `work`.
-    fn look_at(&self, peer: &Peer, file: &str, name: &str, files: Files, ours: bool) -> Answer {
+    fn look_at(&self, peer: &Peer, file: &str, name: &str, files: Files, listed: Option<Listing>) -> Answer {
         let p = self.unpacked()?;
         let sha = files.digest();
         let dir = self.staged(peer.uid, &sha);
@@ -412,9 +412,10 @@ impl<W: World> Engine<W> {
         let kext = dir.join(name);
         files.write(&kext).map_err(|e| if e.kind() == std::io::ErrorKind::StorageFull { Bad("disk-full", json!({})) } else { internal(e) })?;
         fs::write(dir.join("file"), file.rsplit('/').next().unwrap_or(file)).map_err(internal)?;
-        if ours {
-            fs::write(dir.join(FROM_US), "").map_err(internal)?;
+        if let Some(l) = &listed {
+            fs::write(dir.join(FROM_US), serde_json::to_vec(l).map_err(internal)?).map_err(internal)?;
         }
+        let ours = listed.is_some();
         let warnings: &[&str] = if ours { &[] } else { &["not-from-anathema"] };
         let s = self.load();
         let kexts = add::kexts_of(&kext);
@@ -422,7 +423,11 @@ impl<W: World> Engine<W> {
         let signer = main.as_ref().and_then(|_| signer_of(&files));
         let copyright = main.as_ref().and_then(|i| i.get("NSHumanReadableCopyright")).and_then(Plist::as_str).map(short);
         let role = |i: usize| if i == 0 { "main" } else { "plugin" };
-        let drivers: Vec<Value> = kexts.iter().enumerate().map(|(i, (id, b))| { let k = add::describe(id, b); json!({"id": k.id, "name": k.name, "version": k.version, "role": role(i)}) }).collect();
+        let drivers: Vec<Value> = kexts.iter().enumerate().map(|(i, (id, b))| {
+            let k = add::describe(id, b);
+            let (name, version) = listed.as_ref().filter(|_| i == 0).map_or((k.name, k.version), |l| (l.name.clone(), l.version.clone()));
+            json!({"id": k.id, "name": name, "version": version, "role": role(i)})
+        }).collect();
         let mut out = json!({
             "sha256": sha, "size": files.size(), "drivers": drivers, "refused": null, "replaces": [], "instead_of": [], "warnings": warnings,
             "maker": {"anathema": ours, "signer": signer, "copyright": copyright, "verified": false},
@@ -467,7 +472,7 @@ impl<W: World> Engine<W> {
         for d in s.drivers.iter().filter(|d| d.state == store::KEPT) {
             if let Ok(p) = Self::kext_in(&self.dir.join("added").join(&d.sha256)) {
                 ours.retain(|(k, _)| k.id != d.id);
-                ours.push((add::Kext { id: d.id.clone(), name: d.name.clone(), version: d.version.clone() }, p));
+                ours.push((add::Kext { id: d.id.clone(), name: d.shown_name().into(), version: d.shown_version().into() }, p));
             }
         }
         ours.retain(|(k, _)| !kexts.iter().any(|(id, _)| *id == k.id));
@@ -524,7 +529,7 @@ impl<W: World> Engine<W> {
         let p = self.unpacked()?;
         let kext = Self::kext_in(&dir)?;
         // only check_listed leaves it, and every check begins with an empty folder
-        let ours = dir.join(FROM_US).exists();
+        let listed: Option<Listing> = fs::read(dir.join(FROM_US)).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let kexts = add::kexts_of(&kext);
         let main = kexts.first().map(|(id, b)| add::describe(id, b)).ok_or_else(|| internal("the driver is gone"))?;
         let fits = match add::check(&p.dir, &self.kept_kexts(&s, None)?, &kext).map_err(|e| internal(format!("{e:#}")))? {
@@ -538,7 +543,7 @@ impl<W: World> Engine<W> {
         drop(p);
         self.boot().room_for(xkc.len() as u64).map_err(boot_fault)?;
         tell("password");
-        self.world.password(peer, proof, &format!("Anathema wants to add the driver \"{}\" (checksum {}...) for one start on trial.", main.name, &sha[..12])).map_err(|c| Bad(c, json!({})))?;
+        self.world.password(peer, proof, &format!("Anathema wants to add the driver \"{}\" (checksum {}...) for one start on trial.", listed.as_ref().map_or(&main.name, |l| &l.name), &sha[..12])).map_err(|c| Bad(c, json!({})))?;
         tell("writing");
         let _changes = self.changing();
         let _held = self.quiet()?;
@@ -553,8 +558,8 @@ impl<W: World> Engine<W> {
         if files.digest() != sha {
             return bad("check-first");
         }
-        let mut names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT && d.id != main.id).map(|d| d.name.as_str()).collect();
-        names.insert(0, &main.name);
+        let mut names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT && d.id != main.id).map(Driver::shown_name).collect();
+        names.insert(0, listed.as_ref().map_or(&main.name, |l| &l.name));
         let names = names.join(", ");
         let to = self.dir.join("added").join(sha);
         if !to.is_dir() {
@@ -562,11 +567,11 @@ impl<W: World> Engine<W> {
             fs::rename(&dir, &to).map_err(internal)?;
         }
         // only one can wait: whoever adds another is told which one it pushed out
-        let pushed_out = s.drivers.iter().find(|d| d.state == store::WAITING && d.sha256 != sha).map(|d| d.name.clone());
+        let pushed_out = s.drivers.iter().find(|d| d.state == store::WAITING && d.sha256 != sha).map(|d| d.shown_name().to_string());
         s.drivers.retain(|d| d.state != store::WAITING && !(d.id == main.id && ![store::KEPT, store::REMOVING].contains(&d.state.as_str())));
         let info = kexts[0].1.info.get("NSHumanReadableCopyright").and_then(Plist::as_str).map(short);
         s.drivers.push(Driver {
-            id: main.id, name: main.name, version: main.version, file: fs::read_to_string(to.join("file")).unwrap_or_default(), sha256: sha.into(), anathema: ours,
+            id: main.id, name: main.name, version: main.version, file: fs::read_to_string(to.join("file")).unwrap_or_default(), sha256: sha.into(), anathema: listed.is_some(), listed,
             signer: signer_of(&files), copyright: info, replaces, instead_of, state: store::WAITING.into(), reason: None, since: now_rfc3339(), running: false, aside: false, removed_from: None,
         });
         s.trial = Some(sha256(&xkc));
@@ -601,7 +606,7 @@ impl<W: World> Engine<W> {
             return bad(if s.find(name, &[store::WAITING, store::KEPT, store::TRIAL_OVER, store::TRIAL_FAILED]).is_some() { "not-in-trial" } else { "unknown-driver" });
         };
         tell("password");
-        self.world.password(peer, proof, &format!("Anathema wants to keep the driver \"{}\" for every start.", s.drivers[i].name)).map_err(|c| Bad(c, json!({})))?;
+        self.world.password(peer, proof, &format!("Anathema wants to keep the driver \"{}\" for every start.", s.drivers[i].shown_name())).map_err(|c| Bad(c, json!({})))?;
         tell("writing");
         let _changes = self.changing();
         let _held = self.quiet()?;
@@ -683,7 +688,7 @@ impl<W: World> Engine<W> {
             }
         }
         tell("password");
-        self.world.password(peer, proof, &format!("Anathema wants to remove the driver \"{}\".", s.drivers[i].name)).map_err(|c| Bad(c, json!({})))?;
+        self.world.password(peer, proof, &format!("Anathema wants to remove the driver \"{}\".", s.drivers[i].shown_name())).map_err(|c| Bad(c, json!({})))?;
         tell("writing");
         let _changes = self.changing();
         let _held = self.quiet()?;
@@ -710,7 +715,7 @@ impl<W: World> Engine<W> {
         if was == store::KEPT {
             let done = match &new {
                 Some((xkc, base)) => {
-                    let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
+                    let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(Driver::shown_name).collect();
                     self.boot().put(KEPT, xkc, base, &names.join(", ")).map_err(boot_fault)
                 }
                 None => self.boot().off(KEPT).map_err(no_esp),
@@ -847,7 +852,7 @@ impl<W: World> Engine<W> {
     /// The user wants a set aside driver after all. It stays until an update decides again.
     fn take_back(&self, peer: &Peer, mut s: Store, i: usize, proof: &Proof, tell: &mut dyn FnMut(&str)) -> Answer {
         tell("password");
-        self.world.password(peer, proof, &format!("Anathema wants to use the driver \"{}\" instead of its own.", s.drivers[i].name)).map_err(|c| Bad(c, json!({})))?;
+        self.world.password(peer, proof, &format!("Anathema wants to use the driver \"{}\" instead of its own.", s.drivers[i].shown_name())).map_err(|c| Bad(c, json!({})))?;
         tell("writing");
         let changes = self.changing();
         let _held = self.quiet()?;
@@ -856,7 +861,7 @@ impl<W: World> Engine<W> {
         let (xkc, base) = self.joined(&s)?;
         s.kept = Some(sha256(&xkc));
         let next = self.prepare(&s)?;
-        let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = s.drivers.iter().filter(|d| d.state == store::KEPT).map(Driver::shown_name).collect();
         if let Err(e) = self.boot().put(KEPT, &xkc, &base, &names.join(", ")) {
             let _ = fs::remove_file(&next);
             return Err(boot_fault(e));
@@ -887,7 +892,7 @@ impl<W: World> Engine<W> {
             return Ok(());
         };
         let kept: Vec<Driver> = s.drivers.iter().filter(|d| d.state == store::KEPT).cloned().collect();
-        let names: Vec<&str> = kept.iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = kept.iter().map(Driver::shown_name).collect();
         let why = match joined {
             Ok((xkc, base)) => match self.boot().put(KEPT, &xkc, &base, &names.join(", ")) {
                 Ok(()) => {

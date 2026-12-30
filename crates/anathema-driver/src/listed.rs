@@ -3,6 +3,7 @@
 
 use crate::engine::{internal, Bad};
 use crate::files::{Files, MOST_DRIVER};
+use crate::store::Listing;
 use anathema_media::hash::sha256;
 use anathema_update::manifest::{self, parse_version};
 use anathema_update::revoked::{self, Channel};
@@ -72,6 +73,8 @@ pub struct Listed {
     /// "Net.kext.tar", as the release has it
     pub file: String,
     pub files: Files,
+    /// What the release calls it.
+    pub listing: Listing,
 }
 
 fn no<T>(code: &'static str) -> Result<T, Bad> {
@@ -124,7 +127,12 @@ pub fn verify(key: &VerifyingKey, dir: &Path, sent: &Files, pc: &Hardware, build
     }
     let name = file.strip_suffix(".tar").unwrap_or(file).to_string();
     let files = untar(data, &name)?;
-    Ok(Listed { name, file: file.clone(), files })
+    // as the app reads the same manifest: without a title the file's name, without a version the release's
+    let listing = Listing {
+        name: entry.title.clone().unwrap_or_else(|| name.strip_suffix(".kext").unwrap_or(&name).into()),
+        version: entry.version.clone().unwrap_or_else(|| m.version.clone()),
+    };
+    Ok(Listed { name, file: file.clone(), files, listing })
 }
 
 /// The files of the one bundle `name` in the tar: plain files and folders, nothing else.
