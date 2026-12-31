@@ -41,6 +41,7 @@ OUR_JOBS = ("com.anathema.bootfix", "com.anathema.bootlog", "com.anathema.necp",
 LAUNCHER_OFF, LAUNCHER = "/System/Library/CoreServices/UAUPlugins.off/MiniLauncherPlugin.bundle", "/System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle"
 BT_SOUND_OFF, BT_SOUND = "/usr/local/disabled/BTAudioHALPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"
 ASIDE = {"launcher": (LAUNCHER_OFF, LAUNCHER), "bt_sound": (BT_SOUND_OFF, BT_SOUND)}  # by their names in parts.json
+EMPTY = "_empty"  # after such a name: its folders that lead to no file
 # the one link of Apple's that is another one since 0.2.0. No update brings it: the helper sets it at each start, on every
 # system (login_picture in crates/anathema-update/src/wallpaper.rs; the names are anathema-rootapply's, the tests compare)
 LOGIN_PICTURE, LOGIN_HEIC, LOGIN_JPEG = "/System/Library/CoreServices/DefaultDesktop.heic", "/System/Library/Wallpapers/.default/DefaultAerial.heic", "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
@@ -342,15 +343,21 @@ def moved(files):
 
 
 def aside(before_all, new, off, on):
-    """The files of such a plugin (place in it -> hash) when every version before has it aside and the new one the very same
-    in its place; they are then no files of the list any more. Anything else stays in both and is refused there."""
+    """The files of such a plugin (place in it -> hash) and its folders that lead to none of them, when every version before
+    has it aside and the new one the very same in its place; they are then no files of the list any more. Anything else
+    stays in both and is refused there. The updater refuses every folder it isn't told of, and Bluetooth's has 43 empty ones."""
     inside = lambda d, at: {q[len(at) + 1:]: f for q, f in d.files.items() if q.startswith(at + "/")}
-    want = inside(new, on)
-    if not want or inside(new, off) or any(f[0] != "f" for f in want.values()): return {}
-    if any(inside(d, off) != want or inside(d, on) for d in before_all): return {}
+    folders = lambda d, at: {q[len(at) + 1:] for q in d.folders if q.startswith(at + "/")}
+    want, there = inside(new, on), folders(new, on)
+    if not want or inside(new, off) or any(f[0] != "f" for f in want.values()): return {}, []
+    if any(inside(d, off) != want or folders(d, off) != there or inside(d, on) or on in d.folders for d in before_all): return {}, []
     for d, at in ((new, on), *((d, off) for d in before_all)):
         for r in want: del d.files[f"{at}/{r}"]
-    return {r: f[3] for r, f in sorted(want.items())}
+    return {r: f[3] for r, f in sorted(want.items())}, sorted(d for d in there if not any(r.startswith(d + "/") for r in want))
+
+
+def comebacks(plugins):
+    return [f"{on} comes back from {os.path.dirname(off)}, {len(plugins[k])} files, {len(plugins.get(k + EMPTY, []))} empty folders" for k, (off, on) in ASIDE.items() if k in plugins]
 
 
 def main():
@@ -378,7 +385,11 @@ def main():
     there = {}
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
-    plugins = {k: v for k, places in ASIDE.items() if (v := aside(before_all, new, *places))}
+    plugins = {}
+    for k, places in ASIDE.items():
+        inside, empty = aside(before_all, new, *places)
+        if inside: plugins[k] = inside
+        if empty: plugins[k + EMPTY] = empty
     assistant(before_all, new)
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
     unlike = [q for d in before_all for q in d.files if q in new.files and another_kind(d.files[q], new.files[q])]
@@ -455,7 +466,7 @@ def main():
     w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False), e.get("was")] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs, "aside": plugins, "layer": new.layer})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
     for s in prefs: print(f"setting {s['key']} of {s['file']}: {' or '.join(map(str, s['old']))} -> {s['new']}")
-    for k in plugins: print(f"{ASIDE[k][1]} comes back from {os.path.dirname(ASIDE[k][0])}")
+    for line in comebacks(plugins): print(line)
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(apple)} Apple's as they are, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 

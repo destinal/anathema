@@ -23,7 +23,7 @@ def main(started, parts, kc, *brought):
     if p.get("boot") != s["boot"]: wrong.append(f"{parts} does not name the installation's boot files")
     if p.get("settings", []) != s.get("settings", []): wrong.append(f"{parts} does not have the installation's settings")
     for k, (_, on) in S.ASIDE.items():
-        if p.get(k, {}) != s.get("aside", {}).get(k, {}): wrong.append(f"{parts} does not say the same about {on} as the installation")
+        if any(p.get(n) != s.get("aside", {}).get(n) for n in (k, k + S.EMPTY)): wrong.append(f"{parts} does not say the same about {on} as the installation")
     wrong += S.layer_wrong(s, (p.get("layer") or {}).get("files", []))
     bare, programs = S.collection(open(kc, "rb").read())
     if bare != s["collection"]: wrong.append("the kext collection is not the installation's")

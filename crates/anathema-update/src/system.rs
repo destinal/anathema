@@ -76,6 +76,12 @@ pub struct Parts {
     /// the same for [`BT_SOUND`] and [`BT_SOUND_OFF`]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bt_sound: BTreeMap<String, String>,
+    /// the folders of [`LAUNCHER`] that lead to no file of its list. Any other such folder is refused
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub launcher_empty: BTreeSet<String>,
+    /// the same for [`BT_SOUND`]: its languages are empty folders
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub bt_sound_empty: BTreeSet<String>,
 }
 
 /// What a start stands on beside the kext collection, which every update of the whole system brings. One of another
@@ -110,7 +116,7 @@ pub const OUR_JOBS: [&str; 12] = [
 /// macOS's own plugin that brings the Setup Assistant to a new account. Our installer up to 0.1.3 put it aside, because logins
 /// waited for it for ever; 0.2.0 leaves it where macOS has it. So it comes back with the new files and goes aside again with
 /// them, never earlier: the old system must not find it. This one folder and no other, and only when it holds exactly
-/// the files the signed list names; any other stays where it is ([`System::is_aside`]).
+/// the files the signed list names and no folder it doesn't know; any other stays where it is ([`System::is_aside`]).
 pub const LAUNCHER_OFF: &str = "/System/Library/CoreServices/UAUPlugins.off/MiniLauncherPlugin.bundle";
 pub const LAUNCHER: &str = "/System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle";
 /// Core Audio's plug-in for Bluetooth: without it a headset connects and is no sound device. Up to 0.1.3 our installer put
@@ -131,15 +137,29 @@ const ASIDE: [Aside; 2] = [
     Aside { off: BT_SOUND_OFF, on: BT_SOUND, without: "Bluetooth headphones and speakers play nothing" },
 ];
 const ASIDE_FILES: usize = 16;
+/// Bluetooth's has 43 languages
+const ASIDE_EMPTY: usize = 64;
+/// What the signed list says is in such a bundle: its files with their sha256, and the folders that lead to none of them.
+#[derive(Clone, Copy)]
+struct Inside<'a> {
+    files: &'a BTreeMap<String, String>,
+    empty: &'a BTreeSet<String>,
+}
+impl Inside<'_> {
+    /// Does this folder lead to one of the files? "" is the bundle.
+    fn leads(&self, folder: &str) -> bool {
+        self.files.keys().any(|f| folder.is_empty() || f.strip_prefix(folder).is_some_and(|r| r.starts_with('/')))
+    }
+}
 impl Aside {
     fn name(&self) -> &'static str {
         self.on.rsplit_once('/').unwrap().1
     }
 }
 impl Parts {
-    /// the lists of files, in the order of [`ASIDE`]
-    fn aside(&self) -> [&BTreeMap<String, String>; 2] {
-        [&self.launcher, &self.bt_sound]
+    /// in the order of [`ASIDE`]
+    fn aside(&self) -> [Inside<'_>; 2] {
+        [Inside { files: &self.launcher, empty: &self.launcher_empty }, Inside { files: &self.bt_sound, empty: &self.bt_sound_empty }]
     }
 }
 
@@ -436,10 +456,15 @@ impl Parts {
         }
         let inside = |f: &String| path_ok(&format!("/usr/{f}"));
         for (a, list) in ASIDE.iter().zip(p.aside()) {
-            if list.len() > ASIDE_FILES || list.iter().any(|(f, h)| !inside(f) || !hash(h)) {
+            if list.files.len() > ASIDE_FILES || list.files.iter().any(|(f, h)| !inside(f) || !hash(h)) {
                 return Err(format!("{}: bad entry", a.on));
             }
-            if !list.is_empty() && p.files.iter().any(|f| [a.on, a.off].iter().any(|d| f.path.to_lowercase().starts_with(&d.to_lowercase()))) {
+            // without files there is no bundle to know, and what leads to a file or is one is no empty folder
+            let empty = |d: &String| inside(d) && !list.files.is_empty() && !list.files.contains_key(d) && !list.leads(d);
+            if list.empty.len() > ASIDE_EMPTY || !list.empty.iter().all(empty) {
+                return Err(format!("{}: bad folder", a.on));
+            }
+            if !list.files.is_empty() && p.files.iter().any(|f| [a.on, a.off].iter().any(|d| f.path.to_lowercase().starts_with(&d.to_lowercase()))) {
                 return Err(format!("{}: there twice", a.on));
             }
         }
@@ -493,9 +518,9 @@ fn folder_ino(p: &Path) -> u64 {
     fs::symlink_metadata(p).map_or(0, |m| if m.is_dir() { m.ino() } else { 0 })
 }
 
-/// Whether `dir` holds exactly `files` and nothing else, all of `uid` and written by nobody but them. Gives those that
-/// have another name too.
-fn known_files(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result<Vec<PathBuf>, String> {
+/// Whether `dir` holds exactly the files of `list` and no folder it doesn't know, all of `uid` and written by nobody but
+/// them. Gives the files that have another name too. An empty folder of the list that is missing does no harm.
+fn known_files(dir: &Path, list: Inside, uid: u32) -> Result<Vec<PathBuf>, String> {
     let (mut left, mut found, mut linked) = (vec![dir.to_path_buf()], 0, Vec::new());
     while let Some(at) = left.pop() {
         let m = fs::symlink_metadata(&at).map_err(fe)?;
@@ -504,8 +529,8 @@ fn known_files(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result
             return Err(format!("{name:?} can be written by others"));
         }
         if m.is_dir() {
-            // every folder leads to a file of the list, so there can't be many
-            if !files.keys().any(|f| name.is_empty() || f.strip_prefix(name).is_some_and(|r| r.starts_with('/'))) {
+            // every folder leads to a file of the list or is in it, so there can't be many
+            if !list.leads(name) && !list.empty.contains(name) {
                 return Err(format!("{name:?} is not known"));
             }
             for e in fs::read_dir(&at).map_err(fe)? {
@@ -513,7 +538,7 @@ fn known_files(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result
             }
             continue;
         }
-        let want = files.get(name).ok_or_else(|| format!("{name:?} is not known"))?;
+        let want = list.files.get(name).ok_or_else(|| format!("{name:?} is not known"))?;
         if !m.is_file() || sha256(File::open(&at).map_err(fe)?).map_err(fe)? != *want {
             return Err(format!("{name:?} is another one"));
         }
@@ -522,12 +547,12 @@ fn known_files(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result
         }
         found += 1;
     }
-    if found == files.len() { Ok(linked) } else { Err("files are missing".into()) }
+    if found == list.files.len() { Ok(linked) } else { Err("files are missing".into()) }
 }
 
 /// [`known_files`], and none of them has a name anywhere else, through which it could change later.
-fn holds_exactly(dir: &Path, files: &BTreeMap<String, String>, uid: u32) -> Result<(), String> {
-    match known_files(dir, files, uid)?.first() {
+fn holds_exactly(dir: &Path, list: Inside, uid: u32) -> Result<(), String> {
+    match known_files(dir, list, uid)?.first() {
         None => Ok(()),
         Some(at) => Err(format!("{:?} has another name too", at.strip_prefix(dir).unwrap_or(at))),
     }
@@ -1069,8 +1094,8 @@ impl System<'_> {
     }
 
     /// The inode number of the folder that will come from `a.off`, 0 when there is nothing to do.
-    fn is_aside(&self, a: &Aside, files: &BTreeMap<String, String>, version: &str, root: &Path) -> Result<u64, String> {
-        if files.is_empty() {
+    fn is_aside(&self, a: &Aside, list: Inside, version: &str, root: &Path) -> Result<u64, String> {
+        if list.files.is_empty() {
             return Ok(0);
         }
         let (off, on) = (self.paths.system(a.off), self.paths.system(a.on));
@@ -1089,11 +1114,11 @@ impl System<'_> {
             0 => Err("it is in neither place".into()),
             n => {
                 // 0.1.3's disks have such a file: version.plist, whose bytes other bundles have too
-                for at in known_files(&off, files, uid)? {
+                for at in known_files(&off, list, uid)? {
                     (self.before_write)();
                     own_file(&at, &self.prepared(version).with_extension("own"), &self.before_write)?;
                 }
-                holds_exactly(&off, files, uid).map(|()| n)
+                holds_exactly(&off, list, uid).map(|()| n)
             }
         }
     }

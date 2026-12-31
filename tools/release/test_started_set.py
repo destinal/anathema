@@ -118,16 +118,20 @@ class Moved(unittest.TestCase):
 class Plugin(unittest.TestCase):
     """macOS's plugin for new accounts and Core Audio's for Bluetooth: aside in 0.1.3, in their places since."""
     FILES = {"Contents/Info.plist": ("f", 0o644, 5, "a"), "Contents/MacOS/plugin": ("f", 0o755, 9, "b")}
+    EMPTY = ["Contents/Resources", "Contents/Resources/ca.lproj", "Contents/Resources/en.lproj"]  # Bluetooth's languages
+    FOLDERS = ("Contents", "Contents/MacOS", *EMPTY)
 
     def disk(self, *places, **change):
-        d = types.SimpleNamespace(files={"/usr/bin/x": ("f", 0o755, 1, "x")})
-        for p in places: d.files.update({f"{p}/{r}": change.get("files", self.FILES)[r] for r in change.get("files", self.FILES)})
+        d = types.SimpleNamespace(files={"/usr/bin/x": ("f", 0o755, 1, "x")}, folders={"/usr/bin", *map(os.path.dirname, places)})
+        for p in places:
+            d.files.update({f"{p}/{r}": change.get("files", self.FILES)[r] for r in change.get("files", self.FILES)})
+            d.folders |= {p, *(f"{p}/{r}" for r in change.get("folders", self.FOLDERS))}
         return d
 
     def test_it_comes_back_and_is_no_file_of_the_list(self):
         for off, on in s.ASIDE.values():
             old, older, new = self.disk(off), self.disk(off), self.disk(on)
-            self.assertEqual(s.aside([old, older], new, off, on), {"Contents/Info.plist": "a", "Contents/MacOS/plugin": "b"})
+            self.assertEqual(s.aside([old, older], new, off, on), ({"Contents/Info.plist": "a", "Contents/MacOS/plugin": "b"}, self.EMPTY))
             for d in (old, older, new): self.assertEqual(list(d.files), ["/usr/bin/x"])
 
     def test_all_else_stays_and_is_refused(self):
@@ -140,14 +144,28 @@ class Plugin(unittest.TestCase):
                          (self.disk(off), self.disk(off, on)), (self.disk(on), self.disk(off)), (self.disk(off), self.disk(off)),
                          *((self.disk(off, files=x), self.disk(on)) for x in (other, mode, more)), (self.disk(off, files=link), self.disk(on, files=link))):
             was = dict(old.files), dict(new.files)
-            self.assertEqual(s.aside([old], new, off, on), {})
+            self.assertEqual(s.aside([old], new, off, on), ({}, []))
             self.assertEqual((old.files, new.files), was)
-        self.assertEqual(s.aside([self.disk(off), self.disk(on)], self.disk(on), off, on), {})
+        self.assertEqual(s.aside([self.disk(off), self.disk(on)], self.disk(on), off, on), ({}, []))
+
+    def test_other_folders_than_the_new_one_has_are_refused_by_the_updater_so_no_kit_is_made(self):
+        for off, on in s.ASIDE.values():
+            for folders in ((*self.FOLDERS, "Contents/Resources/xx.lproj"), self.FOLDERS[:-1]):
+                self.assertEqual(s.aside([self.disk(off), self.disk(off, folders=folders)], self.disk(on), off, on), ({}, []))
+            old = self.disk(off); old.folders.add(on)
+            self.assertEqual(s.aside([old], self.disk(on), off, on), ({}, []))
+
+    def test_what_comes_back_is_said_with_its_folders(self):
+        k, (off, on) = list(s.ASIDE.items())[-1]
+        self.assertEqual(s.comebacks({k: {"a": "1"}, k + s.EMPTY: self.EMPTY}), [f"{on} comes back from {os.path.dirname(off)}, 1 files, 3 empty folders"])
+        self.assertEqual(s.comebacks({}), [])
 
     def test_the_updater_moves_the_same_ones(self):
         rust = open(os.path.join(s.REPO, "crates/anathema-update/src/system.rs"), encoding="utf-8").read()
         for name in ("LAUNCHER_OFF", "LAUNCHER", "BT_SOUND_OFF", "BT_SOUND"): self.assertEqual(re.search(rf'pub const {name}: &str = "([^"]+)"', rust)[1], getattr(s, name))
-        for name in s.ASIDE: self.assertIn(f"    pub {name}: BTreeMap<String, String>,", rust)
+        for name in s.ASIDE:
+            self.assertIn(f"    pub {name}: BTreeMap<String, String>,", rust)
+            self.assertIn(f"    pub {name}{s.EMPTY}: BTreeSet<String>,", rust)
 
 
 class Helper(unittest.TestCase):
