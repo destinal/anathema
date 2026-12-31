@@ -633,7 +633,7 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         let missing: Vec<&str> = crate::rt::FILES.into_iter().filter(|f| !rt.join(f).is_file()).collect();
         ensure!(missing.is_empty(), "the assets in {} lack the runtime objects {} (build them with `m27aot --build-rt {}`)", ctx.assets.display(), missing.join(", "), rt.display());
     }
-    let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref(), key: &key };
+    let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref(), key: &key, extra: &[] };
     let failed = translate_all(&tool, &rt, how, &queue, ctx.jobs, out, &|_| ());
     if let Some(r) = failed.iter().find(|r| required.contains(*r)) {
         bail!("m27aot could not build {r}, which the desktop needs (log in {})", out.display());
@@ -759,7 +759,7 @@ pub(crate) fn finished(rel: &str) -> String {
 pub(crate) fn translate_part(t: &Tools, part: &[(String, Loc)], all: &HashSet<String>, jobs: usize, out: &Path, tick: &(dyn Fn(u64) + Sync), volume: &dyn Fn(&str) -> Result<Option<Vec<u8>>>) -> Result<HashSet<String>> {
     fs::create_dir_all(out)?;
     let key = aot_key(&t.m27aot, &t.rt, BACKENDS[0], "cranelift");
-    let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None, key: &key };
+    let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None, key: &key, extra: &[] };
     let failed = translate_all(&t.m27aot, &t.rt, how, part, jobs, out, tick);
     let done = part.iter().map(|q| &q.0).filter(|r| !failed.contains(*r));
     fs::write(out.join("list.tsv"), done.map(|r| format!("{r}\t{}\n", finished(r))).collect::<String>())?;
@@ -838,7 +838,7 @@ fn translate_all(tool: &Path, rt: &Path, how: How, queue: &[(String, Loc)], jobs
 const DRIVERKIT: &str = "System/DriverKit/System/Library/dyld";
 
 /// The caches `check_inputs` names, where an installed system has them: an update must judge programs as the installer did.
-fn installed_caches(system: &Path) -> Vec<Vec<(String, Loc)>> {
+pub(crate) fn installed_caches(system: &Path) -> Vec<Vec<(String, Loc)>> {
     ["System/Library/dyld", DRIVERKIT].iter().map(|d| crate::importcheck::cache_files(&system.join(d))).collect()
 }
 
@@ -893,18 +893,20 @@ pub(crate) fn keep_requirements(m27aot: &mut Command) {
 
 /// How one program is translated.
 #[derive(Clone, Copy)]
-struct How<'a> {
-    backend: &'a str,
-    glue: &'a str,
-    clang: Option<&'a Path>,
+pub(crate) struct How<'a> {
+    pub backend: &'a str,
+    pub glue: &'a str,
+    pub clang: Option<&'a Path>,
     /// aot_key() of these outputs
     #[cfg_attr(not(all(feature = "ready-files", unix)), allow(dead_code))]
-    key: &'a str,
+    pub key: &'a str,
+    /// further options of m27aot
+    pub extra: &'a [String],
 }
 
 /// What every output was made with (this build, m27aot, its backend and glue, its runtime objects): outputs under
 /// another key are stale.
-fn aot_key(tool: &Path, rt: &Path, backend: &str, glue: &str) -> String {
+pub(crate) fn aot_key(tool: &Path, rt: &Path, backend: &str, glue: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(crate::fetch::BUILD);
@@ -992,7 +994,7 @@ impl Early {
                     continue;
                 }
                 // a failure is left to aot(), which tries again and reports it
-                let how = How { backend: &backend, glue: &glue, clang: clang.as_deref(), key: &key };
+                let how = How { backend: &backend, glue: &glue, clang: clang.as_deref(), key: &key, extra: &[] };
                 if one(&tool, &rt, how, &rel, &src, &out, jobs).is_ok() {
                     let n = built.fetch_add(1, Ordering::Relaxed) + 1;
                     prog.lock().unwrap().at(n as u64, listed.max(n as u64));
@@ -1045,7 +1047,7 @@ pub(crate) fn aot_workers(jobs: usize, per: usize, programs: usize, available: O
 }
 
 /// Tries each of `failed` once more, one after the other. What fails again.
-fn try_alone(failed: Vec<String>, mut again: impl FnMut(&str) -> Result<()>) -> HashSet<String> {
+pub(crate) fn try_alone(failed: Vec<String>, mut again: impl FnMut(&str) -> Result<()>) -> HashSet<String> {
     failed
         .into_iter()
         .filter(|rel| match again(rel) {
@@ -1061,7 +1063,7 @@ fn try_alone(failed: Vec<String>, mut again: impl FnMut(&str) -> Result<()>) -> 
         .collect()
 }
 
-fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
+pub(crate) fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
     let name = flat(rel);
     let bin = out.join(format!("{name}.x86"));
     if bin.exists() {
@@ -1120,6 +1122,7 @@ fn one_from(tool: &Path, rt: &Path, how: How, rel: &str, src: &Path, out: &Path,
     // always said outright: m27aot's own default is still the C backend, and an environment variable that went
     // missing must not turn ten minutes of translation into hours
     cmd.arg("--backend").arg(how.backend);
+    cmd.args(how.extra);
     cmd.env_remove("M27AOT_BACKEND");
     if how.backend == "cranelift" && how.glue == "clang" {
         cmd.env("M27AOT_CL_CGLUE", "1");
@@ -1334,7 +1337,7 @@ mod tests {
             (format!("usr/bin/{n}"), Loc::whole(p))
         }).collect();
         let heard = Mutex::new(Vec::new());
-        let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None, key: "" };
+        let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None, key: "", extra: &[] };
         // no translator there: every program ends at once, and is tried once more without being counted again
         let failed = translate_all(&t.join("none"), &t, how, &queue, 1, &t.join("out"), &|n| heard.lock().unwrap().push(n));
         fs::remove_dir_all(&t).unwrap();
