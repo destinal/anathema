@@ -204,7 +204,7 @@ Sound has been confirmed on only a few PCs so far. The installer may say that so
 
 ### Some apps close as soon as you open them
 
-Screenshots don't work yet, and some of Apple's apps close at once, for example Weather, Shortcuts and Podcasts. Maps opens, but its map area stays blank without graphics acceleration. Some of Apple's app extensions may still not work. Extensions of apps you add yourself don't work yet.
+Some of Apple's apps close at once, for example Weather, Shortcuts and Podcasts. Maps opens, but its map area stays blank without graphics acceleration. Some of Apple's app extensions may still not work. Extensions of apps you add yourself don't work yet.
 
 ### "About This Mac" shows an unknown chip
 
