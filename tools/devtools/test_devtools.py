@@ -2,14 +2,17 @@
 """Host tests of install.sh: the real script with its folder, addresses and sums exchanged, and stand-ins for macOS's
 programs. Planted faults must end with nothing installed. Needs bash and perl: python3 tools/devtools/test_devtools.py"""
 import hashlib
+import http.server
 import os
 import re
 import shutil
 import signal
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -293,6 +296,64 @@ class DevTools(unittest.TestCase):
         self.assertIn("accepted this text in the run before", out)
         self.assertIn("SHOWN TERMS", out)
         self.assertEqual(self.log("curl.log").count("tools.pkg"), n)
+
+    def serve(self, tls=None):
+        """a server that sends srv/NAME for /file/NAME and a redirect to where[0] + NAME for anything else"""
+        srv, where, asked = self.t + "/srv/", [""], []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                n = self.path.rsplit("/", 1)[1]
+                if not self.path.startswith("/file/"):
+                    self.send_response(302)
+                    self.send_header("Location", where[0] + n)
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                data = open(srv + n, "rb").read()
+                m = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
+                self.send_response(206 if m else 200)
+                if m:
+                    self.send_header("Content-Range", "bytes %s-%d/%d" % (m[1], len(data) - 1, len(data)))
+                    data = data[int(m[1]):]
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        if tls:
+            h.socket = tls.wrap_socket(h.socket, server_side=True)
+        threading.Thread(target=h.serve_forever, daemon=True).start()
+        self.addCleanup(h.server_close)
+        self.addCleanup(h.shutdown)
+        return h.server_port, where, asked
+
+    @unittest.skipUnless(shutil.which("curl") and shutil.which("openssl"), "needs the real curl and openssl")
+    def test_redirect_with_the_real_curl(self):
+        pem = self.t + "/server.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=DNS:localhost", "-keyout", pem, "-out", self.t + "/cert"], check=True, capture_output=True)
+        with open(pem, "a") as f:
+            f.write(open(self.t + "/cert").read())
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(pem)
+        port, where, asked = self.serve(tls)
+        plain, _, asked_plain = self.serve()
+        self.write("bin/curl", '#!/bin/bash\nexec "%s" --noproxy "*" --cacert "$T/cert" "$@"\n' % shutil.which("curl"), 0o755)
+        s = open(self.script).read()
+        self.write("install.sh", s.replace("https://apple.invalid/", "https://localhost:%d/go/" % port))
+        where[0] = "http://localhost:%d/file/" % plain          # away from https: refused before anything is asked there
+        self.assertIn("not complete (0 of", self.run_(rc=1))
+        self.assertEqual(asked_plain, [])
+        self.nothing()
+        where[0] = "https://localhost:%d/file/" % port
+        part = open(self.t + "/srv/parts.tar.gz", "rb").read()[:100]
+        self.write(self.cache + "/parts.tar.gz.part", part)       # goes on through the redirect too
+        self.run_()
+        self.assertIn("/file/parts.tar.gz", asked)
 
     def test_damaged_cache_is_fetched_again(self):
         self.run_(rc=1, CUT="sdk27.pkg")

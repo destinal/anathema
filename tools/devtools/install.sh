@@ -101,6 +101,7 @@ sandbox_ok() {
 # ---- download
 
 # fetch NAME: a part stays after an interruption and goes on where it stopped
+# GitHub answers with a redirect to another host: followed, but never to anything but https
 fetch() {
     local f="$CACHE/$1" n want url have i
     n=$(field "$1" 2); want=$(field "$1" 3); url=$(field "$1" 4)
@@ -110,7 +111,7 @@ fetch() {
     for i in 1 2 3; do
         have=$(size "$f.part"); [ "$have" != "$n" ] || break
         [ "$n" -lt 1000000 ] || say "$1: $((n / 1000000)) MB$([ "$have" = 0 ] || echo ", $((have / 1000000)) MB of it are here")"
-        curl --fail --proto '=https' --connect-timeout 30 --speed-limit 1000 --speed-time 60 "$([ "$n" -lt 1000000 ] && echo -s || echo -#)" -C - -o "$f.part" "$url" && break
+        curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --speed-limit 1000 --speed-time 60 "$([ "$n" -lt 1000000 ] && echo -s || echo -#)" -C - -o "$f.part" "$url" && break
         [ $i = 3 ] || sleep "$((i * 3))"
     done
     have=$(size "$f.part")
