@@ -18,6 +18,9 @@ use std::path::PathBuf;
 pub const MAGIC: u64 = 0x434b_5841_4e41;
 pub const PAGE: u64 = 0x4000;
 pub const PLIST_RESERVE: u64 = 0xc0000;
+/// The most the plist may take: the loader clears the reserve's last 8 KB and keeps the sandbox tables there
+/// (`sandbox_tables_va` in anathema-xboot). A longer plist would lose its end at boot.
+pub const PLIST_MAX: u64 = PLIST_RESERVE - 0x2000;
 pub const SPARE: u64 = 0x2000;
 /// How the error starts when the descriptions of all kexts have no room.
 pub const PLIST_FULL: &str = "plist larger than the reserved";
@@ -682,8 +685,8 @@ pub fn link(cfg: &Config) -> Result<Output> {
     }
     let plist = document(&infos);
     let plist_off = (total + PAGE - 1) & !(PAGE - 1);
-    if plist.len() as u64 > PLIST_RESERVE {
-        bail!("{PLIST_FULL} {PLIST_RESERVE:#x} bytes");
+    if plist.len() as u64 > PLIST_MAX {
+        bail!("{PLIST_FULL} {PLIST_MAX:#x} bytes");
     }
     let mut blob = vec![0u8; plist_off as usize];
     blob[..total as usize].copy_from_slice(&block);
