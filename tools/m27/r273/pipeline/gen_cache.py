@@ -65,6 +65,13 @@ PATCHES = [
     # An unknown framebuffer counts as an integrated GPU's, so CoreDisplay looks for display pipes; where no driver of ours
     # offers one it goes back to the framebuffer by itself, at every start.
     (CD, '_GetGPUVendorForFramebufferService', 0x1bb, '4883f8ff0f94c0b90100000041bf08000000440f44f9', '4883f8ff0f94c0b90200000041bf08000000440f44f9', 'fix273gv CoreDisplay vendor of an unknown framebuffer: integrated'),
+    # The second virtual display (screen mirroring, AirPlay) ended the window server and the person was back at the login window.
+    # When a virtual display goes away, one last mode set exchanges its framebuffer, big enough for every mode, for one of
+    # 8 KB. The next virtual display takes the same slot, and nothing makes the framebuffer big again: the first picture runs
+    # over its end. Without that mode set the slot keeps its framebuffer. The other slots have one of that size from the login
+    # on, so nothing grows from display to display. The result of the call isn't used. One call -> one long nop.
+    (CD, '__ZL23virtual_display_destroyP7VFBPriv', 0x291, '4c89f731f631d2e848b9ffffc683090300', '4c89f731f631d20f1f440000c683090300',
+     'fix273vd CoreDisplay: a virtual display slot keeps its framebuffer for the next display'),
     (CD, '_CoreDisplay_CreateDisplayForCGXDisplayDevice', 0xb1d, '80b84c01000001740a', '80b84c010000019090', 'fix42 MetalDevice assert'),
     (SL, DISPLAY_STATE, 0x4dc, 'e8c030faff41807c243401', '0f1f44000041807c243401', 'fix43 SkyLight display-state header decode'),
     (SL, DISPLAY_STATE, 0xd1b, '83bdf0fcffff05', '83bdf0fcffff7f', 'fix45 mode gate'),
