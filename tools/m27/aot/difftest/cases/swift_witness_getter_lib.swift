@@ -1,6 +1,6 @@
 // libflags: -enable-library-evolution -parse-as-library
 // The framework of swift_witness_getter.swift: the getter of `id` and the witness of Identifiable.id are the same code here,
-// and the linker keeps one of them. `none` and `nothing` are the witnesses of Only and Sole that tell the case and that set it.
+// and the linker keeps one of them (lld only with --icf=all; without that the case passes on a faulty translator too). `none` and `nothing` are the witnesses of Only and Sole that tell the case and that set it.
 import Foundation
 public struct Feed: Identifiable {
     public let id: UUID
