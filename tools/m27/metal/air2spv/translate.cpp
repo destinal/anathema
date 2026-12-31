@@ -146,7 +146,7 @@ ArgRole parseArgNode(const MDNode *n, unsigned first)
 // ---- argument buffers (spec 02 §7.4, §7.5) ----------------------------------------------------------------
 
 // the layout node's members, flattened: `off` and `id` are where this (nested) struct starts
-static void argMembers(const MDNode *n, uint32_t off, uint32_t id, std::vector<ArgMember> &out, unsigned depth)
+void argMembers(const MDNode *n, uint32_t off, uint32_t id, std::vector<ArgMember> &out, unsigned depth)
 {
 	if (depth > 16)
 		throw Unsupported("argument buffer nested too deeply");

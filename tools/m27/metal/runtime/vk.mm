@@ -1720,27 +1720,30 @@ void AnaVk::pushBindings(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipeli
 		for (int s = 0; s < count; s++)
 			for (const air2spv::Binding &x : *stages[s].bindings) {
 				const ana_args &a = *stages[s].args;
-				const bool bound = x.kind == air2spv::Binding::Sampler || x.index < ANA_MAX_TEXTURES;
+				// out of an argument buffer: the same 64 bits, read by the encoder (readHandles:)
+				const uint64_t h = x.buffer >= 0 && stages[s].handles ? stages[s].handles[&x - stages[s].bindings->data()] : 0;
+				const uint32_t sampled = x.buffer >= 0 ? (uint32_t)h : x.index < ANA_MAX_TEXTURES ? a.texture[x.index] : 0;
+				const uint32_t storage = x.buffer >= 0 ? (uint32_t)(h >> 32) : x.index < ANA_MAX_TEXTURES ? a.texture_storage[x.index] : 0;
 				uint32_t slot = 0;
 				switch (x.kind) {
 				case air2spv::Binding::Sampled:
 				case air2spv::Binding::UniformTexel:
-					slot = bound ? a.texture[x.index] : 0;
+					slot = sampled;
 					break;
 				case air2spv::Binding::StorageTexel:
-					slot = bound ? a.texture_storage[x.index] : 0;
+					slot = storage;
 					break;
 				case air2spv::Binding::Storage: {
-					const uint32_t t = bound ? a.texture_storage[x.index] : 0;
-					if ((t & ANA_STORAGE_INDEX) && x.level <= ((t >> ANA_STORAGE_LEVELS_SHIFT) & 15)) slot = (t & ANA_STORAGE_INDEX) + x.level;
+					if ((storage & ANA_STORAGE_INDEX) && x.level <= ((storage >> ANA_STORAGE_LEVELS_SHIFT) & 15)) slot = (storage & ANA_STORAGE_INDEX) + x.level;
 					break;
 				}
 				case air2spv::Binding::Sampler:
-					slot = ((x.defaultSampler ? 0 : x.constSampler ? (*stages[s].constSamplers)[x.index] : a.sampler[x.index]) & ~ANA_SAMPLER_FLAGS) + x.variant;
+					slot = ((x.defaultSampler ? 0 : x.constSampler ? (*stages[s].constSamplers)[x.index] : x.buffer >= 0 ? (uint32_t)h : a.sampler[x.index]) & ~ANA_SAMPLER_FLAGS) + x.variant;
 					break;
 				}
 				const size_t n = w.size();
-				const Slot e = slot < slotTable[x.kind].size() ? slotTable[x.kind][slot] : Slot{};
+				Slot e = slot < slotTable[x.kind].size() ? slotTable[x.kind][slot] : Slot{};
+				if (x.kind == air2spv::Binding::Sampler && !e.sampler) e = slotTable[x.kind][x.variant]; // no handle of ours: there are null images, but no null samplers
 				ii[n] = {e.sampler, e.view, e.view ? e.layout : VK_IMAGE_LAYOUT_GENERAL};
 				bv[n] = e.texels;
 				VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1751,9 +1754,10 @@ void AnaVk::pushBindings(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipeli
 				d.pTexelBufferView = &bv[n];
 				w.push_back(d);
 			}
+		// under the lock: nothing keeps a texture alive that only an argument buffer names, and its slot goes before its views
+		if (!w.empty())
+			vkCmdPushDescriptorSetKHR(cb, point, l, 0, (uint32_t)w.size(), w.data());
 	}
-	if (!w.empty())
-		vkCmdPushDescriptorSetKHR(cb, point, l, 0, (uint32_t)w.size(), w.data());
 }
 
 uint32_t AnaVk::takeSlot(int kind, uint32_t count)
@@ -1779,6 +1783,9 @@ void AnaVk::giveSlot(int kind, uint32_t s, uint32_t count)
 	if (s == UINT32_MAX || s == 0)
 		return;
 	std::lock_guard<std::mutex> g(slotLock);
+	// an argument buffer may still name it: nothing is there now (a sampler's VkSamplers stay)
+	if (fixedBindings && kind != 2)
+		for (uint32_t i = s; i < s + count && i < slotTable[kind].size(); i++) slotTable[kind][i] = Slot{};
 	(count > 1 ? slotRuns[count] : slotFree[kind]).push_back(s);
 }
 

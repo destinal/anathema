@@ -3291,6 +3291,203 @@ static void afterPlainCases(void)
 	result("after-plain", !wrong, @"a draw that reads memory after one that reads none: %d of 3072 pixels wrong", wrong);
 }
 
+// textures and samplers out of argument buffers, in every shape a program can write. A device without descriptor indexing gives each one a
+// descriptor of its own, read out of the buffer when the draw is encoded; what it cannot name must be refused, never drawn wrong
+static NSString *const kArgBuf = @"#include <metal_stdlib>\nusing namespace metal;\n"
+	"struct Fix { texture2d<float> a; texture2d<float> b; sampler s; texture2d<float, access::write> w; float k; };\n"
+	"kernel void fixed(constant Fix &x [[buffer(0)]], device float *o [[buffer(1)]]) {\n"
+	"	o[0] = x.a.sample(x.s, float2(1.25, 0.5)).x; o[1] = x.b.read(uint2(0)).x; o[2] = is_null_texture(x.b); o[3] = x.k; x.w.write(float4(7), uint2(1, 0)); }\n"
+	"struct Arr { array<texture2d<float>, 4> t; array<sampler, 2> s; };\n"
+	"kernel void computed(constant Arr &x [[buffer(0)]], device float *o [[buffer(1)]], constant uint &i [[buffer(2)]], uint g [[thread_position_in_grid]]) {\n"
+	"	o[g] = x.t[g].read(uint2(0)).x + 100 * x.t[(g + i) & 3].sample(x.s[g & 1], float2(1.25, 0.5)).x; }\n"
+	"struct Mat { texture2d<float> a; texture2d<float> b; float f; };\nstruct Mats { float first; Mat m[3]; };\n"
+	"kernel void structs(constant Mats &x [[buffer(0)]], device float *o [[buffer(1)]], uint g [[thread_position_in_grid]]) { o[g] = x.m[g].b.read(uint2(0)).x * x.m[g].f; }\n"
+	"kernel void unbounded(constant Mat *x [[buffer(0)]], device float *o [[buffer(1)]], uint g [[thread_position_in_grid]]) { o[g] = x[g].a.read(uint2(0)).x; }\n"
+	"struct Outer { constant Mat *m; };\n"
+	"kernel void nested(constant Outer &x [[buffer(0)]], device float *o [[buffer(1)]], uint g [[thread_position_in_grid]]) { o[g] = x.m->a.read(uint2(0)).x; }\n"
+	"struct Many { array<texture2d<float>, 90> t; };\n"
+	"kernel void many(constant Many &x [[buffer(0)]], device float *o [[buffer(1)]], uint g [[thread_position_in_grid]]) { o[g] = x.t[g].read(uint2(0)).x; }\n"
+	"struct V { float4 p [[position]]; float2 uv; };\n"
+	"vertex V vs(uint i [[vertex_id]], constant Mat &x [[buffer(0)]]) { V v; v.uv = float2((i << 1) & 2, i & 2); v.p = float4(v.uv * 2 - 1, 0, 1); v.p.x += x.b.read(uint2(0)).x * 0; return v; }\n"
+	"fragment float4 fs(V v [[stage_in]], constant Arr &x [[buffer(0)]], constant uint &i [[buffer(1)]]) { return x.t[i].sample(x.s[0], v.uv) + x.t[3].sample(x.s[1], v.uv); }\n";
+
+static void argbufCases(void)
+{
+	const BOOL fixed = dev.argumentBuffersSupport == MTLArgumentBuffersTier1;
+	NSError *le = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:kArgBuf options:nil error:&le];
+	if (!l) { result("argbuf-library", NO, @"%@", le); return; }
+	NSMutableArray<id<MTLTexture>> *t = [NSMutableArray array]; // t[i] holds i + 1 left, i + 11 right
+	for (int i = 0; i < 6; i++) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:2 height:1 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		float px[2] = {i + 1, i + 11};
+		[t addObject:[dev newTextureWithDescriptor:td]];
+		[t[i] replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:px bytesPerRow:8];
+	}
+	NSMutableArray<id<MTLSamplerState>> *s = [NSMutableArray array]; // 1.25 is the right texel clamped, the left one repeated
+	for (int i = 0; i < 2; i++) {
+		MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+		sd.supportArgumentBuffers = YES;
+		sd.sAddressMode = i ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+		[s addObject:[dev newSamplerStateWithDescriptor:sd]];
+	}
+	id<MTLBuffer> out = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+	float *o = out.contents;
+	__block NSString *err = nil;
+	id<MTLComputePipelineState> (^pipe)(NSString *) = ^(NSString *n) {
+		NSError *e = nil;
+		id<MTLComputePipelineState> k = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:n] error:&e];
+		err = k ? @"" : e.localizedDescription ?: @"no text";
+		return k;
+	};
+	// n copies of the argument buffer, 1024 bytes apart, each filled by set
+	id<MTLBuffer> (^args)(NSString *, int, void (^)(id<MTLArgumentEncoder>, int)) = ^(NSString *fn, int n, void (^set)(id<MTLArgumentEncoder>, int)) {
+		id<MTLArgumentEncoder> en = [[l newFunctionWithName:fn] newArgumentEncoderWithBufferIndex:0];
+		id<MTLBuffer> b = [dev newBufferWithLength:1024 * n options:MTLResourceStorageModeShared];
+		for (int i = 0; i < n; i++) { [en setArgumentBuffer:b offset:1024 * i]; set(en, i); }
+		return b;
+	};
+	BOOL (^run)(id<MTLComputePipelineState>, id<MTLBuffer>, int, int, void (^)(void)) = ^(id<MTLComputePipelineState> k, id<MTLBuffer> ab, int copies, int threads, void (^late)(void)) {
+		memset(o, 0, 4096);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+		[e setComputePipelineState:k];
+		for (int i = 0; i < 6; i++) [e useResource:t[i] usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+		const uint32_t one = 1;
+		[e setBytes:&one length:4 atIndex:2];
+		for (int i = 0; i < copies; i++) {
+			[e setBuffer:ab offset:1024 * i atIndex:0];
+			[e setBuffer:out offset:256 * i atIndex:1];
+			[e dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+		}
+		[e endEncoding];
+		if (late) late();
+		[cb commit];
+		[cb waitUntilCompleted];
+		return (BOOL)(cb.status == MTLCommandBufferStatusCompleted);
+	};
+	void (^check)(const char *, BOOL, int, const float *) = ^(const char *name, BOOL ran, int n, const float *want) {
+		NSString *why = ran ? @"" : @"did not run";
+		for (int i = 0; i < n; i++) { why = [why stringByAppendingFormat:@" %g", o[i]]; ran &= o[i] == want[i]; }
+		result(name, ran, @"%@", why);
+	};
+	id<MTLComputePipelineState> k = pipe(@"fixed");
+	if (!k) result("argbuf-fixed", NO, @"%@", err);
+	else {
+		void (^fill)(id<MTLArgumentEncoder>, int) = ^(id<MTLArgumentEncoder> en, int i) { // the second copy: other textures, one of them none
+			[en setTexture:t[i] atIndex:0];
+			[en setTexture:i ? nil : t[1] atIndex:1];
+			[en setSamplerState:s[i] atIndex:2];
+			[en setTexture:t[4 + i] atIndex:3];
+			*(float *)[en constantDataAtIndex:4] = 5 + i;
+		};
+		id<MTLBuffer> ab = args(@"fixed", 2, fill);
+		BOOL ran = run(k, ab, 2, 1, nil);
+		memcpy(o + 4, o + 64, 16);
+		float px[4] = {0};
+		for (int i = 0; i < 2; i++) [t[4 + i] getBytes:px + 2 * i bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+		memcpy(o + 8, px, 16);
+		check("argbuf-fixed", ran, 12, (float[]){11, 2, 0, 5, 2, 0, 1, 6, 5, 7, 6, 7}); // fixed index, texture + sampler, nil, written, changed between two dispatches
+		if (fixed) { // the program's own memory, as setBytes; a buffer that ends before its textures; none at all
+			for (int kind = 0; kind < 3; kind++) {
+				memset(o, 0, 64);
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+				[e setComputePipelineState:k];
+				if (kind == 0) [e setBytes:ab.contents length:512 atIndex:0];
+				else if (kind == 1) [e setBuffer:ab offset:ab.length - 4 atIndex:0];
+				[e setBuffer:out offset:0 atIndex:1];
+				[e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+				[e endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+				const char *const names[] = {"argbuf-setbytes", "argbuf-short", "argbuf-unbound"};
+				check(names[kind], cb.status == MTLCommandBufferStatusCompleted, 3, kind ? (float[]){0, 0, 1} : (float[]){11, 2, 0});
+			}
+			@autoreleasepool { // a texture that is gone: whatever is read, the program goes on
+				MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:2 height:1 mipmapped:NO];
+				id<MTLTexture> gone = [dev newTextureWithDescriptor:td];
+				id<MTLArgumentEncoder> en = [[l newFunctionWithName:@"fixed"] newArgumentEncoderWithBufferIndex:0];
+				[en setArgumentBuffer:ab offset:0];
+				[en setTexture:gone atIndex:0];
+				[en setTexture:gone atIndex:1];
+			}
+			ran = run(k, ab, 1, 1, nil);
+			result("argbuf-gone", ran && o[0] == 0 && o[1] == 0, @"%g %g", o[0], o[1]);
+			const uint32_t wild[] = {0xffffffff, 0xa5a5a5a5, 4097, 7}; // memory nobody filled in: whatever is read, the program goes on
+			for (int i = 0; i < 4; i++) {
+				memset_pattern4(ab.contents, &wild[i], ab.length);
+				ran &= run(k, ab, 2, 1, nil);
+			}
+			result("argbuf-wild", ran, @"%s", ran ? "" : "did not run");
+		}
+		ab = args(@"fixed", 1, fill); // changed after it was encoded: Metal reads the new one (4), a pushed descriptor is the old one (2), and the layer says so
+		ran = run(k, ab, 1, 1, ^{
+			id<MTLArgumentEncoder> en = [[l newFunctionWithName:@"fixed"] newArgumentEncoderWithBufferIndex:0];
+			[en setArgumentBuffer:ab offset:0];
+			[en setTexture:t[3] atIndex:1];
+		});
+		result("argbuf-late", ran && o[1] == (fixed ? 2 : 4), @"%g", o[1]);
+	}
+	if (!(k = pipe(@"computed"))) result("argbuf-computed", NO, @"%@", err);
+	else check("argbuf-computed", run(k, args(@"computed", 1, ^(id<MTLArgumentEncoder> en, int i) {
+		for (int j = 0; j < 4; j++) [en setTexture:t[j] atIndex:j];
+		for (int j = 0; j < 2; j++) [en setSamplerState:s[j] atIndex:4 + j];
+	}), 1, 4, nil), 4, (float[]){1201, 302, 1403, 104});
+	if (!(k = pipe(@"structs"))) result("argbuf-structs", NO, @"%@", err);
+	else check("argbuf-structs", run(k, args(@"structs", 1, ^(id<MTLArgumentEncoder> en, int i) {
+		*(float *)[en constantDataAtIndex:0] = 9;
+		for (int j = 0; j < 3; j++) {
+			[en setTexture:t[3] atIndex:1 + 3 * j];
+			[en setTexture:t[j] atIndex:2 + 3 * j];
+			*(float *)[en constantDataAtIndex:3 + 3 * j] = 10;
+		}
+	}), 1, 3, nil), 3, (float[]){10, 20, 30});
+	NSDictionary *refused = @{@"unbounded": @"its declaration does not bound", @"nested": @"another buffer points to", @"many": @"textures and samplers"};
+	for (NSString *n in refused) { // with descriptor indexing they are pipelines like any other
+		k = pipe(n);
+		result([@"argbuf-" stringByAppendingString:n].UTF8String, fixed ? !k && [err containsString:refused[n]] : k != nil, @"%@", err);
+	}
+	MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+	rd.vertexFunction = [l newFunctionWithName:@"vs"];
+	rd.fragmentFunction = [l newFunctionWithName:@"fs"];
+	rd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+	id<MTLRenderPipelineState> r = [dev newRenderPipelineStateWithDescriptor:rd error:&le];
+	if (!r) { result("argbuf-render", NO, @"%@", le.localizedDescription); return; }
+	id<MTLBuffer> va = args(@"vs", 1, ^(id<MTLArgumentEncoder> en, int i) { [en setTexture:t[0] atIndex:1]; });
+	id<MTLBuffer> fa = args(@"fs", 2, ^(id<MTLArgumentEncoder> en, int i) {
+		for (int j = 0; j < 4; j++) [en setTexture:t[(j + i) % 4] atIndex:j];
+		for (int j = 0; j < 2; j++) [en setSamplerState:s[j] atIndex:4 + j];
+	});
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:4 height:4 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+	MTLRenderPassDescriptor *pd = [MTLRenderPassDescriptor new];
+	pd.colorAttachments[0].texture = target;
+	pd.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pd.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pd];
+	[e setRenderPipelineState:r];
+	for (int i = 0; i < 4; i++) [e useResource:t[i] usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+	[e setVertexBuffer:va offset:0 atIndex:0];
+	for (uint32_t i = 0; i < 2; i++) { // the upper half, then the lower half from the second copy
+		const uint32_t pick = 1 + i;
+		[e setScissorRect:(MTLScissorRect){0, 2 * i, 4, 2}];
+		[e setFragmentBuffer:fa offset:1024 * i atIndex:0];
+		[e setFragmentBytes:&pick length:4 atIndex:1];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	float px[16] = {0};
+	[target getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+	o[0] = px[0], o[1] = px[3], o[2] = px[12], o[3] = px[15]; // t1 + t3; t3 + t0
+	check("argbuf-render", cb.status == MTLCommandBufferStatusCompleted, 4, (float[]){6, 26, 5, 25});
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -3775,6 +3972,7 @@ int main(int argc, char **argv)
 			lib = keep;
 		}
 		if (want(only, @"empty-dispatch")) emptyDispatchCases();
+		if (want(only, @"argbuf")) argbufCases();
 		if (want(only, @"argument-arrays")) { // every element of an array has an index of its own, whatever the array is made of
 			NSError *le = nil;
 			id<MTLLibrary> l = [dev newLibraryWithSource:kArgArrays options:nil error:&le];

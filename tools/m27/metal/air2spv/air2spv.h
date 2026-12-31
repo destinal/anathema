@@ -85,6 +85,8 @@ struct Binding {
 	uint32_t level = 0;     // Storage: the level of the texture's view; a level it does not have is a null descriptor
 	uint32_t variant = 0;   // Sampler: ANA_SAMPLER_* (abi.h)
 	bool constSampler = false, defaultSampler = false; // Sampler: a constexpr one; the default one (sampler group 0)
+	int buffer = -1;        // [[buffer(n)]]: the handle (8 bytes) is in that argument buffer, at offset; index says nothing then
+	uint32_t offset = 0;
 };
 
 struct KernelInfo {

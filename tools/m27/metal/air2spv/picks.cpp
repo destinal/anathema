@@ -2,6 +2,7 @@
 // picks.cpp: textures and samplers chosen at run time, for devices without descriptor indexing (Options::fixedBindings).
 // There every texture a function uses is a descriptor of its own, so an operation on ts[i], or on a ? t : u, has none it
 // could name. Such an operation becomes one copy per texture (and sampler) it may mean, behind a switch on which it is.
+//  - ts may be in an argument buffer: its elements are then the places in that buffer which its declaration gives.
 //  - An index past the end of its array picks nothing: a read gives 0, a write goes nowhere.
 //  - A sample that takes its level from its neighbours (implicit derivatives) would lose them inside a branch: there all
 //    copies run and the right result is taken.
@@ -17,6 +18,7 @@
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <numeric>
 #include <set>
 
 using namespace llvm;
@@ -38,7 +40,9 @@ struct Picks {
 		Argument *a = nullptr;
 		unsigned element = 0;
 		GlobalVariable *g = nullptr; // a constexpr sampler
+		bool memory = false;         // element is the place in the buffer a, in bytes
 	};
+	std::map<std::pair<const Argument *, uint32_t>, unsigned> places;
 	std::vector<Leaf> leaves{Leaf()}; // a handle's number is its place here; 0: none
 	std::map<const Value *, unsigned> firstOf;
 	std::map<const Value *, Value *> numbers;
@@ -63,7 +67,7 @@ struct Picks {
 		auto [it, fresh] = firstOf.try_emplace(a, (unsigned)leaves.size());
 		if (fresh)
 			for (unsigned i = 0; i < elements(a); i++)
-				leaves.push_back({a, i, nullptr});
+				leaves.push_back({a, i, nullptr, false});
 		return it->second;
 	}
 
@@ -93,7 +97,7 @@ struct Picks {
 		if (auto *g = dyn_cast<GlobalVariable>(v)) {
 			auto [it, fresh] = firstOf.try_emplace(g, (unsigned)leaves.size());
 			if (fresh)
-				leaves.push_back({nullptr, 0, g});
+				leaves.push_back({nullptr, 0, g, false});
 			return known(v, it->second);
 		}
 		if (auto *a = dyn_cast<Argument>(v))
@@ -142,7 +146,7 @@ struct Picks {
 		}
 		auto *a = dyn_cast<Argument>(p);
 		if (!a || !a->hasByValAttr() || !elements(a))
-			return nullptr;
+			return fromBuffer(l, at);
 		unsigned n = elements(a), f = first(a);
 		if (auto *c = dyn_cast<ConstantInt>(at))
 			return c->getZExtValue() % 8 == 0 && c->getZExtValue() / 8 < n ? known(l, f + (unsigned)(c->getZExtValue() / 8)) : known(l, 0);
@@ -150,6 +154,62 @@ struct Picks {
 		Value *i = B.CreateLShr(at, 3);
 		return B.CreateSelect(B.CreateICmpULT(i, B.getInt64(n)), B.CreateAdd(B.CreateTrunc(i, i32), B.getInt32(f)), B.getInt32(0), "ana.pick");
 	}
+
+	unsigned place(Argument *a, uint32_t offset)
+	{
+		auto [it, fresh] = places.try_emplace({a, offset}, (unsigned)leaves.size());
+		if (fresh)
+			leaves.push_back({a, offset, nullptr, true});
+		return it->second;
+	}
+
+	// a handle loaded from an argument buffer; at: its place there. Which ones it can be is what the buffer's declaration says
+	Value *fromBuffer(LoadInst *l, Value *at)
+	{
+		HandleMemory m;
+		if (!handleMemory(DL, l, m) || !isArgumentMemory(m.buffer, roles) || m.whole)
+			return nullptr;
+		if (!m.step)
+			return m.offset >= 0 && m.offset % 8 == 0 && m.offset <= INT32_MAX ? known(l, place(m.buffer, (uint32_t)m.offset)) : nullptr;
+		const ArgRole &r = roles[m.buffer->getArgNo()];
+		if (!r.has("air.struct_type_info") || !r.has("air.arg_type_size"))
+			return nullptr;
+		if (m.largest >= cast<ConstantInt>(cast<ConstantAsMetadata>(r.keys.at("air.arg_type_size")[0])->getValue())->getZExtValue())
+			return nullptr; // an index over whole structures: how many there are, only the buffer says
+		std::vector<ArgMember> all;
+		argMembers(cast<MDNode>(r.keys.at("air.struct_type_info")[0]), 0, 0, all, 0);
+		const char kind = l->getPointerAddressSpace() && l->getType()->getPointerAddressSpace() == 2 ? 's' : 't';
+		// the array the known part points into; a place that was counted down may be in any other
+		const ArgMember *in = nullptr;
+		for (const ArgMember &x : all)
+			if (x.kind == kind && m.offset >= x.offset && m.offset < (int64_t)x.offset + 8 * (int64_t)x.count)
+				in = &x;
+		if (!in)
+			return nullptr;
+		std::vector<uint32_t> at8;
+		const bool one = m.step == 8 && in->count > 1 && !m.back;
+		for (const ArgMember &x : all) {
+			if (x.kind != kind || (one && &x != in))
+				continue;
+			for (uint32_t i = 0; i < x.count; i++)
+				if (const int64_t o = x.offset + 8 * (int64_t)i; (o - m.offset) % (int64_t)m.step == 0) {
+					if (x.typeName != in->typeName)
+						return nullptr;
+					at8.push_back((uint32_t)o);
+				}
+		}
+		if (at8.size() > kMaxCopies)
+			throw Unsupported("a choice among " + std::to_string(at8.size()) + " textures and samplers, on a device without descriptor indexing");
+		IRBuilder<> B(l);
+		Value *n = B.getInt32(0);
+		for (uint32_t o : at8) {
+			const unsigned p = place(m.buffer, o);
+			several[l].push_back(p);
+			n = B.CreateSelect(B.CreateICmpEQ(at, B.getInt64(o)), B.getInt32(p), n, "ana.pick");
+		}
+		return n;
+	}
+	std::map<const Value *, std::vector<unsigned>> several; // the leaves of a load that need not follow each other
 
 	// every leaf v may be; false: one of its choices is not to be followed
 	bool reach(const Value *v, std::set<const Value *> &seen, std::set<unsigned> &out)
@@ -161,6 +221,8 @@ struct Picks {
 		if (auto it = range.find(v); it != range.end())
 			for (unsigned i = 0; i < it->second.second; i++)
 				out.insert(it->second.first + i);
+		if (auto it = several.find(v); it != several.end())
+			out.insert(it->second.begin(), it->second.end());
 		if (auto it = from.find(v); it != from.end())
 			for (const Value *x : it->second)
 				if (!reach(x, seen, out))
@@ -175,8 +237,8 @@ struct Picks {
 			return l.g;
 		if (!l.a)
 			return Constant::getNullValue(t);
-		if (l.a->hasByValAttr())
-			return B.CreateLoad(t, B.CreateConstGEP1_64(B.getInt8Ty(), l.a, l.element * 8));
+		if (l.a->hasByValAttr() || l.memory)
+			return B.CreateLoad(t, B.CreateConstGEP1_64(B.getInt8Ty(), l.a, l.memory ? l.element : l.element * 8));
 		return l.a->getType()->isPointerTy() ? (Value *)l.a : B.CreateExtractValue(l.a, {l.element});
 	}
 
@@ -279,7 +341,56 @@ struct Picks {
 	}
 };
 
+// how much x is a multiple of, as far as it is written there
+uint64_t multipleOf(const Value *x, unsigned depth = 0)
+{
+	if (auto *c = dyn_cast<ConstantInt>(x))
+		return c->isZero() ? 0 : c->getValue().abs().getLimitedValue();
+	auto *o = dyn_cast<Operator>(x);
+	if (!o || depth > 6)
+		return 1;
+	auto of = [&](unsigned i) { return multipleOf(o->getOperand(i), depth + 1); };
+	switch (o->getOpcode()) {
+	case Instruction::SExt: case Instruction::ZExt: return of(0);
+	case Instruction::Mul: return of(0) * of(1);
+	case Instruction::Shl:
+		if (auto *c = dyn_cast<ConstantInt>(o->getOperand(1)); c && c->getZExtValue() < 32) return of(0) << c->getZExtValue();
+		return 1;
+	default: return 1;
+	}
+}
+
 } // namespace
+
+bool isArgumentMemory(const Argument *a, const std::vector<ArgRole> &roles)
+{
+	return a && !a->hasByValAttr() && roles[a->getArgNo()].role == "air.indirect_buffer" && roles[a->getArgNo()].has("air.location_index");
+}
+
+bool handleMemory(const DataLayout &DL, const LoadInst *l, HandleMemory &m)
+{
+	const Value *p = l->getPointerOperand()->stripPointerCasts();
+	while (auto *g = dyn_cast<GEPOperator>(p)) {
+		const unsigned bits = DL.getIndexTypeSizeInBits(g->getType());
+		SmallMapVector<Value *, APInt, 4> added;
+		APInt c(bits, 0);
+		if (!g->collectOffset(DL, bits, added, c))
+			return false;
+		m.offset += c.getSExtValue();
+		m.back |= c.isNegative();
+		for (auto &[v, scale] : added) {
+			const uint64_t s = scale.getLimitedValue() * multipleOf(v);
+			if (s % 8)
+				m.whole = true;
+			m.step = std::gcd(m.step, s);
+			// an index over whole structures beside one in them: the smaller step hides it
+			m.largest = std::max(m.largest, s);
+		}
+		p = g->getPointerOperand()->stripPointerCasts();
+	}
+	m.buffer = const_cast<Argument *>(dyn_cast<Argument>(p));
+	return m.buffer != nullptr;
+}
 
 unsigned lowerPicks(Module &M, Function &F, const std::vector<ArgRole> &roles, bool fragment)
 {

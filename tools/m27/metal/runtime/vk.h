@@ -90,7 +90,8 @@ public:
 	VkPipelineLayout layoutFor(const std::vector<air2spv::Binding> &vs, const std::vector<air2spv::Binding> &fs); // `layout` unless fixedBindings; 0: too many
 	std::mutex layoutLock;
 	std::map<std::string, VkPipelineLayout> layouts; // by the descriptor types in order; kept for the device's life
-	struct StageBindings { const std::vector<air2spv::Binding> *bindings; const ana_args *args; const std::vector<uint32_t> *constSamplers; };
+	struct StageBindings { const std::vector<air2spv::Binding> *bindings; const ana_args *args; const std::vector<uint32_t> *constSamplers;
+	                       const uint64_t *handles = nullptr; }; // handles: of the bindings that come out of argument buffers, by their place in bindings
 	void pushBindings(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipelineLayout l, const StageBindings *stages, int count);
 	VkDescriptorSetLayout fetchLayout = VK_NULL_HANDLE;
 	VkDescriptorPool fetchPool = VK_NULL_HANDLE;
