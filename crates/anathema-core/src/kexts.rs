@@ -509,7 +509,7 @@ mod tests {
                 .iter()
                 .filter_map(|d| fs::read_dir(d).ok())
                 .flat_map(|d| d.map(|f| f.unwrap().path()))
-                .filter(|f| f.extension().is_some_and(|e| e == "cpp"))
+                .filter(|f| f.extension().is_some_and(|e| e == "cpp" || e == "h"))
                 .map(|f| fs::read_to_string(f).unwrap())
                 .collect();
             let off = format!("anxOff(\"{}\")", k.id.rsplit('.').next().unwrap());
