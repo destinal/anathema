@@ -98,7 +98,7 @@
   ],
   "not_working": [
     "Graphics are slow without a driver for the card: only some NVIDIA RTX 30 and RTX 50 cards have one",
-    "Wi-Fi is new and only some cards have a driver; Bluetooth does not work",
+    "Wi-Fi is new and only some cards have a driver; Bluetooth is new: of real adapters only a TP-Link UB500 was seen working",
     "Some Ethernet controllers have no driver, and most of the drivers have not met a real card yet",
     "Sound works on some boards; programs may record silence",
     "Spotlight has no search window and `say` is silent",
