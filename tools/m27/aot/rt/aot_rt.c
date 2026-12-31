@@ -736,8 +736,20 @@ static int aot_noroom_go(_STRUCT_X86_THREAD_STATE64 *r) {
     }
     return 0;
 }
+/* The handler that was there before. Every translated image brings its own handler and table, and the last one loaded gets
+ * the signal: when swiftc loaded a macro plug-in, the plug-in's handler took a trap in swift-frontend for a crash. So the
+ * signal goes back along the chain, to a handler of the program itself too, which loading a library must not take away. */
+static struct sigaction aot_prev_ill;
 static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
+    u64 pc = aot_real_uc(uc_)->uc_mcontext->__ss.__rip;
     if (aot_noroom_go(&aot_real_uc(uc_)->uc_mcontext->__ss)) return;
+    if (aot_prev_ill.sa_handler != SIG_DFL && aot_prev_ill.sa_handler != SIG_IGN) {
+        void (*prev)(int, siginfo_t *, void *) = aot_prev_ill.sa_sigaction;
+        /* one that wants to be called once only hears of one crash; `ud2 ud2` may be an entry of its image */
+        if ((aot_prev_ill.sa_flags & SA_RESETHAND) && ((pc & 3) || *(const u32 *)pc != 0x0b0f0b0f)) aot_prev_ill.sa_handler = SIG_DFL;
+        /* a jump: lifted handlers know a signal by _sigtramp being the caller (aot_enter_c) */
+        __attribute__((musttail)) return prev(sig, si, uc_);
+    }
     signal(sig, SIG_DFL);
     aot_crash(sig, si, uc_);
 }
@@ -792,7 +804,7 @@ __attribute__((constructor)) static void aot_install_crash(void) {
     /* not reset on delivery: it is also how a call through a missed pointer goes on (aot_sigill resets it to crash) */
     sa.sa_sigaction = aot_sigill;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGILL, &sa, &aot_prev_ill);
     if (aot_sw_begin) aot_sw_begin();
     errno = err;
 }
