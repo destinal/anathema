@@ -453,6 +453,8 @@ aot_x86.s U _aot_setjmp_c
 aot_cxx.cpp T __Z13aot_cxx_abortPKc
 aot_cxx.cpp T __Z13aot_cxx_throwPKcz
 aot_cxx.cpp T __ZNKSt3__110error_code7messageEv
+aot_cxx.cpp T __ZNKSt3__114error_category10equivalentERKNS_10error_codeEi
+aot_cxx.cpp T __ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE
 aot_cxx.cpp T __ZNKSt3__115error_condition7messageEv
 aot_cxx.cpp T __ZNKSt3__14__fs10filesystem18directory_iterator13__dereferenceEv
 aot_cxx.cpp T __ZNKSt3__14__fs10filesystem28recursive_directory_iterator13__dereferenceEv
@@ -586,6 +588,7 @@ aot_cxx.cpp T __ZNSt3__19to_stringEy
 aot_cxx.cpp T __ZTINSt3__14__fs10filesystem16filesystem_errorE
 aot_cxx.cpp T __ZTSNSt3__14__fs10filesystem16filesystem_errorE
 aot_cxx.cpp T __ZTVNSt3__14__fs10filesystem16filesystem_errorE
+aot_cxx.cpp T _aot_call_x8
 aot_cxx.cpp T _aot_cxa_throw_from
 aot_cxx.cpp T _aot_cxx_try
 aot_cxx.cpp T _aot_cxx_try_end
@@ -594,8 +597,6 @@ aot_cxx.cpp T _aot_cxx_try_pers
 aot_cxx.cpp U __Unwind_SetGR
 aot_cxx.cpp U __Unwind_SetIP
 aot_cxx.cpp U __ZNKSt13runtime_error4whatEv
-aot_cxx.cpp U __ZNKSt3__114error_category10equivalentERKNS_10error_codeEi
-aot_cxx.cpp U __ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE
 aot_cxx.cpp U __ZNKSt3__114error_category23default_error_conditionEi
 aot_cxx.cpp U __ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info
 aot_cxx.cpp U __ZNKSt3__16locale9use_facetERNS0_2idE
@@ -687,6 +688,7 @@ aot_cxx.cpp U ___error
 aot_cxx.cpp U ___stderrp
 aot_cxx.cpp U _abort
 aot_cxx.cpp U _aot_eh_rbp_frames
+aot_cxx.cpp U _aot_is_entry
 aot_cxx.cpp U _aot_xcall
 aot_cxx.cpp U _aot_xcall_end
 aot_cxx.cpp U _dladdr
