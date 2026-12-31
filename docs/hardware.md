@@ -86,7 +86,7 @@ Keep a USB keyboard and mouse at hand. Gestures have been seen on a simulated to
 | Built-in trackpad of the MacBookAir7,2 | AnathemaUSBTrackpad | Not supported | Written, but no real trackpad has met it yet. |
 | Battery, lid and brightness | AnathemaPlatform | Tried on a model only | QEMU models of the battery, the charger and the lid. |
 | Faster AMD clocks | AnathemaCPPC | Not supported | |
-| Turbo speed of Intel processors | AnathemaIntelSpeed | Works on a real PC | Tested on one real processor (i7-5650U, Broadwell): 2.1 to 3.1 GHz. Newer ones (HWP, about 6th generation on) only simulated. A long full load is not measured yet. |
+| Turbo speed of Intel processors | AnathemaIntelSpeed | Works on a real PC | On by itself up to about the 5th generation (Broadwell). Tested on one real processor (i7-5650U, Broadwell): 2.1 to 3.1 GHz. Newer ones, and all with HWP, are only simulated and left alone unless the boot argument `anspeed=1` is set. `anspeed=0` turns it off everywhere. A long full load is not measured yet. |
 
 ### Graphics and other
 

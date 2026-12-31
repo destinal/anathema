@@ -77,7 +77,9 @@ So it makes the machine quicker, not cooler. Not tried: on battery, other proces
 again on wake).
 
 Intel: XCPM is off there too, so nobody asks the processor for a speed and it keeps the one the firmware left. A
-MacBookAir7,2 (i7-5650U, turbo to 3.2 GHz) stayed at step 21, 2.1 GHz, in 27.3. `AnathemaIntelSpeed` asks instead:
+MacBookAir7,2 (i7-5650U, turbo to 3.2 GHz) stayed at step 21, 2.1 GHz, in 27.3. `AnathemaIntelSpeed` asks instead. By itself it does so
+only up to Broadwell (about 5th generation) and without HWP; newer processors, and every one with HWP, are left alone with a line in the log
+unless the boot argument `anspeed=1` is set, because no real one has run it yet:
 
 - Processors with hardware P-states (HWP, CPUID 6 EAX bit 7): turned on, with the range each processor names itself
   (register 0x771, so performance and efficiency cores each get their own). The firmware's energy preference stays, and so
@@ -86,7 +88,7 @@ MacBookAir7,2 (i7-5650U, turbo to 3.2 GHz) stayed at step 21, 2.1 GHz, in 27.3. 
   FreeBSD's powerd. The highest step is the turbo ratio the chip names (0x1AD), the lowest is the one the firmware asked for.
 
 It writes no voltage, power limit or temperature limit. An unknown model, odd values, a virtual machine or a refused register: it
-does nothing and logs one line. After sleep it sets the registers again. `anspeed=0` or `anx_off=intelspeed` leaves it out.
+does nothing and logs one line. After sleep it sets the registers again. `anspeed=0` or `anx_off=intelspeed` leaves it out on every processor.
 
 Tested on one real processor, that i7-5650U (Broadwell, speed steps; 2026-12-31), driver out and in within one start: one busy core
 and all four 2.1 -> 3.1 GHz, a packing job 17 -> 12 s, four at once 10 -> 8 s, step 21 at rest both ways. Newer processors (HWP) have
