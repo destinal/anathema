@@ -2,7 +2,7 @@
 
 A Metal device of our own for macOS 27, written clean-room under the MIT licence: Metal.framework (Apple's) loads
 our plugin, which turns Metal objects into Vulkan objects and Metal's shader code (AIR, LLVM bitcode) into SPIR-V. It
-runs on the Vulkan driver of the machine's card: NVK (NVIDIA), RADV (AMD), hasvk (HD 4600), Venus (the host's GPU through
+runs on the Vulkan driver of the machine's card: NVK (NVIDIA), RADV (AMD), hasvk (HD 4600, HD 6000), Venus (the host's GPU through
 virtio-gpu 3D, `tools/m27/virtio3d`), or lavapipe (the processor, for tests). Nothing here is used unless the kernel publishes
 an accelerator that names the plugin. How the parts fit together, and how to build them all: [docs/gpu-development.md](../../../docs/gpu-development.md).
 

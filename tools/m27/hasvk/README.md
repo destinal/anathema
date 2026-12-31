@@ -16,7 +16,7 @@ Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) and Gen8 (HD 6000) on our kern
 | 0022 | `VK_KHR_dynamic_rendering_local_read`: framebuffer fetch in the Metal layer. Without it the lock screen's clock, the Dock's calendar icon and the widgets' contents were missing | yes |
 | 0023 | The stencil shadow follows a global barrier inside a rendering: this chip can't sample stencil itself, and a program that read back the stencil it had just drawn got the old value (9 `local_read` conformance cases) | yes |
 | 0024 | Subgroup arithmetic on Gfx7, made of ballots and shuffles; hasvk offered none, and a program for subgroups of 32 hung when two of them went different ways | yes |
-| 0025 | Broadwell (HD 6000) from AnathemaBDW, whose driver number is its own. 0025 to 0029: only tested WITHOUT a chip, see "Broadwell" | no |
+| 0025 | Broadwell (HD 6000) from AnathemaBDW, whose driver number is its own. 0025 to 0029: see "Broadwell" | no |
 | 0026 | Batches grow on macOS instead of being chained: the kernel wants their length, and runs a checked copy, where a called secondary's jump back (written by the GPU) has address 0 | no |
 | 0027 | Broadwell with fixed addresses inside 2 GB, as Haswell | no |
 | 0028 | Broadwell without INSTPM: constant buffer 0 relative to the dynamic state | no |
@@ -64,8 +64,11 @@ lowered operation with NIR's own constant folding.
 
 ## Broadwell
 
-Never on a chip. `KEXT=<folder with the Gen8 checker> standin/build.sh OUT.so gen8` builds a stand-in for a HD 6000 that isn't there: each batch goes through AnathemaBDW's own checker, refused ones fail as in macOS, nothing is computed.
-2026-12-29: 8 test programs, 453 batches, none refused; `NOCHIP=1 test/second` (secondary buffers: short, long, used twice) passes, and fails with any one of 0025 to 0029 taken out. Whether the pictures are right only the chip can say.
+On a real HD 6000 (one MacBook Air 7,2, 2026-12-30 and 31, macOS 27.3 with AnathemaBDW 0.1.1, patches 0001 to 0031): `test/mac.sh` and the drawing and compute tests 327 of 327, 2204 cases of Vulkan's CTS (1571 passed, 633 not offered, none failed), the last with the desktop drawn on the same chip. No hang.
+Patch 0032 (windows) has not run there.
+
+Without a chip: `KEXT=<folder with the Gen8 checker> standin/build.sh OUT.so gen8` builds a stand-in for a HD 6000 that isn't there: each batch goes through AnathemaBDW's own checker, refused ones fail as in macOS, nothing is computed.
+2026-12-29: 8 test programs, 453 batches, none refused; `NOCHIP=1 test/second` (secondary buffers: short, long, used twice) passes, and fails with any one of 0025 to 0029 taken out. Whether the pictures are right only the chip can say: see above.
 
 In macOS 27.3 with AnathemaBDW on a SIMULATED chip that passes over drawing and dispatches, so nothing is computed (2026-12-29, `test/mac.sh`): the same 8 programs, 641 calls, 425 of them with a batch, none refused, no fault, no hang, no panic.
 `fulltest` gets 31 buffers instead of 38 there, for the kernel's limit on one program's memory. Without 0028 the checker refuses the first batch ("register not allowed", 11000001); without 0026 the user client does, before the

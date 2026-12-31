@@ -1049,12 +1049,12 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// NVClean and AnathemaHSW: one start that ends in a panic, and the next one goes on without them
+    /// NVClean, AnathemaHSW and AnathemaBDW: one start that ends in a panic, and the next one goes on without them
     #[test]
     fn a_graphics_driver_that_stops_the_start_is_left_out_at_the_next_one() {
         use anathema_xboot::update::{check, Outcome};
         let all: Vec<&kexts::Kext> = kexts::all().iter().collect();
-        for name in ["NVClean", "AnathemaHSW"] {
+        for name in ["NVClean", "AnathemaHSW", "AnathemaBDW"] {
             let k = all.iter().find(|k| k.name == name).unwrap();
             assert!(k.on_trial() && new_drivers(&all).contains(&k.id), "{name}");
             let d = support::temp_dir(&format!("anx-screen-{name}"));

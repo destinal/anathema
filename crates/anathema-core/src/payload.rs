@@ -591,7 +591,7 @@ pub const GPU_METAL: &str = "AnathemaMetal.bundle";
 /// NVK, Mesa's Vulkan driver for NVIDIA cards (tools/m27/kext/NVClean/tools/nvk/build.sh's tarball: the library in
 /// /Library/Anathema/Vulkan, its manifest for the loader, the licence texts)
 pub const GPU_NVK: &str = "anathema-nvk-macos-x86_64.tar.gz";
-/// hasvk, Mesa's Vulkan driver for the HD 4600 of 4th generation Core processors (tools/m27/hasvk/build.sh's tarball, the same three things)
+/// hasvk, Mesa's Vulkan driver for the HD 4600 of 4th generation Core processors and the HD 6000 (tools/m27/hasvk/build.sh's tarball, the same three things)
 pub const GPU_HASVK: &str = "anathema-hasvk-macos-x86_64.tar.gz";
 /// RADV, Mesa's Vulkan driver for the Radeon inside AMD's processors (tools/m27/kext/AnathemaRadeon/user/build-radv.sh's tarball, the same three things)
 pub const GPU_RADV: &str = "anathema-radv-macos-x86_64.tar.gz";
@@ -605,9 +605,9 @@ pub fn has_nvk(assets: &Path) -> bool {
     assets.join(GPU_NVK).is_file() && crate::kexts::linked(assets, "NVClean")
 }
 
-/// The same for hasvk and AnathemaHSW.
+/// The same for hasvk, which works over AnathemaHSW (HD 4600) and AnathemaBDW (HD 6000).
 pub fn has_hasvk(assets: &Path) -> bool {
-    assets.join(GPU_HASVK).is_file() && crate::kexts::linked(assets, "AnathemaHSW")
+    assets.join(GPU_HASVK).is_file() && ["AnathemaHSW", "AnathemaBDW"].iter().any(|k| crate::kexts::linked(assets, k))
 }
 
 /// The same for RADV and AnathemaRadeon.

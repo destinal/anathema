@@ -60,6 +60,8 @@ assets/AnathemaAMFI.kext/Contents/Info.plist	built tools/m27/kext/AnathemaAMFI
 assets/AnathemaAMFI.kext/Contents/MacOS/AnathemaAMFI	built tools/m27/kext/AnathemaAMFI
 assets/AnathemaAQ.kext/Contents/Info.plist	built tools/m27/kext/AnathemaAQ
 assets/AnathemaAQ.kext/Contents/MacOS/AnathemaAQ	built tools/m27/kext/AnathemaAQ
+assets/AnathemaBDW.kext/Contents/Info.plist	built tools/m27/kext/AnathemaBDW
+assets/AnathemaBDW.kext/Contents/MacOS/AnathemaBDW	built tools/m27/kext/AnathemaBDW
 assets/AnathemaBGE.kext/Contents/Info.plist	built tools/m27/kext/AnathemaBGE
 assets/AnathemaBGE.kext/Contents/MacOS/AnathemaBGE	built tools/m27/kext/AnathemaBGE
 assets/AnathemaBTFirmware.kext/Contents/Info.plist	built tools/m27/kext/AnathemaBTFirmware

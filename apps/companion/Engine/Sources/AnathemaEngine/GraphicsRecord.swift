@@ -10,11 +10,11 @@ public struct GraphicsRecord: Equatable, Sendable {
     let leftAlone: Bool
     /// Off because it stopped responding under the desktop: only the user turns it on again.
     let stopped: Bool
-    /// The graphics in the processor (AnathemaHSW), not a card: nothing to plug in, and the PC is not restarted when they stop, the user is logged out.
+    /// The graphics in the processor (AnathemaHSW, AnathemaBDW), not a card: nothing to plug in, and the PC is not restarted when they stop, the user is logged out.
     public let builtIn: Bool
 
     /// One for each driver that keeps such a record.
-    public static let files = ["nvclean", "anathema-hsw"].map { URL(fileURLWithPath: "/private/var/db/\($0).accel") }
+    public static let files = ["nvclean", "anathema-hsw", "anathema-bdw"].map { URL(fileURLWithPath: "/private/var/db/\($0).accel") }
 
     /// The one to tell the user about: a card that stays off before one that is tried again, then the latest.
     public static func worst(of urls: [URL] = files) -> GraphicsRecord? {
@@ -38,13 +38,14 @@ public struct GraphicsRecord: Equatable, Sendable {
         guard let data = try? Data(contentsOf: url), data.count <= 4096, let text = String(data: data, encoding: .utf8),
               let changed = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return nil }
         let lines = text.split(separator: "\n")
-        guard lines.first == "nvclean-accel 1" || lines.first == "anathema-hsw-accel 1", let word = lines.first(where: { $0.hasPrefix("state ") })?.dropFirst(6),
+        let inProcessor = lines.first == "anathema-hsw-accel 1" || lines.first == "anathema-bdw-accel 1"
+        guard lines.first == "nvclean-accel 1" || inProcessor, let word = lines.first(where: { $0.hasPrefix("state ") })?.dropFirst(6),
               let state = State(rawValue: String(word)) else { return nil }
         self.state = state
         self.changed = changed
         leftAlone = state == .off && lines.contains("hung 2")
         stopped = state == .off && lines.contains("lostoff 1")
-        builtIn = lines.first == "anathema-hsw-accel 1"
+        builtIn = inProcessor
     }
 
     static let retryHint = "Anathema tries the card again by itself after an update of the graphics driver. If you try it now, the next start can take up to 100 seconds longer, and the picture stands still meanwhile."

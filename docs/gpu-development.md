@@ -27,6 +27,7 @@ mark that ties them together, and with two different marks the processor draws.
 | NVIDIA GTX 16, RTX 20 (Turing) | NVClean | NVK | The screen, yes. 3D only with `nvc_accel=1` |
 | AMD Ryzen 5000 graphics (Cezanne, 1002:1638) | [AnathemaRadeon](https://github.com/summythq/anathema-drivers/blob/main/AnathemaRadeon/README.md) | RADV | Yes. `radeon=off` turns it off |
 | Intel HD 4600 (Haswell) | [AnathemaHSW](https://github.com/summythq/anathema-drivers/blob/main/AnathemaHSW/README.md) | hasvk | Yes, on desktop processors (8086:0412). `anhsw=0` turns it off |
+| Intel HD 6000 (Broadwell) | [AnathemaBDW](https://github.com/summythq/anathema-drivers/blob/main/AnathemaBDW/README.md) | hasvk | Yes, on 8086:1626 only. `anbdw3d=0` turns it off |
 | QEMU's virtio-gpu | AnathemaFB | Venus (the host's card) | Yes. `anvgpu3d=0` turns 3D off, `anfb=0` the driver |
 | Everything else | none | lavapipe (the processor), for tests only | The processor draws the desktop |
 
@@ -232,6 +233,7 @@ Say in your report which card (`lspci -nn`), which commit, which boot arguments,
 - **An RTX 30 or RTX 50 card:** try it and report. Few cards have been tested.
 - **A Turing card:** 3D isn't on by default because too little of it was tested.
 - **An HD 4600:** the driver is on by default, but has run in virtual machines only. We need reports from real PCs: the first start, a second screen, sleep and waking.
+- **An HD 6000 (8086:1626):** the driver is on by default and has run on one MacBook Air 7,2. We need reports about long use, a second screen and PCs that aren't Macs.
 - **Another AMD chip:** AnathemaRadeon contains amdgpu, but is only offered the one chip it was tested with. Its README says how to try another.
 
 - **NVClean:** sleep. With the driver running, the card keeps the PC awake (`nvc_sleep=1` was only tested on a simulated card).

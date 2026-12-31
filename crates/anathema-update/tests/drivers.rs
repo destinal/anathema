@@ -284,12 +284,13 @@ fn retry_graphics_removes_only_the_drivers_note() {
     fs::write(db.join("nvclean.accel"), "nvclean-accel 1\nstate off\n").unwrap();
     fs::write(db.join("nvclean.state"), "kept").unwrap();
     fs::write(db.join("anathema-hsw.accel"), "anathema-hsw-accel 1\nstate off\n").unwrap();
+    fs::write(db.join("anathema-bdw.accel"), "anathema-bdw-accel 1\nstate off\n").unwrap();
     for _ in 0..2 {
         fs::write(requests.join("1.json"), br#"{"action":"retry-graphics","staged":"/etc/passwd"}"#).unwrap();
         assert_eq!(r.updater().process_queue(), [Outcome::Done]);
         assert_eq!(r.env.status()["action"], "retry-graphics");
         assert_eq!(r.env.status()["state"], "done");
-        assert!(!db.join("nvclean.accel").exists() && !db.join("anathema-hsw.accel").exists());
+        assert!(["nvclean", "anathema-hsw", "anathema-bdw"].iter().all(|d| !db.join(format!("{d}.accel")).exists()));
     }
     assert_eq!(fs::read(db.join("nvclean.state")).unwrap(), b"kept");
     // something else in its place is not taken away

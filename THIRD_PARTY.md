@@ -355,7 +355,8 @@ Anathema, taken from OpenBSD's copy (revision f775298, `sys/dev/pci/drm/i915`). 
 noted: `intel_dpll_mgr.c`, `intel_ddi.c`, `intel_ddi_buf_trans.c`, `intel_display.c`, `intel_dp_link_training.c`,
 `i9xx_wm.c`, `intel_display_irq.c`, `intel_hotplug_irq.c`, `intel_pfit.c`, `intel_cdclk.c`, the register headers
 `*_regs.h`, and `i915_reg.h`. `hw_intel.cpp` takes the guard page counts from `i9xx_plane.c` and `intel_cursor.c`, the test
-harness (`harness/idisp_vfio.cpp`) the checksum registers from `intel_pipe_crc.c`.
+harness (`harness/idisp_vfio.cpp`) the checksum registers from `intel_pipe_crc.c`. `idisp_panel.cpp` (a laptop's own panel on
+Broadwell) follows `intel_pps.c`, `intel_pps_regs.h`, `intel_backlight.c` and `intel_ddi.c`, `idisp_fence.h` `gt/intel_ggtt_fencing.c`.
 Licence: MIT, Copyright (c) 2006-2024 Intel Corporation; `i915_reg.h` also Copyright 2003 Tungsten Graphics, Inc. Each
 file's own header was checked; the notice is kept at the top of `idisp.cpp`. Nothing was taken from `i915_module.c`, the
 GVT files or the DRM core. `idisp_test.cpp` compares with values that i915 programmed on a real PC.
@@ -857,10 +858,10 @@ file under the GPL alone, or whose licence it doesn't know):
 The licence texts are in the tarball and are installed to `/Library/Anathema/Vulkan/LICENSES/nvk`; a copy of the library must
 keep them.
 
-## hasvk, Mesa's Vulkan driver for Intel's 4th generation Core processors (tools/m27/hasvk)
+## hasvk, Mesa's Vulkan driver for Intel's 4th generation Core processors and the HD 6000 (tools/m27/hasvk)
 
 `build.sh` there fetches Mesa at commit 6ba18dfde6c2 (https://mesa3d.org) and builds `libvulkan_intel_hasvk.dylib` with our
-24 patches (`patches/`, MIT, to MIT files) and patch 0004 of NVK's. An installer's bundle that ships AnathemaHSW carries the
+32 patches (`patches/`, MIT, to MIT files) and patch 0004 of NVK's. An installer's bundle that ships AnathemaHSW or AnathemaBDW carries the
 result as `anathema-hasvk-macos-x86_64.tar.gz`. What it was compiled from (the same check as NVK's):
 
 - Mesa's files: MIT, nearly all; those listed for NVK under Apache-2.0, BSL-1.0, BSD-3-Clause, BSD-2-Clause, CC0-1.0 OR Apache-2.0
@@ -1113,13 +1114,14 @@ Chips that only Broadcom's `wl` driver supports are named as not supported.
 **Not taken:** firmware for ipw2100, ipw2200, zd1211rw and cassini is in no linux-firmware release; these four
 drivers are built but their adapters will not start (listed as known gaps by the build check).
 
-## Linux i915, as OpenBSD carries it (AnathemaHSW, Haswell 3D engine)
+## Linux i915, as OpenBSD carries it (AnathemaHSW and AnathemaBDW, Haswell and Broadwell 3D engine)
 
 `tools/m27/kext/AnathemaHSW/hgt.cpp` and `hgt_regs.h` are a rewrite of parts of Linux's i915 driver for Anathema, taken from
 OpenBSD's copy (openbsd/src f7752989, `sys/dev/pci/drm/i915`). Files used: `gt/intel_ring_submission.c`, `gt/gen6_ppgtt.c`,
 `gt/gen6_engine_cs.c`, `gt/intel_engine_cs.c`, `gt/intel_ggtt.c`, `gt/intel_gtt.h`, `gt/intel_gt.c`, `gt/intel_reset.c`,
 `gt/intel_workarounds.c`, `gt/intel_engine_regs.h`, `gt/intel_gt_regs.h`, `gt/intel_gpu_commands.h`, `intel_clock_gating.c`,
-`intel_uncore.c`, `gt/intel_rps.c` (clock), `gt/intel_ggtt_fencing.c` and `i915_reg.h`; `hgt_parse.cpp` follows `i915_cmd_parser.c` (Copyright (c) 2013 Intel
+`intel_uncore.c`, `gt/intel_rps.c` (clock), `gt/intel_ggtt_fencing.c` and `i915_reg.h`; for Broadwell (AnathemaBDW, the same files built with `HGT_GEN=8`) the page entries,
+workarounds and sleep states of `i915_gem_gtt.c`, `intel_ringbuffer.c`, `intel_pm.c` and `i915_reg.h` of Linux v4.9 (MIT, Copyright (c) Intel Corporation); `hgt_parse.cpp` follows `i915_cmd_parser.c` (Copyright (c) 2013 Intel
 Corporation) and takes command lengths from Mesa's `src/intel/genxml` (MIT, Copyright (C) 2016 Intel Corporation). Licence: MIT, Copyright (c) 2003-2023 Intel Corporation; `i915_reg.h` also Copyright 2003
 Tungsten Graphics, Inc. Each file's own header was checked; the notice is at the
 top of `hgt.cpp`. Nothing was taken from `i915_module.c` or the GVT files.

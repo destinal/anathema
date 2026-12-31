@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Everything of a release that runs in macOS' kernel or belongs to the Metal layer, built from this checkout into one
 # folder for engine-bundle.sh --parts: every kext an installation gets, the Metal layer with its drivers for virtual machines
-# (Venus) and for the processor (lavapipe), NVIDIA's (NVK), the HD 4600's (hasvk) and the Radeon's (RADV), the last two when their kext is shipped.
+# (Venus) and for the processor (lavapipe), NVIDIA's (NVK), the HD 4600's and HD 6000's (hasvk) and the Radeon's (RADV), the last two when their kext is shipped.
 #
 #   tools/release/parts.sh OUT_DIR        an empty folder, not in /tmp (the drivers' build is about 15 GB, in WORK)
 #
@@ -30,7 +30,7 @@ nvk=$W/nvk/out/anathema-nvk-macos-x86_64.tar.gz
 (cd "$W/nvk/out" && grep "$(basename "$nvk")" SHA256SUMS | sha256sum -c -)
 cp "$nvk" "$out/assets/"
 # only with its kext: data/kexts.json decides whether an installation has it
-if grep -q '"kext": "AnathemaHSW".*"ship": "always"' "$repo/crates/anathema-core/data/kexts.json"; then
+if grep -qE '"kext": "Anathema(HSW|BDW)".*"ship": "always"' "$repo/crates/anathema-core/data/kexts.json"; then
 	bash "$repo/tools/m27/hasvk/build.sh" "$W/hasvk"
 	hasvk=$W/hasvk/out/anathema-hasvk-macos-x86_64.tar.gz
 	(cd "$W/hasvk/out" && grep "$(basename "$hasvk")" SHA256SUMS | sha256sum -c -)

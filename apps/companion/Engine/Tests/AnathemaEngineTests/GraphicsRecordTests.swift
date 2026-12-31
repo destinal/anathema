@@ -23,9 +23,10 @@ final class GraphicsRecordTests: XCTestCase {
     }
 
     func testEveryDriversRecordIsRead() throws {
-        XCTAssertEqual(GraphicsRecord.files.map(\.path), ["/private/var/db/nvclean.accel", "/private/var/db/anathema-hsw.accel"])
+        XCTAssertEqual(GraphicsRecord.files.map(\.path), ["/private/var/db/nvclean.accel", "/private/var/db/anathema-hsw.accel", "/private/var/db/anathema-bdw.accel"])
         let intel = try record("off", first: "anathema-hsw-accel 1"), nvidia = try record("failed"), missing = URL(fileURLWithPath: "/nonexistent/accel")
         XCTAssertEqual(GraphicsRecord(contentsOf: intel)?.builtIn, true)
+        XCTAssertEqual(GraphicsRecord(contentsOf: try record("off", first: "anathema-bdw-accel 1"))?.builtIn, true)
         XCTAssertTrue(try XCTUnwrap(GraphicsRecord(contentsOf: intel)).message.contains("logged out"))
         XCTAssertEqual(GraphicsRecord(contentsOf: nvidia)?.builtIn, false)
         // the one that stays off has a button, whichever is newer

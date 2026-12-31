@@ -94,9 +94,9 @@ impl Paths {
     pub fn driver_manager(&self) -> PathBuf {
         self.abs("/Library/Anathema/anathema-driver")
     }
-    /// The notes of the graphics drivers that a card did not work (NVClean, src/kext/accelstate.h, and AnathemaHSW). Without them the next start tries again.
-    pub fn graphics_records(&self) -> [PathBuf; 2] {
-        ["nvclean", "anathema-hsw"].map(|d| self.abs(&format!("/private/var/db/{d}.accel")))
+    /// The notes of the graphics drivers that a card did not work (NVClean, src/kext/accelstate.h, AnathemaHSW and AnathemaBDW). Without them the next start tries again.
+    pub fn graphics_records(&self) -> [PathBuf; 3] {
+        ["nvclean", "anathema-hsw", "anathema-bdw"].map(|d| self.abs(&format!("/private/var/db/{d}.accel")))
     }
     /// There while the start menu starts macOS first for an update's sake, though another system is first there (`menu`).
     pub fn other_first(&self) -> PathBuf {

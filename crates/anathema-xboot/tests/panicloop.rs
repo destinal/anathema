@@ -154,7 +154,7 @@ fn a_panic_that_names_nobody_leaves_the_graphics_out() {
     let run = |a: &str, n: u32| (!has(a, "anfb=0")).then(|| panic(n, "", 1));
     pc.without(3, run);
     let (args, _) = pc.start(run);
-    assert_eq!(args, "-v keepsyms=1 debug=0x14e nvc_accel=2 kernel_stack_pages=8 nvc=0 anfb=0 anametal=0 anx_off=radeon,hsw");
+    assert_eq!(args, "-v keepsyms=1 debug=0x14e nvc_accel=2 kernel_stack_pages=8 nvc=0 anfb=0 anametal=0 anx_off=radeon,hsw,bdw");
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn the_pinned_drivers_know_these_switches() {
             let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
             if f.is_dir() && !["test", "tests", "tools", "probe"].contains(&name.as_str()) {
                 sources(&f, text);
-            } else if f.extension().is_some_and(|e| e == "cpp") {
+            } else if f.extension().is_some_and(|e| e == "cpp" || e == "h") {
                 *text += &std::fs::read_to_string(&f).unwrap_or_default();
             }
         }
@@ -376,7 +376,8 @@ fn the_pinned_drivers_know_these_switches() {
         let Some(info) = ["Info.plist", "src/kext/Info.plist"].iter().find_map(|i| std::fs::read_to_string(dir.join(i)).ok()) else { continue };
         let folder = dir.file_name().unwrap().to_str().unwrap().to_string();
         let mut text = String::new();
-        sources(&dir, &mut text);
+        // built from AnathemaHSW's sources: names.h has both names
+        sources(&if folder == "AnathemaBDW" { root.join("AnathemaHSW") } else { dir.clone() }, &mut text);
         let asks = |arg: &str| text.contains(&format!("boot_arg(\"{arg}\"")) || text.contains(&format!("boot_argn(\"{arg}\""));
         if let Some((k, why)) = KEPT.iter().find(|k| k.0 == folder) {
             kept.remove(k);
@@ -391,6 +392,8 @@ fn the_pinned_drivers_know_these_switches() {
             None => text.contains(&format!("anxOff(\"{name}\")")),
         };
         assert!(ok, "{folder} is in DRIVERS as {name}, but doesn't ask whether it is left out");
+        // without the HD 6000's engine its screen goes back to macOS's own driver as well
+        assert!(folder != "AnathemaFB" || text.contains("anxOff(\"bdw\")"), "AnathemaFB doesn't ask about the HD 6000's engine");
         assert!(!["amfi", "sandbox", "platform", "acpi", "vmd", "pvscsi", "raid", "driveguard"].contains(&name));
     }
     assert!(left.is_empty() && kept.is_empty(), "no such kext: {left:?} {kept:?}");

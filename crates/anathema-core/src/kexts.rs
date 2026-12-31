@@ -181,7 +181,7 @@ fn check_against(list: &[Kext], assets: &Path) -> Result<()> {
         .collect();
     bad.extend(left_out(list, assets)?);
     // a graphics driver without its Vulkan half: a card that is driven and draws nothing, and only its owner would notice
-    for (kext, half, script) in [("NVClean", GPU_NVK, "tools/m27/kext/NVClean/tools/nvk/build.sh"), ("AnathemaHSW", GPU_HASVK, "tools/m27/hasvk/build.sh"), ("AnathemaRadeon", GPU_RADV, "tools/m27/kext/AnathemaRadeon/user/build-radv.sh")] {
+    for (kext, half, script) in [("NVClean", GPU_NVK, "tools/m27/kext/NVClean/tools/nvk/build.sh"), ("AnathemaHSW", GPU_HASVK, "tools/m27/hasvk/build.sh"), ("AnathemaBDW", GPU_HASVK, "tools/m27/hasvk/build.sh"), ("AnathemaRadeon", GPU_RADV, "tools/m27/kext/AnathemaRadeon/user/build-radv.sh")] {
         if list.iter().any(|k| k.name == kext && k.ship == Ship::No) && assets.join(half).is_file() {
             bad.push(format!("{half} is there, but {kext} is not linked"));
         }
@@ -526,13 +526,15 @@ mod tests {
     #[test]
     fn a_card_the_driver_leaves_alone_is_not_on_trial() {
         let d = std::env::temp_dir().join(format!("anathema-untried-off-{}", std::process::id()));
-        for k in ["AnathemaHSW", "AnxWiFi80211", "AnathemaRadeon"] {
+        for k in ["AnathemaHSW", "AnathemaBDW", "AnxWiFi80211", "AnathemaRadeon"] {
             fs::create_dir_all(d.join(format!("{k}.kext/Contents"))).unwrap();
             let from = [repo().join(k).join("Info.plist"), repo().join(k).join("src/kext/Info.plist")].into_iter().find(|p| p.is_file()).unwrap();
             fs::copy(from, d.join(format!("{k}.kext/Contents/Info.plist"))).unwrap();
         }
         let on = |pci: &[(u16, u16)]| untried_of(all().iter(), &d, Some(pci), &[0x030000, 0x028000]);
         assert_eq!(on(&[(0x8086, 0x0412)]), ["AnathemaHSW"], "the HD 4600 of desktops, on by itself");
+        assert_eq!(on(&[(0x8086, 0x1626)]), ["AnathemaBDW"], "the HD 6000");
+        assert!(on(&[(0x8086, 0x1616)]).is_empty(), "the HD 5500: no driver");
         assert_eq!(on(&[(0x8086, 0x2723)]), ["AnxWiFi80211"], "a Wi-Fi card the driver takes");
         for off in [0x0416, 0x041a, 0x0a16, 0x0d12, 0x095a, 0x24fd, 0x272b] {
             assert!(on(&[(0x8086, off)]).is_empty(), "{off:04x} is left alone, yet on trial");
@@ -542,7 +544,7 @@ mod tests {
         assert_eq!(on(&[(0x1002, 0x1638)]), ["AnathemaRadeon"]);
         assert!(on(&[(0x1002, 0x1114)]).is_empty(), "the Radeon 860M is left alone, yet on trial");
         assert!(on(&[(0x1002, 0x15e7)]).is_empty(), "Barcelo is left alone, yet on trial");
-        assert_eq!(untried_of(all().iter(), &d, None, &[]), ["AnxWiFi80211", "AnathemaRadeon", "AnathemaHSW"], "an unknown PC");
+        assert_eq!(untried_of(all().iter(), &d, None, &[]), ["AnxWiFi80211", "AnathemaRadeon", "AnathemaHSW", "AnathemaBDW"], "an unknown PC");
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -579,7 +581,7 @@ mod tests {
     fn what_this_version_ships() {
         let of = |s: Ship| all().iter().filter(|k| k.ship == s).map(|k| k.name.trim_start_matches("Anathema")).collect::<Vec<_>>();
         assert_eq!(of(Ship::Required), ["AMFI", "Sandbox", "ACPIPlatform", "Accel"]);
-        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "RNDIS", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "HSW", "Platform", "IntelSpeed", "PVSCSI"]);
+        assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "RNDIS", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "HSW", "BDW", "Platform", "IntelSpeed", "PVSCSI"]);
         assert_eq!(of(Ship::Carried), ["GbE", "WiFi", "BTFirmware"]);
         // in the repository and built, in no installation
         assert_eq!(of(Ship::No), ["AXEN", "USBTrackpad", "MetalNub", "Xe", "CPPC", "USBConsole"]);
@@ -611,10 +613,20 @@ mod tests {
         assert!(linkable().any(|k| k.name == "AnathemaHSW"), "not in the collection");
         assert!(pci_ids("AnathemaHSW").contains(&(0x8086, 0x0412)));
         let desk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/m27/kext/shared/intel_desk.h")).unwrap();
-        assert!(desk.contains("return device == 0x0412;"), "the driver is on by itself for other chips too");
+        assert!(desk.contains("return device == 0x0412 || intelBroadwell(device);") && desk.contains("intelBroadwell(uint16_t device) { return device == 0x1626; }"), "the driver is on by itself for other chips too");
         assert!(crate::check::gpu(0x8086, 0x0412).1.contains("please report"));
         for (_, other) in pci_ids("AnathemaHSW").into_iter().filter(|&(_, d)| d != 0x0412) {
             assert!(crate::check::gpu(0x8086, other).1.contains("is off here"), "{other:04x}");
+        }
+    }
+
+    /// Broadwell: one chip, the HD 6000 that ran it in a real MacBook Air. No other is even asked for (HD 5500, 5300, 5600, Iris 6100, the servers').
+    #[test]
+    fn the_broadwell_driver_is_only_for_the_hd_6000() {
+        assert_eq!(pci_ids("AnathemaBDW").into_iter().collect::<Vec<_>>(), [(0x8086, 0x1626)]);
+        assert!(crate::check::gpu(0x8086, 0x1626).1.contains("AnathemaBDW"));
+        for other in (0x1600..0x1640).filter(|d| *d != 0x1626) {
+            assert!(!crate::check::gpu(0x8086, other).1.contains("Anathema"), "{other:04x}");
         }
     }
 
@@ -639,7 +651,7 @@ mod tests {
     fn the_list_names_the_same_vulkan_halves() {
         let v: serde_json::Value = serde_json::from_str(LIST).unwrap();
         let beside: Vec<_> = v["kexts"].as_array().unwrap().iter().filter(|e| !e["beside"].is_null()).map(|e| (e["kext"].as_str().unwrap(), e["beside"].clone())).collect();
-        let want = [("NVClean", GPU_NVK), ("AnathemaRadeon", GPU_RADV), ("AnathemaHSW", GPU_HASVK)].map(|(k, half)| (k, serde_json::json!([half])));
+        let want = [("NVClean", GPU_NVK), ("AnathemaRadeon", GPU_RADV), ("AnathemaHSW", GPU_HASVK), ("AnathemaBDW", GPU_HASVK)].map(|(k, half)| (k, serde_json::json!([half])));
         assert_eq!(beside, want);
     }
 
@@ -647,6 +659,7 @@ mod tests {
     fn a_graphics_driver_needs_its_vulkan_half() {
         vulkan_half("NVClean", GPU_NVK, crate::payload::has_nvk);
         vulkan_half("AnathemaHSW", GPU_HASVK, crate::payload::has_hasvk);
+        vulkan_half("AnathemaBDW", GPU_HASVK, crate::payload::has_hasvk);
         vulkan_half("AnathemaRadeon", GPU_RADV, crate::payload::has_radv);
     }
 

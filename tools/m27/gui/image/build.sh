@@ -123,7 +123,7 @@ if [ -n "$parts" ]; then
 else
 	cp -a "$stage/bundle"/assets/*.kext "$assets/"
 fi
-# the Vulkan drivers of NVClean, AnathemaHSW and AnathemaRadeon (payload.rs GPU_NVK, GPU_HASVK, GPU_RADV), checked with the kexts below
+# the Vulkan drivers of NVClean, AnathemaHSW with AnathemaBDW, and AnathemaRadeon (payload.rs GPU_NVK, GPU_HASVK, GPU_RADV), checked with the kexts below
 for f in anathema-nvk-macos-x86_64.tar.gz anathema-hasvk-macos-x86_64.tar.gz anathema-radv-macos-x86_64.tar.gz; do
 	for d in "$metal" "$stage/bundle/assets"; do
 		if [ -n "$d" ] && [ -f "$d/$f" ]; then cp -a "$d/$f" "$assets/"; break; fi

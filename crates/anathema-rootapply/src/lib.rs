@@ -1196,7 +1196,7 @@ impl Applier {
             say(&format!("metal: {n} entries of the Vulkan package"));
             // the drivers of real cards, where the collection has their kext: beside the others, each with a manifest of its own
             let mut drivers = vec!["virtio", "lvp"];
-            for (tar, driver, what) in [("nvk.tar", "nouveau", "NVIDIA's Vulkan driver (NVK)"), ("hasvk.tar", "intel_hasvk", "the HD 4600's Vulkan driver (hasvk)"), ("radv.tar", "radeon", "the Radeon's Vulkan driver (RADV)")] {
+            for (tar, driver, what) in [("nvk.tar", "nouveau", "NVIDIA's Vulkan driver (NVK)"), ("hasvk.tar", "intel_hasvk", "the HD 4600's and HD 6000's Vulkan driver (hasvk)"), ("radv.tar", "radeon", "the Radeon's Vulkan driver (RADV)")] {
                 if gpu.join(tar).is_file() {
                     let n = self.untar_root(&gpu.join(tar), &mark)?;
                     say(&format!("metal: {n} entries of {what}"));
