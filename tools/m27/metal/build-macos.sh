@@ -32,7 +32,7 @@ if [ -z "${SPIRV_HEADERS:-}" ]; then
 	SPIRV_LICENSE=$OUT/SPIRV-Headers-$SPV/LICENSE
 fi
 mkdir -p "$OUT/obj"
-MARK=$(bash "$here/mark.sh")
+MARK=${MARK:-$(bash "$here/mark.sh")}
 T="-target x86_64-apple-macos15 -isysroot $SDK -DANA_METAL_MARK=\"$MARK\""
 # headers with assertions put their own path into the program: no folder of the builder's in what people get
 [ -z "${SHARED_TEST:-}" ] || T="$T -DANA_SHARED_TEST" # the shared file on the processor's driver too, short stages (tests of its checks); never for users

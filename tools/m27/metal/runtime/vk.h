@@ -28,6 +28,7 @@ struct AnaAlloc {
 	VkDeviceAddress addr = 0;
 	uint64_t size = 0;
 	bool host = false;
+	bool cached = false; // VK_MEMORY_PROPERTY_HOST_CACHED_BIT (WB: plain memcpy is fast, no movntdqa/mfence needed)
 	uint32_t heap = 0;
 	uint64_t charged = 0;
 	bool staging = false; // made for nothing but copies out of it and into it (alloc)
@@ -135,10 +136,12 @@ public:
 	uint64_t warmed = 0;          // the list of pipelines (warm.mm) that is in the cache already
 	void compileHere(bool on);    // this thread compiles by itself from now on, behind nobody and holding nobody up
 	std::atomic<uint32_t> compiling{0};
-	int memShared = -1, memPrivate = -1;
+	int memShared = -1, memReadback = -1, memPrivate = -1;
 	std::string driverName;
 
 	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr, bool staging = false);
+	bool allocReadback(uint64_t size, AnaAlloc &out, std::string *why = nullptr, bool staging = false);
+	bool allocWithType(uint64_t size, bool host, int preferredType, AnaAlloc &out, std::string *why = nullptr, bool staging = false);
 	// VMware's card has its own copy of all memory a shader could look at, compared and sent at every submit; from and
 	// to a buffer that is only copied the driver takes the bytes itself
 	bool wantsStaging = false;
