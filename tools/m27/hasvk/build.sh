@@ -72,12 +72,12 @@ inside() {
 				tr ' ' '\n' | sort -u | sed 's/^/_/' | paste -sd, ; printf ' ]\n...\n'; } > "$D/$f.tbd"; done
 		touch sdk.ok; }
 
-	local off="-Dgallium-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dzstd=disabled -Dxmlconfig=disabled
+	local off="-Dgallium-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dzstd=disabled -Dxmlconfig=disabled
 		-Dexpat=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false -Dvideo-codecs= -Dtools="
 	export MESA_GIT_SHA1_OVERRIDE=$MESA
 	[ -e tools.ok ] || { say "Mesa's shader compilers"; rm -rf tools
 		meson setup tools mesa --buildtype=release --wrap-mode=nodownload -Dvulkan-drivers= -Dllvm=enabled -Dshared-llvm=enabled -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
-			-Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true $off > log/tools.setup 2>&1 || { tail -5 log/tools.setup; die "see log/tools.setup"; }
+			-Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true -Dplatforms= $off > log/tools.setup 2>&1 || { tail -5 log/tools.setup; die "see log/tools.setup"; }
 		nice -n 39 ninja -C tools -j "$JOBS" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 > log/tools 2>&1 || { tail -5 log/tools; die "see log/tools"; }
 		cp tools/src/compiler/clc/mesa_clc tools/src/compiler/spirv/vtn_bindgen2 bin/; touch tools.ok; }
 
@@ -105,8 +105,9 @@ inside() {
 			endian = 'little'
 		X
 		# no shader cache on disk and so no zlib: the Metal layer keeps its own
+		# macos: programs with a window (patch 0032)
 		meson setup mac mesa --cross-file mac.ini --buildtype=release -Db_ndebug=false --prefix=$PREFIX --wrap-mode=nodownload -Dvulkan-drivers=intel_hasvk -Dllvm=disabled -Dmesa-clc=system \
-			-Dprecomp-compiler=system -Dspirv-tools=disabled -Dzlib=disabled -Dshader-cache=disabled $off > log/mac.setup 2>&1 || { tail -5 log/mac.setup; die "see log/mac.setup"; }
+			-Dprecomp-compiler=system -Dspirv-tools=disabled -Dzlib=disabled -Dshader-cache=disabled -Dplatforms=macos $off > log/mac.setup 2>&1 || { tail -5 log/mac.setup; die "see log/mac.setup"; }
 		touch mac.ok; }
 	say "hasvk for macOS"
 	local v=src/intel/vulkan_hasvk

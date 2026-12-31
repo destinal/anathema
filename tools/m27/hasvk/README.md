@@ -18,6 +18,7 @@ Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW
 | 0024 | Subgroup arithmetic on Gfx7, made of ballots and shuffles; hasvk offered none, and a program for subgroups of 32 hung when two of them went different ways | yes |
 | 0030 | `vkCmdDispatchBase` without groups sends no walker on Gfx8 either; on Haswell nothing changes (0002) | yes |
 | 0031 | Waits end with `VK_ERROR_DEVICE_LOST` when the device is lost: a job refused on Mesa's own submit thread left whoever waited for it asleep for ever | yes |
+| 0032 | Programs with a window: `VK_EXT_metal_surface`, `VK_MVK_macos_surface` and `VK_KHR_swapchain` (before, `vkCreateInstance` said -7). The frames go into IOSurfaces as with virtio3d's 0002, but in C over the Objective-C runtime, loaded at the first surface: no Apple SDK for the build, nothing new for programs without a window | no |
 
 ## State, 2026-12-23: runs in macOS 27.3 on a real HD 4600
 
