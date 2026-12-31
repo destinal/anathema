@@ -1342,6 +1342,10 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	bool first = true;
 	if (failed)
 		anaLog("the driver could not record a command buffer (out of memory?): it ends with an error");
+	// Committed after the device was lost: an error also when it carries no work, for which no driver is asked. An empty command buffer is
+	// how a program finds out whether the device still answers.
+	if (_vk->lost)
+		failed = true;
 	// IOSurface uploads and new buffers' zeros, ordered before the segments by the queue; without the segments too: nobody does them again
 	if (_prologue && !_prologueFailed && !(_prologueValue = _vk->submit(_prologue)))
 		failed = true;

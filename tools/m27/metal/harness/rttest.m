@@ -308,8 +308,8 @@ static int childMain(int argc, char **argv)
 		               later.status == MTLCommandBufferStatusError ? 0 : 1;
 	}
 	if ([mode isEqualToString:@"--child45"]) { // the driver cut a command buffer off, never ran one, lost the device after one (test hook)
-		NSArray<NSString *> *names = @[@"before", @"cut", @"after", @"cut-never", @"between", @"cut-lost", @"late"];
-		const BOOL good[] = {YES, NO, YES, NO, YES, YES, NO};
+		NSArray<NSString *> *names = @[@"before", @"cut", @"after", @"cut-never", @"between", @"cut-lost", @"late", @"empty"];
+		const BOOL good[] = {YES, NO, YES, NO, YES, YES, NO, NO};
 		BOOL ok = mul3ok();
 		id<MTLSharedEvent> ev = [dev newSharedEvent];
 		for (NSUInteger i = 0; i < names.count; i++) {
@@ -318,16 +318,19 @@ static int childMain(int argc, char **argv)
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
 			cb.label = names[i];
 			[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { told = c.status; dispatch_semaphore_signal(handler); }];
-			id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
-			[en setComputePipelineState:pso(@"mul3")];
-			[en setBuffer:buf(4096) offset:0 atIndex:0];
-			[en dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-			[en endEncoding];
-			[cb encodeSignalEvent:ev value:i + 1];
+			const BOOL work = i + 1 < names.count; // the last one carries nothing at all
+			if (work) {
+				id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+				[en setComputePipelineState:pso(@"mul3")];
+				[en setBuffer:buf(4096) offset:0 atIndex:0];
+				[en dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+				[en endEncoding];
+				[cb encodeSignalEvent:ev value:i + 1];
+			}
 			[cb commit];
 			[cb waitUntilCompleted];
 			BOOL called = !dispatch_semaphore_wait(handler, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-			BOOL right = called && told == cb.status && ev.signaledValue == i + 1 &&
+			BOOL right = called && told == cb.status && (!work || ev.signaledValue == i + 1) &&
 			             (good[i] ? cb.status == MTLCommandBufferStatusCompleted && !cb.error
 			                      : cb.status == MTLCommandBufferStatusError && [cb.error.domain isEqualToString:MTLCommandBufferErrorDomain]);
 			ok = ok && right;
