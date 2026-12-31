@@ -441,6 +441,9 @@ pub fn run(a: &crate::Args) -> Result<()> {
     if !programs.is_empty() {
         translator(&kit.join("bin/m27aot"))?;
     }
+    // half-made files of a run that was stopped (over 1 GB): never used again, and in the way of the room asked for
+    let work = keep.join("work");
+    let _ = fs::remove_dir_all(&work);
     enough_room(&out, fetch + made + recipe.spare, fetch + made + recipe.spare)?;
 
     originals(&source, &index, &theirs, &keep.join("originals"), recipe.download, made + recipe.spare)?;
@@ -463,7 +466,6 @@ pub fn run(a: &crate::Args) -> Result<()> {
         ev::emit(json!({"event": "prepare", "phase": "translate", "done": d.1, "total": total, "programs": d.0, "of": recipe.translate.len()}));
     };
     count(0, 0);
-    let work = keep.join("work");
     // as the finished system has it: the update's own file, else the one that stays
     let volume = |at: &str| {
         let p = format!("/{at}");
@@ -484,8 +486,8 @@ pub fn run(a: &crate::Args) -> Result<()> {
         let batch: Vec<(u64, &str)> = queue.drain(..n).collect();
         let size_of = |l: &[(u64, &str)]| l.iter().map(|b| recipe.translate[b.1]).sum::<u64>();
         let needs = size_of(&batch) + size_of(&queue) + taken.iter().map(|p| size(p)).sum::<u64>() + recipe.spare;
-        enough_room(&out, size_of(&batch) * 2 + GB / 2, needs)?;
         let _ = fs::remove_dir_all(&work);
+        enough_room(&out, size_of(&batch) * 2 + GB / 2, needs)?;
         let part: Vec<_> = batch.iter().map(|b| (b.1.to_string(), crate::inputs::Loc::whole(keep.join("originals").join(b.1)))).collect();
         let failed = crate::root::translate_part(&tools, &part, &all, jobs, &work, &|bytes| count(1, bytes), &volume)?;
         for (_, p) in &batch {
@@ -756,12 +758,15 @@ mod tests {
         let at = |n: &str| d.join(n).display().to_string();
         let args = [["--kit", &at("kit")], ["--out", &at("out")], ["--work", &at("work")], ["--parts", &at("parts.json")], ["--system", &at("")], ["--source", &at("none.pkg")], ["--collection-sha256", "cc"]];
         let args = crate::Args::parse(&args.concat().iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[]).unwrap();
+        fs::create_dir_all(d.join("work/work/usr")).unwrap();
         for (has, code) in [("c", "wrong-kit"), ("c\\ncranelift", "no-space")] {
             fs::write(&tool, format!("#!/bin/sh\n[ \"$1\" = --backends ] && printf '{has}\\n'\n")).unwrap();
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
             let e = run(&args).unwrap_err();
             assert_eq!(e.downcast_ref::<crate::Fail>().map(|f| f.code), Some(code), "{e:#}");
         }
+        // seen: Continue after Stop was refused for the room that the stopped run's own leftovers took
+        assert!(!d.join("work/work").exists());
         fs::remove_dir_all(&d).unwrap();
     }
 
