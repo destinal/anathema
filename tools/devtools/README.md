@@ -8,7 +8,8 @@ For a Mac running Anathema 27.3 on an Intel or AMD processor. Paste this into Te
 
 It shows Apple's licence, and goes on only after you typed `AGREE`. Then it asks whether you want Homebrew. It downloads
 about 450 MB and needs 17 GB free while it works; 7 GB stay in use. Apple makes these tools for Apple silicon only, so your Mac
-translates them once, which takes 20 minutes to 2 hours depending on the processor. If it is interrupted, paste the line again:
+translates them once, which takes 20 minutes to 2 hours depending on the processor (the whole installation took an hour in a virtual
+machine with 6 cores and 8 GB of memory). If it is interrupted, paste the line again:
 it goes on where it stopped.
 
 **You add this yourself, by your own choice.** Nothing of Apple's tools is in Anathema's images, its installer, its releases or
