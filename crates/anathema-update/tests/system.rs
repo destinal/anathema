@@ -76,21 +76,37 @@ fn before_prefs() -> plist::Value {
     plist::Value::Dictionary([("check", true.into()), ("gone", list), ("mine", plist::Date::from(std::time::SystemTime::UNIX_EPOCH).into())].into_iter().map(|(k, v): (_, plist::Value)| (k.to_string(), v)).collect())
 }
 
-/// The two bundles 0.1.3 has put aside, macOS's plugin for new accounts and Core Audio's for Bluetooth. The same files do for both.
-const PLUGIN: [(&str, &str); 3] = [("Contents/Info.plist", "info"), ("Contents/MacOS/plugin", "program"), ("Contents/_CodeSignature/CodeResources", "seal")];
+/// The two bundles 0.1.3 has put aside, macOS's plugin for new accounts and Core Audio's for Bluetooth, laid out as they are
+/// on its disks: the first four files are in both, the last is only in Bluetooth's.
+const PLUGIN: [(&str, &str); 5] = [("Contents/Info.plist", "info"), ("Contents/MacOS/plugin", "program"), ("Contents/_CodeSignature/CodeResources", "seal"),
+    ("Contents/version.plist", "version"), ("Contents/Resources/SpatialAudio.loctable", "words")];
+/// Bluetooth's languages, each an empty folder in Contents/Resources
+const LANGUAGES: [&str; 43] = ["ar", "ca", "cs", "da", "de", "el", "en", "en_AU", "en_CA", "en_GB", "en_PH", "es", "es_419", "es_US", "fi", "fr", "fr_CA", "he", "hi", "hr", "hu", "id", "it", "ja",
+    "ko", "ms", "nl", "no", "pl", "pt_BR", "pt_PT", "ro", "ru", "sk", "sl", "sv", "th", "tr", "uk", "vi", "zh_CN", "zh_HK", "zh_TW"];
 /// where it was, where it belongs, its name in the list
 const PLACES: [(&str, &str, &str); 2] = [(LAUNCHER_OFF, LAUNCHER, "launcher"), (BT_SOUND_OFF, BT_SOUND, "bt_sound")];
-fn plugin_list() -> std::collections::BTreeMap<String, String> {
-    PLUGIN.iter().map(|(p, t)| (p.to_string(), sha(t.as_bytes()))).collect()
+fn plugin_files(bluetooth: bool) -> &'static [(&'static str, &'static str)] {
+    if bluetooth { &PLUGIN } else { &PLUGIN[..4] }
+}
+fn plugin_list(bluetooth: bool) -> std::collections::BTreeMap<String, String> {
+    plugin_files(bluetooth).iter().map(|(p, t)| (p.to_string(), sha(t.as_bytes()))).collect()
+}
+fn plugin_empty(bluetooth: bool) -> std::collections::BTreeSet<String> {
+    LANGUAGES.iter().filter(|_| bluetooth).map(|l| format!("Contents/Resources/{l}.lproj")).collect()
 }
 fn plugin_at(root: &Path, place: &str) {
-    for (p, t) in PLUGIN {
+    let bluetooth = [BT_SOUND, BT_SOUND_OFF].contains(&place);
+    for d in plugin_empty(bluetooth) {
+        fs::create_dir_all(root.join(&place[1..]).join(&d)).unwrap();
+        fs::set_permissions(root.join(&place[1..]).join(d), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for &(p, t) in plugin_files(bluetooth) {
         let at = root.join(&place[1..]).join(p);
         fs::create_dir_all(at.parent().unwrap()).unwrap();
         fs::write(&at, t).unwrap();
         fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    for d in ["", "Contents", "Contents/MacOS", "Contents/_CodeSignature"] {
+    for d in ["", "Contents", "Contents/MacOS", "Contents/_CodeSignature", "Contents/Resources"].into_iter().take(if bluetooth { 5 } else { 4 }) {
         fs::set_permissions(root.join(&place[1..]).join(d), fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
@@ -159,7 +175,7 @@ impl Mac {
         fs::write(r.join(KC), "kc old").unwrap();
         before_prefs().to_file_xml(r.join(PREFS[0])).unwrap();
         fs::set_permissions(r.join(PREFS[0]), fs::Permissions::from_mode(0o640)).unwrap();
-        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: plugin_list(), bt_sound: plugin_list() }, no_progress: false, stays: None, pci: Vec::new(), free: None }
+        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: plugin_list(false), bt_sound: plugin_list(true), launcher_empty: plugin_empty(false), bt_sound_empty: plugin_empty(true) }, no_progress: false, stays: None, pci: Vec::new(), free: None }
     }
     fn pref(&self, i: usize) -> Option<plist::Dictionary> {
         fs::read(self.root().join(PREFS[i])).ok().map(|b| plist::from_bytes(&b).unwrap())
@@ -668,7 +684,7 @@ fn a_wrong_file_stops_it_before_anything_changes() {
 #[test]
 fn the_list_only_names_system_files() {
     let parse = |path: &str, version: &str| {
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: path.into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: vec![], launcher: Default::default(), bt_sound: Default::default() };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: path.into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: vec![], launcher: Default::default(), bt_sound: Default::default(), launcher_empty: Default::default(), bt_sound_empty: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), version)
     };
     parse("/usr/bin/a", "0.1.3").unwrap();
@@ -678,7 +694,7 @@ fn the_list_only_names_system_files() {
     // our jobs move out of /Library/LaunchDaemons and nothing of ours comes there; nobody else's file moves
     let moved = |was: &str, path: &str| {
         let f = Part { was: Some(was.into()), path: path.into(), old: vec![sha(b"a")], new: Some(sha(b"b")), mode: 0, own: false };
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![f], layer: None, boot: Default::default(), settings: vec![], launcher: Default::default(), bt_sound: Default::default() };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![f], layer: None, boot: Default::default(), settings: vec![], launcher: Default::default(), bt_sound: Default::default(), launcher_empty: Default::default(), bt_sound_empty: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), "0.1.3")
     };
     let (old, new) = (format!("/{}", job(OLD_DIR, JOBS[0])), format!("/{}", job(NEW_DIR, JOBS[0])));
@@ -925,7 +941,7 @@ fn a_setting_written_over_before_the_restart_is_made_again() {
 fn the_list_only_names_settings_in_preference_files() {
     let good = settings()[1].clone();
     let parse = |s: Vec<Setting>| {
-        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: "/usr/bin/a".into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: s, launcher: Default::default(), bt_sound: Default::default() };
+        let p = Parts { format: 1, version: "0.1.3".into(), files: vec![Part { was: None, path: "/usr/bin/a".into(), old: vec![sha(b"a")], new: None, mode: 0, own: false }], layer: None, boot: Default::default(), settings: s, launcher: Default::default(), bt_sound: Default::default(), launcher_empty: Default::default(), bt_sound_empty: Default::default() };
         Parts::parse(&serde_json::to_vec(&p).unwrap(), "0.1.3")
     };
     parse(settings()).unwrap();
@@ -994,7 +1010,10 @@ fn a_plugin_put_aside_comes_back_only_as_we_know_it() {
             ("one more folder", &|m| fs::create_dir(off(m).join("Contents/PlugIns")).unwrap(), [true, false]),
             ("a file missing", &|m| fs::remove_file(off(m).join(PLUGIN[0].0)).unwrap(), [true, false]),
             ("anybody can write", &|m| fs::set_permissions(off(m).join(PLUGIN[1].0), fs::Permissions::from_mode(0o777)).unwrap(), [true, false]),
-            ("a list without it", &|m| [&mut m.parts.launcher, &mut m.parts.bt_sound][i].clear(), [true, false]),
+            ("a list without it", &|m| {
+                [&mut m.parts.launcher, &mut m.parts.bt_sound][i].clear();
+                [&mut m.parts.launcher_empty, &mut m.parts.bt_sound_empty][i].clear();
+            }, [true, false]),
         ];
         for (what, change, stays) in cases {
             let mut m = Mac::new();
@@ -1014,6 +1033,49 @@ fn a_plugin_put_aside_comes_back_only_as_we_know_it() {
         m.ready();
         m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
         assert_eq!(m.plugin(i), [true, false]);
+    }
+}
+
+/// 43 of the 47 folders in Bluetooth's plugin are empty, and up to here the list only had files: every update left it aside.
+/// The folders the list names may be there, as plain folders of the right owner that nobody else can write to; no others.
+#[test]
+fn a_plugin_with_empty_folders_comes_back_only_with_those_we_know() {
+    let ca = |m: &Mac| m.root().join(&BT_SOUND_OFF[1..]).join("Contents/Resources/ca.lproj");
+    let mode = |p: PathBuf, x| fs::set_permissions(p, fs::Permissions::from_mode(x)).unwrap();
+    let goes = |what: &str, change: &dyn Fn(&mut Mac), back: bool| {
+        let mut m = Mac::new();
+        m.stays = Some(1);
+        change(&mut m);
+        m.ready();
+        m.run("a", None, |s| s.begin(true).and_then(|_| s.exchange())).0.unwrap().unwrap();
+        assert_eq!((m.version(what), m.plugin(1), m.plugin(0)), ("new", [!back, back], [false, true]), "{what}");
+        if back {
+            let there: Vec<_> = plugin_empty(true).into_iter().filter(|d| m.root().join(&BT_SOUND[1..]).join(d).is_dir()).collect();
+            assert!(there.len() >= LANGUAGES.len() - 1, "{what}: {there:?}");
+        }
+        m.run("c", None, |s| s.undo()).0.unwrap().unwrap();
+        assert_eq!((m.version(what), m.plugin(1), m.plugin(0)), ("old", [true, false], [true, false]), "{what}");
+    };
+    goes("as 0.1.3 has it", &|_| {}, true);
+    goes("one of the languages missing", &|m| fs::remove_dir(ca(m)).unwrap(), true);
+    goes("a list from before the folders were in it", &|m| m.parts.bt_sound_empty.clear(), false);
+    goes("an empty folder nobody knows", &|m| fs::create_dir(ca(m).with_file_name("xx.lproj")).unwrap(), false);
+    goes("one inside a known one", &|m| fs::create_dir(ca(m).join("more")).unwrap(), false);
+    goes("a file in a known one", &|m| fs::write(ca(m).join("more"), "x").unwrap(), false);
+    goes("the group can write to one", &|m| mode(ca(m), 0o775), false);
+    goes("anybody can write to one", &|m| mode(ca(m), 0o757), false);
+    goes("a link instead of one", &|m| {
+        fs::rename(ca(m), m.root().join("elsewhere")).unwrap();
+        symlink(m.root().join("elsewhere"), ca(m)).unwrap();
+    }, false);
+    goes("a file instead of one", &|m| {
+        fs::remove_dir(ca(m)).unwrap();
+        fs::write(ca(m), "").unwrap();
+    }, false);
+    // only root can give a folder away
+    if fs::metadata(Mac::new().root()).unwrap().uid() == 0 {
+        goes("one of somebody else's", &|m| std::os::unix::fs::chown(ca(m), Some(1), None).unwrap(), false);
+        eprintln!("somebody else's folder: refused");
     }
 }
 
@@ -1085,6 +1147,15 @@ fn the_list_of_a_plugin_stays_inside_it() {
         for d in [off, on] {
             assert!(!parse("Contents/Info.plist", &a, &format!("{d}/Contents/Info.plist")));
         }
+        let with = |files: &str, empty: &str| Parts::parse(format!(r#"{{"format":1,"version":"0.1.3","files":[{{"path":"/usr/bin/a","old":["{a}"]}}],"{name}":{{{files}}},"{name}_empty":[{empty}]}}"#).as_bytes(), "0.1.3").is_ok();
+        let file = format!(r#""Contents/Info.plist":"{a}""#);
+        assert!(with(&file, "") && with(&file, r#""Contents/Resources/ca.lproj","Contents/Resources""#));
+        for d in ["", "/etc", "../x", "Contents/../../x", "Contents//x", "./x", "Contents", "Contents/Info.plist"] {
+            assert!(!with(&file, &format!("\"{d}\"")), "{d}");
+        }
+        assert!(!with("", r#""Contents/x""#), "folders of nothing");
+        let many = |n: usize| (0..n).map(|i| format!("\"Contents/{i}\"")).collect::<Vec<_>>().join(",");
+        assert!(with(&file, &many(64)) && !with(&file, &many(65)));
     }
 }
 
