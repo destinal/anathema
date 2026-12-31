@@ -4,6 +4,7 @@
 //! Nothing it says is believed: `apply` compares each file with the signed list again (system.rs).
 
 use crate::manifest::{self, FileEntry};
+use crate::state::{now_rfc3339, write_status, Status};
 use crate::system::{Parts, Stage};
 use crate::updater::{boot_files_fit, copy_in, fe, open_fs, private_dir, read_request, Outcome, Updater};
 use serde_json::Value;
@@ -48,6 +49,30 @@ fn unpack(tar: &Path, to: &Path) -> Result<(), String> {
 /// The app counts ten minutes from the last change of status.json, or 90 seconds when it finds a job nobody watched.
 const SIGN_OF_LIFE: Duration = Duration::from_secs(30);
 
+/// Under this the preparation stops by itself. macOS can't even start with 100 MB, and the app must still be told. The kit's
+/// program begins no step that would leave less than this.
+const ROOM_TO_WORK: u64 = 500_000_000;
+const NO_ROOM: &str = "There is too little free space on this PC, so getting the update ready stopped. What is done so far is kept, and your PC works as before.";
+
+/// Why a preparation ended without the new files.
+enum Not {
+    /// The drive is full. What has to be free for the kit's program to go on, as far as it had said so.
+    Room(Option<u64>),
+    Other(String),
+}
+
+impl From<String> for Not {
+    fn from(e: String) -> Not {
+        // the only thing that is left of an error by then is the system's words
+        if e.contains("os error 28)") { Not::Room(None) } else { Not::Other(e) }
+    }
+}
+impl From<&str> for Not {
+    fn from(e: &str) -> Not {
+        Not::Other(e.into())
+    }
+}
+
 /// Words and overall progress for one line of the kit's program. `left`: seconds until the programs are made, once known.
 fn words(v: &Value, left: Option<f64>) -> Option<(&'static str, f64, String)> {
     let (done, total) = (v["done"].as_f64()?, v["total"].as_f64()?);
@@ -90,6 +115,16 @@ impl Left {
     }
 }
 
+/// Bytes of the files in a folder and below.
+fn size_below(dir: &Path) -> u64 {
+    let of = |e: fs::DirEntry| match e.metadata() {
+        Ok(m) if m.is_dir() => size_below(&e.path()),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    };
+    fs::read_dir(dir).into_iter().flatten().flatten().map(of).sum()
+}
+
 fn end(child: &mut Child) {
     // the translators it started too
     // SAFETY: a signal to the process group this child leads
@@ -125,7 +160,11 @@ impl Updater<'_> {
                 self.set("done", "prepare", &version, "stopped", 0.0, "Stopped. You can continue later.");
                 Outcome::Nothing
             }
-            Err(e) => {
+            Err(Not::Room(needs)) => {
+                self.out_of_room(&version, needs);
+                Outcome::Failed
+            }
+            Err(Not::Other(e)) => {
                 // a kit that is refused leaves nothing of its size behind
                 let _ = fs::remove_dir_all(self.paths.work().join("incoming"));
                 self.log(&format!("prepare failed: {e}"));
@@ -135,8 +174,35 @@ impl Updater<'_> {
         }
     }
 
+    /// Makes room for saying so, and says how much is missing.
+    fn out_of_room(&self, version: &str, needs: Option<u64>) {
+        let incoming = self.paths.work().join("incoming");
+        // the update's own files come again with the next try: the helper's copy, the unpacked one and some for what else is written
+        let ours = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum::<u64>();
+        let mut kit = ours(&incoming);
+        if !version.is_empty() {
+            let dir = self.whole_folder(version);
+            kit = kit.max(size_below(&dir.join("kit")));
+            // all of it is made anew by the next try anyway
+            for d in ["kit", "keep/work", "keep/tmp"] {
+                let _ = fs::remove_dir_all(dir.join(d));
+            }
+        }
+        let _ = fs::remove_dir_all(&incoming);
+        let room = needs.unwrap_or(0).max(ROOM_TO_WORK + kit) + kit + 100_000_000;
+        self.log(&format!("prepare failed: the drive is full, {room} bytes have to be free"));
+        let s = Status { state: "failed", action: "prepare", version: version.into(), message: NO_ROOM.into(), step: "verify", progress: 0.0, at: now_rfc3339(), room: Some(room) };
+        // what was deleted is free only after a moment, and somebody else may still be filling the drive
+        for _ in 0..30 {
+            if write_status(&self.paths, &s) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
     /// False: the person stopped it.
-    fn prepare_inner(&self, staged: &Path, version: &mut String) -> Result<bool, String> {
+    fn prepare_inner(&self, staged: &Path, version: &mut String) -> Result<bool, Not> {
         let (m, incoming, _) = self.system_manifest(staged, version)?;
         let one = |target: &str| m.files.iter().find(|f| f.target == target).ok_or("This update has nothing to prepare.");
         let (parts, kit) = (one(manifest::PARTS_TARGET)?, one(manifest::KIT_TARGET)?);
@@ -154,7 +220,7 @@ impl Updater<'_> {
         for f in [parts, kit] {
             let (sha, size) = copy_in(staged, &f.name, &incoming.join(&f.name), f.size)?;
             if size != f.size || sha != f.sha256 {
-                return Err(format!("{} does not match the signed manifest.", f.name));
+                return Err(format!("{} does not match the signed manifest.", f.name).into());
             }
         }
         // an update made for other boot files is refused at the end anyway: say it before an hour of work
@@ -210,18 +276,24 @@ impl Updater<'_> {
         r
     }
 
-    fn follow(&self, child: &mut Child, version: &str) -> Result<bool, String> {
+    fn follow(&self, child: &mut Child, version: &str) -> Result<bool, Not> {
         let out = child.stdout.take().ok_or("no output")?;
         let (tx, rx) = channel();
         std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).all(|l| tx.send(l).is_ok()));
         let (mut now, mut error) = (("look", 0.0, "Checking the update.".to_string()), None);
         let mut said = std::time::Instant::now();
         let mut left = Left::default();
+        let (mut needs, mut looked) = (None, std::time::Instant::now());
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(line) => {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    needs = v["needs"].as_u64().or(needs);
                     match v["event"].as_str() {
+                        Some("error") if matches!(v["code"].as_str(), Some("no-space" | "space")) => {
+                            self.log(&format!("prepare: {}", v["text"].as_str().unwrap_or("")));
+                            return Err(Not::Room(needs));
+                        }
                         Some("error") => error = v["text"].as_str().map(String::from),
                         Some("warning" | "warn") => self.log(&format!("prepare: {}", v["text"].as_str().unwrap_or(""))),
                         Some("room") => self.log(&format!("prepare: needs {} bytes, {} free", v["need"], v["free"])),
@@ -246,11 +318,18 @@ impl Updater<'_> {
             if self.told_to_stop() {
                 return Ok(false);
             }
+            // whoever fills the drive: the kit's program looks only now and then
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = std::time::Instant::now();
+                if (self.free)(self.paths.root()).is_some_and(|n| n < ROOM_TO_WORK) {
+                    return Err(Not::Room(needs));
+                }
+            }
         }
         if child.wait().map_err(fe)?.success() {
             return Ok(true);
         }
-        Err(error.map_or("The update could not be prepared.".into(), |e| format!("{}.", e.trim_end_matches('.'))))
+        Err(Not::Other(error.map_or("The update could not be prepared.".into(), |e| format!("{}.", e.trim_end_matches('.')))))
     }
 
     /// Without a request, a preparation that is still "working" died with the Mac: the app would show its last bar until it
@@ -313,6 +392,12 @@ mod tests {
         assert!((bar - 0.53).abs() < 1e-9);
         assert_eq!(at(790, 990, 399).2, "Preparing the new system: 399 of 400 programs. About a minute left.");
         assert_eq!(at(800, 1000, 400).2, "Preparing the new system.");
+    }
+
+    #[test]
+    fn a_full_drive_is_told_from_other_troubles() {
+        assert!(matches!(Not::from(fe(io::Error::from_raw_os_error(libc::ENOSPC))), Not::Room(None)));
+        assert!(matches!(Not::from(fe(io::Error::from_raw_os_error(libc::EIO))), Not::Other(_)));
     }
 
     #[test]

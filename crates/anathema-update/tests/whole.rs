@@ -1342,9 +1342,33 @@ fn the_mac_makes_the_new_files_itself() {
     assert_eq!(status()["message"], "This update needs 9 GB of free space, and there are 3 GB. Your system is unchanged.");
     assert_eq!(pc.apply(ALL), Some(Outcome::Failed), "nothing was prepared");
 
+    // too little room: the app gets the number to wait for, and what would only be made again makes way
+    let full = "There is too little free space on this PC, so getting the update ready stopped. What is done so far is kept, and your PC works as before.";
+    let begin = r#"mkdir -p "$9/work" "$9/originals"; touch "$9/work/x" "$9/originals/x"; echo '{"event":"room","need":9,"needs":5000000000,"free":8}'"#;
+    let says = |why: &str| {
+        let s = status();
+        assert_eq!((&s["state"], &s["message"], &s["version"]), (&json!("failed"), &json!(full), &json!(V)), "{why}");
+        let room = s["room"].as_u64().unwrap();
+        assert!((5_100_000_000..5_110_000_000).contains(&room), "{why}: {room}");
+        assert!(!folder.join("kit").exists() && !folder.join("keep/work").exists() && folder.join("keep/originals/x").exists(), "{why}");
+    };
+    hand(&format!(r#"{begin}; echo '{{"event":"error","code":"no-space","text":"free up 1 GB more"}}'; exit 1"#), 34);
+    assert_eq!(prepare(), Outcome::Failed);
+    says("its program says so");
+    // somebody else fills the drive in the middle of a long step
+    hand(&format!("{begin}; echo $$ > \"$9/pid\"; sleep 20 & wait; exit 1"), 34);
+    let had = pc.free.replace(499_999_999);
+    assert_eq!(prepare(), Outcome::Failed);
+    says("the drive fills up");
+    let pid: i32 = fs::read_to_string(folder.join("keep/pid")).unwrap().trim().parse().unwrap();
+    // SAFETY: only asks whether the group is still there
+    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1, "its program goes on");
+    pc.free.set(had);
+
     hand(MAKES, 34);
     assert_eq!(prepare(), Outcome::Done, "{}", status());
     assert_eq!(status()["action"], "prepare");
+    assert!(status()["room"].is_null());
     pc.is(false, "prepared");
     assert!(snapshot(&pc.mem) == before, "the boot partition is as it was");
     assert_eq!(pc.apply(ALL), Some(Outcome::Done), "{}", status());
