@@ -78,6 +78,10 @@ These were in the status table before. They have been tried in QEMU and on the m
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-31
+
+- **Bluetooth headphones play sound.** Paired headphones were connected, but never appeared under Sound: our installer had put Apple's own Bluetooth audio plug-in (`BTAudioHALPlugin.driver`) aside, from the time when nobody held its service name and coreaudiod spun; our stand-in holds that name now. New installations keep the plug-in, updates from 0.1.x put it back. No security check changes. Seen in VMs with the plug-in put back by hand: a real headset on a real USB adapter plays; a simulated headset becomes the default output and got all 4136 frames of a 12 s tone, without the plug-in 0 frames and no device. Without an adapter, and with it pulled out while playing, coreaudiod and launchd stay at 0 to 2 %. Host tests only: the installer and updater steps. Not tested: a PC running macOS natively, an image built with this, an update of a real 0.1.x, the headset's microphone.
+
 ### 2026-12-30
 
 - **Eight changes by Jason are in the 0.2.0 driver branch (anathema-drivers #95 to #102).** Radeon: our SDMA 5.2 and 6.0 copy packets are compared with AMD's own packet writers, the 7900 XTX check shows which PCI function and which IP versions answered, a race in the self-test's allocation count is fixed, the probe is tested against amdgpu's discovery on two simulated cards. AnathemaFB and AnathemaAccel: the start log names the provider behind each graphics result and tells the wait for a screen from the Metal decision; a new test covers a padded firmware picture. The Radeon host suite passes on the joined tree and AnathemaAccel and AnathemaRadeon build for macOS; the joined tree itself has not been started in macOS yet.
