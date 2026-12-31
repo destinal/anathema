@@ -68,7 +68,7 @@ macro_rules! patch {
 
 /// 27.3 26C62 (cache 2faf0e8b-2109-3e8d-a587-e0885e369d8f): the file offsets gen_cache.py's symbol lookup gives for its
 /// sites, with the same expected bytes (tools/m27/r273/PORT-26C62.md). A new build needs new offsets here.
-const PATCHES: [Patch; 27] = [
+const PATCHES: [Patch; 29] = [
     // CoreDisplay keeps IOPresentment off when no framebuffer's class name is Intel's, AMD's, NVIDIA's or Apple's paravirtual
     // one. The byte is what its classifier answers for "none of them" (1, unknown); 2 is the integrated GPU's answer, without
     // naming our classes after a GPU maker. It only lets CoreDisplay look for display pipes: at every start it goes back to
@@ -84,6 +84,12 @@ const PATCHES: [Patch; 27] = [
     // left its slot a framebuffer of 8 KB, and the next display in that slot drew over its end. The slot keeps its
     // framebuffer now. gen_cache.py explains it.
     patch!("", 127402860, [0x4c, 0x89, 0xf7, 0x31, 0xf6, 0x31, 0xd2, 0xe8, 0x48, 0xb9, 0xff, 0xff, 0xc6, 0x83, 0x09, 0x03, 0x00], [0x4c, 0x89, 0xf7, 0x31, 0xf6, 0x31, 0xd2, 0x0f, 0x1f, 0x44, 0x00, 0x00, 0xc6, 0x83, 0x09, 0x03, 0x00], "fix273vd CoreDisplay: a virtual display slot keeps its framebuffer for the next display"),
+    // Screen mirroring without a graphics driver was jerky: its sender asks for fewer than eight surfaces, and the software
+    // video encoder gives a picture out only some 6 to 12 pictures later, so most of the time none was free. A display stream
+    // has eight now, whether its maker names no number or a smaller one; a bigger one stays. gen_cache.py explains both
+    // and names the memory it takes.
+    patch!("", 95944179, [0x41, 0xc7, 0x84, 0x24, 0xa8, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00], [0x41, 0xc7, 0x84, 0x24, 0xa8, 0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00], "fix273ds SkyLight: a display stream has eight surfaces unless its maker names a number"),
+    patch!("", 95944424, [0x83, 0x3b, 0x00, 0x0f, 0x84, 0xb1, 0x03, 0x00, 0x00], [0x6a, 0x08, 0x59, 0x39, 0x0b, 0x7d, 0x02, 0x89, 0x0b], "fix273dm SkyLight: a display stream has eight surfaces also when its maker names fewer"),
     patch!("", 127452752, [0x80, 0xb8, 0x4c, 0x01, 0x00, 0x00, 0x01, 0x74, 0x0a], [0x80, 0xb8, 0x4c, 0x01, 0x00, 0x00, 0x01, 0x90, 0x90], "fix42 MetalDevice assert"),
     patch!("", 96375315, [0xe8, 0xc0, 0x30, 0xfa, 0xff, 0x41, 0x80, 0x7c, 0x24, 0x34, 0x01], [0x0f, 0x1f, 0x44, 0x00, 0x00, 0x41, 0x80, 0x7c, 0x24, 0x34, 0x01], "fix43 SkyLight display-state header decode"),
     patch!("", 96377426, [0x83, 0xbd, 0xf0, 0xfc, 0xff, 0xff, 0x05], [0x83, 0xbd, 0xf0, 0xfc, 0xff, 0xff, 0x7f], "fix45 mode gate"),
@@ -944,6 +950,51 @@ mod tests {
         }
         // xor eax, eax and a two-byte nop where the answer was loaded; frame set-up and return stay
         assert_eq!((&p.new[..4], &p.new[4..8], &p.new[8..]), (&p.old[..4], &[0x31, 0xc0, 0x66, 0x90][..], &p.old[8..]));
+    }
+
+    /// The display stream's default: only the number changes, from three surfaces to eight, and it stays the same store into
+    /// the same field. Apple's bytes are changed, changed ones are left alone, anything else stops the build.
+    #[test]
+    fn a_display_stream_has_eight_surfaces() {
+        let main = super::patches(super::MAIN);
+        let found: Vec<_> = main.iter().filter(|p| p.what.starts_with("fix273ds ")).collect();
+        let [p] = found[..] else { panic!("{} patches", found.len()) };
+        assert_eq!((p.at, p.old.len(), p.new.len(), p.must_fit), (0x5b7_fdf3, 12, 12, true));
+        assert_eq!(p.at / 4096, (p.at + 11) / 4096, "one page");
+        // mov dword [r12 + 0x1a8], number
+        assert_eq!((&p.old[..8], &p.new[..8]), (&[0x41, 0xc7, 0x84, 0x24, 0xa8, 0x01, 0, 0][..], &p.old[..8]));
+        let number = |b: &[u8]| u32::from_le_bytes(b[8..].try_into().unwrap());
+        assert_eq!((number(p.old), number(p.new)), (3, 8));
+        assert!(p.wanted(p.old, "cache", p.at).unwrap(), "Apple's bytes");
+        assert!(!p.wanted(p.new, "cache", p.at).unwrap(), "in place already");
+        for i in 0..12 {
+            for b in [p.old, p.new] {
+                let mut other = b.to_vec();
+                other[i] ^= 0x40;
+                let e = p.wanted(&other, "cache", p.at).unwrap_err().to_string();
+                assert!(e.starts_with("cache+95944179: unexpected bytes (fix273ds "), "byte {i}: {e}");
+            }
+        }
+    }
+
+    /// A number the maker names: the check for 0 becomes "at least 8", in the same nine bytes. test_stream_surfaces.py runs them.
+    #[test]
+    fn a_smaller_number_of_surfaces_is_raised() {
+        let main = super::patches(super::MAIN);
+        let found: Vec<_> = main.iter().filter(|p| p.what.starts_with("fix273dm ")).collect();
+        let [p] = found[..] else { panic!("{} patches", found.len()) };
+        let default = main.iter().find(|p| p.what.starts_with("fix273ds ")).unwrap();
+        assert_eq!((p.at, p.old.len(), p.new.len(), p.must_fit), (default.at + 0xf5, 9, 9, true));
+        assert_eq!(p.at / 4096, (p.at + 8) / 4096, "one page");
+        assert_eq!(p.new[1], default.new[8], "the default and the smallest number are the same");
+        assert!(p.wanted(p.old, "cache", p.at).unwrap(), "Apple's bytes");
+        assert!(!p.wanted(p.new, "cache", p.at).unwrap(), "in place already");
+        for i in 0..9 {
+            let mut other = p.old.to_vec();
+            other[i] ^= 0x40;
+            let e = p.wanted(&other, "cache", p.at).unwrap_err().to_string();
+            assert!(e.starts_with("cache+95944424: unexpected bytes (fix273dm "), "byte {i}: {e}");
+        }
     }
 
     /// The empty OpenGL surface patch: one page, never left out silently, and both its ways on

@@ -389,6 +389,8 @@ jobs:
         run: python3 -B tools/m27/r273/pipeline/test_sysfolders.py
       - name: Test the shared cache's patch for empty OpenGL surfaces
         run: python3 -B tools/m27/r273/pipeline/test_empty_gl.py
+      - name: Test the shared cache's patch for the surfaces of a display stream
+        run: python3 -B tools/m27/r273/pipeline/test_stream_surfaces.py
       - name: Core Image in WindowServer (its code, run here)
         run: python3 -B tools/m27/r273/pipeline/test_cisoft.py
       - name: Other python tests

@@ -72,6 +72,22 @@ PATCHES = [
     # on, so nothing grows from display to display. The result of the call isn't used. One call -> one long nop.
     (CD, '__ZL23virtual_display_destroyP7VFBPriv', 0x291, '4c89f731f631d2e848b9ffffc683090300', '4c89f731f631d20f1f440000c683090300',
      'fix273vd CoreDisplay: a virtual display slot keeps its framebuffer for the next display'),
+    # Screen mirroring was jerky without a graphics driver: about 10 new pictures a second, one in five of those sent. With
+    # both patches it is 29, two in three (1280x800, 4 processors, a QEMU VM with Metal drawn by the processor). macOS's
+    # software video encoder gives a picture out only some 6 to 12 pictures later. What measures like a sender that keeps
+    # each surface until then had none left most of the time, and the picture before was sent again. The sender must name a
+    # number below eight itself: changing the default alone did nothing for it, raising smaller numbers did (both measured).
+    # fix273dm: a stream has eight surfaces or more. The number in the stream is checked for 0 there (an error); instead it
+    # is raised to 8 when it is smaller (0 and negative ones too). A bigger one stays. rcx is free by the calling
+    # convention: a function was called just before. push 8; pop rcx; cmp [rbx], ecx; jge +2; mov [rbx], ecx.
+    # test_stream_surfaces.py runs the bytes.
+    # fix273ds: the same number for a stream that is made without that check, should there be a way: the default itself.
+    # Both hold for every stream, recording and screen sharing too. Five surfaces more for one of three:
+    # 7 MB for mirroring at 1280x800 (measured), 16 MB at 1920x1080 and 41 MB where the pictures are BGRA (calculated).
+    (SL, '_CGXDisplayStreamCreate', 0x10c, '41c78424a801000003000000', '41c78424a801000008000000',
+     'fix273ds SkyLight: a display stream has eight surfaces unless its maker names a number'),
+    (SL, '_CGXDisplayStreamCreate', 0x201, '833b000f84b1030000', '6a0859390b7d02890b',
+     'fix273dm SkyLight: a display stream has eight surfaces also when its maker names fewer'),
     (CD, '_CoreDisplay_CreateDisplayForCGXDisplayDevice', 0xb1d, '80b84c01000001740a', '80b84c010000019090', 'fix42 MetalDevice assert'),
     (SL, DISPLAY_STATE, 0x4dc, 'e8c030faff41807c243401', '0f1f44000041807c243401', 'fix43 SkyLight display-state header decode'),
     (SL, DISPLAY_STATE, 0xd1b, '83bdf0fcffff05', '83bdf0fcffff7f', 'fix45 mode gate'),
