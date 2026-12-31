@@ -93,6 +93,7 @@ extension RealSource {
         facts.driversLeftOut = state.leftOut.map {
             var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
             out.stayOff = facts.addedDrivers.filter { $0.state == .leftOut }
+            out.untold = $0.untold != nil
             return out
         }
         facts.builtInDrivers = (state.builtin ?? []).map { driver in
