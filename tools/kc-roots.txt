@@ -49,6 +49,11 @@ com.apple.driver.AppleDiskImages2
 com.apple.driver.DiskImages
 com.apple.driver.usb.IOUSBHostHIDDevice
 com.apple.driver.usb.IOUSBHostHIDDeviceSafeBoot
+# iPhone and iPad on the cable (photos, "Trust This Computer", internet over the phone): without the first the phone stays in
+# its camera-only configuration and usbmuxd ignores it; the second is the network interface of the phone's hotspot.
+# They claim only Apple's own devices (vendor 0x05ac): iPhone and iPad product ids, and, for a property merge, Apple's Valeria interface.
+com.apple.driver.usb.AppleUSBHostiOSDevice
+com.apple.macos.driver.AppleUSBEthernetHost
 com.apple.iokit.IOHIDEventDriver
 com.apple.iokit.IOHIDEventDriverSafeBoot
 # USB serial adapters with a DriverKit driver (FTDI, CH340, PL2303): without this their driver is not found
