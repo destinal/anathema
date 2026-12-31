@@ -31,7 +31,8 @@ struct Scrubber: Equatable, Sendable {
         return s
     }
 
-    /// A file name. Older crash reports end in the computer's name, so anything after the time goes.
+    /// A file name. Older crash reports end in the computer's name, so anything after the time goes, except the
+    /// number macOS adds when two reports share a time.
     func cleanName(_ name: String) -> String {
         clean(Self.crashSuffix.replace(name, "$1$2"))
     }
@@ -142,5 +143,5 @@ struct Scrubber: Equatable, Sendable {
         return out as String
     }
 
-    private static let crashSuffix = Rule(#"^(.*\d{4}-\d{2}-\d{2}-\d{6})(?:[_ .][^/]*)?(\.[A-Za-z]+)$"#)
+    private static let crashSuffix = Rule(#"^(.*\d{4}-\d{2}-\d{2}-\d{6}(?:\.\d{1,4}(?=\.[A-Za-z]+$))?)(?:[_ .][^/]*)?(\.[A-Za-z]+)$"#)
 }
