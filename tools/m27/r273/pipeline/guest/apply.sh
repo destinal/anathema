@@ -417,13 +417,16 @@ EOF
 /usr/bin/plutil -lint "$FF/GenerativeLearningPlatform.plist"
 say "installed ${FF#$MP/}/GenerativeLearningPlatform.plist"
 
-say "== fix273ksa: Keyboard Setup Assistant can't start"
-# It opens for any keyboard macOS can't identify (QEMU's, and many PC keyboards). At login it took the front, never
-# took the activation, and left the session with no active app: no menu bar and a beachball until something else
-# came to the front. Moved aside, keyboards keep the default ANSI type. Tested on the 27.3 probe VM: cold boot shows
-# the menu bar at login.
+say "== fix273ksa: Keyboard Setup Assistant doesn't open by itself"
+# loginwindow opens it for any keyboard macOS can't identify (QEMU's, and many PC keyboards). At login it took the
+# front, never took the activation, and left the session with no active app: no menu bar and a beachball until something
+# else came to the front. loginwindow is the only one that does (launchKeyboardSetupAssistantIfNeeded) and asks this
+# setting first. The app used to be moved aside; then Change Keyboard Type in System Settings, which opens it by its
+# path, found nothing and nobody could set ISO or JIS. 644 as on a Mac: after a login loginwindow may read it as the person.
+/usr/bin/defaults write $LL disableKeyboardSetupAssistant -bool true
+/usr/sbin/chown 0:0 $LL.plist; /bin/chmod 644 $LL.plist
 KSA=$MP/System/Library/CoreServices/KeyboardSetupAssistant.app
-[ -d "$KSA" ] && /bin/mv "$KSA" "$KSA.disabled-by-anathema"   # same name as usb/fix-usb/pay/apply.sh
+[ -d "$KSA.disabled-by-anathema" ] && [ ! -e "$KSA" ] && /bin/mv "$KSA.disabled-by-anathema" "$KSA"   # an earlier apply.sh
 say "KeyboardSetupAssistant: $(/bin/ls -d "$MP"/System/Library/CoreServices/KeyboardSetupAssistant.app* 2>/dev/null)"
 
 # fix273sa is gone: siriactionsd (Shortcuts) exits unless its sandbox works, and AnathemaSandbox enforces its profile.

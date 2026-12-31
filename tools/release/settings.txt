@@ -12,6 +12,8 @@
 #            the line says bring
 #   once     the same, but macOS takes it out itself at its first start (looked at on 0.2.0's disk before and after): where it
 #            is gone nothing is compared. Not bring: that would take it from every Mac that still has it
+#   helper   the updater's helper writes it itself at a start, before any update of the system, and only on a Mac that needs
+#            it: compared nowhere. Not bring: a person who took it out again would get it back with the next update
 #   person   an answer given at the installation or in System Settings
 #   test     only in test builds
 /Library/Preferences/FeatureFlags/Domain/FuseBoard.plist	enable_skybridge	bring
@@ -39,6 +41,7 @@
 /private/var/db/com.apple.xpc.launchd/disabled.plist	com.apple.modelmanagerd	bring
 /Library/Preferences/.GlobalPreferences.plist	*	person
 /Library/Preferences/com.apple.HIToolbox.plist	*	person
+/Library/Preferences/com.apple.loginwindow.plist	disableKeyboardSetupAssistant	helper
 /Library/Preferences/com.apple.loginwindow.plist	GuestEnabled	person
 /Library/Preferences/com.apple.loginwindow.plist	autoLoginUser	test
 /Library/Preferences/com.apple.loginwindow.plist	autoLoginUserScreenLocked	test

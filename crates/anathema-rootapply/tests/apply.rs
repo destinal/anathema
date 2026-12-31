@@ -232,6 +232,7 @@ fn applies_like_apply_sh() {
     put(&tree, &format!("{nd}/groups/admin.plist"), &bin(&dict(vec![("name", strs(&["admin"])), ("users", strs(&["root", "old"])), ("groupmembers", strs(&["abc"]))])));
     put(&tree, "System/Library/CoreServices/UAUPlugins/ScreenTimeUAU.bundle/Contents/file", b"x");
     put(&tree, "System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle/Contents/file", b"x");
+    put(&tree, "System/Library/CoreServices/KeyboardSetupAssistant.app/Contents/Info.plist", b"ksa");
     put(&tree, "usr/libexec/init_featureflags", b"stock");
     put(&tree, "System/Library/dyld/dyld_shared_cache_x86_64", b"stock cache");
     put(&tree, "System/Library/dyld/dyld_shared_cache_x86_64.03", b"stock cache");
@@ -469,6 +470,9 @@ fn applies_like_apply_sh() {
     assert!(tree.join("System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle/Contents/file").exists());
     let (v, _) = load(&tree.join("Library/Preferences/com.apple.loginwindow.plist"));
     assert_eq!(v.as_dictionary().unwrap().get("autoLoginUserScreenLocked").unwrap().as_boolean(), Some(false));
+    // loginwindow doesn't open Keyboard Setup Assistant, and Change Keyboard Type in System Settings finds it
+    assert_eq!(v.as_dictionary().unwrap().get(anathema_rootapply::KSA_SWITCH).and_then(Value::as_boolean), Some(true));
+    assert_eq!(fs::read(tree.join("System/Library/CoreServices/KeyboardSetupAssistant.app/Contents/Info.plist")).unwrap(), b"ksa");
     assert_eq!(fs::read(tree.join("private/etc/kcpassword")).unwrap(), b"kc");
     // the login window has no screen saver; a session keeps macOS's own idle time, its saver is the only idle lock
     let (v, _) = load(&tree.join("Library/Preferences/com.apple.screensaver.plist"));
@@ -601,6 +605,8 @@ fn no_autologin_without_kcpassword() {
         ("SHOWFULLNAME", Value::Boolean(true)),
     ])));
     put(&tree, "private/etc/kcpassword", b"stale");
+    // where an earlier version put it
+    put(&tree, "System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema/Contents/Info.plist", b"ksa");
     #[cfg(unix)]
     std::os::unix::fs::symlink("private/etc", tree.join("etc")).unwrap();
 
@@ -621,6 +627,9 @@ fn no_autologin_without_kcpassword() {
     assert!(d.get("autoLoginUser").is_none(), "a stale autoLoginUser survived");
     assert!(d.get("autoLoginUserScreenLocked").is_none(), "autoLoginUserScreenLocked was left or written");
     assert_eq!(d.get("SHOWFULLNAME").unwrap().as_boolean(), Some(true));
+    assert_eq!(d.get(anathema_rootapply::KSA_SWITCH).and_then(Value::as_boolean), Some(true));
+    assert_eq!(fs::read(tree.join(&anathema_rootapply::KSA[1..]).join("Contents/Info.plist")).unwrap(), b"ksa");
+    assert!(!tree.join(&anathema_rootapply::KSA_OFF[1..]).exists());
     assert!(d.get("MiniBuddyLaunch").is_none(), "a stale MiniBuddyLaunch keeps Setup Assistant from later users");
     assert!(!tree.join("private/etc/kcpassword").exists(), "a stale kcpassword survived");
     assert!(!fs::read_to_string(&mf).unwrap().contains("kcpassword"));
@@ -630,12 +639,12 @@ fn no_autologin_without_kcpassword() {
     assert_eq!(v.as_dictionary().unwrap().get("ShadowHashData").unwrap().as_array().unwrap()[0].as_data().unwrap(), &[1, 2, 3, 4]);
     assert_eq!(names(&v, "passwd"), ["********"]);
 
-    // and a fresh tree with no loginwindow file at all gets no autologin keys either
+    // and a fresh tree with no loginwindow file at all gets no autologin keys either, only the one about keyboards
     let (tree2, mf2) = (work.join("tree2"), work.join("out2.jsonl"));
     fs::create_dir_all(&tree2).unwrap();
     let args: Vec<String> = [tree2.to_str().unwrap(), pay.to_str().unwrap(), "--manifest", mf2.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
     anathema_rootapply::run(&args).unwrap();
-    assert!(!tree2.join(ll).exists(), "nothing to set for everybody, but the file was made");
+    assert_eq!(keys(&load(&tree2.join(ll)).0), [anathema_rootapply::KSA_SWITCH]);
     assert!(!tree2.join("private/etc/kcpassword").exists());
     let _ = fs::remove_dir_all(&work);
 }
