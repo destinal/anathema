@@ -19,7 +19,7 @@ FILES="\
 sdk27.dist 31747 b1d8227e374587c517a2f34400e1b7c9d5ed5cabef6bf96bb091586be1cdf7a0 https://swdist.apple.com/$B/142-28105.English.dist
 tools.pkg 355046523 79e98a9a124171de68b51f0bad7ae9fef2dd285a556d9ca54a6177db7bb9608e https://swcdn.apple.com/$B/CLTools_Executables.pkg
 sdk27.pkg 72008211 c83c0a30f02c70b1b36bc0b82aa8216ae8e0fb51fd768ce09072d7a1d4b356ec https://swcdn.apple.com/$B/CLTools_macOSNMOS_SDK.pkg
-parts.tar.gz 0 0 $G/anathema-devtools-parts.tar.gz"
+parts.tar.gz 8430247 63657858300ec83b23bca80ec6ba1611149c8180fcf5587451d28f06dfd0802a $G/anathema-devtools-parts.tar.gz"
 LICENSE_SHA=b4d77ceeb0a0d4a91efcc6ad4e5d522c7062e7650375abe9e8c1857866f28a9c      # of the RTF text in the .dist file
 APPLE_ROOT=B0B1730ECBC7FF4505142C49F1295E6EDA6BCAED7E2C68C5BE91B5A11001F024        # sha256 of the Apple Root CA certificate
 UNPACK_MB=17000         # what the packages unpack to and the translated programs beside it

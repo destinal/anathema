@@ -13,6 +13,8 @@ H=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1") aot=$2 rt=$3 core=$4 s
 B=$(mktemp -d); trap 'rm -rf "$B"' EXIT; P=$B/parts; mkdir -p "$P"/{bin,rt,usr/bin,usr/lib/swift/macosx,licenses}
 for f in "$aot" "$core" "$starter" "$ds"; do file -b "$f" | grep -q '^Mach-O 64-bit x86_64 executable' || { echo "$f is no program for macOS on x86_64" >&2; exit 1; }
     llvm-objdump --macho --private-headers "$f" | grep -q LC_CODE_SIGNATURE || { echo "$f is not signed: m27aot --sign FILE" >&2; exit 1; }; done
+# macOS lets a debugger attach only with this entitlement; signing debugserver again without it loses it
+grep -aq 'com\.apple\.security\.cs\.debugger' "$ds" || { echo "$ds has lost its debugger entitlement: take it as debugserver.sh signed it" >&2; exit 1; }
 [ "$(strings -a "$aot" | grep -c cranelift_codegen)" -gt 0 ] || { echo "$aot was built without --features cranelift" >&2; exit 1; }
 cp "$aot" "$P/bin/m27aot"; cp "$core" "$P/bin/anathema-core"; cp "$starter" "$P/usr/bin/swift-frontend"; cp "$ds" "$P/bin/debugserver"
 cp "$rt"/* "$P/rt/"; cp "$compat"/libswiftCompatibility{50,51,56,Concurrency,DynamicReplacements,Packs}.a "$P/usr/lib/swift/macosx/"
