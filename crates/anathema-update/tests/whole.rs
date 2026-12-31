@@ -712,9 +712,13 @@ fn an_undo_before_the_restart_leaves_the_keychain_alone() {
 
 #[test]
 fn when_a_file_cannot_be_replaced_the_boot_files_go_back_too() {
+    // Made beside it, so both exist for a moment. Deleted first, the new one can get the old one's inode number on Linux
+    // (seen on XFS; APFS doesn't give a number twice), and to the updater it's the same file.
     let other = |pc: &Pc| {
-        fs::remove_file(pc.at(N - 1)).unwrap();
-        fs::write(pc.at(N - 1), p(N - 1, 0)).unwrap();
+        let (at, beside) = (pc.at(N - 1), pc.env.root().join("usr/beside"));
+        fs::write(&beside, p(N - 1, 0)).unwrap();
+        assert_ne!(fs::metadata(&beside).unwrap().ino(), fs::metadata(&at).unwrap().ino());
+        fs::rename(beside, at).unwrap();
     };
     let half = |pc: &Pc| fs::read(pc.at(1)).unwrap() == p(1, 1);
     // seen at the start that changes the files over
@@ -756,6 +760,34 @@ fn when_a_file_cannot_be_replaced_the_boot_files_go_back_too() {
     other(&pc);
     pc.starts();
     pc.is(false, "given up at the start after a cut");
+}
+
+/// Written again under its own inode number, which is what a file system that gives numbers again looks like: the updater
+/// can't tell, and all ends on one side, not some files on each.
+#[test]
+fn a_file_written_again_under_its_number_goes_with_the_others() {
+    let pc = Pc::new();
+    assert_eq!(pc.apply(ALL), Some(Outcome::Done));
+    assert!(pc.loader());
+    let (done, pw) = (Cell::new(false), Power::new(ALL));
+    let disk = Disk(pc.mem.clone(), &pw);
+    let step = || {
+        if !done.get() && fs::read(pc.at(1)).unwrap() == p(1, 1) {
+            done.set(true);
+            assert_eq!(fs::read(pc.at(N - 1)).unwrap(), p(N - 1, 0), "its turn is still to come");
+            fs::write(pc.at(N - 1), p(N - 1, 0)).unwrap();
+        }
+    };
+    let mut u = Updater::new(pc.env.root(), key().verifying_key(), &disk);
+    (u.session, u.before_write) = ("two".into(), &step);
+    u.process_queue();
+    assert!(done.get());
+    assert_eq!(pc.stage_now(), Some(Stage::New));
+    pc.starts();
+    pc.is(true, "written again");
+    assert_eq!(pc.helper("undo", ALL, |u| u.rollback()).0, Some(Outcome::Done));
+    pc.starts();
+    pc.is(false, "undone");
 }
 
 /// Installed, and started once: the new files are in place, and the next start is the first one people see.
