@@ -406,6 +406,10 @@ struct Reached {
     said: Mutex<String>,
 }
 
+/// How long a shutdown waits at most for a boot partition that is just being unmounted. Seen: it is free after 0.7 to
+/// 1.8 s or not at all, and macOS kills this process after about 5.
+const UNMOUNTS: Duration = Duration::from_secs(3);
+
 impl Reached {
     fn is(&self, what: impl FnOnce(&mut Watch) -> bool) -> bool {
         what(&mut self.watch.lock().unwrap_or_else(|e| e.into_inner()))
@@ -540,6 +544,12 @@ fn watch_the_end(e: &Arc<Engine<Pc>>, reached: &Arc<Reached>, began: Instant) {
         // SAFETY: a set with SIGTERM alone
         while unsafe { libc::sigwait(&term, &mut sig) } != 0 {}
         if !reached.closed.load(Ordering::SeqCst) && reached.is(|w| w.ends(began.elapsed())) {
+            // macOS unmounts the drives meanwhile: the partition can be used neither through its mount nor without it, and
+            // there is no later try. If it stays like that, the next start says why it is without the added drivers.
+            let from = Instant::now();
+            while from.elapsed() < UNMOUNTS && matches!(e.close_start(true), Err(b) if matches!(b.0, "boot-partition-open" | "no-starts-noted-yet")) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
             reached.close(&e, true);
         }
         let _whole = e.stop();
