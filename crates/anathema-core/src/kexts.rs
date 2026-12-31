@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(of(Ship::Always), ["DriveGuard", "VMD", "RAID", "USB1", "USB2", "USBMap", "EM", "IGC", "RE", "RGE", "ALC", "BGE", "AQ", "IX", "MSK", "VMX", "RNDIS", "HDA", "SD", "FB", "PS2", "I2CHID", "AMDGPIO", "AnxWiFi80211", "NVClean", "Radeon", "HSW", "Platform", "PVSCSI"]);
         assert_eq!(of(Ship::Carried), ["GbE", "WiFi", "BTFirmware"]);
         // in the repository and built, in no installation
-        assert_eq!(of(Ship::No), ["AXEN", "USBTrackpad", "MetalNub", "Xe", "CPPC", "USBConsole"]);
+        assert_eq!(of(Ship::No), ["AXEN", "USBTrackpad", "MetalNub", "Xe", "CPPC", "IntelSpeed", "USBConsole"]);
     }
 
     /// The Radeon driver takes the screen by itself, so it is offered to the one chip it has been seen to work on and to no other card of AMD's:

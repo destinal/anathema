@@ -76,6 +76,24 @@ energy preference 0x80. Boot-arg `anxcppc=0` leaves them off. The same build, on
 So it makes the machine quicker, not cooler. Not tried: on battery, other processors, and S3 (it writes the registers
 again on wake).
 
+Intel: XCPM is off there too, so nobody asks the processor for a speed and it keeps the one the firmware left. A
+MacBookAir7,2 (i7-5650U, turbo to 3.2 GHz) stayed at step 21, 2.1 GHz, in 27.3. `AnathemaIntelSpeed` asks instead:
+
+- Processors with hardware P-states (HWP, CPUID 6 EAX bit 7): turned on, with the range each processor names itself
+  (register 0x771, so performance and efficiency cores each get their own). The firmware's energy preference stays, and so
+  does its range if that already reaches the top.
+- Older ones with speed steps: a timer raises the step under load and lowers it at rest, by the "adaptive" rule of
+  FreeBSD's powerd. The highest step is the turbo ratio the chip names (0x1AD), the lowest is the one the firmware asked for.
+
+It writes no voltage, power limit or temperature limit. An unknown model, odd values, a virtual machine or a refused register: it
+does nothing and logs one line. After sleep it sets the registers again. `anspeed=0` or `anx_off=intelspeed` leaves it out.
+
+Tested on one real processor, that i7-5650U (Broadwell, speed steps; 2026-12-31), driver out and in within one start: one busy core
+and all four 2.1 -> 3.1 GHz, a packing job 17 -> 12 s, four at once 10 -> 8 s, step 21 at rest both ways. Newer processors (HWP) have
+only been simulated in QEMU. All four busy drew 19 W and reached 97 C after about 10 s, where the test ended the load, so a long load
+is not measured. The processor's own protection stays in force: it lowers its clock at its limit (105 C on this one, register 0x1A2)
+and at its power limits without any driver. The fan is the firmware's or, in a Mac, the SMC's.
+
 ### Open
 
 - Remove `cpus=1` from the stick's `xargs.txt` only after one real Ryzen boot with the new counts.

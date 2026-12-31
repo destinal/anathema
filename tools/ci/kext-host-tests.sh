@@ -32,6 +32,7 @@ bash "$K/../metal/tests/sdk_default.sh"
 "${CC:-cc}" -I"$K/../metal/runtime" -o "$T/t" "$K/../metal/tests/filmpolicy.c" && "$T/t"
 one AnathemaAMDGPIO test.cpp
 one AnathemaCPPC test.cpp
+echo "== AnathemaIntelSpeed"; bash "$K/AnathemaIntelSpeed/test_driver.sh"; python3 "$K/AnathemaIntelSpeed/test_mutants.py"
 one AnathemaVMD test.cpp
 # these also take each rule out once and want it noticed; test_ring.py runs test_order.cpp and test_ring.cpp
 for t in test_leave test_ring; do echo "== AnathemaVMD/$t.py"; python3 "$K/AnathemaVMD/$t.py"; done
