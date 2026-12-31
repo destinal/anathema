@@ -558,6 +558,22 @@ mod tests {
         }
     }
 
+    /// AnathemaXe is in no installation, so the test above doesn't look at it: its Info.plist, this list, compat.json and docs/hardware.md name the same chips.
+    #[test]
+    fn the_chips_of_anathemaxe_are_the_same_everywhere() {
+        let sorted = |mut v: Vec<u16>| { v.sort(); v };
+        let xe = all().iter().find(|k| k.name == "AnathemaXe").unwrap();
+        let off = sorted(xe.off.iter().filter(|c| c.0 == 0x8086).map(|c| c.1).collect());
+        assert_eq!(off, sorted(pci_matches(&xe.name).into_iter().map(|m| (m.0 >> 16) as u16).collect()), "Info.plist");
+        let compat: Value = serde_json::from_str(include_str!("../data/compat.json")).unwrap();
+        let row = compat["gpu"].as_array().unwrap().iter().find(|r| r["detail"].as_str().unwrap().contains("(AnathemaXe)")).unwrap();
+        assert_eq!(off, sorted(row["match"]["device"].as_array().unwrap().iter().map(|d| d.as_u64().unwrap() as u16).collect()), "compat.json");
+        let page = include_str!("../../../docs/hardware.md").lines().find(|l| l.contains("| AnathemaXe |")).unwrap();
+        for d in off {
+            assert!(page.contains(&format!("{d:04x}")), "docs/hardware.md does not name 8086:{d:04x}");
+        }
+    }
+
     /// What 0.2.0 carries, decided by people: a merge that brings a driver along has to change this line too.
     #[test]
     fn what_this_version_ships() {
