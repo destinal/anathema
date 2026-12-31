@@ -48,6 +48,14 @@ import Testing
         #expect(facts.driversLeftOut == nil)
     }
 
+    /// "Restart, and all drivers are used again" isn't said when one that was added stays off after bad starts.
+    @Test func aDriverThatStaysOffIsNamedWhenTheOthersComeBack() throws {
+        let json = #"{"v":1,"ready":true,"restart_needed":true,"notice":null,"left_out":{"why":"stay","drivers":["graphics"],"back":true},"drivers":[{"id":"a.b","name":"Bad One","version":"1","file":"b.kext","state":"off-bad-starts","running":false}]}"#
+        var facts = PCFacts()
+        source(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json"))).apply(try #require(DriverState.parse(Data(json.utf8))), to: &facts)
+        #expect(facts.driversLeftOut?.stayOff.count == 1 && facts.driversLeftOut?.about.contains("“Bad One”, which you added, stays off") == true)
+    }
+
     /// An update without the matching files: going back is said only where it is offered.
     @Test func whereGoingBackHelpsItIsSaid() {
         var facts = PCFacts()
