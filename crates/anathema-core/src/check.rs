@@ -25,6 +25,8 @@ pub struct Hardware {
     pub cpu_family: u32,
     pub cpu_model: u32,
     pub cpu_name: String,
+    /// None = not known. A Haswell Pentium or Celeron has the model number of a Core i7 and no AVX
+    pub cpu_avx: Option<bool>,
     pub ram: u64,
     /// None = not known (not asked of this OS)
     pub uefi: Option<bool>,
@@ -38,6 +40,22 @@ pub struct Hardware {
 /// detachable (DSP0134, 7.4.1).
 fn is_laptop(chassis: u32) -> bool {
     matches!(chassis & 0x7f, 8 | 9 | 10 | 14 | 31 | 32)
+}
+
+/// Whether the processor has AVX, asked of the processor itself: Linux takes the flag out of /proc/cpuinfo of a Core i7
+/// too when it was told to work around the Gather flaw without new microcode, and macOS would start on that one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn avx() -> Option<bool> {
+    #[cfg(target_arch = "x86_64")]
+    return Some(avx_in(std::arch::x86_64::__cpuid(1).ecx));
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
+/// AVX in ecx of cpuid leaf 1.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn avx_in(leaf1_ecx: u32) -> bool {
+    leaf1_ecx >> 28 & 1 == 1
 }
 
 fn item(id: &str, name: &str, status: &str, detail: &str) {
@@ -179,7 +197,7 @@ fn usb_in(devices: &std::path::Path) -> Vec<(u16, u16, bool)> {
 pub fn run() -> Result<()> {
     let hw = probe()?;
     let rules: Value = serde_json::from_str(COMPAT).context("compat.json")?;
-    let (s, d) = judge(&rules, "cpu", &json!({"vendor": hw.cpu_vendor, "family": hw.cpu_family, "model": hw.cpu_model}));
+    let (s, d) = judge(&rules, "cpu", &json!({"vendor": hw.cpu_vendor, "family": hw.cpu_family, "model": hw.cpu_model, "avx": hw.cpu_avx}));
     item("cpu", &hw.cpu_name, &s, &d);
     let gib = hw.ram as f64 / (1u64 << 30) as f64;
     let (s, d) = if gib < 7.0 { ("partial", "less than 8 GB: macOS 27 will be slow") } else { ("supported", "") };
@@ -218,6 +236,7 @@ fn probe() -> Result<Hardware> {
     hw.cpu_family = field("cpu family").parse().unwrap_or(0);
     hw.cpu_model = field("model").parse().unwrap_or(0);
     hw.cpu_name = field("model name");
+    hw.cpu_avx = avx();
     let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     hw.ram = mem.lines().find_map(|l| l.strip_prefix("MemTotal:")).and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) * 1024;
     let uefi = std::path::Path::new("/sys/firmware/efi").exists();
@@ -315,6 +334,27 @@ mod tests {
         assert_eq!(cpu("AuthenticAMD", 15, 107), "unsupported"); // QEMU's default qemu64: no AVX
         assert_eq!(cpu("AuthenticAMD", 16, 10), "unsupported"); // Phenom II X6
         assert_eq!(cpu("GenuineIntel", 6, 60), "supported"); // QEMU's Haswell-noTSX, the machine our macOS test VMs use
+    }
+
+    /// 26C62 with the 0.2.0 loader on software processors (QEMU TCG, 2026-12-30): a Haswell and a Skylake without AVX
+    /// panic with "initproc failed to start", an illegal instruction in launchd, and the PC starts over and over. A Sandy
+    /// Bridge without AVX and a low-power Denverton reach a shell, so they are not refused.
+    #[test]
+    fn a_pentium_without_avx_is_refused_and_only_where_macos_really_stops() {
+        let rules: Value = serde_json::from_str(COMPAT).unwrap();
+        let cpu = |model: u32, avx: Option<bool>| judge(&rules, "cpu", &json!({"vendor": "GenuineIntel", "family": 6, "model": model, "avx": avx}));
+        // leaf 1 ecx of QEMU's Haswell-noTSX, with and without the bit
+        assert!(avx_in(0xfffa_3203) && !avx_in(0xeffa_3203));
+        for model in [60, 94, 158, 165] {
+            let (s, d) = cpu(model, Some(false)); // Celeron G1820, Pentium G4400, G5400, G6400
+            // the installer knows by these words that it must not go on
+            assert!(s == "unsupported" && d.contains("Pentium or Celeron without AVX"), "{model}: {s} {d}");
+            assert_eq!(cpu(model, Some(true)).0, "supported", "{model}: the Core i7 of the same model");
+            assert_eq!(cpu(model, None).0, "supported", "{model}: not known, so the model speaks");
+        }
+        for model in [42, 58, 37, 0x5f, 0x4c] {
+            assert!(!cpu(model, Some(false)).1.contains("without AVX"), "{model}");
+        }
     }
 
     #[test]

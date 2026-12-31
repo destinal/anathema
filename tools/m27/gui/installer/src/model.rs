@@ -204,6 +204,8 @@ pub struct WifiState {
     pub iface: Option<String>,
     pub scanning: bool,
     pub scanned: bool,
+    /// no adapter yet, and it is too early to say there is none: a driver answers when it is ready, not when asked
+    pub looking: bool,
     pub nets: Vec<WifiNet>,
     pub joining: Option<String>,
     pub connected: Option<String>,
@@ -883,6 +885,13 @@ impl Disk {
     pub fn short_of_room(&self) -> Option<u64> {
         let largest = self.stretches(10 * GIB).iter().map(|r| r.size).max()?;
         (largest < REGION_MIN).then_some(largest)
+    }
+
+    /// How many separate free stretches a drive has and how much they are together, slivers under 1 GiB left out. An
+    /// installation needs its room in one of them.
+    pub fn free_pieces(&self) -> (usize, u64) {
+        let s = self.stretches(GIB);
+        (s.len(), s.iter().map(|r| r.size).sum())
     }
 
     fn stretches(&self, min: u64) -> Vec<Region> {

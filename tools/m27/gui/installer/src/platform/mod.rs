@@ -154,6 +154,10 @@ pub trait Platform: Send + Sync {
         Vec::new()
     }
     fn wifi_gaps(&self) -> Vec<WifiGap>;
+    /// How long after the start a Wi-Fi adapter is waited for before the page says there is none.
+    fn wifi_patience(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(60)
+    }
     /// Whether the Wi-Fi firmware pack was found.
     fn wifi_pack(&self) -> WifiPack;
     fn wifi_scan(&self, iface: &str) -> Result<Vec<WifiNet>, String>;

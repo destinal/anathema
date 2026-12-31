@@ -1001,6 +1001,30 @@ fn try_anyway_goes_on_is_recorded_and_the_erase_question_says_it_again() {
     assert_eq!(st.app.wont_start().map(|w| w.short), Some("macOS most likely doesn’t start on this PC’s processor.".to_string()));
 }
 
+/// A Pentium or Celeron without AVX: macOS stops at its first program every time (seen with 26C62 on a Haswell and a
+/// Skylake without AVX). The installer says so and has no way on, by button or by key, so no drive is ever erased.
+#[test]
+fn a_processor_without_avx_is_refused_before_anything_is_erased() {
+    let mut st = stage("noavx");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    let no = st.app.wont_start().expect("a refusal");
+    assert!(no.refused && no.why.contains("G1820") && no.why.contains("AVX"), "{}", no.why);
+    assert!(st.widget("Next").is_none() && st.widget("Try anyway").is_none());
+    assert!(st.widget("Shut down").is_some() && st.widget("Save a hardware report").is_some());
+    st.app.act(anathema_installer::app::Act::TryAnyway, 0.0);
+    st.settle();
+    assert_eq!(st.app.screen, Screen::ThisPc);
+    assert!(!st.app.tried_anyway);
+    // looked at from the network page it is the same
+    assert!(st.click("Back"));
+    st.settle();
+    assert_ne!(st.app.screen, Screen::Licence);
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
+}
+
 /// The sample PC (a Haswell Intel) sees no warning and the plain "Next".
 #[test]
 fn a_known_processor_sees_no_warning() {
@@ -1221,6 +1245,27 @@ fn a_free_space_just_too_small_is_said_with_both_sizes() {
     assert!(st.click("500 GB Samsung drive"));
     st.settle();
     assert!(!page(&st).contains("The free space on this drive"), "{}", page(&st));
+}
+
+#[test]
+fn free_space_in_pieces_names_the_largest_and_the_total() {
+    let mut st = tall_stage("speed=900,tight=two");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    st.wait("the look for other systems", |s| !matches!(s.other, OtherSystem::Looking)).unwrap();
+    st.settle();
+    assert!(st.app.chosen_disk().unwrap().regions().is_empty());
+    let said = page(&st);
+    assert!(said.replace('\n', " ").contains("The largest free space in one piece on this drive is 60 GB (114 GB free in 2 pieces), but installing next to Windows needs 88 GB in one piece."), "{said}");
+    // where one of the pieces is big enough it is offered, and nothing is said to be short
+    let mut st = tall_stage("speed=900,tight=wide");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    st.settle();
+    let d = st.app.chosen_disk().unwrap();
+    assert_eq!(d.regions().len(), 1, "{:?}", d.regions());
+    assert_eq!(human_size(d.regions()[0].size), "110 GB");
+    assert!(!page(&st).contains("free space in one piece"), "{}", page(&st));
 }
 
 #[test]
@@ -2666,4 +2711,17 @@ fn a_failed_test_leaves_no_folder_of_the_simulated_pc() {
     assert!(test.join().is_err());
     let d = rx.recv().unwrap();
     assert!(!d.exists(), "left behind: {}", d.display());
+}
+
+/// A driver that takes its time: the page says it is looking, not that there is no adapter, and lists the networks when
+/// the adapter is there, also after it gave up waiting.
+#[test]
+fn a_wifi_adapter_that_starts_late_is_waited_for_and_still_found_afterwards() {
+    for (patience, looking) in [(3600, true), (0, false)] {
+        let mut st = stage(&format!("net=wifi,latewifi,patience={patience}"));
+        st.wait("the network attempt", |s| s.net.phase == NetPhase::Offline && s.net.wifi.looking == looking).unwrap();
+        assert!(st.app.backend.state(|s| s.net.wifi.iface.is_none()));
+        st.sim.wifi_there.store(true, Ordering::SeqCst);
+        st.wait("the Wi-Fi networks", |s| !s.net.wifi.nets.is_empty()).unwrap();
+    }
 }
