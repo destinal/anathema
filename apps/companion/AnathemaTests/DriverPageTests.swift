@@ -118,4 +118,59 @@ import Testing
         model.facts.hardware = []
         #expect(model.parts.isEmpty)
     }
+
+    /// What the part's page says on a start without some drivers.
+    private func shown(_ part: Part, _ hardware: String, _ out: DriversLeftOut?) throws -> Part {
+        let model = PCModel(source: source(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json"))))
+        model.facts.hardware = [part.with(id: hardware)]
+        model.facts.driversLeftOut = out
+        return try #require(model.parts.first)
+    }
+
+    private let allOut = ["NVIDIA graphics", "AMD graphics", "Intel graphics", "the accelerated screen", "sound", "Wi-Fi"]
+
+    @Test func wifiWhoseDriverIsLeftOutIsNotSaidToWork() throws {
+        let once = DriversLeftOut(why: "once", drivers: allOut)
+        for (hardware, works) in [("pci:8086:2723", Works.works), ("pci:10ec:c852", .notYet), ("pci:14c3:7961", .works)] {
+            let part = try shown(.wifi("Wi-Fi chip", works), hardware, once)
+            #expect(part.works == .off && part.problem == "This start is without its driver, so Wi-Fi may not work. Restart your PC.", "\(hardware)")
+        }
+        // Apple's own driver, a USB adapter, a card our driver leaves alone anyway, another driver left out, the note over
+        #expect(try shown(.wifi("Broadcom", .works), "pci:14e4:43a0", once).works == .works)
+        #expect(try shown(.wifi("USB adapter", .works), "usb:0bda:c820", once).works == .works)
+        #expect(try shown(.wifi("Intel 8265", .notYet), "pci:8086:24fd", once).works == .notYet)
+        #expect(try shown(.wifi("Wi-Fi chip", .works), "pci:8086:2723", DriversLeftOut(why: "once", drivers: ["sound"])).works == .works)
+        #expect(try shown(.wifi("Wi-Fi chip", .works), "pci:8086:2723", DriversLeftOut(why: "was", drivers: allOut)).works == .works)
+    }
+
+    @Test func soundWhoseDriverIsLeftOutIsSaidToBeOff() throws {
+        let once = DriversLeftOut(why: "once", drivers: allOut)
+        let part = try shown(.sound("Intel sound chip", .notYet), "pci:8086:8c20", once)
+        #expect(part.works == .off && part.problem == "This start is without its driver, so there may be no sound. Restart your PC.")
+        // somebody else plays it, a graphics card's own sound that our driver leaves alone, a USB headset
+        #expect(try shown(.sound("Intel sound chip", .works), "pci:8086:8c20", once).works == .works)
+        #expect(try shown(.sound("NVIDIA sound chip", .notYet), "pci:10de:228b", once).works == .notYet)
+        #expect(try shown(.sound("USB adapter", .works), "usb:046d:0a44", once).works == .works)
+        #expect(try shown(.sound("Intel sound chip", .notYet), "pci:8086:8c20", nil).works == .notYet)
+    }
+
+    @Test func graphicsWhoseDriverIsLeftOutIsSaidToBeOff() throws {
+        let once = DriversLeftOut(why: "once", drivers: allOut)
+        for hardware in ["pci:8086:0412", "pci:10de:2484", "pci:10de:2b85", "pci:1002:1638", "pci:1af4:1050"] {
+            let part = try shown(.graphics("Card", .partly), hardware, once)
+            #expect(part.works == .off && part.problem == "This start is without its driver, so animations may be slow and games may not run well. Restart your PC.", "\(hardware)")
+        }
+        // Apple's driver draws it, and chips we have no driver for that starts by itself
+        #expect(try shown(.graphics("Radeon RX 580", .works), "pci:1002:67df", once).works == .works)
+        for hardware in ["pci:8086:3e92", "pci:10de:1c03", "pci:1002:73bf"] {
+            #expect(try shown(.graphics("Card", .partly), hardware, once).works == .partly, "\(hardware)")
+        }
+    }
+
+    /// "Turn On" is only said of a driver that stays off.
+    @Test func onlyADriverThatStaysOffAsksToBeTurnedOn() throws {
+        let out = DriversLeftOut(why: "once", drivers: allOut, off: ["sound"])
+        #expect(try shown(.sound("Sound chip", .notYet), "pci:8086:8c20", out).problem?.contains("Turn On") == true)
+        #expect(try shown(.wifi("Wi-Fi chip", .notYet), "pci:8086:2723", out).problem?.contains("Turn On") == false)
+    }
 }

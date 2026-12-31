@@ -420,17 +420,55 @@ struct DriversLeftOut: Equatable {
     /// Added drivers that turning on doesn't bring back.
     var stayOff: [AddedDriver] = []
 
-    /// What to say of a network port whose own driver this start does without, or nil.
-    func withoutDriver(hardware: String?, works: Bool) -> String? {
-        let id = hardware?.split(separator: ":") ?? []
-        let makers = ["10ec": "Realtek", "8086": "Intel", "1969": "Atheros", "1d6a": "Aquantia", "14e4": "Broadcom", "11ab": "Marvell", "15ad": "VMware"]
-        guard !over, id.count == 3, id[0] == "pci", let maker = makers[String(id[1])],
-              (drivers + off).contains(where: { $0.hasSuffix(" Ethernet") && $0.contains(maker) }),
-              // Apple drives these two itself: with ours left out, a port that works is Apple's doing
-              !(works && (maker == "Aquantia" || maker == "Broadcom")) else { return nil }
+    /// What to say of a part whose own driver this start does without, or nil. `part` is the page's name.
+    func withoutDriver(of part: String, hardware: String?, works: Bool) -> String? {
+        let id = hardware?.split(separator: ":").map(String.init) ?? []
+        guard !over, id.count == 3, id[0] == "pci" else { return nil }
+        let maker = id[1], chip = "\(id[1]):\(id[2])", out = drivers + off
+        let theirs: [String], lost: String
+        switch part {
+        case "Ethernet":
+            let makers = ["10ec": "Realtek", "8086": "Intel", "1969": "Atheros", "1d6a": "Aquantia", "14e4": "Broadcom", "11ab": "Marvell", "15ad": "VMware"]
+            guard let name = makers[maker],
+                  // Apple drives these two itself: with ours left out, a port that works is Apple's doing
+                  !(works && (name == "Aquantia" || name == "Broadcom")) else { return nil }
+            theirs = out.filter { $0.hasSuffix(" Ethernet") && $0.contains(name) }
+            lost = "the network may not work"
+        case "Wi-Fi":
+            // Apple drives Broadcom. The other cards named here are left alone by ours even when it is in use
+            let alone = ["24fd", "24f3", "24f4", "24f5", "24f6", "08b1", "08b2", "08b3", "08b4", "095a", "095b", "272b", "4d40", "7740", "a840"]
+            guard ["8086", "14c3", "17cb", "168c", "10ec"].contains(maker), !(maker == "8086" && alone.contains(id[2])) else { return nil }
+            theirs = out.filter { $0 == "Wi-Fi" }
+            lost = "Wi-Fi may not work"
+        case "Sound":
+            // sound that plays is played by another driver. Ours leaves a graphics card's own sound alone
+            guard !works, maker != "10de", maker != "1002" || chip == "1002:4383" else { return nil }
+            theirs = out.filter { $0 == "sound" }
+            lost = "there may be no sound"
+        case "Graphics":
+            // a card that is drawn in full is drawn by another driver. Most cards have none of ours at all
+            guard !works, let name = Self.graphicsDriver(maker: maker, device: id[2]) else { return nil }
+            theirs = out.filter { $0 == name }
+            lost = "animations may be slow and games may not run well"
+        default:
+            return nil
+        }
+        guard !theirs.isEmpty else { return nil }
         if back { return "Its driver isn't in use yet. Restart your PC." }
-        if stay { return "Its driver is off, so the network may not work. On Your PC, click Turn On, then restart." }
-        return "This start is without its driver, so the network may not work. Restart your PC."
+        if why == "stay" || theirs.contains(where: off.contains) { return "Its driver is off, so \(lost). On Your PC, click Turn On, then restart." }
+        return "This start is without its driver, so \(lost). Restart your PC."
+    }
+
+    /// The driver of ours that starts on this graphics chip by itself, as the list of those left out names it.
+    private static func graphicsDriver(maker: String, device: String) -> String? {
+        let chip = Int(device, radix: 16) ?? 0
+        switch maker {
+        case "10de": return (0x2480...0x25ff).contains(chip) || (0x2b80...0x2fff).contains(chip) ? "NVIDIA graphics" : nil
+        case "1002": return device == "1638" ? "AMD graphics" : nil
+        case "8086": return device == "0412" ? "Intel graphics" : nil
+        case "1af4", "15ad", "1234": return "the accelerated screen"
+        default: return nil
+        }
     }
 
     /// Some stay off until a person turns them on.
