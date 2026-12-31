@@ -256,7 +256,8 @@ private struct WholeNeedsText: View {
                     Text("It comes in two steps. First the Anathema app, which takes a moment. The app then opens again and offers you the second step, the system.")
                 }
                 Text("Getting the system ready takes \(whole.time ?? "a while"). You can keep using your PC and stop at any time. A laptop should be plugged in, and it pauses while it is closed.")
-                if whole.room > 0 { Text("It needs \(WholeNeeds.shown(whole.room)) of free space.") }
+                // an update that has begun has part of it on the drive already: the row above says what is missing
+                if whole.room > 0, model.updatesTop != .paused { Text("It needs \(WholeNeeds.shown(whole.room)) of free space.") }
                 Text("Your PC restarts twice at the end, and only when you say so. The version you have now is kept, so you can undo the update.")
                 if whole.fromApple > 0 { Text("Most of the download comes from Apple, which can see your IP address.") }
             }
