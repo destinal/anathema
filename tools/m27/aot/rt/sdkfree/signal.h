@@ -21,6 +21,7 @@ extern "C" {
 #define SIG_BLOCK 1
 #define SIG_SETMASK 3
 #define SIG_DFL ((void (*)(int))0)
+#define SIG_IGN ((void (*)(int))1)
 typedef unsigned int sigset_t;
 /* as Darwin's <signal.h> defines them: one bit per signal, signal n at bit n-1 */
 #define sigemptyset(set) (*(set) = 0, 0)

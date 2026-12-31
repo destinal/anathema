@@ -721,11 +721,10 @@ pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
             }
             let Some(fo) = m.off_of(sc.addr) else { continue };
             let from_base = sc.ty() == 0x16;
-            let mut o = 0u64;
-            while o + 4 <= sc.size {
-                let at = fo + o as usize;
-                let loc = sc.addr + o;
-                o += 4;
+            let typeref = sc.name == "__swift5_typeref";
+            for o in relative_places(&out[fo..fo + sc.size as usize], typeref) {
+                let at = fo + o;
+                let loc = sc.addr + o as u64;
                 if fixups.contains_key(&(loc & !7)) {
                     continue; // a pointer, written by the fixup chain
                 }
@@ -1202,6 +1201,32 @@ pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
     out[..hdr.len()].copy_from_slice(&hdr);
     let _ = rd16;
     Ok(out)
+}
+
+/// Where in a section 32-bit relative pointers can lie: every four bytes. A mangled name is a string, so the reference in
+/// it lies at any address, right after its control byte (1 to 0x1f): `\xff\x07` and the offset of the function that gives
+/// an associated conformance (swift-frontend 27.3 ran into the arm bytes of one, named at 0x107c742ce).
+fn relative_places(d: &[u8], mangled: bool) -> Vec<usize> {
+    let end = (d.len() + 1).saturating_sub(4);
+    if mangled {
+        (1..end).filter(|&o| matches!(d[o - 1], 1..=0x1f)).collect()
+    } else {
+        (0..end).step_by(4).collect()
+    }
+}
+
+#[cfg(test)]
+mod relative_places_tests {
+    use super::relative_places;
+
+    #[test]
+    fn a_reference_in_a_mangled_name_is_found_at_any_address() {
+        let d = [1, 0x25, 0x2c, 1, 0, 0, 0xff, 7, 0x8a, 0x23, 0x65, 0xf8, 0];
+        let r = relative_places(&d, true);
+        assert!(r.contains(&1) && r.contains(&8), "{r:?}");
+        assert_eq!(relative_places(&d, false), [0, 4, 8]);
+        assert!(relative_places(&d[..3], true).is_empty() && relative_places(&d[..3], false).is_empty());
+    }
 }
 
 #[cfg(test)]
