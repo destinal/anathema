@@ -1,4 +1,4 @@
-//! Keyboard Setup Assistant on systems installed up to 0.2.0. The installer had put the app aside, because loginwindow
+//! Keyboard Setup Assistant on systems installed up to 0.1.x. The installer had put the app aside, because loginwindow
 //! opened it for nearly every PC keyboard; so Change Keyboard Type in System Settings found nothing. The helper tells
 //! loginwindow not to open it (KSA_SWITCH) and then puts it back. The types people have chosen are in another file
 //! (com.apple.keyboardtype) that nothing here touches.

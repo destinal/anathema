@@ -42,7 +42,7 @@ ASIDE = {"launcher": (LAUNCHER_OFF, LAUNCHER), "bt_sound": (BT_SOUND_OFF, BT_SOU
 # the one link of Apple's that is another one since 0.2.0. No update brings it: the helper sets it at each start, on every
 # system (login_picture in crates/anathema-update/src/wallpaper.rs; the names are anathema-rootapply's, the tests compare)
 LOGIN_PICTURE, LOGIN_HEIC, LOGIN_JPEG = "/System/Library/CoreServices/DefaultDesktop.heic", "/System/Library/Wallpapers/.default/DefaultAerial.heic", "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
-# Keyboard Setup Assistant, which the installer put aside up to 0.2.0. The helper brings it back at its first start, before
+# Keyboard Setup Assistant, which the installer put aside up to 0.1.x. The helper brings it back at its first start, before
 # any update of the system (crates/anathema-update/src/keyboard_setup.rs; the names are anathema-rootapply's, the tests compare)
 KSA_OFF, KSA = "/System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema", "/System/Library/CoreServices/KeyboardSetupAssistant.app"
 # what the kernel collection is linked from, for the driver manager. Mostly Apple's, so no kit holds it: each Mac links the

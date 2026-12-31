@@ -192,7 +192,7 @@ class LoginPicture(unittest.TestCase):
 
 
 class Assistant(unittest.TestCase):
-    """Keyboard Setup Assistant: aside up to 0.2.0, brought back by the helper, so an update sees it in its place."""
+    """Keyboard Setup Assistant: aside up to 0.1.x, brought back by the helper, so an update sees it in its place."""
     PROGRAM = "/Contents/MacOS/KeyboardSetupAssistant"
 
     def disk(self, *places, program="a"):

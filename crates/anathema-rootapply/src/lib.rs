@@ -368,7 +368,7 @@ fn rel(p: &str) -> &str {
 }
 
 /// Keyboard Setup Assistant, which System Settings > Keyboard > Change Keyboard Type opens by this path, and where
-/// versions up to 0.2.0 put it.
+/// versions up to 0.1.x put it.
 pub const KSA: &str = "/System/Library/CoreServices/KeyboardSetupAssistant.app";
 pub const KSA_OFF: &str = "/System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema";
 /// Apple's own switch in com.apple.loginwindow. loginwindow is the only one that opens the assistant by itself, for each
