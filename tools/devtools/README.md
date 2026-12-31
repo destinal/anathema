@@ -42,6 +42,10 @@ of its packages is checked before anything is unpacked.
   /bin/bash "/Library/Application Support/Anathema Developer Tools/install.sh" --state-macro off
   /bin/bash "/Library/Application Support/Anathema Developer Tools/install.sh" --state-macro on
   ```
+- **One check of ours is relaxed, for debuggers.** m27aot refuses executable memory that a translated program asks for at run time.
+  It now applies that to the program's own memory only. A translated debugger may therefore make another program's pages
+  executable again after it wrote a breakpoint. Whether it may touch the other program at all is still up to macOS, which asks
+  for the debugger entitlement or `sudo` as on any Mac.
 - `swift` is started through a small program that tells Apple's compiler which processor it builds for.
 - The entry by which macOS knows the tools' version (`pkgutil --pkg-info com.apple.pkg.CLTools_Executables`) is written by this
   script, not by Apple's installer. Homebrew reads it.

@@ -497,7 +497,10 @@ class DevTools(unittest.TestCase):
     def test_state_macro_option(self):
         self.run_("--homebrew", "no")
         ui = self.clt + "/" + UI
+        old = "root/Library/Developer/CommandLineTools/usr/lib/swift/macosx/prebuilt-modules/27.3/old"
+        self.write(old, "")
         self.assertIn("Apple's file of the SDK is back", self.run_("--homebrew", "no", "--state-macro", "off", inp=""))
+        self.assertFalse(os.path.exists(os.path.join(self.t, old)))
         self.assertEqual((open(ui).read(), os.path.exists(ui + ".apple-original")), (APPLES, False))
         self.assertIn("Preparing Swift's modules", self.out)       # they were made from the other file
         self.run_("--homebrew", "no", inp="")                          # the choice is kept
