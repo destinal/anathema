@@ -78,7 +78,7 @@ pub struct Scenario {
     /// the second drive holds an unfinished installation of ours, and a blank USB drive is plugged in
     pub unfinished: bool,
     /// like `room`, but the free space is just too small
-    pub tight: bool,
+    pub tight: Option<String>,
     /// the second drive is the one a power cut leaves: a Debian, then our three half-made partitions. "full": nothing
     /// is free. "room": the drive is larger and has free space behind them. "twice": two half-made installations
     pub cut: Option<String>,
@@ -106,7 +106,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, slow_scan: false, room: false, unfinished: false, tight: false, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false, stick: String::new() }
+        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, slow_scan: false, room: false, unfinished: false, tight: None, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false, stick: String::new() }
     }
 }
 
@@ -156,7 +156,7 @@ impl Scenario {
                 "room" => sc.room = true,
                 "ours" => sc.ours = Some(v.to_string()),
                 "unfinished" => sc.unfinished = true,
-                "tight" => sc.tight = true,
+                "tight" => sc.tight = Some(v.to_string()),
                 "cut" => sc.cut = Some(v.to_string()),
                 "damaged" => sc.damaged = true,
                 "unrecognised" => sc.unrecognised = true,
@@ -602,9 +602,17 @@ impl Platform for Sim {
             // Windows on a smaller partition, its recovery partition at the end, 220 GiB between
             d[0].parts[2].size = 250_000 * MIB;
         }
-        if self.sc.tight {
-            // the same, with 4 MiB less between than an installation needs
-            d[0].parts[2].size = 392_048 * MIB;
+        match self.sc.tight.as_deref() {
+            // the free space in two pieces, a Linux partition between them. "two": 54 and 60 GB, neither big enough.
+            // "wide": 54 and 110 GB, the second one is
+            Some(kind @ ("two" | "wide")) => {
+                d[0].parts[2].size = 250_000 * MIB;
+                let end = if kind == "two" { 418_397 } else { 370_713 };
+                d[0].parts.push(part(5, 301_615, end - 301_615, "Linux filesystem", "", "ext4", ""));
+            }
+            // the same as "room", with 4 MiB less between than an installation needs
+            Some(_) => d[0].parts[2].size = 392_048 * MIB,
+            None => {}
         }
         if let Some(kind) = &self.sc.ours {
             // Windows, then one or two installations of ours, the first with free space behind it

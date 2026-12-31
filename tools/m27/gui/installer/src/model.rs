@@ -885,6 +885,13 @@ impl Disk {
         (largest < REGION_MIN).then_some(largest)
     }
 
+    /// How many separate free stretches a drive has and how much they are together, slivers under 1 GiB left out. An
+    /// installation needs its room in one of them.
+    pub fn free_pieces(&self) -> (usize, u64) {
+        let s = self.stretches(GIB);
+        (s.len(), s.iter().map(|r| r.size).sum())
+    }
+
     fn stretches(&self, min: u64) -> Vec<Region> {
         if self.table != "GPT" || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) {
             return vec![];
