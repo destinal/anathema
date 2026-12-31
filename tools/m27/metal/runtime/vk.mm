@@ -502,12 +502,18 @@ bool AnaVk::init(std::string &why)
 			heapBytes = std::max<uint64_t>(heapBytes, memProps.memoryHeaps[memProps.memoryTypes[i].heapIndex].size);
 	}
 	memShared = cached >= 0 ? cached : coherent;
+	memReadback = cached >= 0 ? cached : coherent;
 	if (memShared < 0) {
 		why = "no host-visible coherent memory";
 		return false;
 	}
 	if (memPrivate < 0)
 		memPrivate = memShared;
+	anaLog("Vulkan memory: shared type %d (flags 0x%x), readback type %d (flags 0x%x, %s), private type %d",
+	       memShared, memProps.memoryTypes[memShared].propertyFlags,
+	       memReadback, memProps.memoryTypes[memReadback].propertyFlags,
+	       (memProps.memoryTypes[memReadback].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "cached WB" : "UNCACHED/WC",
+	       memPrivate);
 
 	// one layout for every pipeline: 16 bytes of push constants (the argument blocks of the vertex/kernel and the
 	// fragment stage) and, set 0, the bindless arrays of sampled images, storage images and samplers
@@ -1170,7 +1176,17 @@ static const VkBufferUsageFlags kBufferUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BI
 	VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
 	VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | // any MTLBuffer may feed vertex input
 	VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT; // or back a texture buffer
+bool AnaVk::allocReadback(uint64_t size, AnaAlloc &out, std::string *why, bool staging)
+{
+	return allocWithType(size, true, memReadback, out, why, staging);
+}
+
 bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why, bool staging)
+{
+	return allocWithType(size, host, host ? memShared : memPrivate, out, why, staging);
+}
+
+bool AnaVk::allocWithType(uint64_t size, bool host, int preferredType, AnaAlloc &out, std::string *why, bool staging)
 {
 	out = AnaAlloc();
 	out.size = size ? size : 16;
@@ -1193,7 +1209,7 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why, boo
 		ANA_STEP("alloc: vkGetBufferMemoryRequirements");
 		vkGetBufferMemoryRequirements(dev, out.buf, &req);
 	}
-	int type = host ? memShared : memPrivate;
+	int type = preferredType >= 0 ? preferredType : (host ? memShared : memPrivate);
 	if (!(req.memoryTypeBits & (1u << type))) {
 		type = -1;
 		for (uint32_t i = 0; i < memProps.memoryTypeCount && type < 0; i++)
@@ -1250,6 +1266,7 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why, boo
 			out.addr = subAddress(out, da);
 		}
 		allocated += out.charged;
+		out.cached = (memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 		out.heap = memProps.memoryTypes[type].heapIndex;
 		heapUsed[out.heap] += out.charged;
 		return true;
@@ -1288,6 +1305,7 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why, boo
 		anaLog("buffer address %llx is not 16-byte aligned", (unsigned long long)out.addr);
 	allocated += req.size;
 	heapUsed[memProps.memoryTypes[type].heapIndex] += req.size;
+	out.cached = (memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 	out.heap = memProps.memoryTypes[type].heapIndex;
 	out.charged = req.size;
 	return true;

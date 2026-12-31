@@ -175,6 +175,23 @@ static const size_t kTwinMax = 4;
 static std::mutex gTwinLock;
 static std::vector<std::shared_ptr<AnaImage>> gTwinned;
 
+// WB-cached readback memory needs no movntdqa/mfence per row: plain memcpy runs at full DDR bandwidth.
+static void copyReadback(uint8_t *base, size_t pitch, const AnaAlloc &rb, size_t row, uint32_t h)
+{
+	const uint8_t *src = (const uint8_t *)rb.map;
+	if (!base || !src) return;
+	if (rb.cached) {
+		if (pitch == row)
+			memcpy(base, src, row * h);
+		else
+			for (uint32_t y = 0; y < h; y++)
+				memcpy(base + y * pitch, src + y * row, row);
+	} else {
+		for (uint32_t y = 0; y < h; y++)
+			AnaVk::readMapped(base + y * pitch, src + y * row, row);
+	}
+}
+
 // the pages hold the picture again. With the image's surfaceLock held.
 static void untwin(AnaImage *im, const char *why)
 {
@@ -182,7 +199,7 @@ static void untwin(AnaImage *im, const char *why)
 	uint32_t w = im->extent.width, h = im->extent.height;
 	size_t row = (size_t)w * im->fmt->bytes;
 	if (!im->twinSet) return;
-	if (im->readback.buf || vk->alloc(row * h, true, im->readback, nullptr, vk->wantsStaging)) {
+	if (im->readback.buf || vk->allocReadback(row * h, im->readback, nullptr, vk->wantsStaging)) {
 		vk->immediate([&](VkCommandBuffer cb) {
 			VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
 			vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -194,8 +211,7 @@ static void untwin(AnaImage *im, const char *why)
 		IOSurfaceLock(im->surface, 0, nullptr);
 		uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(im->surface, im->plane);
 		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(im->surface, im->plane);
-		for (uint32_t y = 0; base && y < h; y++)
-			AnaVk::readMapped(base + y * pitch, (const uint8_t *)im->readback.map + y * row, row);
+		copyReadback(base, pitch, im->readback, row, h);
 		IOSurfaceUnlock(im->surface, 0, nullptr);
 		im->lastSeed = IOSurfaceGetSeed(im->surface);
 	}
@@ -1119,14 +1135,21 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 	size_t row = (size_t)w * im->fmt->bytes;
 	// A surface the display shows: its picture goes into its twin, card to card. The first time also into the pages, and
 	// the display is told when that command buffer is done; from then on the twin alone.
+	// On native GPUs (AnathemaXe/AnathemaFB gen12Flip), pitch must be 64-byte aligned (e.g. 1366*4 = 5464 -> 5504)
+	// and the buffer address must be page-aligned (4096 bytes).
+	const size_t twinRow = anaTwinMapped() ? row : ((row + 63ull) & ~63ull);
+	const size_t twinSize = twinRow * h;
 	bool tellTwin = false;
+	uint32_t twinState = 0;
 	const uint32_t sid = IOSurfaceGetID(im->surface);
 	if (im->plane == 0 && im->fmt->bytes == 4 && w >= 640 && h >= 480 && IOSurfaceGetPixelFormat(im->surface) == 'BGRA' && anaTwinUsable()) {
-		uint32_t state = anaTwinState(sid);
+		twinState = anaTwinState(sid);
 		std::lock_guard<std::mutex> g(im->surfaceLock);
-		if (im->twinSet && !(state & kTwinSet)) im->twinSet = false, im->twinLost = true; // the driver gave it up: the pages again
-		if (!im->noTwin && state && (im->twin.buf || vk->alloc(row * h, anaTwinMapped(), im->twin))) {
+		if (im->twinSet && !(twinState & kTwinSet)) im->twinSet = false, im->twinLost = true; // the driver gave it up: the pages again
+		if (!im->noTwin && twinState && (im->twin.buf || vk->alloc(twinSize, anaTwinMapped(), im->twin)) &&
+		    (anaTwinMapped() || !(im->twin.addr & 4095))) {
 			VkBufferImageCopy t{};
+			t.bufferRowLength = (uint32_t)(twinRow / im->fmt->bytes);
 			t.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 			t.imageExtent = {w, h, 1};
 			vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->twin.buf, 1, &t);
@@ -1148,7 +1171,7 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 				keep->lastSeed = IOSurfaceGetSeed(keep->surface);
 			};
 		}
-		if (!im->readback.buf && !vk->alloc(row * h, true, im->readback, nullptr, vk->wantsStaging)) {
+		if (!im->readback.buf && !vk->allocReadback(row * h, im->readback, nullptr, vk->wantsStaging)) {
 			anaLog("IOSurface texture: no readback memory");
 			return nil;
 		}
@@ -1163,11 +1186,11 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 			bool first = false;
 			{
 				std::lock_guard<std::mutex> g(keep->surfaceLock);
-				if (!keep->twinSet && !keep->noTwin && (anaTwinSet(sid, anaTwinMapped() ? (uint64_t)keep->twin.map : keep->twin.addr, row * h, (uint32_t)row) & kTwinSet))
+				if (!keep->twinSet && !keep->noTwin && (anaTwinSet(sid, anaTwinMapped() ? (uint64_t)keep->twin.map : keep->twin.addr, twinSize, (uint32_t)twinRow) & kTwinSet))
 					keep->twinSet = first = true;
 			}
 			if (first) {
-				anaLog("surface %u: shown from video memory from now on", sid);
+				anaLog("surface %u: shown from video memory from now on (pitch %zu)", sid, twinRow);
 				keepTwinned(keep);
 			}
 		}
@@ -1186,9 +1209,7 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 		uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(keep->surface, keep->plane);
 		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(keep->surface, keep->plane);
-		if (base)
-			for (uint32_t y = 0; y < h; y++)
-				AnaVk::readMapped(base + y * pitch, (const uint8_t *)keep->readback.map + y * row, row);
+		copyReadback(base, pitch, keep->readback, row, h);
 		uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1218,7 +1239,9 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 		}
 		static std::atomic<int> n{0};
 		if ((++n & 63) == 1)
-			anaLog("IOSurface write-back %ux%u: lock %.2f ms, copy %.2f ms, unlock %.2f ms", w, h, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6);
+			anaLog("IOSurface write-back %ux%u (sid %u, twin %u, no %d, lost %d, wb %d): lock %.2f ms, copy %.2f ms, unlock %.2f ms",
+			       w, h, sid, twinState, (int)keep->noTwin, (int)keep->twinLost, (int)keep->readback.cached,
+			       (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6);
 	};
 }
 
