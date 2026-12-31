@@ -20,12 +20,12 @@ int main(void) {
 	uint64_t t = 101;
 	for (int i = 1; i < BTPICK_TRIES; i++) OK(btpick_start(&b, 78, t += 15) && b.fails == (uint32_t)i);
 	OK(!btpick_start(&b, 78, t += 15) && b.given_up);
-	OK(btpick_left(&b, t) == BTPICK_REST && btpick_left(&b, t + BTPICK_REST - 1) == 1 && !btpick_left(&b, t + BTPICK_REST));
+	OK(btpick_left(&b, t) == 20 && btpick_left(&b, t + 19) == 1 && !btpick_left(&b, t + 20) && !btpick_left(&b, t + 5000));
 	struct btpick c = b, d;
-	OK(!btpick_start(&c, 78, t + BTPICK_REST - 1) && c.started == b.started && c.given_up == 1); // asked while at rest: not longer for it
+	OK(!btpick_start(&c, 78, t + 19) && c.started == b.started && c.given_up == 1); // asked while at rest: not longer for it
 	uint64_t u = t;
-	for (uint32_t i = 1; i < 40; i++) { // never able to use it: one try after each rest, 10, 20, 40, then 60 minutes
-		uint64_t rest = i == 1 ? 600 : i == 2 ? 1200 : i == 3 ? 2400 : 3600;
+	for (uint32_t i = 1; i < 40; i++) { // never able to use it: one try after each rest, and they grow to an hour
+		uint64_t rest = i == 1 ? 20 : i == 2 ? 60 : i == 3 ? 180 : i == 4 ? 600 : i == 5 ? 1800 : 3600;
 		OK(c.given_up == i && btpick_left(&c, u) == rest);
 		d = c; // or the PC was only too busy: a long run, and all is as in the beginning
 		OK(btpick_start(&d, 78, u + rest) && btpick_start(&d, 78, u + rest + BTPICK_SHORT) && !d.fails && !d.given_up);
@@ -40,10 +40,17 @@ int main(void) {
 	struct btpick slow = { 0 };
 	for (int i = 0; i < BTPICK_TRIES; i++) OK(btpick_start(&slow, 5, 1000 + 90 * i));
 	OK(!btpick_start(&slow, 5, 1000 + 90 * BTPICK_TRIES)); // each run 90 s: given up too
+	struct btpick never = { 0 }; // an adapter it can't use, 15 s a run: how often it is started in the first hour and in a day
+	int hour = 0, day = 0;
+	for (uint64_t s = 1000; s < 1000 + 86400;) {
+		if (btpick_start(&never, 6, s)) day++, hour += s < 1000 + 3600, s += 15;
+		else s += btpick_left(&never, s);
+	}
+	OK(hour == 9 && day == 32);
 	struct btpick odd = { 79, 5, 4000000000u, 0 };
-	OK(!btpick_start(&odd, 79, 6) && btpick_start(&odd, 79, 605)); // odd file: a rest, not for good
+	OK(!btpick_start(&odd, 79, 6) && !btpick_start(&odd, 79, 24) && btpick_start(&odd, 79, 25)); // odd file: a rest, not for good
 	struct btpick far = { 79, 5, 4, 4000000000u };
-	OK(btpick_left(&far, 5) == BTPICK_REST_MAX);
+	OK(btpick_left(&far, 5) == 3600);
 	struct btpick zero = { 0 };
 	OK(btpick_start(&zero, 1, 0) && zero.started == 1);
 	printf("btpick: %d checks\n", count);

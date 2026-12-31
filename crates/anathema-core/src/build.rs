@@ -528,8 +528,9 @@ pub fn run(a: &Args) -> Result<()> {
     // 29: FAT and exFAT volumes are unmounted before launchd stops the programs behind them (the shutdown helper);
     // 30: the Bluetooth launcher has a place of its own, /usr/libexec/anathema-bluetooth;
     // 31: a new account's screen saver is one that draws without Metal;
-    // 32: Core Audio's Bluetooth plug-in stays where macOS has it
-    const ROOT_REV: u32 = 32;
+    // 32: Core Audio's Bluetooth plug-in stays where macOS has it;
+    // 33: the Bluetooth launcher rests 20 s, not 10 min, after Apple's service ended four times quickly
+    const ROOT_REV: u32 = 33;
     let installer_stamp = if installed {
         "installed".to_string()
     } else {
