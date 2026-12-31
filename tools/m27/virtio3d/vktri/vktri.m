@@ -67,6 +67,28 @@ static double now(void)
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
+// closing a window or quitting ends the render thread first, so that nothing draws while the device is taken down
+static volatile int done = 0;
+@interface Ender : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@end
+@implementation Ender
+- (void)end:(id)sender { (void)sender; quit = 1; }
+- (BOOL)windowShouldClose:(NSWindow *)w { (void)w; quit = 1; return NO; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { (void)a; quit = 1; return done ? NSTerminateNow : NSTerminateCancel; }
+@end
+
+// Command-Q and Command-W exist only as menu entries
+static void add_menu(Ender *e)
+{
+	NSMenu *bar = [[NSMenu alloc] init], *app = [[NSMenu alloc] init];
+	NSMenuItem *top = [[NSMenuItem alloc] init];
+	[app addItemWithTitle:@"Close Window" action:@selector(end:) keyEquivalent:@"w"].target = e;
+	[app addItemWithTitle:@"Quit" action:@selector(end:) keyEquivalent:@"q"].target = e;
+	top.submenu = app;
+	[bar addItem:top];
+	NSApp.mainMenu = bar;
+}
+
 @interface TriView : NSView
 @end
 @implementation TriView
@@ -213,8 +235,18 @@ static void init_vulkan(void)
 	                           .enabledExtensionCount = 2, .ppEnabledExtensionNames = iext};
 	CK(vkCreateInstance(&ic, NULL, &inst));
 	uint32_t n = 1;
-	vkEnumeratePhysicalDevices(inst, &n, &pd);
-	if (!n) { fprintf(stderr, "vktri: no Vulkan device\n"); exit(1); }
+	// (without a device the driver may return an error and leave n alone; VK_INCOMPLETE only means there are more)
+	VkResult found = vkEnumeratePhysicalDevices(inst, &n, &pd);
+	if ((found != VK_SUCCESS && found != VK_INCOMPLETE) || !n || !pd) {
+		fprintf(stderr, "vktri: no Vulkan device (%d)\n", found);
+		dispatch_sync(dispatch_get_main_queue(), ^{
+			NSAlert *a = [[NSAlert alloc] init];
+			a.messageText = @"No graphics card for Vulkan";
+			a.informativeText = @"This start of macOS has no graphics driver that offers Vulkan.";
+			[a runModal];
+		});
+		exit(1);
+	}
 	VkPhysicalDeviceProperties props;
 	vkGetPhysicalDeviceProperties(pd, &props);
 	snprintf(device_name, sizeof device_name, "%s", props.deviceName);
@@ -489,6 +521,7 @@ static void *render(void *arg)
 		       (unsigned long long)wins[i].suboptimal);
 	printf("vktri: PASS\n");
 	fflush(stdout);
+	done = 1;
 	dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
 	return NULL;
 }
@@ -517,13 +550,17 @@ int main(int argc, char **argv)
 	@autoreleasepool {
 		[NSApplication sharedApplication];
 		[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+		static Ender *ender;     // (delegates are not retained)
+		ender = [[Ender alloc] init];
+		NSApp.delegate = ender;
+		add_menu(ender);
 		// a renderer, like a game: no App Nap (which throttles a program that is not in front to a frame a second)
 		id activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
 		                                                             reason:@"vktri renders continuously"];
 		(void)activity;
 		for (int i = 0; i < nwin; i++) {
 			NSRect r = NSMakeRect(120 + i * (W + 40), 160, W, H);
-			NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
+			NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
 			if (fullscreen) {
 				r = [NSScreen screens][0].frame;
 				W = (int)r.size.width;
@@ -534,6 +571,7 @@ int main(int argc, char **argv)
 			if (fullscreen) nw.level = NSMainMenuWindowLevel + 1;
 			nw.title = [NSString stringWithFormat:@"vktri %d", i + 1];
 			nw.releasedWhenClosed = NO;
+			nw.delegate = ender;
 			NSView *v = use_mvk ? [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, H)] : [[TriView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
 			if (!use_mvk) v.wantsLayer = YES;     // (with VK_MVK_macos_surface the driver gives the view its layer)
 			nw.contentView = v;
