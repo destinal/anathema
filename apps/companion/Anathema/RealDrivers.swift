@@ -8,7 +8,8 @@ extension RealSource {
     func openDrivers(_ model: PCModel, again: Bool) async {
         guard driversOffered else { return }
         readDrivers(model)
-        let silent = await lookForService()
+        // a person who asks again is told at once, the page that opens by itself waits for the service to come up
+        let silent = await lookForService(within: again ? .zero : serviceGrace)
         show(on: &model.facts)
         // no state file yet: the service knows, a guess would not
         if drivers.isThere, !silent, drivers.state() == nil, let answer = try? await drivers.ask(["do": "state"]),
@@ -38,8 +39,9 @@ extension RealSource {
     }
 
     /// Whether the service is there to be asked but doesn't answer. Without a socket there is none, which is said differently.
-    private func lookForService() async -> Bool {
-        serviceSilent = drivers.isThere ? !(await drivers.answers()) : false
+    private func lookForService(within grace: Duration = .zero) async -> Bool {
+        let drivers = drivers
+        serviceSilent = drivers.isThere ? !(await answersWithin(grace) { await drivers.answers() }) : false
         return serviceSilent
     }
 
@@ -61,9 +63,6 @@ extension RealSource {
 
     func apply(_ state: DriverState, to facts: inout PCFacts) {
         // said on every PC, also while adding drivers isn't offered
-        facts.driversLeftOut = state.leftOut.map {
-            DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
-        }
         leftOutIsNew = state.leftOut?.new == true
         guard driversOffered else { return }
         facts.driversNotReadyCode = Self.systemTooOld(facts.system) != nil ? "system-too-old" : state.ready ? nil : state.whyNot ?? ""
@@ -90,6 +89,11 @@ extension RealSource {
             return AddedDriver(file: file, state: kind, added: driver.since.flatMap(dates.date) ?? .now,
                                running: driver.running, reason: driver.reason, inUse: driver.inUse,
                                instead: driver.deviceHas.flatMap { $0.id == driver.id ? nil : $0.name })
+        }
+        facts.driversLeftOut = state.leftOut.map {
+            var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
+            out.stayOff = facts.addedDrivers.filter { $0.state == .leftOut }
+            return out
         }
         facts.builtInDrivers = (state.builtin ?? []).map { driver in
             let by = state.drivers.first { $0.id == driver.replacedBy }
@@ -130,6 +134,27 @@ extension RealSource {
             return file
         } catch {
             file.verdict = .refused(DriverRefusal(code: "damaged"))
+            return file
+        }
+    }
+
+    /// The added driver that is off, looked at again from what the service kept of it.
+    func inspect(again added: AddedDriver) async -> DriverFile {
+        var file = added.file
+        let call = DriverCall()
+        self.call = call
+        do {
+            if await lookForService() { throw DriverFault("no-answer") }
+            let answer = try await drivers.ask(["do": "check-again", "id": added.file.identifier], call: call)
+            guard let check = DriverCheck.parse(answer) else { throw DriverFault("internal") }
+            return Self.file(from: check, fileName: added.file.fileName)
+        } catch let fault as DriverFault {
+            file.verdict = .refused(Self.refusal(fault.refused) ?? DriverRefusal(code: fault.code == "bad-request" ? "update-first" : fault.code,
+                                                                                 said: DriverTrouble.sentence(fault.code)))
+            file.unanswered = fault.code == "no-answer"
+            return file
+        } catch {
+            file.verdict = .refused(DriverRefusal(code: "internal"))
             return file
         }
     }
@@ -232,7 +257,7 @@ extension RealSource {
         case .restartForDrivers:
             restart(model)
         case .retryDrivers:
-            change(["do": "retry"], password: true, model)
+            change(["do": "retry"], row: DriverChange.retry, password: true, model)
         default:
             break
         }
@@ -259,15 +284,16 @@ extension RealSource {
         progress == "building" ? "Putting your other drivers together again. This can take a minute." : step(progress)
     }
 
-    /// `of`: the row that says how far it is.
-    private func change(_ request: [String: any Sendable], of driver: AddedDriver? = nil, password: Bool, _ model: PCModel) {
+    /// `of`, or `row` for what is no added driver: the row that says how far it is.
+    private func change(_ request: [String: any Sendable], of driver: AddedDriver? = nil, row: String? = nil, password: Bool, _ model: PCModel) {
         model.facts.driverProblem = nil
-        if let driver { model.changingDriver = DriverChange(id: driver.id, step: Self.changeStep("")) }
+        let row = driver?.id ?? row
+        if let row { model.changingDriver = DriverChange(id: row, step: Self.changeStep("")) }
         Task {
-            defer { if driver != nil { model.changingDriver = nil } }
+            defer { if row != nil { model.changingDriver = nil } }
             do {
                 let answer = password ? try await changing(request, call: DriverCall(), progress: { step in
-                    Task { @MainActor in model.changingDriver?.step = Self.changeStep(step) }
+                    Task { @MainActor in model.changingDriver?.step = row == DriverChange.retry ? Self.step(step) : Self.changeStep(step) }
                 })
                     : try await drivers.ask(request)
                 take(answer, model)

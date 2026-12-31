@@ -190,7 +190,8 @@ impl<W: World> Engine<W> {
         fs::read(self.dir.join("store.json")).ok().and_then(|b| Store::from_disk(&b)).unwrap_or_default()
     }
 
-    fn save(&self, s: &Store) -> Result<(), Bad> {
+    /// Returns the published state: making it reads the whole installed collection, so an answer takes this one.
+    fn save(&self, s: &Store) -> Result<Value, Bad> {
         self.remember(s)?;
         self.publish(s)
     }
@@ -217,12 +218,12 @@ impl<W: World> Engine<W> {
 
     /// What follows from a saved store: the list everybody reads, and the window after login. It reads the whole
     /// installed collection, so what runs at every start calls it without [`Self::changing`]: a shutdown waits for that.
-    fn publish(&self, s: &Store) -> Result<(), Bad> {
+    fn publish(&self, s: &Store) -> Result<Value, Bad> {
         let state = self.state_of(s);
         write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(internal)?, 0o644).map_err(internal)?;
         let news = s.notice.is_some() && s.notice_session == s.session || s.left_out.as_ref().is_some_and(|l| l.new);
         self.world.login_window(news || s.drivers.iter().any(|d| [store::WAITING, store::ON_TRIAL].contains(&d.state.as_str())));
-        Ok(())
+        Ok(state)
     }
 
     /// The news of this start before the installed collection and the devices are looked at: about these it says what was
@@ -424,6 +425,28 @@ impl<W: World> Engine<W> {
         self.look_at(peer, &l.file, &l.name, l.files, Some(l.listing))
     }
 
+    /// "check" again for an added driver that was switched off, from the bytes that are already here. Nothing comes back
+    /// by this: it takes "try", with the password, for one start. One of a signed release is not taken this way: it is
+    /// offered in the list, where the release is checked again.
+    pub fn check_again(&self, peer: &Peer, name: &str) -> Answer {
+        self.admin(peer)?;
+        self.new_start()?;
+        let _work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.load();
+        let Some(i) = s.find(name, &[store::OFF_BAD]).filter(|i| s.drivers[*i].listed.is_none()) else { return bad("unknown-driver") };
+        let d = &s.drivers[i];
+        let kext = Self::kext_in(&self.dir.join("added").join(&d.sha256))?;
+        let mut files = Files::default();
+        for (path, data) in crate::files::from_folder(&kext).map_err(|n| internal(n.code))?.iter() {
+            files.add(path, data.clone()).map_err(|n| internal(n.code))?;
+        }
+        if files.digest() != d.sha256 {
+            return bad("check-first");
+        }
+        let folder = kext.file_name().and_then(|n| n.to_str()).ok_or_else(|| internal("the driver is gone"))?;
+        self.look_at(peer, &d.file, folder, files, None)
+    }
+
     /// What a driver is and whether it fits, and its bytes kept for "try". Under the lock `work`.
     fn look_at(&self, peer: &Peer, file: &str, name: &str, files: Files, listed: Option<Listing>) -> Answer {
         let p = self.unpacked()?;
@@ -591,7 +614,10 @@ impl<W: World> Engine<W> {
         }
         // only one can wait: whoever adds another is told which one it pushed out
         let pushed_out = s.drivers.iter().find(|d| d.state == store::WAITING && d.sha256 != sha).map(|d| d.shown_name().to_string());
-        s.drivers.retain(|d| d.state != store::WAITING && !(d.id == main.id && ![store::KEPT, store::REMOVING].contains(&d.state.as_str())));
+        let replaced = |d: &Driver| d.state == store::WAITING || d.id == main.id && ![store::KEPT, store::REMOVING].contains(&d.state.as_str());
+        let gone: Vec<Driver> = s.drivers.iter().filter(|d| replaced(d)).cloned().collect();
+        s.drivers.retain(|d| !replaced(d));
+        gone.iter().for_each(|d| s.unsay(d));
         let info = kexts[0].1.info.get("NSHumanReadableCopyright").and_then(Plist::as_str).map(short);
         s.drivers.push(Driver {
             id: main.id, name: main.name, version: main.version, file: fs::read_to_string(to.join("file")).unwrap_or_default(), sha256: sha.into(), anathema: listed.is_some(), listed,
@@ -690,10 +716,11 @@ impl<W: World> Engine<W> {
         let (id, was) = (s.drivers[i].id.clone(), s.drivers[i].state.clone());
         if was != store::ON_TRIAL && was != store::KEPT {
             let _changes = self.changing();
-            s.drivers.remove(i);
-            self.save(&s)?;
+            let gone = s.drivers.remove(i);
+            s.unsay(&gone);
+            let state = self.save(&s)?;
             self.sweep(&s);
-            return self.answer(&s);
+            return Ok(json!({"state": state}));
         }
         // the collection without it, before anybody types a password. With none left there is nothing to join.
         let rest = if was == store::KEPT { self.kept_kexts(&s, Some(&id))? } else { Vec::new() };
@@ -1037,7 +1064,7 @@ impl<W: World> Engine<W> {
         s.good = true;
         self.remember(&s)?;
         drop(changes);
-        self.publish(&s)
+        self.publish(&s).map(drop)
     }
 
     /// Files of drivers nobody lists any more.

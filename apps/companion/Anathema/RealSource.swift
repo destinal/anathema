@@ -30,6 +30,7 @@ final class RealSource: PCSource {
     var listFailed = false
     /// The driver service didn't answer when it was last tried.
     var serviceSilent = false
+    var serviceGrace: Duration = .seconds(30)
     /// The driver service's own request that is under way.
     var call: DriverCall?
     var askedAboutDrivers = false

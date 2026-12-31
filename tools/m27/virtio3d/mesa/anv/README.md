@@ -11,7 +11,8 @@ AnathemaMetal. No other chip was tried.
   `src/intel/common/anathema/intel_anathema.c`; `AnathemaGPU.h` beside it is a copy of the drivers' own header.
 - `build-anv.sh DIR`: fetches that commit, applies the patch and cross-builds `libvulkan_intel.dylib` on Linux
 
-The library isn't signed and isn't in any image or installer. To try it: sign it, put it in
-`/Library/Anathema/Vulkan/lib`, and give it a Vulkan manifest beside the other drivers' (`icd.d`).
+The library isn't signed and isn't in any image or installer. To try it: sign it and put it beside the other drivers in
+`AnathemaMetal-MARK.bundle/Contents/Resources/Vulkan/lib` ([who loads it](../../../metal/README.md)). The Metal layer needs no manifest;
+a program that uses Vulkan itself does, in `icd.d` beside that folder. The rest is in AnathemaXe's README.
 
 Not there: video, ray tracing, sharing memory with other programs, and Vulkan's sparse memory.

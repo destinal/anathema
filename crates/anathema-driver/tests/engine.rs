@@ -399,6 +399,17 @@ fn kept_drivers_that_break_the_start_are_left_out() {
     assert_eq!(s.restart(true), Some(added::Kind::Kept));
     assert_eq!(s.restart(false), None);
     assert_eq!((s.states(), s.state()["notice"]["code"].clone()), (vec!["1.0 off-bad-starts false".to_string()], json!("off-bad-starts")));
+    // no more looks at the boot partition than one state takes, however big the collection is; nothing says it is off once it is gone
+    let looks = Arc::new(AtomicU32::new(0));
+    let count = looks.clone();
+    ON_OPEN.lock().unwrap().push((s.img().into(), Box::new(move || {
+        count.fetch_add(1, SeqCst);
+    })));
+    s.state();
+    let one = looks.swap(0, SeqCst);
+    let r = line(s.e.remove(&ADMIN, "org.example.mine", &Proof::None, &mut |_| {}));
+    assert_eq!(looks.load(SeqCst), one);
+    assert!(r["ok"] == true && r["state"]["notice"].is_null() && r["state"]["drivers"].as_array().unwrap().is_empty(), "{r}");
 }
 
 /// The start is a good one, and minutes later the PC goes down.
@@ -2151,4 +2162,27 @@ fn a_power_cut_between_the_steps_of_turning_the_drivers_on() {
         }
         assert_eq!(s.states(), ["1.0 kept true"], "{esp} {next}");
     }
+}
+
+/// Turning on doesn't bring an added driver back that broke the start: it is looked at again and added by a person.
+#[test]
+fn a_driver_that_is_off_is_checked_again_from_what_was_added() {
+    let s = system("again");
+    s.try_it(&s.mine("1.0"));
+    s.restart(false);
+    s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).unwrap();
+    assert_eq!(line(s.e.check_again(&ADMIN, "org.example.mine"))["code"], "unknown-driver");
+    s.restart(true);
+    s.restart(true);
+    s.restart(false);
+    assert_eq!(s.states(), ["1.0 off-bad-starts false"]);
+    let user = Peer { uid: 502, admin: false, sandboxed: false };
+    assert_eq!(line(s.e.check_again(&user, "org.example.mine"))["code"], "not-admin");
+    let c = line(s.e.check_again(&ADMIN, "org.example.mine"));
+    assert!(c["ok"] == true && c["refused"].is_null() && c["drivers"][0]["name"] == "My Driver", "{c}");
+    // nothing came back by looking
+    assert_eq!(s.states(), ["1.0 off-bad-starts false"]);
+    let t = line(s.e.try_it(&ADMIN, c["sha256"].as_str().unwrap(), &pw(), &mut |_| {}));
+    assert!(t["ok"] == true && t["state"]["restart_needed"] == true && t["state"]["notice"].is_null(), "{t}");
+    assert_eq!(s.states(), ["1.0 waiting-for-restart false"]);
 }

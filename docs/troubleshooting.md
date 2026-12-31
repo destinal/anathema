@@ -82,7 +82,7 @@ A power cut within the first five minutes at the login window looks the same to 
 2. Try once more. A crash during start has happened on a real PC where the next start was fine.
 3. Still restarting? Tell us what the screen said last. A phone video helps.
 
-PCs with low-power Pentium, Celeron and Atom processors stopped while macOS starts up to 0.1.4. 0.2.0 has new start code for them that has only been tried in virtual machines. Desktop Pentium and Celeron processors of the 4th to 10th generation have no AVX, which macOS 27 needs: the 0.2.0 installer refuses them before it changes anything, earlier versions installed and then started over and over. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
+PCs with low-power Pentium, Celeron and Atom processors stopped while macOS starts up to 0.1.4. 0.2.0 has new start code for them that has only been tried in virtual machines. Desktop Pentium and Celeron processors of the 4th to 10th generation have no AVX, which macOS 27 needs: the 0.2.0 installer refuses them before it changes anything, earlier versions installed and then started over and over. 11th to 14th generation Intel processors have new start code since 0.1.3. Users have reported the desktop on three 13th generation laptops; the 11th, 12th and 14th have only been tried in virtual machines: tell us how yours does.
 
 ## Which system starts
 
@@ -204,7 +204,7 @@ Sound has been confirmed on only a few PCs so far. The installer may say that so
 
 ### Some apps close as soon as you open them
 
-Screenshots don't work yet, and some of Apple's apps close at once, for example Weather, Shortcuts and Podcasts. Maps opens, but its map area stays blank without graphics acceleration. Some of Apple's app extensions may still not work. Extensions of apps you add yourself don't work yet.
+Some of Apple's apps close at once, for example Weather, Shortcuts and Podcasts. Maps opens, but its map area stays blank without graphics acceleration. Some of Apple's app extensions may still not work. Extensions of apps you add yourself don't work yet.
 
 ### "About This Mac" shows an unknown chip
 
