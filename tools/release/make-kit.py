@@ -25,7 +25,7 @@ way a Mac makes them and have to be the installation's, or there is no release. 
 
 Linux needs qemu-storage-daemon for a qcow2 disk, and mtools. About 25 GB for OUT and an hour. OUT/mac.tar is what a Mac needs to make the
 programs with --bin's own tools (`sh try.sh` in the unpacked folder): do that before a release for everybody."""
-import argparse, hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
+import argparse, hashlib, importlib.util, json, os, re, shlex, shutil, subprocess, sys, tarfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
@@ -160,6 +160,10 @@ def main():
     # both cores: --bin's goes to users, --tools' makes the trial
     r = subprocess.run([os.path.join(REPO, "tools/m27/gui/image/no-ready-files.sh"), os.path.join(a.bin, "anathema-core"), core], stderr=subprocess.PIPE, text=True)
     if r.returncode: no(r.stderr.strip())
+    # the trial below runs --tools' m27aot and would not notice
+    spec = importlib.util.spec_from_file_location("check_kit", os.path.join(HERE, "check-kit.py")); check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
+    for d in (a.bin, a.tools):
+        if not check.translates(open(os.path.join(d, "m27aot"), "rb").read()): no(f"{d}/m27aot can't translate on a Mac: build it with --features cranelift")
     os.makedirs(o("tmp"), exist_ok=True)
 
     # what a stopped run left counts only for the same input

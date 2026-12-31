@@ -21,7 +21,9 @@ import argparse, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
-SYSTEM = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/LaunchDaemons/", "/Library/LaunchAgents/", "/Library/Preferences/FeatureFlags/", "/Library/Extensions/")
+SYSTEM = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/LaunchDaemons/", "/Library/LaunchAgents/", "/Library/Preferences/FeatureFlags/", "/Library/Extensions/",
+          # Apple's programs in /Library; of the last two the updater permits single files (LIBRARY_PROGRAMS in crates/anathema-update/src/system.rs)
+          "/Library/Apple/System/", "/Library/Application Support/Script Editor/", "/Library/Image Capture/Support/LegacyDeviceDiscoveryHelpers/")
 # caches macOS writes, what it downloads for itself, views of other volumes, and the link the installer makes for the Rosetta image
 NOT = ("/System/Library/Caches/", "/System/Library/AssetsV2/", "/System/Volumes/", "/System/Cryptexes/Rosetta/")
 # the Metal layer: metal-layer.py puts all of it into the update, and the updater makes its folders, which carry its mark
@@ -59,6 +61,8 @@ OLD_NAME, NEW_NAME = b"/usr/local/sbin/anathema-", b"/Library/Anathema/anathema-
 # the cards' firmware and its licences: the update makes this folder too, and the files travel packed (make-kit.py)
 FIRMWARE = ("/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt")
 PARTS = ("/Library/Anathema/Drivers/parts/parts.tgz", RECORD)
+# where the update leaves programs alone: ours come with the app and its helper (crates/anathema-update/src/helpers.rs), and macOS fills the others
+NOT_OURS = ("/Library/Anathema/", "/Library/Audio/Plug-Ins/HAL/AnathemaNoSound.driver/", "/Library/StagedExtensions/", "/Library/Caches/")
 # the small pictures of System Settings' Wallpaper page, there since 0.2.0. The updater makes this one folder of Apple's too
 # (THUMBNAILS in crates/anathema-update/src/system.rs), and each Mac takes the files from Apple's download as they are
 THUMBNAILS = "/System/Library/Desktop Pictures/.thumbnails"
@@ -179,7 +183,7 @@ def is_ours(efi):
 
 class Disk:
     def __init__(self, media, disk, listing):
-        self.media, self.disk, self.files, self.folders, self.started, self.prefs, self.layer, self.lies = media, disk, {}, set(), False, {}, {}, {}
+        self.media, self.disk, self.files, self.folders, self.started, self.prefs, self.layer, self.outside, self.lies = media, disk, {}, set(), False, {}, {}, {}, {}
         for l in open(listing, encoding="utf-8", errors="surrogateescape"):
             f = l.rstrip("\n").split("\t")
             if len(f) < 5 or not f[0].startswith("/"): continue
@@ -190,6 +194,7 @@ class Disk:
                 if f[1] != "d": self.layer[f[0]] = f[4]
                 continue
             if f[0] in PARTS + FIRMWARE or f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
+            elif f[1] == "f" and int(f[2], 8) & 0o111 and f[0].startswith("/Library/") and not f[0].startswith(NOT_OURS): self.outside[f[0]] = f[4]
 
     def get(self, path, tmp):
         subprocess.run([self.media, "apfs-edit", self.disk + "@p2", "--volume", "M27", "get", self.lies.get(path, path), "--out", tmp], check=True, stdout=subprocess.DEVNULL)
@@ -208,6 +213,12 @@ class Disk:
         loader is refused by every Mac after an hour of preparing."""
         if name != LOADER: return self.on_esp(name)
         return next((b for b in map(self.on_esp, (LOADER, OWN_LOADER)) if b and is_ours(b)), None)
+
+
+def left_behind(before, new):
+    """Programs in /Library that a fresh installation has and an updated one would lack or keep in the old version: the update
+    only brings what is in SYSTEM. 0.2.0 was the first to translate those in bundles there."""
+    return sorted(q for q in new.outside.keys() | {q for d in before for q in d.outside} if any(d.outside.get(q) != new.outside.get(q) for d in before))
 
 
 def rules(name=os.path.join(HERE, "settings.txt")):
@@ -349,6 +360,7 @@ def main():
     a = p.parse_args(); os.makedirs(os.path.join(a.out, "boot"), exist_ok=True)
     old, new = Disk(a.media, *a.old), Disk(a.media, *a.new); also = [Disk(a.media, *d) for d in a.also]; before_all = (old, *also)
     if why := never_started((new, *before_all)): no(why)
+    if left := left_behind(before_all, new): no("the update would not bring these programs, which a fresh installation has: " + ", ".join(left))
     kc = new.boot(KC)
     if kc is None: no(f"{KC} is not on the boot partition of {a.new[0]}")
     bare, programs = collection(kc)

@@ -48,7 +48,7 @@ pub(crate) fn require_safari(present: bool) -> Result<()> {
     Ok(())
 }
 
-const TEMPLATE: &str = "System/Library/Templates/Data/";
+pub(crate) const TEMPLATE: &str = "System/Library/Templates/Data/";
 const SKIP: [&str; 9] = [
     "System/Volumes/",
     "System/Library/AssetsV2/",

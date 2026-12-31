@@ -345,7 +345,7 @@ fn a_kit_goes_out_without_the_kext_collection() {
         std::fs::write(p("sums"), l).unwrap();
     };
     let kit = |change: &dyn Fn(&mut std::collections::BTreeMap<&str, Vec<u8>>)| {
-        let mut files = std::collections::BTreeMap::from([("bin/anathema-core", b"core".to_vec()), ("bin/m27aot", b"aot".to_vec()), ("trustcache.bin", program_list()),
+        let mut files = std::collections::BTreeMap::from([("bin/anathema-core", b"core".to_vec()), ("bin/m27aot", b"\0/r/cranelift-codegen-0.138.1/src/ir/dfg.rs\0".to_vec()), ("trustcache.bin", program_list()),
             ("files/usr/libexec/init_featureflags", script.clone()), ("files.txt", index.clone().into_bytes()), ("recipe.json", recipe.to_string().into_bytes())]);
         change(&mut files);
         sums(&files);
@@ -428,7 +428,8 @@ fn a_kit_goes_out_without_the_kext_collection() {
     let empty = [&b"ANATHEMA-FIRM-1\n"[..], &[0; (64 << 10) - 16]].concat();
     refused("not what crates/anathema-core/data/firmware.json lists", &|f| f.extend([(fw, packed(&empty)), (txt, packed(b"x"))]));
     refused("no bin/m27aot in the kit", &|f| drop(f.remove("bin/m27aot")));
-    refused("names a home folder: /Users/someone/", &|f| drop(f.insert("bin/m27aot", b"\0/Users/someone/src/a.rs\0".to_vec())));
+    refused("bin/m27aot in the kit can't translate on a Mac", &|f| drop(f.insert("bin/m27aot", b"aot".to_vec())));
+    refused("names a home folder: /Users/someone/", &|f| drop(f.insert("bin/m27aot", b"\0/Users/someone/src/a.rs\0/r/cranelift-codegen-0\0".to_vec())));
     refused("not from Apple", &|f| drop(f.insert("recipe.json", recipe.to_string().replace("swcdn.apple.com", "10.0.2.2").into_bytes())));
     refused("does not know bin/x", &|f| drop(f.insert("files.txt", index.replace("bin/x", "bin/y").into_bytes())));
 
