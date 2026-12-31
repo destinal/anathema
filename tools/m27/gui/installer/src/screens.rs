@@ -350,6 +350,9 @@ impl App {
                 WifiPack::NotCarried => {
                     w::para(ui, Type::Body, INK2, "Wi-Fi isn’t available when the installer is started over the network. It is on the USB version.");
                 }
+                WifiPack::Present if n.wifi.gaps.is_empty() && !unused && n.wifi.looking => {
+                    w::waiting(ui, "Looking for a Wi-Fi adapter…", "Some take up to a minute to start.");
+                }
                 WifiPack::Present if n.wifi.gaps.is_empty() && !unused => {
                     w::para(ui, Type::Body, INK2, "No Wi-Fi adapter was found in this PC.");
                 }

@@ -68,6 +68,10 @@ pub struct Scenario {
     pub private_ca: bool,
     /// the USB drive's Wi-Fi firmware pack is missing
     pub no_pack: bool,
+    /// the Wi-Fi adapter is not there until the test says so (a driver that takes its time)
+    pub late_wifi: bool,
+    /// seconds until the page gives up waiting for an adapter
+    pub patience: Option<u64>,
     /// the Wi-Fi scan takes several seconds, as a real one does (tests: what the installer does meanwhile)
     pub slow_scan: bool,
     /// the installer was started over the network, so no drive of its own is in the PC
@@ -106,7 +110,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, slow_scan: false, room: false, unfinished: false, tight: false, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false, stick: String::new() }
+        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, late_wifi: false, patience: None, slow_scan: false, room: false, unfinished: false, tight: false, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false, stick: String::new() }
     }
 }
 
@@ -138,6 +142,8 @@ impl Scenario {
                 "prepare" => sc.prepare = v.to_string(),
                 "battery" => sc.battery = true,
                 "slowscan" => sc.slow_scan = true,
+                "latewifi" => sc.late_wifi = true,
+                "patience" => sc.patience = Some(v.parse().map_err(|_| format!("bad patience {v}"))?),
                 "slowjoin" => sc.slow_join = true,
                 "weak" => sc.weak_pc = true,
                 "firmware" => sc.firmware = true,
@@ -187,6 +193,8 @@ pub struct Sim {
     keep_trying: AtomicBool,
     wifi_released: AtomicBool,
     pub drive_out: AtomicBool,
+    /// tests: with `latewifi`, the adapter's driver has answered
+    pub wifi_there: AtomicBool,
     /// tests: nothing beyond the router answers, so the core's downloads fail
     no_internet: PathBuf,
     /// the interfaces that are asked for an address and have none
@@ -278,7 +286,7 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { keep_trying: AtomicBool::new(false), wifi_released: AtomicBool::new(false), drive_out: AtomicBool::new(false), unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), phone_plugged: AtomicU32::new(1), phone_times: AtomicU32::new(1), phone_up: AtomicU32::new(0), phone_asked: AtomicU32::new(0), phone_charging: AtomicBool::new(false), cable_too: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::default(), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), chosen: Default::default(), picked: Default::default(), saved_logs: Mutex::new(Vec::new()), saved_reports: Mutex::default(), running_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100), identity_files: Mutex::default() }
+        Sim { keep_trying: AtomicBool::new(false), wifi_released: AtomicBool::new(false), drive_out: AtomicBool::new(false), wifi_there: AtomicBool::new(false), unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), phone_plugged: AtomicU32::new(1), phone_times: AtomicU32::new(1), phone_up: AtomicU32::new(0), phone_asked: AtomicU32::new(0), phone_charging: AtomicBool::new(false), cable_too: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::default(), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), chosen: Default::default(), picked: Default::default(), saved_logs: Mutex::new(Vec::new()), saved_reports: Mutex::default(), running_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100), identity_files: Mutex::default() }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -454,10 +462,13 @@ impl Platform for Sim {
         self.keep_trying.load(Ordering::SeqCst)
     }
 
+    fn wifi_patience(&self) -> Duration {
+        self.sc.patience.map_or(Duration::from_secs(60), Duration::from_secs)
+    }
     fn ifaces(&self) -> Vec<Iface> {
         let wired = |carrier| Iface { name: "enp3s0".into(), kind: IfKind::Wired, carrier: carrier && !self.no_link.load(Ordering::SeqCst), driver: "r8169".into(), up: true, index: 2 };
         let wifi = || Iface { name: "wlan0".into(), kind: IfKind::Wifi, carrier: self.wifi_joined.load(Ordering::SeqCst) && !self.no_link.load(Ordering::SeqCst), driver: "iwlwifi".into(), up: true, index: 3 };
-        match self.sc.net {
+        let mut all = match self.sc.net {
             SimNet::Wired | SimNet::NoDhcp | SimNet::Blocked | SimNet::NoDns => vec![wired(true), wifi()],
             SimNet::Wifi => vec![wired(false), wifi()],
             SimNet::B43 if self.b43_fetched.load(Ordering::SeqCst) => vec![wired(false), Iface { driver: "b43".into(), ..wifi() }],
@@ -473,7 +484,11 @@ impl Platform for Sim {
                 }
                 v
             }
+        };
+        if self.sc.late_wifi && !self.wifi_there.load(Ordering::SeqCst) {
+            all.retain(|i| i.kind != IfKind::Wifi);
         }
+        all
     }
     fn link_up(&self, iface: &str) {
         if iface == "usb0" {

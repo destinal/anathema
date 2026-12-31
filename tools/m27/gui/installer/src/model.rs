@@ -204,6 +204,8 @@ pub struct WifiState {
     pub iface: Option<String>,
     pub scanning: bool,
     pub scanned: bool,
+    /// no adapter yet, and it is too early to say there is none: a driver answers when it is ready, not when asked
+    pub looking: bool,
     pub nets: Vec<WifiNet>,
     pub joining: Option<String>,
     pub connected: Option<String>,

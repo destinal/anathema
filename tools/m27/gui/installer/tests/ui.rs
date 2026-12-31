@@ -2667,3 +2667,16 @@ fn a_failed_test_leaves_no_folder_of_the_simulated_pc() {
     let d = rx.recv().unwrap();
     assert!(!d.exists(), "left behind: {}", d.display());
 }
+
+/// A driver that takes its time: the page says it is looking, not that there is no adapter, and lists the networks when
+/// the adapter is there, also after it gave up waiting.
+#[test]
+fn a_wifi_adapter_that_starts_late_is_waited_for_and_still_found_afterwards() {
+    for (patience, looking) in [(3600, true), (0, false)] {
+        let mut st = stage(&format!("net=wifi,latewifi,patience={patience}"));
+        st.wait("the network attempt", |s| s.net.phase == NetPhase::Offline && s.net.wifi.looking == looking).unwrap();
+        assert!(st.app.backend.state(|s| s.net.wifi.iface.is_none()));
+        st.sim.wifi_there.store(true, Ordering::SeqCst);
+        st.wait("the Wi-Fi networks", |s| !s.net.wifi.nets.is_empty()).unwrap();
+    }
+}
