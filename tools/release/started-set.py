@@ -356,6 +356,10 @@ def aside(before_all, new, off, on):
     return {r: f[3] for r, f in sorted(want.items())}, sorted(d for d in there if not any(r.startswith(d + "/") for r in want))
 
 
+def comebacks(plugins):
+    return [f"{on} comes back from {os.path.dirname(off)}, {len(plugins[k])} files, {len(plugins.get(k + EMPTY, []))} empty folders" for k, (off, on) in ASIDE.items() if k in plugins]
+
+
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--media", required=True); p.add_argument("--version", required=True); p.add_argument("--out", required=True)
     p.add_argument("--old", nargs=2, required=True); p.add_argument("--new", nargs=2, required=True); p.add_argument("--absent", action="append", default=[])
@@ -462,7 +466,7 @@ def main():
     w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False), e.get("was")] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs, "aside": plugins, "layer": new.layer})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
     for s in prefs: print(f"setting {s['key']} of {s['file']}: {' or '.join(map(str, s['old']))} -> {s['new']}")
-    for k in plugins: print(f"{ASIDE[k][1]} comes back from {os.path.dirname(ASIDE[k][0])}")
+    for line in comebacks(plugins): print(line)
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(apple)} Apple's as they are, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 

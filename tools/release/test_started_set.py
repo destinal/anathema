@@ -155,6 +155,11 @@ class Plugin(unittest.TestCase):
             old = self.disk(off); old.folders.add(on)
             self.assertEqual(s.aside([old], self.disk(on), off, on), ({}, []))
 
+    def test_what_comes_back_is_said_with_its_folders(self):
+        k, (off, on) = list(s.ASIDE.items())[-1]
+        self.assertEqual(s.comebacks({k: {"a": "1"}, k + s.EMPTY: self.EMPTY}), [f"{on} comes back from {os.path.dirname(off)}, 1 files, 3 empty folders"])
+        self.assertEqual(s.comebacks({}), [])
+
     def test_the_updater_moves_the_same_ones(self):
         rust = open(os.path.join(s.REPO, "crates/anathema-update/src/system.rs"), encoding="utf-8").read()
         for name in ("LAUNCHER_OFF", "LAUNCHER", "BT_SOUND_OFF", "BT_SOUND"): self.assertEqual(re.search(rf'pub const {name}: &str = "([^"]+)"', rust)[1], getattr(s, name))
