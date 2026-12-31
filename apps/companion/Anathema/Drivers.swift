@@ -435,9 +435,8 @@ struct DriversLeftOut: Equatable {
             theirs = out.filter { $0.hasSuffix(" Ethernet") && $0.contains(name) }
             lost = "the network may not work"
         case "Wi-Fi":
-            // Apple drives Broadcom. The other cards named here are left alone by ours even when it is in use
-            let alone = ["24fd", "24f3", "24f4", "24f5", "24f6", "08b1", "08b2", "08b3", "08b4", "095a", "095b", "272b", "4d40", "7740", "a840"]
-            guard ["8086", "14c3", "17cb", "168c", "10ec"].contains(maker), !(maker == "8086" && alone.contains(id[2])) else { return nil }
+            // Apple drives Broadcom, and many cards of these makers have no driver at all
+            guard Self.wifiCards[maker]?.contains(id[2]) == true else { return nil }
             theirs = out.filter { $0 == "Wi-Fi" }
             lost = "Wi-Fi may not work"
         case "Sound":
@@ -459,11 +458,24 @@ struct DriversLeftOut: Equatable {
         return "This start is without its driver, so \(lost). Restart your PC."
     }
 
-    /// The driver of ours that starts on this graphics chip by itself, as the list of those left out names it.
+    /// The Wi-Fi cards ours starts on by itself: IOPCIMatch in AnxWiFi80211's Info.plist without those that are "off" in kexts.json.
+    private static let wifiCards: [String: Set<String>] = [
+        "8086": ["2723", "02f0", "06f0", "34f0", "3df0", "4df0", "43f0", "a0f0", "2725", "7af0", "7f70", "51f0", "51f1", "54f0", "7a70", "7e40", "2729",
+                 "2526", "271b", "271c", "30dc", "31dc", "9df0", "a370", "0887", "0888", "088e", "088f", "0894", "0895"],
+        "14c3": ["7961", "0608", "7922", "0616"],
+        "17cb": ["1103", "1101"],
+        "168c": ["0030", "0032", "0033", "0034", "0036", "0037", "003e", "0041", "0042"],
+        "10ec": ["c852", "8852", "a85a", "b821", "c821", "b822", "c822", "c82f", "d723", "b723"],
+    ]
+
+    /// NVClean's rows that are "on" in firmware.json. Between them lie the RTX 3060 and others it leaves alone.
+    private static let nvidiaCards = [0x2480...0x24ff, 0x2580...0x25ff, 0x2b80...0x2bff, 0x2c00...0x2c7f, 0x2d00...0x2dff, 0x2f00...0x2fff]
+
+    /// The driver of ours that starts on this graphics chip by itself, as the list of those left out names it. Not those "off" in kexts.json.
     private static func graphicsDriver(maker: String, device: String) -> String? {
         let chip = Int(device, radix: 16) ?? 0
         switch maker {
-        case "10de": return (0x2480...0x25ff).contains(chip) || (0x2b80...0x2fff).contains(chip) ? "NVIDIA graphics" : nil
+        case "10de": return nvidiaCards.contains { $0.contains(chip) } ? "NVIDIA graphics" : nil
         case "1002": return device == "1638" ? "AMD graphics" : nil
         case "8086": return device == "0412" ? "Intel graphics" : nil
         case "1af4", "15ad", "1234": return "the accelerated screen"

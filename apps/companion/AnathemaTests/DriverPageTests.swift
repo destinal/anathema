@@ -139,6 +139,10 @@ import Testing
         #expect(try shown(.wifi("Broadcom", .works), "pci:14e4:43a0", once).works == .works)
         #expect(try shown(.wifi("USB adapter", .works), "usb:0bda:c820", once).works == .works)
         #expect(try shown(.wifi("Intel 8265", .notYet), "pci:8086:24fd", once).works == .notYet)
+        // cards of the same makers that no driver of ours takes: RTL8852BE, MT7925, WCN7850, AR9280, Intel 3165
+        for hardware in ["pci:10ec:b852", "pci:14c3:7925", "pci:17cb:1107", "pci:168c:002a", "pci:8086:3165"] {
+            #expect(try shown(.wifi("Wi-Fi chip", .notYet), hardware, once).works == .notYet, "\(hardware)")
+        }
         #expect(try shown(.wifi("Wi-Fi chip", .works), "pci:8086:2723", DriversLeftOut(why: "once", drivers: ["sound"])).works == .works)
         #expect(try shown(.wifi("Wi-Fi chip", .works), "pci:8086:2723", DriversLeftOut(why: "was", drivers: allOut)).works == .works)
     }
@@ -156,13 +160,14 @@ import Testing
 
     @Test func graphicsWhoseDriverIsLeftOutIsSaidToBeOff() throws {
         let once = DriversLeftOut(why: "once", drivers: allOut)
-        for hardware in ["pci:8086:0412", "pci:10de:2484", "pci:10de:2b85", "pci:1002:1638", "pci:1af4:1050"] {
+        for hardware in ["pci:8086:0412", "pci:10de:2484", "pci:10de:25a2", "pci:10de:2b85", "pci:10de:2d04", "pci:1002:1638", "pci:1af4:1050"] {
             let part = try shown(.graphics("Card", .partly), hardware, once)
             #expect(part.works == .off && part.problem == "This start is without its driver, so animations may be slow and games may not run well. Restart your PC.", "\(hardware)")
         }
         // Apple's driver draws it, and chips we have no driver for that starts by itself
         #expect(try shown(.graphics("Radeon RX 580", .works), "pci:1002:67df", once).works == .works)
-        for hardware in ["pci:8086:3e92", "pci:10de:1c03", "pci:1002:73bf"] {
+        // (RTX 3060, RTX 3060 for laptops, RTX 4070, Barcelo, Radeon 860M and a laptop's HD 4600 only with a boot argument)
+        for hardware in ["pci:8086:3e92", "pci:10de:1c03", "pci:1002:73bf", "pci:10de:2504", "pci:10de:2560", "pci:10de:2786", "pci:1002:15e7", "pci:1002:1114", "pci:8086:0416"] {
             #expect(try shown(.graphics("Card", .partly), hardware, once).works == .partly, "\(hardware)")
         }
     }
