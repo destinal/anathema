@@ -43,6 +43,12 @@ def identifiers(data):
         at += max(size, 8)
 
 
+def translates(data):
+    """This m27aot has Cranelift, the backend a Mac without a compiler needs: the places in its source that a panic
+    names stay in the program. The trial of make-kit.py on Linux runs another build of it."""
+    return b"/cranelift-codegen-" in data
+
+
 def allowed(mark):
     exact, texts = {}, {}
     for line in open(os.path.join(HERE, "kit-files.txt"), encoding="utf-8"):
@@ -122,6 +128,7 @@ def main(kit, listed, collection, sums, dest, *others):
             have[n] = data
     for n in ("bin/anathema-core", "bin/m27aot", "recipe.json", "files.txt", "trustcache.bin"):
         if n not in have: no(f"no {n} in the kit")
+    if not translates(have["bin/m27aot"]): no("bin/m27aot in the kit can't translate on a Mac: build it with --features cranelift")
 
     if any(n.startswith("files/Library/Anathema/Firmware/") for n in have): firmware(have)
     size = index(have["files.txt"])

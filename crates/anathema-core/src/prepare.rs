@@ -288,13 +288,23 @@ fn from_apple(recipe: &Value) -> Result<Vec<&str>> {
     Ok(l)
 }
 
+/// The name in Apple's archive of a file the installer puts at `path`: what is not on the system volume (/Library) lies in
+/// the data volume's template there, and root.rs takes it from nowhere else.
+fn in_archive(path: &str) -> String {
+    let system = matches!(path.split('/').next(), Some("System" | "usr" | "bin" | "sbin"));
+    if system { path.into() } else { format!("{}{path}", crate::root::TEMPLATE) }
+}
+
 /// `kit-index --source PACKAGE --build B --recipe recipe-part.json --out files.txt`, for whoever makes the update: where every
 /// program and file of the recipe is in Apple's package. One that is not found stops the release, not each Mac.
 pub fn kit_index(a: &crate::Args) -> Result<()> {
     let source = a.need("source")?;
     let recipe: Value = serde_json::from_slice(&fs::read(a.need("recipe")?)?)?;
     let want = from_apple(&recipe)?;
-    let mut ix = anathema_media::sysindex::make(anathema_media::m27::open_any(source)?, a.need("build")?, &|p| want.contains(&p))?;
+    let names: std::collections::HashMap<String, &str> = want.iter().map(|p| (in_archive(p), *p)).collect();
+    let mut ix = anathema_media::sysindex::make(anathema_media::m27::open_any(source)?, a.need("build")?, &|p| names.contains_key(p))?;
+    // a Mac asks by the place in the system
+    ix.files = std::mem::take(&mut ix.files).into_iter().map(|(p, at)| (names[&p].to_string(), at)).collect();
     let out = PathBuf::from(a.need("out")?);
     from_images(source, &want, &out.with_extension("app"), &mut |p, from| {
         let sha256 = hash_of(from)?.with_context(|| format!("{p} is not in its image"))?;
@@ -367,6 +377,14 @@ fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: 
     Ok(())
 }
 
+/// Every program would fail with an m27aot built without the Cranelift feature, after a gigabyte from Apple.
+fn translator(tool: &Path) -> Result<()> {
+    crate::root::check_backend(tool, crate::root::BACKENDS[0]).or_else(|e| {
+        ev::warn(format!("{e:#}"));
+        crate::fail("wrong-kit", "This update was put together wrongly and can't be installed", "nothing on this Mac was changed")
+    })
+}
+
 pub fn run(a: &crate::Args) -> Result<()> {
     let (kit, out, keep) = (PathBuf::from(a.need("kit")?), PathBuf::from(a.need("out")?), PathBuf::from(a.need("work")?));
     let system = a.path("system").unwrap_or_else(|| "/".into());
@@ -409,6 +427,9 @@ pub fn run(a: &crate::Args) -> Result<()> {
     let made: u64 = programs.iter().map(|p| recipe.translate[*p]).sum::<u64>() + taken.iter().map(|p| size(p)).sum::<u64>();
     let boot = keep.join("boot/xkc.bin");
     let link = hash_of(&boot)?.as_deref() != Some(collection) || todo.iter().any(|p| recipe.link.contains(*p));
+    if !programs.is_empty() {
+        translator(&kit.join("bin/m27aot"))?;
+    }
     enough_room(&out, fetch + made + recipe.spare)?;
 
     originals(&source, &index, &theirs, &keep.join("originals"), recipe.download)?;
@@ -560,6 +581,16 @@ mod tests {
         assert!(crate::root::CRYPTEX_OS_PROGRAMS.iter().all(|p| ix.only.iter().any(|o| o == p)));
     }
 
+    /// The first kit that was to bring Apple's programs in /Library stopped at "not in Apple's package" for all seven.
+    #[test]
+    fn programs_in_library_lie_in_the_template_of_the_data_volume() {
+        let p = "Library/Image Capture/Support/LegacyDeviceDiscoveryHelpers/AirScanLegacyDiscovery.app/Contents/MacOS/AirScanLegacyDiscovery";
+        assert_eq!(in_archive(p), format!("System/Library/Templates/Data/{p}"));
+        for p in ["System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "usr/bin/x", "bin/ls", "sbin/mount"] {
+            assert_eq!(in_archive(p), p);
+        }
+    }
+
     /// Files of Apple's that no program is made of (the wallpapers' small pictures) come out of the same download.
     #[test]
     fn files_taken_from_apple_as_they_are() {
@@ -694,6 +725,30 @@ mod tests {
         assert!(progress_found(&without, &mut list, &d).unwrap().is_none() && list.len() == 1);
         let half = json!({"files": [{"path": progress::JOB, "new": "bb"}]}).to_string().into_bytes();
         assert!(progress_found(&half, &mut wanted(&half).unwrap(), &d).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A test kit of 0.2.0 had an m27aot without Cranelift: eight programs failed one after the other, after the
+    /// download. It is asked before anything else, here before the room (the recipe wants more than any disk has).
+    #[cfg(unix)]
+    #[test]
+    fn a_kit_that_cannot_translate_stops_before_the_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("prepare-translator-{}", std::process::id()));
+        fs::create_dir_all(d.join("kit/bin")).unwrap();
+        let tool = d.join("kit/bin/m27aot");
+        fs::write(d.join("kit/recipe.json"), RECIPE.replace(r#""spare":7"#, r#""spare":1000000000000000000"#)).unwrap();
+        fs::write(d.join("kit/files.txt"), format!("anathema file index 1\nbuild 26C62\nchunks 0\nfiles 1\n0\t7\t{}\tusr/bin/x\n", "00".repeat(32))).unwrap();
+        fs::write(d.join("parts.json"), json!({"files": [{"path": "/usr/bin/x", "new": "bb"}]}).to_string()).unwrap();
+        let at = |n: &str| d.join(n).display().to_string();
+        let args = [["--kit", &at("kit")], ["--out", &at("out")], ["--work", &at("work")], ["--parts", &at("parts.json")], ["--system", &at("")], ["--source", &at("none.pkg")], ["--collection-sha256", "cc"]];
+        let args = crate::Args::parse(&args.concat().iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[]).unwrap();
+        for (has, code) in [("c", "wrong-kit"), ("c\\ncranelift", "no-space")] {
+            fs::write(&tool, format!("#!/bin/sh\n[ \"$1\" = --backends ] && printf '{has}\\n'\n")).unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            let e = run(&args).unwrap_err();
+            assert_eq!(e.downcast_ref::<crate::Fail>().map(|f| f.code), Some(code), "{e:#}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 

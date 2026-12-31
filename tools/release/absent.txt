@@ -5,3 +5,4 @@
 /usr/lib/libLaunchServicesSupport.dylib
 /System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/MobileDevice
 /System/Library/PrivateFrameworks/PlugInKitDaemon.framework/Versions/A/PlugInKitDaemon
+/System/Library/PrivateFrameworks/DeviceLink.framework/Versions/A/DeviceLink
