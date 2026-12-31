@@ -61,7 +61,7 @@ mod uefi_app {
     };
     use core::fmt::Write;
     use anathema_xboot::patches::{
-        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, f16c_patches, patches_out_of_place, intel_needs_cpuid_spoof, spoof_model, intel_low_power, core_count_patches, LOW_POWER_PATCHES, HASWELL, WESTMERE, intel_takes_msr_patches, intel_topology, tsc_leaf15_patch, IntelCpu, IntelTopology, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
+        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, f16c_patches, patches_out_of_place, intel_needs_cpuid_spoof, spoof_model, intel_low_power, core_count_patches, LOW_POWER_PATCHES, HASWELL, WESTMERE, intel_takes_msr_patches, intel_topology, tsc_leaf15_patch, IntelCpu, IntelTopology, amd_topology_from_cpuid, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_analytics_hub, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
         commpage_enter_blob_fits, loadkexts_blob_fits, patch_tsc_ratio_site,
         relocate_marker_cave_in_place, relocate_placeholder, COMMPAGE_ENTER_PLACEHOLDER,
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, qtn_wait_ms, write_qtn_mailbox, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
@@ -482,25 +482,10 @@ mod uefi_app {
     }
 
     fn read_amd_topology() -> AmdTopology {
-        use core::arch::x86_64::{__cpuid, __cpuid_count};
-        let max = __cpuid(0x8000_0000).eax;
-        let threads = if max >= 0x8000_0008 { (__cpuid(0x8000_0008).ecx & 0xff) + 1 } else { 1 };
-        let per_core = if max >= 0x8000_001e { (__cpuid(0x8000_001e).ebx >> 8 & 0xff) + 1 } else { 1 };
-        // leaf 0x8000001d lists the caches like intel's leaf 4: take the one of the highest level
-        let (mut level, mut llc) = (0, 1);
-        if max >= 0x8000_001d {
-            for i in 0..8 {
-                let eax = __cpuid_count(0x8000_001d, i).eax;
-                if eax & 0x1f == 0 {
-                    break;
-                }
-                if eax >> 5 & 7 >= level {
-                    level = eax >> 5 & 7;
-                    llc = (eax >> 14 & 0xfff) + 1;
-                }
-            }
-        }
-        amd_topology(threads, per_core, llc)
+        amd_topology_from_cpuid(|leaf, sub| {
+            let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+            [r.eax, r.ebx, r.ecx, r.edx]
+        })
     }
 
 
@@ -2137,6 +2122,9 @@ mod uefi_app {
         let _ = writeln!(r, "## How the previous run ended");
         let hook = prev.hdr[16] as usize;
         match hook {
+            0 if anathema_xboot::report::is_panic(&String::from_utf8_lossy(&prev.panic)) => {
+                let _ = writeln!(r, "The kernel panicked and restarted the machine; see the panic text.");
+            }
             0 => {
                 let _ = writeln!(r, "No reset hook ran. The machine reset itself (often a triple fault: a fault while the");
                 let _ = writeln!(r, "kernel could not handle faults yet), or it hung and was switched off.");
@@ -2629,6 +2617,22 @@ mod uefi_app {
         if !try_note.is_empty() {
             println!("{}", try_note.trim_end());
         }
+        // the kernel restarts within a second and what it drew is gone, so its own words are kept for the person here
+        let panicked = prev.as_ref().and_then(|p| anathema_xboot::report::panic_report(&p.panic, env!("CARGO_PKG_VERSION")));
+        if let Some(text) = &panicked {
+            let mut saved = false;
+            with_volume(|v| {
+                saved = anathema_xboot::update::Esp::write(v, anathema_xboot::report::PANIC_FILE, text.as_bytes());
+                saved
+            });
+            let note = if saved { "previous run: kernel panic, saved as \\anathema\\panic.txt\n" } else { "previous run: kernel panic, could not save \\anathema\\panic.txt\n" };
+            print!("{}", note);
+            com1(note);
+            try_note.push_str(note);
+            if saved {
+                println!("\n{}\n", anathema_xboot::report::PANIC_NOTICE);
+            }
+        }
         // after a start that hung, stayed black or panicked again and again: what this one does without (panicloop.rs)
         let left_out = {
             use anathema_xboot::panicloop::{check, Start};
@@ -2650,6 +2654,8 @@ mod uefi_app {
             try_note.push_str(&note);
             if out.any() {
                 println!("\n{}\n", out.on_screen());
+            }
+            if out.any() || panicked.is_some() {
                 boot::stall(core::time::Duration::from_secs(5));
             }
             out
@@ -2811,8 +2817,9 @@ mod uefi_app {
         };
         if let Some(t) = topo {
             println!(
-                "amd cpu detected: {} cores, {} threads, {} threads per last level cache",
-                t.cores, t.threads, t.llc_threads
+                "amd cpu detected: {} cores, {} threads, {} threads per last level cache{}",
+                t.cores, t.threads, t.llc_threads,
+                if t.id_threads == t.threads { "" } else { ", no cache leaf: every thread counts as a core with its own" }
             );
         }
         let want_intel_spoof = intel_unknown;

@@ -14,6 +14,10 @@ int usleep(useconds_t);
 pid_t getpid(void);
 pid_t getppid(void);
 uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
+int issetugid(void);
 unsigned int alarm(unsigned int);
 void _exit(int) __attribute__((noreturn));
 #ifdef __cplusplus

@@ -70,6 +70,10 @@ struct PCFacts {
         driverServiceSilent ? DriverTrouble.sentence("no-answer") : driversNotReadyCode.map { DriverTrouble.sentence($0, canGoBack: earlier != nil) }
     }
     var driverRestartNeeded = false
+    /// The names of Anathema's drivers that are turned off because the last starts failed.
+    var turnedOffDrivers: [String] = []
+    /// One more start with them is set up and waits for a restart.
+    var driverRetryWaits = false
     var driverNotice: DriverNotice?
     var driversLeftOut: DriversLeftOut?
     var administrator = true
@@ -122,7 +126,7 @@ enum PCAction {
     case retryGraphics
     /// Get what the cards need from their makers.
     case setUpCards, stopCards, restartForCards
-    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, useAllDrivers, readDriverNotice(Int)
+    case tryDriver(DriverFile), keepDriver(AddedDriver), removeDriver(AddedDriver), restartForDrivers, useAllDrivers, readDriverNotice(Int), retryDrivers
 }
 
 @MainActor
@@ -236,6 +240,8 @@ final class PCModel {
     var notAdded: NotAdded?
     /// The driver file somebody is looking at.
     var lookingAt: LookingAt?
+    /// The added driver that is being kept or removed right now. The service takes one request after the other.
+    var changingDriver: DriverChange?
     /// Set to a system's name to ask about restarting into it.
     var restartInto: String?
     /// Drivers that are switched off, by the part's name, and those that were off at the last start.

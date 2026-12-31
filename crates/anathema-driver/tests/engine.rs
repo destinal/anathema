@@ -137,10 +137,12 @@ impl World for Fake {
         self.asked.fetch_add(1, SeqCst);
         if self.accepts.load(SeqCst) && matches!(proof, Proof::Password { .. }) { Ok(()) } else { Err("password") }
     }
-    fn device(&self, _: &Path, ours: &[(String, PathBuf)]) -> Device {
+    fn device(&self, kext: &Path, ours: &[(String, PathBuf)]) -> Device {
         let shared: Vec<String> = self.shared.lock().unwrap().clone();
         assert!(shared.iter().all(|s| ours.iter().any(|(id, p)| id == s && p.is_dir())));
-        Device { fits: "unknown", name: None, shared }
+        // hardware this PC does not have
+        let fits = if kext.ends_with("AnathemaElsewhere.kext") { "no" } else { "unknown" };
+        Device { fits, name: None, shared }
     }
     fn in_use(&self) -> Option<Vec<String>> {
         while self.stuck.load(SeqCst) {
@@ -241,6 +243,13 @@ fn put_file(img: &Path, path: &str, data: &[u8]) {
     let fs = fatfs::FileSystem::new(f, fatfs::FsOptions::new()).unwrap();
     let _ = fs.root_dir().remove(path);
     fs.root_dir().create_file(path).unwrap().write_all(data).unwrap();
+    fs.unmount().unwrap();
+}
+
+fn drop_file(img: &Path, path: &str) {
+    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let fs = fatfs::FileSystem::new(f, fatfs::FsOptions::new()).unwrap();
+    fs.root_dir().remove(path).unwrap();
     fs.unmount().unwrap();
 }
 
@@ -887,7 +896,7 @@ fn a_power_cut_at_every_write() {
         let _ = fs::remove_dir_all(b);
         assert!(std::process::Command::new("cp").arg("-R").arg(a).arg(b).status().unwrap().success());
     };
-    let mut cuts = 0;
+    let (mut cuts, mut swept) = (0, 0);
     let steps: [(&str, &dyn Fn(&Sys) -> bool); 5] = [
         ("try", &|s| s.try_it(&k1)["ok"] == true),
         ("keep", &|s| s.e.keep(&ADMIN, "org.example.mine", &pw(), &mut |_| {}).is_ok()),
@@ -906,6 +915,7 @@ fn a_power_cut_at_every_write() {
         let back = || {
             copy(&saved, &dir);
             fs::copy(s.d.join("esp.saved"), &img).unwrap();
+            let _ = fs::remove_file(s.d.join("boot-space"));
             s.e.world.session.store(session, SeqCst);
             *s.e.world.args.lock().unwrap() = before.clone();
         };
@@ -931,6 +941,11 @@ fn a_power_cut_at_every_write() {
             }
             let r = s.try_it(&k1);
             assert!(r["ok"] == true || r["code"] == "refused" || r["code"] == "trial-running", "{what}, cut after {n}: {r}");
+            if r["ok"] == true {
+                let lost = anathema_fat::Fat::open(s.e.world.esp.open().unwrap()).unwrap().lost();
+                assert_eq!(lost, Ok(0), "{what}, cut after {n} of {all}: the space of a collection stays in use");
+                swept += 1;
+            }
             back();
         }
         s.power.store(i64::MAX, SeqCst);
@@ -939,7 +954,7 @@ fn a_power_cut_at_every_write() {
             s.restart(false);
         }
     }
-    assert!(cuts > 200, "{cuts}");
+    assert!(cuts > 200 && swept > 100, "{cuts}, {swept}");
 }
 #[test]
 fn archives() {
@@ -1770,10 +1785,19 @@ enum Went {
 
 /// A start as main.rs of the loader makes it, and what the service does in it. What was left out, for people.
 fn start(s: &Sys, went: Went) -> Vec<&'static str> {
+    start_after(s, None, went)
+}
+
+/// The panic of a driver of ours in the start before, as the kernel leaves it.
+fn panic_in(n: usize, kext: &str) -> String {
+    format!("panic(cpu 1 caller 0x{n:x}): test\n      Kernel Extensions in backtrace:\n         net.summyt.anathema.{kext}(1.0)[X]@0x1->0x2\n\nSystem uptime in nanoseconds: 9000000000\n")
+}
+
+fn start_after(s: &Sys, panic: Option<&str>, went: Went) -> Vec<&'static str> {
     s.power.store(i64::MAX, SeqCst);
     let (mut esp, mut log) = (LoaderEsp(s.img()), String::new());
     let how = if added::trial_waits(&mut esp) { panicloop::Start::Counted } else { panicloop::Start::Usual };
-    let out = panicloop::check(&mut esp, None, how, &mut log);
+    let out = panicloop::check(&mut esp, panic, how, &mut log);
     let a = if out.without_added() { None } else { added::choose(&mut esp, |x| matches!(tc::embedded(x), Ok(Some(_))), &mut log) };
     s.e.world.session.fetch_add(1, SeqCst);
     *s.e.world.args.lock().unwrap() = added::with_arg("-v", a.as_ref());
@@ -1835,6 +1859,35 @@ fn one_bad_start_is_one_without_the_drivers_and_a_second_one_ends_it() {
             assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
         }
         assert_eq!(line(s.e.use_all(&ADMIN))["code"], "all-in-use");
+    }
+}
+
+/// Two panics in a row in the same driver: only that one stays out, it is said once, and turning it on counts from none.
+#[test]
+fn a_driver_that_panics_twice_stays_off_until_it_is_turned_on() {
+    let s = system("safe-panics");
+    start(&s, Went::Good);
+    assert!(start(&s, Went::Good).is_empty());
+    for round in 0..2usize {
+        let text = |n: usize| panic_in(10 * round + n, "hda");
+        assert!(start(&s, Went::Hung).is_empty());
+        assert!(start_after(&s, Some(&text(1)), Went::Hung).is_empty());
+        for n in 0..3 {
+            let last = (n == 0).then(|| text(2));
+            assert_eq!(start_after(&s, last.as_deref(), Went::Good), ["sound"]);
+            let st = s.state();
+            assert!(st["left_out"]["why"] == "twice" && st["left_out"]["off"] == json!(["sound"]) && st["left_out"]["new"] == (n == 0), "{st}");
+            assert_eq!(st["left_out"]["added"], json!([]));
+            let said = words::left_out(&st["left_out"]).unwrap().1;
+            assert!(said.contains("the drivers for sound are the likely cause") && said.contains("anathema-driver use-all") && !said.contains("uses them again"), "{said}");
+            assert_eq!(words::window(&st).is_some(), n == 0);
+        }
+        assert_eq!(line(s.e.use_all(&ADMIN))["state"]["left_out"]["back"], true);
+        assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+        // one failed start is the first one again
+        assert!(start(&s, Went::Hung).is_empty());
+        assert!(start_after(&s, Some(&text(3)), Went::Good).is_empty());
+        assert!(start(&s, Went::Good).is_empty());
     }
 }
 
@@ -1936,6 +1989,78 @@ fn a_power_cut_while_a_start_is_closed_or_the_drivers_are_turned_on() {
         fs::copy(s.d.join("esp.saved"), &img).unwrap();
     }
     assert!(cuts >= 3, "{cuts}");
+}
+
+/// The loader left the new drivers out: the list says so for those this PC has hardware for, and the button sets up one
+/// more start, once.
+#[test]
+fn a_left_out_driver_gets_one_more_start() {
+    let s = system("again");
+    let (all, less) = collections(&s.d, "1.2", &[NEW_KEXT, ("AnathemaElsewhere", "net.summyt.anathema.elsewhere")]);
+    let names = |st: &Value| st["turned_off"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let retry = |p: &Peer, proof: &Proof| line(s.e.retry(p, proof, &mut |_| {}));
+    let esp = |f: &str| Boot(&s.e.world.esp).read(f).unwrap();
+
+    // never left out: no button, and asking does nothing
+    put_file(s.img(), USUAL, &all);
+    s.restart(false);
+    assert!(names(&s.state()).is_empty(), "{}", s.state());
+    assert_eq!(retry(&ADMIN, &pw())["code"], "nothing-left-out");
+
+    put_file(s.img(), USUAL, &less);
+    s.restart(false);
+    let st = s.state();
+    assert_eq!((names(&st), st["retry_waits"].clone(), st["restart_needed"].clone()), (vec!["AnathemaNew".to_string()], json!(false), json!(false)), "{st}");
+
+    // a driver of somebody else's on trial comes first
+    s.try_it(&s.mine("1.0"));
+    assert_eq!(retry(&ADMIN, &pw())["code"], "trial-running");
+    s.restart(false);
+    assert_eq!(retry(&ADMIN, &pw())["code"], "trial-running");
+    s.restart(false);
+    assert!(esp("anathema/update-pending").is_none());
+
+    // nobody gets past the checks, and nothing is written
+    let before = fs::read(s.img()).unwrap();
+    let asked = s.e.world.asked.load(SeqCst);
+    assert_eq!(retry(&Peer { uid: 502, admin: false, sandboxed: false }, &pw())["code"], "not-admin");
+    assert_eq!(s.e.world.asked.load(SeqCst), asked);
+    assert_eq!(retry(&ADMIN, &Proof::None)["code"], "password");
+    assert!(fs::read(s.img()).unwrap() == before);
+
+    // drivers that stay out after two panics come back with it: one of them may be what is tried
+    let starts = |s: &Sys| Boot(&s.e.world.esp).starts().unwrap().unwrap();
+    start(&s, Went::Good);
+    start(&s, Went::Hung);
+    start_after(&s, Some(&panic_in(1, "hda")), Went::Hung);
+    assert_eq!(start_after(&s, Some(&panic_in(2, "hda")), Went::Good), ["sound"]);
+    assert_eq!(starts(&s).stay_off(), ["sound"]);
+    // a try that can't be set up changes nothing about them
+    put_file(s.img(), "anathema/update-rolled-back", b"x");
+    assert_eq!(retry(&ADMIN, &pw())["code"], "no-boot-partition");
+    assert_eq!(starts(&s).stay_off(), ["sound"]);
+    drop_file(s.img(), "anathema/update-rolled-back");
+
+    let r = retry(&ADMIN, &pw());
+    assert!(starts(&s).stay_off().is_empty() && r["state"]["left_out"]["back"] == true, "{r}");
+    assert!(r["ok"] == true && r["state"]["retry_waits"] == true && r["state"]["restart_needed"] == true, "{r}");
+    assert!(names(&r["state"]).is_empty());
+    assert_eq!(esp(USUAL).unwrap(), all);
+    assert_eq!(esp("anathema/xkc.bin.prev").unwrap(), less);
+    let pending = String::from_utf8(esp("anathema/update-pending").unwrap()).unwrap();
+    assert!(pending.contains("\ntries=2\n") && pending.contains("\nnew-drivers=AnathemaNew (second try)\n"), "{pending}");
+    // a second press
+    assert_eq!(retry(&ADMIN, &pw())["code"], "update-waiting");
+    assert_eq!(esp("anathema/xkc.bin.prev").unwrap(), less);
+    // and adding a driver waits too
+    assert_eq!(s.try_it(&s.mine("2.0"))["code"], "update-waiting");
+    // the start on trial has them all, and one failed start after it is the first one
+    let (mut esp, mut log) = (LoaderEsp(s.img()), String::new());
+    assert!(!panicloop::check(&mut esp, None, panicloop::Start::Counted, &mut log).any());
+    drop_file(s.img(), "anathema/update-pending");
+    assert!(start_after(&s, Some(&panic_in(3, "hda")), Went::Hung).is_empty());
+    assert!(start_after(&s, Some(&panic_in(4, "hda")), Went::Good).is_empty());
+    assert!(start(&s, Went::Good).is_empty());
 }
 
 /// Two bad starts were made, the drivers stay out, and "use all" is asked for while something is wrong. An error means that

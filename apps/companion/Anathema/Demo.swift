@@ -185,7 +185,11 @@ final class DemoSource: PCSource {
         case .useAllDrivers:
             model.facts.driversLeftOut?.back = true
             model.facts.driverRestartNeeded = true
+        case .retryDrivers:
+            model.facts.turnedOffDrivers = []
+            model.facts.driverRetryWaits = true
         case .restartForDrivers:
+            model.facts.driverRetryWaits = false
             model.facts.driversLeftOut = nil
             model.facts.addedDrivers.removeAll { $0.state == .leaving || $0.state == .trying }
             for i in model.facts.addedDrivers.indices where model.facts.addedDrivers[i].state == .waiting { model.facts.addedDrivers[i].state = .trying }

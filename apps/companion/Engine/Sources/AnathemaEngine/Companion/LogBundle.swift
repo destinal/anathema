@@ -17,7 +17,7 @@ struct LogBundle: Equatable, Sendable {
 
     static let crashLimit = 1 << 20
 
-    /// `system` holds what the helper handed over (boot.log, installer.log), nil when it did not answer.
+    /// `system` holds what the helper handed over (boot.log, installer.log, panic.log after a kernel panic), nil when it did not answer.
     static func make(report: String, system: [String: Data]?, crashes: [URL], scrubber: Scrubber) -> LogBundle {
         var items = [LogItem(name: "hardware-report.txt", what: "The hardware report", text: report)]
         var missing: [String] = []
@@ -27,6 +27,10 @@ struct LogBundle: Equatable, Sendable {
             } else {
                 missing.append(system == nil ? "\(what) could not be read. Update the app in Updates, then try again." : "\(what) is not on this PC.")
             }
+        }
+        // no entry in `missing` without one: a PC that never had a kernel panic is what everybody wants
+        if let data = system?["panic.log"] {
+            items.append(LogItem(name: "kernel-panic.txt", what: "The last kernel panic", text: scrubber.clean(String(decoding: data, as: UTF8.self))))
         }
         var used = Set<String>()
         var unread = 0
@@ -65,10 +69,10 @@ struct SystemLogs: Sendable {
         while channel.now().timeIntervalSince(started) < timeout {
             if let data = try? Data(contentsOf: index), let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                o["request"] as? String == request.file.lastPathComponent {
-                defer { for name in ["boot.log", "installer.log", "index.json"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) } }
+                defer { for name in ["boot.log", "panic.log", "installer.log", "index.json"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) } }
                 guard o["read"] as? Bool == true else { return nil }
                 var out: [String: Data] = [:]
-                for name in o["files"] as? [String] ?? [] where name == "boot.log" || name == "installer.log" {
+                for name in o["files"] as? [String] ?? [] where ["boot.log", "panic.log", "installer.log"].contains(name) {
                     out[name] = try? Data(contentsOf: folder.appendingPathComponent(name))
                 }
                 return out

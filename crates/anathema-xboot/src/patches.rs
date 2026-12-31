@@ -241,11 +241,49 @@ pub struct AmdTopology {
     pub threads: u32,
     /// logical processors sharing one last level cache
     pub llc_threads: u32,
+    /// what the kernel divides by its own cores per package to get the threads of a core. `threads`, except where the
+    /// processor lists no caches: see `no_cache_leaf`
+    pub id_threads: u32,
 }
 
 impl AmdTopology {
     /// one core, one thread: every logical processor looks like its own package (\\anathema\\xamdflat)
-    pub const FLAT: AmdTopology = AmdTopology { cores: 1, threads: 1, llc_threads: 1 };
+    pub const FLAT: AmdTopology = AmdTopology { cores: 1, threads: 1, llc_threads: 1, id_threads: 1 };
+
+    /// A processor with nothing in leaf 0x8000001d: AMD's before that leaf, and a virtual machine that shows an intel
+    /// model with AMD's name on an AMD host (qemu's Haswell ends at 0x80000008). The kernel finds no cache there, never
+    /// gets to the place our cores per package are written to and takes 1. With `threads` over that 1 every thread would
+    /// be in one core, more than share the cache, and cpu_thread_alloc panics: "Zero divisor: topoParms.maxSharingLLC /
+    /// topoParms.nPThreadsPerCore". All ones is what fits: each logical processor has a cache of its own, as in `FLAT`,
+    /// but the package keeps its real counts.
+    fn no_cache_leaf(self) -> AmdTopology {
+        AmdTopology { llc_threads: 1, id_threads: 1, ..self }
+    }
+}
+
+/// The counts from the processor's own leaves. `cpuid(leaf, subleaf)` gives eax, ebx, ecx, edx.
+pub fn amd_topology_from_cpuid(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> AmdTopology {
+    let max = cpuid(0x8000_0000, 0)[0];
+    let threads = if max >= 0x8000_0008 { (cpuid(0x8000_0008, 0)[2] & 0xff) + 1 } else { 1 };
+    let per_core = if max >= 0x8000_001e { (cpuid(0x8000_001e, 0)[1] >> 8 & 0xff) + 1 } else { 1 };
+    // leaf 0x8000001d lists the caches like intel's leaf 4: take the one of the highest level
+    let (mut level, mut llc) = (0, None);
+    if max >= 0x8000_001d {
+        for i in 0..8 {
+            let eax = cpuid(0x8000_001d, i)[0];
+            if eax & 0x1f == 0 {
+                break;
+            }
+            if eax >> 5 & 7 >= level {
+                level = eax >> 5 & 7;
+                llc = Some((eax >> 14 & 0xfff) + 1);
+            }
+        }
+    }
+    match llc {
+        Some(llc) => amd_topology(threads, per_core, llc),
+        None => amd_topology(threads, per_core, 1).no_cache_leaf(),
+    }
 }
 
 /// Makes the counts consistent, so that none of the kernel's divisions can give zero.
@@ -256,7 +294,7 @@ pub fn amd_topology(threads: u32, per_core: u32, llc: u32) -> AmdTopology {
     let per_core = if threads % per_core.max(1) == 0 { per_core.max(1) } else { 1 };
     let llc = llc.clamp(1, threads);
     let llc_threads = if threads % llc == 0 && llc % per_core == 0 { llc } else { threads };
-    AmdTopology { cores: threads / per_core, threads, llc_threads }
+    AmdTopology { cores: threads / per_core, threads, llc_threads, id_threads: threads }
 }
 
 /// A patch whose replacement is made at boot.
@@ -306,7 +344,7 @@ pub fn amd_topology_patches(t: &AmdTopology) -> Vec<DynPatch> {
         DynPatch {
             va: 0xffff_ff80_003e_a5c2,
             expect: &[0x41, 0x8b, 0x86, 0xcc, 0x00, 0x00, 0x00],
-            replace: mov_imm(0xb8, t.threads, &[0x66, 0x90]),
+            replace: mov_imm(0xb8, t.id_threads, &[0x66, 0x90]),
             why: "cpu_thread_alloc: logical processors per package (cpuid's figure can be an id range)",
         },
         // apic ids have gaps on parts with several core complexes, which the check takes for extra processors
@@ -989,7 +1027,7 @@ pub const LOW_POWER_PATCHES: &[Patch] = &[
 
 /// The two reads of MSR 0x35 (core and thread count) in cpuid_set_info, replaced by counts from cpuid.
 pub fn core_count_patches(cores: u32, threads: u32) -> Vec<DynPatch> {
-    let t = AmdTopology { cores, threads, llc_threads: 1 };
+    let t = AmdTopology { cores, threads, llc_threads: 1, id_threads: threads };
     amd_topology_patches(&t).into_iter().filter(|p| p.why.contains("msr 0x35")).collect()
 }
 

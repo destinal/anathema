@@ -118,6 +118,8 @@ assets/AnathemaRGE.kext/Contents/Resources/rge-license	built tools/m27/kext/Anat
 assets/AnathemaRadeon.kext/Contents/Info.plist	built tools/m27/kext/AnathemaRadeon
 assets/AnathemaRadeon.kext/Contents/MacOS/AnathemaRadeon	built tools/m27/kext/AnathemaRadeon
 assets/AnathemaRadeon.kext/Contents/Resources/LICENSE.amdgpu	built tools/m27/kext/AnathemaRadeon
+assets/AnathemaXe.kext/Contents/Info.plist	built tools/m27/kext/AnathemaXe
+assets/AnathemaXe.kext/Contents/MacOS/AnathemaXe	built tools/m27/kext/AnathemaXe
 assets/AnathemaSandbox.kext/Contents/Info.plist	built tools/m27/kext/AnathemaSandbox
 assets/AnathemaSandbox.kext/Contents/MacOS/AnathemaSandbox	built tools/m27/kext/AnathemaSandbox
 assets/NVClean.kext/Contents/Info.plist	built tools/m27/kext/NVClean

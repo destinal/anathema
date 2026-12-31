@@ -18,6 +18,7 @@ struct DriversPage: View {
         @Bindable var model = model
         Form {
             news
+            turnedOff
             trial
             needs
             otherDrivers
@@ -70,15 +71,16 @@ struct DriversPage: View {
     @ViewBuilder private var trial: some View {
         if let driver = model.driverOnTrial {
             let trying = driver.state == .trying
+            let changing = model.changingDriver.flatMap { $0.id == driver.id ? $0 : nil }
             Section {
                 VStack(spacing: 14) {
                     HStack(spacing: 12) {
                         DriverTile(file: driver.file, size: 40)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(trying ? "Does “\(driver.file.name)” work?" : "“\(driver.file.name)” is ready to try").font(.headline)
-                            Text(!trying ? "Restart, and it's on for one start."
+                            Text(changing.map(\.step) ?? (!trying ? "Restart, and it's on for one start."
                                  : driver.unused ? "It isn't in use. \(driver.unusedWhy) If you do nothing, it's gone after the next restart."
-                                 : "It's on for this start only. If you do nothing, it's gone after the next restart.")
+                                 : "It's on for this start only. If you do nothing, it's gone after the next restart."))
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
@@ -90,11 +92,12 @@ struct DriversPage: View {
                                 .help("For the person who made it. Holds this PC's parts and versions, no names or serial numbers.")
                         }
                         Spacer()
-                        if model.facts.administrator { Button("Remove…") { removing = driver } }
+                        if changing != nil { ProgressView().controlSize(.small) }
+                        if model.facts.administrator { Button("Remove…") { removing = driver }.disabled(model.changingDriver != nil) }
                         if !model.facts.administrator {
                             Text("Only an administrator of this PC can add, keep or remove drivers.").foregroundStyle(.secondary)
                         } else if trying {
-                            Button("Keep It") { withAnimation { model.keepDriver(driver) } }.buttonStyle(.borderedProminent)
+                            Button("Keep It") { withAnimation { model.keepDriver(driver) } }.buttonStyle(.borderedProminent).disabled(model.changingDriver != nil)
                         } else {
                             AskButton(title: "Restart Now…", question: "Restart now?",
                                       about: "Save your work first. If the screen stays black, hold the power button until the PC turns off, then turn it on again. It starts without the driver then.", yes: "Restart") {
@@ -106,13 +109,45 @@ struct DriversPage: View {
                 }
                 .padding(.vertical, 6)
             }
-        } else if model.driversWaitForRestart {
+        } else if model.driversWaitForRestart && !model.facts.driverRetryWaits {
             Section {
                 Row(title: "Restart to finish", about: model.facts.addedDrivers.contains { $0.state == .leaving } ? "Then the driver is gone." : "Then your drivers are on again.",
                     symbol: "arrow.clockwise.circle.fill") {
                     AskButton(title: "Restart Now…", question: "Restart now?", about: "Save your work first.", yes: "Restart") { withAnimation { model.restartForDrivers() } }
                         .buttonStyle(.borderedProminent)
                 }
+            }
+        }
+    }
+
+    // MARK: Turned off after failed starts
+
+    private static let blackScreen = "If the screen stays black, hold the power button until the PC turns off, then turn it on again. It starts without the driver then."
+
+    @ViewBuilder private var turnedOff: some View {
+        let names = model.facts.turnedOffDrivers
+        if model.facts.driverRetryWaits {
+            Section {
+                Row(title: "Restart to try the driver again", about: "It's on for one start. If that one fails, it's turned off again.", symbol: "arrow.clockwise.circle.fill") {
+                    if model.facts.administrator {
+                        AskButton(title: "Restart Now…", question: "Restart now?", about: "Save your work first. " + Self.blackScreen, yes: "Restart") {
+                            withAnimation { model.restartForDrivers() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        } else if !names.isEmpty {
+            Section {
+                Row(title: names.map { "“\($0)”" }.formatted(.list(type: .and)) + (names.count == 1 ? " is turned off" : " are turned off"),
+                    about: "The last starts with \(names.count == 1 ? "it" : "them") failed.", symbol: "exclamationmark.triangle.fill", color: .orange) {
+                    if model.canChangeDrivers {
+                        Button("Try Again") { withAnimation { model.retryDrivers() } }.disabled(!idle)
+                    }
+                }
+            } footer: {
+                Text(model.facts.administrator ? "Try Again sets up one more start. You restart this PC for it. " + Self.blackScreen
+                     : "Only an administrator of this PC can try again.")
             }
         }
     }
@@ -308,16 +343,19 @@ private struct AddedRow: View {
     @Binding var removing: AddedDriver?
     @Environment(PCModel.self) private var model
     @State private var details = false
+    private var change: DriverChange? { model.changingDriver.flatMap { $0.id == driver.id ? $0 : nil } }
 
     var body: some View {
         HStack(spacing: 10) {
             DriverTile(file: driver.file, off: driver.state.isOff)
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(driver.file.name) \(driver.file.version)")
-                Text(driver.about).font(.subheadline).foregroundStyle(driver.state.isTrouble || driver.unused ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                if let step = change?.step { Text(step).font(.subheadline).foregroundStyle(.secondary) }
+                else { Text(driver.about).font(.subheadline).foregroundStyle(driver.state.isTrouble || driver.unused ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary)) }
             }
             Spacer()
-            if driver.state != .leaving, model.canChangeDrivers { Button("Remove…") { removing = driver } }
+            if change != nil { ProgressView().controlSize(.small) }
+            else if driver.state != .leaving, model.canChangeDrivers { Button("Remove…") { removing = driver }.disabled(model.changingDriver != nil) }
             Button("More about \(driver.file.name)", systemImage: "info.circle") { details = true }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).font(.title3)
         }
@@ -462,7 +500,7 @@ struct LeftOutNote: View {
         Section {
             Row(title: out.title, about: out.about, symbol: out.over ? "checkmark.circle.fill" : "exclamationmark.triangle.fill", color: out.over ? .green : .orange) {
                 if out.stay, !out.back, model.facts.administrator {
-                    Button("Turn On") { withAnimation { model.useAllDrivers() } }
+                    Button("Turn On") { withAnimation { model.useAllDrivers() } }.disabled(model.changingDriver != nil)
                 }
             }
         }

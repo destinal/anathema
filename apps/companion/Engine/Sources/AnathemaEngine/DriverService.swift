@@ -51,15 +51,19 @@ public struct DriverState: Decodable, Sendable, Equatable {
     }
     /// What this start does without, because starts before it went wrong.
     public struct LeftOut: Decodable, Sendable, Equatable {
-        /// `once`, `stay` (until somebody turns them on) or `panics`.
+        /// `once`, `stay` (until somebody turns them on), `panics`, `was`, or `twice` (only those in `off` are out).
         public var why: String
         public var drivers: [String]
+        /// Those that macOS stopped with twice in a row: out until somebody turns them on.
+        public var off: [String]?
         /// The names of the drivers a person added.
         public var added: [String]?
         public var new: Bool?
         /// They were turned on again, from the next restart.
         public var back: Bool?
     }
+    /// A new driver of Anathema that is out of the collection because the starts it was tried in failed.
+    public struct TurnedOff: Decodable, Sendable, Equatable { public var id, name: String }
     public var v: Int
     public var ready: Bool
     public var whyNot: String?
@@ -71,6 +75,10 @@ public struct DriverState: Decodable, Sendable, Equatable {
     public var session: String?
     public var builtin: [BuiltIn]?
     public var leftOut: LeftOut?
+    /// Drivers of Anathema that are turned off because the last starts failed.
+    public var turnedOff: [TurnedOff]?
+    /// One more start with them is set up.
+    public var retryWaits: Bool?
 
     /// The state inside the answer to `try`, `keep`, `remove` or `cancel`.
     public static func parse(answer: Data) -> DriverState? {
@@ -99,6 +107,7 @@ public struct DriverState: Decodable, Sendable, Equatable {
         state.builtin = state.builtin?.map { var b = $0; b.name = shown(b.name); b.version = shown(b.version); return b }
         let noticed = state.notice?.name.map(shown)
         state.notice?.name = noticed
+        state.turnedOff = state.turnedOff?.map { var l = $0; l.name = shown(l.name); return l }
         let others = state.notice?.more?.map(shown)
         state.notice?.more = others
         let sitting = state.leftOut?.added?.map(shown)
@@ -122,6 +131,26 @@ public struct DriverCheck: Decodable, Sendable, Equatable {
     public var device: String?
     public var warnings: [String]
     public var size: Int64?
+
+    private enum CodingKeys: String, CodingKey { case sha256, drivers, maker, refused, replaces, fitsThisPc, device, warnings, size }
+
+    /// Of a file that could not even be unpacked the service says only why. Every other answer has to be whole.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let refused = try c.decodeIfPresent(DriverRefused.self, forKey: .refused)
+        self.refused = refused
+        func value<T: Decodable>(_ key: CodingKeys, unread: T) throws -> T {
+            refused == nil ? try c.decode(T.self, forKey: key) : try c.decodeIfPresent(T.self, forKey: key) ?? unread
+        }
+        sha256 = try value(.sha256, unread: "")
+        drivers = try value(.drivers, unread: [])
+        maker = try value(.maker, unread: DriverMaker(anathema: false, signer: nil))
+        replaces = try value(.replaces, unread: [])
+        fitsThisPc = try value(.fitsThisPc, unread: "unknown")
+        warnings = try value(.warnings, unread: [])
+        device = try c.decodeIfPresent(String.self, forKey: .device)
+        size = try c.decodeIfPresent(Int64.self, forKey: .size)
+    }
 
     public static func parse(_ data: Data) -> DriverCheck? {
         guard var check = try? DriverService.decoder.decode(DriverCheck.self, from: data) else { return nil }

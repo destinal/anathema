@@ -1,4 +1,4 @@
-//! `export-logs`: hands the start log and the install log, which live on the boot partition, to the account that
+//! `export-logs`: hands the start log, the last kernel panic and the install log, which live on the boot partition, to the account that
 //! asked. Only the helper can read that partition. Personal values are cut out (`clean.rs`) before anything is written
 //! where another account than root can read it. The copies belong to the asking account and the app removes them.
 
@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Where each log is on the boot partition, and the name it gets.
-const LOGS: [(&str, &str); 2] = [("anathema/boot.log", "boot.log"), ("anathema-install-log/installer.log", "installer.log")];
+const LOGS: [(&str, &str); 3] = [("anathema/boot.log", "boot.log"), ("anathema/panic.txt", "panic.log"), ("anathema-install-log/installer.log", "installer.log")];
 /// Only the end of a longer log is kept: that is where the trouble is.
 const MAX: u64 = 2 << 20;
 /// Written last: the app waits for it.
