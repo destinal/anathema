@@ -34,7 +34,9 @@ This list is checked by a test against `crates/anathema-core/data/kexts.json`, t
 | Realtek 2.5 and 5 gigabit: RTL8125, RTL8126, Killer E3000 | AnathemaRGE | Works on a real PC | An earlier version, on one RTL8125B board, at 1 gigabit. 2.5 gigabit and the other chips only on models. |
 | Intel 2.5 gigabit: I225, I226 | AnathemaIGC | Tried on a model only | |
 | Killer E2200 to E2500, Atheros AR816x, AR817x | AnathemaALC | Tried on a model only | Marked "New". |
+| Atheros AR8131, AR8132, AR8151, AR8152 | AnathemaALC | Tried on a model only | Marked "New", not proven on real hardware. There is no model of these chips: their code ran on the AR8171 model with their number. |
 | Broadcom BCM57765 family | AnathemaBGE | Tried on a model only | Marked "New". |
+| Older Broadcom, BCM5721 to BCM57790 | AnathemaBGE | Tried on a model only | Marked "New", not proven on real hardware. There is no model of these chips: their code ran on the BCM57766 model with their number. Not driven: BCM5906 and the server chips BCM5717 to 5720, 5725, 5727, 5761, 5762. |
 | Aquantia 2.5 to 10 gigabit | AnathemaAQ | Tried on a model only | Marked "New". |
 | Intel 10 gigabit: 82599, X540, X550 | AnathemaIX | Tried on a model only | Marked "New". |
 | Marvell Yukon 2 | AnathemaMSK | Tried on a model only | Marked "New". |
@@ -199,11 +201,11 @@ The rest of this section is about building a stick by hand. On Linux, [portable 
 | Controller family | Included with networking or additional flag |
 | --- | --- |
 | Intel 82540EM, 82574L, I217 through I219, I210 and I350 | [AnathemaEM](../tools/m27/kext/AnathemaEM/) by default. `M27_NET_GBE=1` selects the older [AnathemaGbE](../tools/m27/drivers/handoff/ethernet.md) for its smaller set of chips. |
-| Broadcom BCM57765 family and Aquantia AQC107/AQC113 | AnathemaBGE and AnathemaAQ by default |
+| Broadcom BCM57765 family, BCM5721 to BCM57790 and Aquantia AQC107/AQC113 | AnathemaBGE and AnathemaAQ by default |
 | Intel I225/I226 or 82599/X540/X550 | `M27_NET_IGC=1` or `M27_NET_IX=1`, respectively |
 | Realtek RTL8111/8168 | `M27_NET_RE=1` |
 | Realtek RTL8125A/B/BP/D, RTL8126 or Killer E3000 | none on a stick you build yourself, it's in by default; a published installer has it only if its release carries `AnathemaRGE.kext` (AnathemaRGE; one real RTL8125B board: link at 1 Gbit, about 31 MB without an error, by aiyan's side's reading of its report; 2.5 Gbit and the other chips only ran in QEMU or not at all, please [test it](ethernet-test.md)); `M27_NET_RGE=0` leaves it out |
-| Atheros AR816x/817x or Marvell Yukon-2 | `M27_NET_ALC=1` or `M27_NET_MSK=1`, respectively |
+| Atheros AR813x/815x/816x/817x or Marvell Yukon-2 | `M27_NET_ALC=1` or `M27_NET_MSK=1`, respectively |
 | USB ASIX AX88179 or Realtek RTL8153/8156 | `M27_NET_AXEN=1` or `M27_NET_URE=1`, respectively |
 
 The Dell's older image lacked the project driver for its I217-LM. That controller still needs a physical test. See the [QEMU device notes](qemu-patches.md) for the scope of emulation.

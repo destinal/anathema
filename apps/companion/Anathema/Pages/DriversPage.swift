@@ -138,11 +138,13 @@ struct DriversPage: View {
                 }
             }
         } else if !names.isEmpty {
+            let change = model.changingDriver.flatMap { $0.id == DriverChange.retry ? $0 : nil }
             Section {
                 Row(title: names.map { "“\($0)”" }.formatted(.list(type: .and)) + (names.count == 1 ? " is turned off" : " are turned off"),
-                    about: "The last starts with \(names.count == 1 ? "it" : "them") failed.", symbol: "exclamationmark.triangle.fill", color: .orange) {
+                    about: change?.step ?? "The last starts with \(names.count == 1 ? "it" : "them") failed.", symbol: "exclamationmark.triangle.fill", color: .orange) {
                     if model.canChangeDrivers {
-                        Button("Try Again") { withAnimation { model.retryDrivers() } }.disabled(!idle)
+                        if change != nil { ProgressView().controlSize(.small) }
+                        Button("Try Again") { withAnimation { model.retryDrivers() } }.disabled(!idle || model.changingDriver != nil)
                     }
                 }
             } footer: {
@@ -501,6 +503,15 @@ struct LeftOutNote: View {
             Row(title: out.title, about: out.about, symbol: out.over ? "checkmark.circle.fill" : "exclamationmark.triangle.fill", color: out.over ? .green : .orange) {
                 if out.stay, !out.back, model.facts.administrator {
                     Button("Turn On") { withAnimation { model.useAllDrivers() } }.disabled(model.changingDriver != nil)
+                }
+            }
+            if out.back {
+                ForEach(out.stayOff) { driver in
+                    if let again = model.tryingAgain(driver) {
+                        Row(title: "“\(driver.file.name)” is still off", about: "Turning on didn't bring it back.", symbol: "puzzlepiece.extension", color: .orange) {
+                            Button("Try Again…", action: again)
+                        }
+                    }
                 }
             }
         }

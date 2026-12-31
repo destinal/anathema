@@ -561,7 +561,7 @@ From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (s
 - `tools/m27/kext/AnathemaIX/AnathemaIX.cpp`: ported from `sys/dev/pci/if_ix.c` 1.231 (BSD-3-Clause, Intel
   Corporation).
 
-## OpenBSD bge(4) and brgphy(4) (AnathemaBGE, Broadcom BCM57765-family Ethernet)
+## OpenBSD bge(4) and brgphy(4) (AnathemaBGE, Broadcom PCI Express gigabit Ethernet)
 
 From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (see
 `tools/m27/kext/AnathemaBGE/README.md`):
@@ -701,10 +701,10 @@ These files are needed by various models of rge(4) devices.
 
 ## FreeBSD alc(4) and atphy(4) (AnathemaALC)
 
-`tools/m27/kext/AnathemaALC/` is a port of FreeBSD's alc(4) driver for the Qualcomm Atheros AR816x/AR817x and Killer
+`tools/m27/kext/AnathemaALC/` is a port of FreeBSD's alc(4) driver for the Atheros AR813x/AR815x, Qualcomm Atheros AR816x/AR817x and Killer
 E2200/E2400/E2500 Ethernet controllers, from FreeBSD src (https://github.com/freebsd/freebsd-src, commit
 6f20030f51e890ae2bf653ec420bb57d91e2bcaa). `alc/if_alcreg.h` is FreeBSD's `sys/dev/alc/if_alcreg.h`, unmodified;
-`AnathemaALC.cpp` follows `sys/dev/alc/if_alc.c` and `if_alcvar.h` (the AR816x paths) and, for the PHY, the parts of
+`AnathemaALC.cpp` follows `sys/dev/alc/if_alc.c` and `if_alcvar.h` and, for the PHY, the parts of
 `sys/dev/mii/atphy.c` and `atphyreg.h` alc(4) relies on. All four files are BSD-2-Clause; their notices are kept in
 the files.
 

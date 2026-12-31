@@ -27,6 +27,16 @@ final class IssueTests: XCTestCase {
         URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "body" }?.value ?? ""
     }
 
+    func testACrashReportsNameLosesTheComputersNameAndKeepsTheNumber() {
+        let me = Scrubber(users: ["jdoe", "Jane Quimby"], computers: ["Janes-Mac-Pro"], serials: ["C02ZX9ABCDEF"], networks: ["Doe Family 5G"])
+        XCTAssertEqual(me.cleanName("Kernel_2026-12-09-224012_Janes-Mac-Pro.panic"), "Kernel_2026-12-09-224012.panic")
+        XCTAssertEqual(me.cleanName("Finder-2026-12-10-091500.Other-PC.ips"), "Finder-2026-12-10-091500.ips")
+        XCTAssertEqual(me.cleanName("Finder-2026-12-10-091500.ips"), "Finder-2026-12-10-091500.ips")
+        // two crashes in one second
+        XCTAssertEqual(me.cleanName("Weather-2026-12-10-091500.000.ips"), "Weather-2026-12-10-091500.000.ips")
+        XCTAssertEqual(me.cleanName("Weather-2026-12-10-091500.0002.ips"), "Weather-2026-12-10-091500.0002.ips")
+    }
+
     func testTheReportIsInTheAddressAsItWasShown() throws {
         let text = "sound & more + less\nline two"
         let issue = try XCTUnwrap(PCReport.issue(text))

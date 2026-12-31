@@ -150,6 +150,8 @@ struct DriverFile: Identifiable, Equatable {
 }
 
 struct DriverChange: Equatable {
+    /// Trying our own turned-off drivers again: no one row of the added ones.
+    static let retry = "retry"
     /// The added driver's id.
     let id: String
     /// What happens at the moment, in words.
@@ -342,6 +344,27 @@ extension PCModel {
         }
     }
 
+    /// How an added driver that is off is tried again: as the one the list has now, or from what was added. Either way
+    /// the person sees what it is and adds it themselves. None when a listed one isn't in the list.
+    func tryingAgain(_ driver: AddedDriver) -> (() -> Void)? {
+        guard canAddDrivers, driverOnTrial == nil, changingDriver == nil else { return nil }
+        if let offer = offers(withTest: true).first(where: { $0.driver.file == driver.file.fileName }) {
+            return can(.tryListed) ? { self.look(at: offer) } : nil
+        }
+        guard !driver.file.fromAnathema else { return nil }
+        return {
+            switch self.lookingAt {
+            case .reading, .adding, .ready: return
+            default: break
+            }
+            self.lookingAt = .reading(driver.file.name)
+            Task {
+                let file = await self.source.inspect(again: driver)
+                self.found(file)
+            }
+        }
+    }
+
     /// What came of looking at a file or an offer.
     private func found(_ file: DriverFile) {
         // the page stops offering what can't be done now
@@ -365,7 +388,7 @@ extension PCModel {
     func removeDriver(_ driver: AddedDriver) { if changingDriver == nil { source.perform(.removeDriver(driver), on: self) } }
     func useAllDrivers() { if changingDriver == nil { source.perform(.useAllDrivers, on: self) } }
     func restartForDrivers() { source.perform(.restartForDrivers, on: self) }
-    func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
+    func retryDrivers() { if canChangeDrivers, driverOnTrial == nil, changingDriver == nil, !facts.turnedOffDrivers.isEmpty { source.perform(.retryDrivers, on: self) } }
     func readDriverNotice() {
         guard let notice = facts.driverNotice else { return }
         source.perform(.readDriverNotice(notice.n), on: self)
@@ -394,6 +417,8 @@ struct DriversLeftOut: Equatable {
     var off: [String] = []
     var added: [String] = []
     var back = false
+    /// Added drivers that turning on doesn't bring back.
+    var stayOff: [AddedDriver] = []
 
     /// Some stay off until a person turns them on.
     var stay: Bool { why == "stay" || !off.isEmpty }
@@ -407,7 +432,11 @@ struct DriversLeftOut: Equatable {
         func listed(_ names: [String]) -> String { names.formatted(.list(type: .and).locale(Locale(identifier: "en_US"))) }
         var what = listed(why == "stay" ? drivers : drivers.filter { !off.contains($0) })
         if !added.isEmpty { what += ". It is also without \(added.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))), which you added" }
-        if back { return "Restart, and all drivers are used again." }
+        if back {
+            if stayOff.isEmpty { return "Restart, and all drivers are used again." }
+            let names = stayOff.map { "“\($0.file.name)”" }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+            return "Restart, and the other drivers are used again. \(names), which you added, \(stayOff.count == 1 ? "stays" : "stay") off: this PC had trouble with \(stayOff.count == 1 ? "it" : "them")."
+        }
         let more = off.isEmpty || why == "stay" ? "" : " The drivers for \(listed(off)) stay off until you turn them on."
         if why == "twice" { return "macOS stopped more than once while it was starting, and the drivers for \(listed(off)) are the likely cause. They are off until you turn them on. Everything else is in use." }
         let text = switch why {

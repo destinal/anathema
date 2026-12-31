@@ -370,6 +370,29 @@ nonisolated private final class Steps: @unchecked Sendable {
         #expect(RealSource.changeStep("writing") == RealSource.step("writing"))
     }
 
+    @Test func tryingAgainWaitsAndSaysHowFarItIs() async throws {
+        let file = DriverFile(name: "Mine", identifier: "org.mine", version: "1", fileName: "m.zip", maker: nil, bytes: 1, verdict: .unknown)
+        let kept = AddedDriver(file: file, state: .kept, added: .now)
+        let fake = FakeService(answer: Data((#"{"progress":"building"}"# + "\n").utf8), health: .holds)
+        let model = PCModel(source: source(fake.service))
+        model.facts.administrator = true
+        model.facts.turnedOffDrivers = ["AMD Radeon Graphics"]
+        // not while a driver is kept or removed
+        model.changingDriver = DriverChange(id: kept.id, step: "One moment.")
+        model.retryDrivers()
+        #expect(model.changingDriver?.id == kept.id)
+        model.changingDriver = nil
+        model.retryDrivers()
+        #expect(model.changingDriver == DriverChange(id: DriverChange.retry, step: "One moment."))
+        await until("the step") { model.changingDriver?.step == RealSource.step("building") }
+        // and nothing else while it runs
+        model.removeDriver(kept)
+        model.retryDrivers()
+        #expect(model.changingDriver?.id == DriverChange.retry)
+        fake.letGo()
+        await until("the end") { model.changingDriver == nil }
+    }
+
     @Test func aFileThatIsNoDriverIsNotSent() async throws {
         let text = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).txt")
         try Data("hello".utf8).write(to: text)
@@ -396,6 +419,7 @@ nonisolated private final class Steps: @unchecked Sendable {
         var service = service
         service.stateFile = samples.appending(path: "state-none.json")
         let real = source(service)
+        real.serviceGrace = .zero
         real.getDrivers = { release }
         real.hardware = {
             var pc = PCHardware()
@@ -561,6 +585,14 @@ nonisolated private final class Steps: @unchecked Sendable {
         await none.openDrivers()
         #expect(none.facts.noDriverService && none.facts.driversNotReady == nil)
         #expect(none.facts.driverOffers != nil && !none.offersTestSwitch)
+    }
+
+    @Test func aServiceThatComesUpLaterIsNotCalledSilent() async {
+        let looks = Steps()
+        let late: @Sendable () async -> Bool = { looks.add("look"); return looks.seen.count == 3 }
+        #expect(await answersWithin(.seconds(5), every: .milliseconds(10), late))
+        #expect(looks.seen.count == 3)
+        #expect(await !answersWithin(.milliseconds(50), every: .milliseconds(10)) { false })
     }
 
     /// It can stop answering while the page is open.

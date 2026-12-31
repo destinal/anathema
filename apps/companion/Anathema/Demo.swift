@@ -110,6 +110,11 @@ final class DemoSource: PCSource {
         return file
     }
 
+    func inspect(again driver: AddedDriver) async -> DriverFile {
+        try? await Task.sleep(for: .milliseconds(700))
+        return driver.file
+    }
+
     func inspect(_ url: URL) async -> DriverFile {
         try? await Task.sleep(for: .milliseconds(700))
         return Self.driverFiles.first { $0.fileName == url.lastPathComponent }
