@@ -1,6 +1,6 @@
 # hasvk for macOS over AnathemaGPU
 
-Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW: `patches/`, twenty-four commits on Mesa `6ba18df` (Mesa's MIT licence; `git am patches/*`). Each builds for Linux.
+Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW: `patches/`, twenty-six commits on Mesa `6ba18df` (Mesa's MIT licence; `git am patches/*`; 0025 to 0029 are for another chip and not here). Each builds for Linux.
 
 | Patches | What | Of use to Mesa itself |
 |---|---|---|
@@ -16,6 +16,8 @@ Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW
 | 0022 | `VK_KHR_dynamic_rendering_local_read`: framebuffer fetch in the Metal layer. Without it the lock screen's clock, the Dock's calendar icon and the widgets' contents were missing | yes |
 | 0023 | The stencil shadow follows a global barrier inside a rendering: this chip can't sample stencil itself, and a program that read back the stencil it had just drawn got the old value (9 `local_read` conformance cases) | yes |
 | 0024 | Subgroup arithmetic on Gfx7, made of ballots and shuffles; hasvk offered none, and a program for subgroups of 32 hung when two of them went different ways | yes |
+| 0030 | `vkCmdDispatchBase` without groups sends no walker on Gfx8 either; on Haswell nothing changes (0002) | yes |
+| 0031 | Waits end with `VK_ERROR_DEVICE_LOST` when the device is lost: a job refused on Mesa's own submit thread left whoever waited for it asleep for ever | yes |
 
 ## State, 2026-12-23: runs in macOS 27.3 on a real HD 4600
 
@@ -57,5 +59,5 @@ lowered operation with NIR's own constant folding.
 ## Tests
 
 `standin/` answers the Anathema backend's IOKit calls on Linux's i915, with every bound buffer pinned at its address, and refuses batches that AnathemaHSW's parser would (`checkbatch.h`); `HSW_DUMP=DIR` keeps the batches for
-AnathemaHSW's `tests/parse_files.cpp`. `test/fulltest` fills the address space and the pools, `test/pipe` builds one pipeline from a fragment shader file, on the fake device, too; `BDA=1 test/pair`: a draw that reads memory right after one that reads none (patch 0014 hashed the binding table before its own entry was in it: 21 of 21 jobs wrong without the hash made anew, 0 with it, in macOS on the chip; glyphs in Safari's pages were missing). `test/gather` and `test/smallload` compare gathers and loads with values from the CPU, `test/vkspin` draws turning cubes and prints a sum of all frames. `cts/runlist.sh` runs a list of conformance cases (a crash costs one case).
+AnathemaHSW's `tests/parse_files.cpp`. `test/fulltest` fills the address space and the pools, `test/pipe` builds one pipeline from a fragment shader file, on the fake device, too; `BDA=1 test/pair`: a draw that reads memory right after one that reads none (patch 0014 hashed the binding table before its own entry was in it: 21 of 21 jobs wrong without the hash made anew, 0 with it, in macOS on the chip; glyphs in Safari's pages were missing). `test/gather` and `test/smallload` compare gathers and loads with values from the CPU, `test/vkspin` draws turning cubes and prints a sum of all frames. `test/empty zero` sends every kind of dispatch without groups; `HSW_REFUSE=2 test/empty lost fence|idle|sem|thread`: the stand-in refuses a job, and every wait must end with VK_ERROR_DEVICE_LOST (without 0031 `sem` and `thread` wait for ever). `HSW_CONNS=8`: a limit on a program's connections. `cts/runlist.sh` runs a list of conformance cases (a crash costs one case).
 The macOS build needs `mesa_clc` and `vtn_bindgen2` from the same Mesa tree: with older ones some copies abort in `nir_validate_shader`.

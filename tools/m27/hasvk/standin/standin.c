@@ -61,8 +61,10 @@ int IOServiceOpen(unsigned s, unsigned t, uint32_t type, unsigned *out)
 	if (!once) once = true, atexit(stat_);
 	int i = 1;
 	while (i < MAXCONN && conns[i].used) i++;
+	const char *lim = getenv("HSW_CONNS"); int open = 0;       /* HSW_CONNS=N: so many connections for the program, as the kext's AGPU_CONNECTIONS */
+	for (int k = 1; k < MAXCONN; k++) open += conns[k].used;
 	int rc = kIOReturnNoResources;
-	if (i < MAXCONN) {
+	if (i < MAXCONN && (!lim || open < atoi(lim))) {
 		struct Conn *c = &conns[i];
 		*c = (struct Conn){ .used = true, .fd = openNode() };
 		struct drm_i915_gem_context_create cc = {0};
@@ -330,6 +332,11 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 				if (left) { if (--left) rc = kIOReturnBusy; }
 				else if (!(++calls % busyEvery)) { left = 1 + ++busy % 8; rc = kIOReturnBusy; if (!(busy & (busy - 1))) fprintf(stderr, "standin: busy %lu\n", busy); }
 			}
+		}
+		{       /* HSW_REFUSE=N: the Nth job is refused as the kernel refuses a batch: an error, nothing run, no sync signalled, the channel still good */
+			static int refuse = -1; static int jobs;
+			if (refuse < 0) { const char *v = getenv("HSW_REFUSE"); refuse = v ? atoi(v) : 0; }
+			if (!rc && refuse && ++jobs == refuse) { fprintf(stderr, "standin: job %d refused as asked\n", jobs); rc = kIOReturnBadArgument; nBad++; }
 		}
 		for (uint32_t k = 0; !rc && k < e->push_count; k++) rc = submit(c, &p[k], e, !k, k + 1 == e->push_count);
 		pthread_mutex_unlock(&sm);
