@@ -33,6 +33,13 @@ if [ -z "${SPIRV_HEADERS:-}" ]; then
 fi
 mkdir -p "$OUT/obj"
 MARK=$(bash "$here/mark.sh")
+# for trying a changed layer under a kext that is already installed: ANA_TEST_MARK=<that kext's mark>. Nothing checks then that the two halves
+# fit, so it is never for users (assets.sh refuses it)
+if [ -n "${ANA_TEST_MARK:-}" ]; then
+	[[ $ANA_TEST_MARK =~ ^[0-9a-f]{16}$ ]] || { echo "ANA_TEST_MARK is not a mark of 16 hex digits: $ANA_TEST_MARK" >&2; exit 1; }
+	echo "WARNING: TEST BUILD, marked $ANA_TEST_MARK; these sources are $MARK" >&2
+	MARK=$ANA_TEST_MARK
+fi
 T="-target x86_64-apple-macos15 -isysroot $SDK -DANA_METAL_MARK=\"$MARK\""
 # headers with assertions put their own path into the program: no folder of the builder's in what people get
 [ -z "${SHARED_TEST:-}" ] || T="$T -DANA_SHARED_TEST" # the shared file on the processor's driver too, short stages (tests of its checks); never for users

@@ -12,6 +12,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 dir=${1:?usage: assets.sh DIR}
+[ -z "${ANA_TEST_MARK:-}" ] || { echo "assets.sh: ANA_TEST_MARK is set: a layer with a borrowed mark is for tests, never for users" >&2; exit 1; }
 mkdir -p "$dir"
 dir=$(realpath "$dir")
 W=${WORK:-$HOME/m27}
