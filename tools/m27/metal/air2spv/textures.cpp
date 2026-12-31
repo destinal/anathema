@@ -312,7 +312,24 @@ Translator::Source Translator::sourceOf(const Value *v, const char *role)
 		s.null = true;
 		return s;
 	}
-	throw Unsupported(std::string("a ") + (role + 4) + " that is not straight from an argument, on a device without descriptor indexing");
+	std::string how = "that is not straight from an argument";
+	if (auto *l = dyn_cast<LoadInst>(v)) { // out of an argument buffer: the layer reads the handle when it encodes
+		HandleMemory m;
+		if (handleMemory(DL, l, m) && isArgumentMemory(m.buffer, roles)) {
+			if (!m.step && !m.whole && m.offset >= 0 && m.offset % 8 == 0 && m.offset <= INT32_MAX) {
+				s.buffer = (int)cast<ConstantInt>(cast<ConstantAsMetadata>(roles[m.buffer->getArgNo()].keys.at("air.location_index")[0])->getValue())->getZExtValue();
+				s.offset = (uint32_t)m.offset;
+				return s;
+			}
+			how = "from an argument buffer, at a place that its declaration does not bound";
+		} else if (const Value *p = getUnderlyingObject(l->getPointerOperand(), 0); isa<LoadInst>(p))
+			how = "from an argument buffer that another buffer points to";
+		else if (isa<SelectInst>(p) || isa<PHINode>(p))
+			how = "from one of several places in memory";
+		else if (isa<AllocaInst>(p))
+			how = "from an array in thread memory";
+	}
+	throw Unsupported(std::string("a ") + (role + 4) + " " + how + ", on a device without descriptor indexing");
 }
 
 // the variable of one fixed descriptor, loaded; the same descriptor may be seen through several image types
@@ -320,7 +337,7 @@ Id Translator::fixedDescriptor(Binding want, Id type)
 {
 	auto same = [&](const Binding &x) {
 		return x.kind == want.kind && x.index == want.index && x.level == want.level && x.variant == want.variant &&
-		       x.constSampler == want.constSampler && x.defaultSampler == want.defaultSampler;
+		       x.constSampler == want.constSampler && x.defaultSampler == want.defaultSampler && x.buffer == want.buffer && x.offset == want.offset;
 	};
 	auto it = std::find_if(info.bindings.begin(), info.bindings.end(), same);
 	if (it == info.bindings.end()) {
@@ -344,6 +361,7 @@ Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::strin
 		Binding want;
 		want.kind = texelBuffer ? (storage ? Binding::StorageTexel : Binding::UniformTexel) : storage ? Binding::Storage : Binding::Sampled;
 		want.index = texSrc.null ? ANA_MAX_TEXTURES : (uint32_t)texSrc.slot; // past the last slot: always a null descriptor
+		if (texSrc.buffer >= 0) want.index = 0, want.buffer = texSrc.buffer, want.offset = texSrc.offset;
 		want.level = level ? texLevel : 0;
 		return fixedDescriptor(want, imageType);
 	}
@@ -380,6 +398,7 @@ Id Translator::loadSampler(Id handle, uint32_t variant, bool nonUniform)
 		want.constSampler = smpSrc.constant >= 0;
 		want.defaultSampler = smpSrc.null;
 		want.index = smpSrc.null ? 0 : (uint32_t)(want.constSampler ? smpSrc.constant : smpSrc.slot);
+		if (smpSrc.buffer >= 0) want.index = 0, want.buffer = smpSrc.buffer, want.offset = smpSrc.offset;
 		want.variant = variant;
 		return fixedDescriptor(want, ts);
 	}

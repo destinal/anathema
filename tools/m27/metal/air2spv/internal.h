@@ -50,6 +50,18 @@ unsigned mergeCalls(llvm::Module &M, llvm::Function &F, const std::vector<ArgRol
 unsigned unflow(llvm::Function &F);
 
 // picks.cpp: operations on textures and samplers chosen at run time become one copy per choice; returns how many did
+// a texture or sampler loaded out of a buffer argument: which one and where in it. The part known here, then what is added at run time
+struct HandleMemory {
+	llvm::Argument *buffer = nullptr;
+	int64_t offset = 0;
+	uint64_t step = 0;     // what the part added at run time is a multiple of, 0: nothing is added
+	uint64_t largest = 0;  // the largest step
+	bool back = false;     // an index was counted down: the known part may lie before the array meant
+	bool whole = false;    // the place in the buffer cannot be bounded by the type it was declared with
+};
+bool handleMemory(const llvm::DataLayout &DL, const llvm::LoadInst *l, HandleMemory &m);
+bool isArgumentMemory(const llvm::Argument *a, const std::vector<ArgRole> &roles);
+void argMembers(const llvm::MDNode *n, uint32_t off, uint32_t id, std::vector<ArgMember> &out, unsigned depth);
 unsigned lowerPicks(llvm::Module &M, llvm::Function &F, const std::vector<ArgRole> &roles, bool fragment);
 
 class Translator {
@@ -113,6 +125,8 @@ public:
 		int slot = -1;      // [[texture(n)]] or [[sampler(n)]]
 		int constant = -1;  // position in KernelInfo::constSamplers
 		bool null = false;  // no texture; the default sampler
+		int buffer = -1;    // [[buffer(n)]]: the handle is in this buffer, at offset
+		uint32_t offset = 0;
 	};
 	Source texSrc, smpSrc;
 	uint32_t texLevel = 0; // the constant level of a write

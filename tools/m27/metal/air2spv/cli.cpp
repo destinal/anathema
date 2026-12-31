@@ -170,7 +170,7 @@ int main(int argc, char **argv)
 			for (size_t i = 0; i < ki.bindings.size(); i++) {
 				auto &x = ki.bindings[i];
 				j << (i ? "," : "") << "{\"binding\":" << x.binding << ",\"kind\":" << (int)x.kind << ",\"index\":" << x.index << ",\"level\":" << x.level
-				  << ",\"variant\":" << x.variant << ",\"const\":" << x.constSampler << ",\"default\":" << x.defaultSampler << "}";
+				  << ",\"variant\":" << x.variant << ",\"const\":" << x.constSampler << ",\"default\":" << x.defaultSampler << ",\"buffer\":" << x.buffer << ",\"offset\":" << x.offset << "}";
 			}
 			j << "]";
 		}
@@ -182,7 +182,7 @@ int main(int argc, char **argv)
 			for (auto &c : ki.constSamplers)
 				t << "constsampler " << c.minFilter << " " << c.magFilter << " " << c.mipFilter << " " << c.sAddress << " " << c.tAddress << " " << c.rAddress << " " << c.compare << "\n";
 			for (auto &x : ki.bindings)
-				t << "binding " << x.binding << " " << (int)x.kind << " " << x.index << " " << x.level << " " << x.variant << " " << x.constSampler << " " << x.defaultSampler << "\n";
+				t << "binding " << x.binding << " " << (int)x.kind << " " << x.index << " " << x.level << " " << x.variant << " " << x.constSampler << " " << x.defaultSampler << " " << x.buffer << " " << x.offset << "\n";
 		}
 		if (!ki.constantData.empty()) {
 			std::ofstream c(info + ".const", std::ios::binary);
