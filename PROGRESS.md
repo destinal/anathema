@@ -78,6 +78,10 @@ These were in the status table before. They have been tried in QEMU and on the m
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-31
+
+- **Six more changes by Jason are in the 0.2.0 driver branch (anathema-drivers #103 to #108).** Almost all are tests: complete frame copies written by our SDMA 5.2 and 6.0 code are checked byte by byte with AMD's own packet writers, the 7900 XTX check covers the console's exact pitch and which hub gives the framebuffer's place, and AnathemaFB's boot mapping is tested when its parent stops. For people: the Radeon probe reports the size of BAR0 and where the discovery table was read, and the Radeon log says plainly whether firmware is built in or comes from a test folder. The Radeon host tests pass on the joined tree. Not started in macOS yet, no real card.
+
 ### 2026-12-30
 
 - **Eight changes by Jason are in the 0.2.0 driver branch (anathema-drivers #95 to #102).** Radeon: our SDMA 5.2 and 6.0 copy packets are compared with AMD's own packet writers, the 7900 XTX check shows which PCI function and which IP versions answered, a race in the self-test's allocation count is fixed, the probe is tested against amdgpu's discovery on two simulated cards. AnathemaFB and AnathemaAccel: the start log names the provider behind each graphics result and tells the wait for a screen from the Metal decision; a new test covers a padded firmware picture. The Radeon host suite passes on the joined tree and AnathemaAccel and AnathemaRadeon build for macOS; the joined tree itself has not been started in macOS yet.
