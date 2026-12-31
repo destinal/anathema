@@ -1954,6 +1954,57 @@ void aot_jit_call(cpu_t *c, u64 target, u32 how) {
     aot_call_generic(c, target);
 }
 
+/* Swift's withVaList makes a __VaListBuilder, a class of the standard library (stdlib/public/core/VarArgs.swift). The program
+   holds its code inlined and so makes and fills arm64's object: alignment, count, allocated, storage (48 bytes), the arguments in 8-byte
+   slots. x86_64's class has other fields (64 bytes, two register counts, a header, an array): its deinit released what lies
+   behind the program's object, and its va_list() read a header that was never there. So the program gets the class with
+   arm64's size and end (0: the metadata accessor), and arm64's va_list() (1) and deallocStorage (2), which x86_64 lacks. */
+typedef struct { u64 isa, refs, align, count, allocated, storage; } va_builder;
+static void va_builder_free(u64 storage) {
+    static void (*dealloc)(u64, u64, u64);
+    if (!dealloc) dealloc = (void (*)(u64, u64, u64))dlsym(RTLD_DEFAULT, "swift_slowDealloc");
+    if (storage) dealloc(storage, ~0ull, ~0ull);
+}
+__attribute__((swiftcall)) static void va_builder_end(__attribute__((swift_context)) va_builder *o) {
+    static void (*dealloc)(void *, u64, u64);
+    if (!dealloc) dealloc = (void (*)(void *, u64, u64))dlsym(RTLD_DEFAULT, "swift_deallocObject");
+    va_builder_free(o->storage);
+    dealloc(o, sizeof *o, 7);
+}
+void aot_va_builder(cpu_t *c, u64 target, u32 how) {
+    static u64 ours;
+    static double empty; /* what an empty list points to */
+    if (how == 1) {
+        u64 st = ((va_builder *)c->x[20])->storage;
+        c->x[0] = st ? st : (u64)&empty;
+        return;
+    }
+    if (how == 2) {
+        va_builder_free(c->x[1]);
+        return;
+    }
+    aot_call_generic(c, target);
+    if (c->x[1]) return; /* not complete yet: the caller asks again */
+    u64 md = __atomic_load_n(&ours, __ATOMIC_ACQUIRE);
+    if (!md) {
+        /* Swift's class metadata: instance size at 48, the whole object's size at 56, the metadata's place in it at 60, the
+           function that ends an object 16 bytes before the metadata */
+        u32 size = *(u32 *)(c->x[0] + 56), at = *(u32 *)(c->x[0] + 60);
+        char *copy = malloc(size);
+        if (!copy) abort();
+        memcpy(copy, (void *)(c->x[0] - at), size);
+        md = (u64)copy + at;
+        *(u32 *)(md + 48) = sizeof(va_builder);
+        *(u64 *)(md - 16) = (u64)va_builder_end;
+        u64 none = 0;
+        if (!__atomic_compare_exchange_n(&ours, &none, md, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            free(copy);
+            md = none;
+        }
+    }
+    c->x[0] = md;
+}
+
 /* The same for the raw system calls (svc), as Go and static binaries make them: 1 to refuse (x0 = the errno or
  * kern_return_t, carry set for a BSD call), 0 to let it go. */
 int aot_jit_svc(cpu_t *c, i64 n, u64 *carry) {
@@ -2847,6 +2898,7 @@ static void aot_call_special(cpu_t *c, u64 target, csig_cache *cc) {
     case 'I': aot_get_imp(c, target, n[0]); break;
     case 'J': aot_jit_call(c, target, n[0]); break;
     case 'm': aot_midi(c, target, n[0]); break;
+    case 'W': aot_va_builder(c, target, n[0]); break;
     case 'c': aot_cm_class(c, target, n[0]); break;
     case 's': aot_ssl_cipher(c, target, n[0]); break;
     case 'g': aot_gss(c, target, n[0]); break;

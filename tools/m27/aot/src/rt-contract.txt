@@ -332,6 +332,7 @@ aot_abi.c T _aot_sig_entry
 aot_abi.c T _aot_sig_memory
 aot_abi.c T _aot_ssl_cipher
 aot_abi.c T _aot_typed_stub_call
+aot_abi.c T _aot_va_builder
 aot_abi.c T _aot_when_back
 aot_abi.c T _aot_xi_BO
 aot_abi.c T _aot_xi_Bb

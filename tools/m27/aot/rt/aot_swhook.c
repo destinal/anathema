@@ -461,23 +461,51 @@ static const void *symbol(const char *a, const char *b, const char *z) {
 // and who calls it as a getter leaves anything in this register: a word of a string, a freed address (Freeform's Shapes button:
 // SIGSEGV on e800000000000000). So it is read without faulting. Tables outside the image are made at run time and never freed:
 // those seen once are kept, and the kernel is asked only about others.
-static int is_table(const aot_swdoor *d, u64 wt) {
+static u64 *known_at(u64 key) { // where it is kept, or could be; NULL: no room
     static u64 known[1024];
+    for (u32 i = 0, h = (u32)((key >> 3) * 0x9e3779b97f4a7c15ull >> 54); i < 16; i++) {
+        u64 *e = &known[(h + i) & 1023], v = __atomic_load_n(e, __ATOMIC_RELAXED);
+        if (v == key || !v) return e;
+    }
+    return NULL;
+}
+static int is_known(const u64 *e, u64 key) { return e && __atomic_load_n(e, __ATOMIC_RELAXED) == key; }
+static void know(u64 *e, u64 key) {
+    u64 none = 0;
+    if (e) __atomic_compare_exchange_n(e, &none, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); // lost: found next time
+}
+static int is_table(const aot_swdoor *d, u64 wt) {
     u64 size = (u64)aot_stubs_hi - IMG(0), conf;
     if ((wt & 7) || wt < 0x100000000ull || wt >> 47) return 0;
-    u64 *slot = NULL;
     int ours = wt - IMG(0) < size;
-    for (u32 i = 0, h = (u32)((wt >> 3) * 0x9e3779b97f4a7c15ull >> 54); !ours && i < 16; i++) {
-        u64 *e = &known[(h + i) & 1023], v = __atomic_load_n(e, __ATOMIC_RELAXED);
-        if (v == wt) ours = 1;
-        else if (!v) { slot = e; break; }
-    }
-    if (ours) conf = *(const u64 *)wt;
+    u64 *e = ours ? NULL : known_at(wt);
+    if (ours || is_known(e, wt)) conf = *(const u64 *)wt;
     else if (!aot_peek(wt, &conf, 8)) return 0;
     if (d->conf ? conf != IMG(d->conf) : conf - IMG(0) >= size) return 0;
-    u64 none = 0;
-    if (slot) __atomic_compare_exchange_n(slot, &none, wt, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); // lost: found next time
+    know(e, wt);
     return 1;
+}
+
+// The same for a value witness: is md a type that has this door's function as that witness? (swift build: which
+// case an enum with only one holds is always 0, as the default of three functions' arguments is, and their caller had left an 8.)
+static int is_type(const aot_swdoor *d, u64 md) {
+    if ((md & 7) || md < 0x100000000ull || md >> 47) return 0;
+    u64 *e = known_at(md | 1), vwt; // 1: a type, not a table
+    const void *fn[14];             // eight witnesses, size, stride, flags, and three more of an enum
+    int first = d->op, last = d->op, seen = is_known(e, md | 1);
+    if (seen) vwt = ((const u64 *)md)[-1];
+    else if (!aot_peek(md - 8, &vwt, 8) || (vwt & 7) || !aot_peek(vwt, fn, 88)) return 0;
+    if (seen) memcpy(fn, (const void *)vwt, 88);
+    int enums = (u64)fn[10] >> 21 & 1;
+    if (enums && seen) memcpy(fn + 11, (const u8 *)vwt + 88, 24);
+    else if (enums && !aot_peek(vwt + 88, fn + 11, 24)) return 0;
+    if (d->op == D_COPIES) first = D_IB, last = D_AT;
+    if (d->op == D_NOTHING) first = 0, last = D_IN;
+    for (int i = first; i <= last && (i < 8 || enums); i++) {
+        const void *w = fn[i < 8 ? i : i + 3];
+        if ((u64)w - IMG(0) < (u64)aot_stubs_hi - IMG(0) && door_at(w) == d) { know(e, md | 1); return 1; }
+    }
+    return 0;
 }
 
 static void witness(cpu_t *c, eframe *f, const aot_swdoor *d) {
@@ -543,8 +571,9 @@ static void door(cpu_t *c, eframe *f) {
     u64 md = f->gpr[d->op < D_NVW ? md_at[d->op] : self_at[d->op - D_SIG]];
     // first, as this is most calls; a table that isn't this conformance's: nothing to do either
     if (is_nothing(f->entry >> 48, md) || !started() || CTRY(c)) { aot_enter_arm(c, f); return; }
-    if (d->op < D_NVW) own_witness(c, f, (int)d->op);
-    else witness(c, f, d);
+    if (d->op >= D_NVW) witness(c, f, d);
+    else if (is_type(d, md)) own_witness(c, f, (int)d->op);
+    else { count(N_ODD); aot_enter_arm(c, f); }
 }
 
 // for aot_enter_c. Not from a constructor: that takes another section header, and small libraries have no room for it
@@ -598,6 +627,23 @@ static get_tag_t *const nil_tag[NIL_TYPES] = {EACH_NIL(NIL_NAME)};
 #define NIL_STORE(i) nil_store_##i,
 static put_tag_t *const nil_store[NIL_TYPES] = {EACH_NIL(NIL_STORE)};
 
+// Foundation's Data: its nil is the plain one of a Data?, and still another word, as the two sides have different spare bits.
+static get_tag_t *data_was;
+static put_tag_t *data_put;
+static u64 data_nil(u64 tag, int arm) { return (tag == 1 ? 0xf000000000000000ull : 0xb000000000000000ull) | (arm ? 0 : 0x0f00000000000000ull); }
+static u32 data_tag(const void *v, u32 empties, const void *md) {
+    u64 w[2];
+    memcpy(w, v, 16);
+    if (!w[0]) for (u32 tag = 1; tag <= 2; tag++) if (w[1] == data_nil(tag, 1) && tag <= empties) return tag; // x86_64 has no such word
+    return data_was(v, empties, md);
+}
+static void data_store(void *v, u32 tag, u32 empties, const void *md) {
+    data_put(v, tag, empties, md);
+    u64 *w = v;
+    const u64 *frame = __builtin_frame_address(0);
+    if (tag - 1 < 2 && w[1] == data_nil(tag, 0) && code_of((const void *)frame[1], 1) != C_PROGRAM && nil_program(v, frame)) w[1] = data_nil(tag, 1);
+}
+
 static int set_word(u64 *at, u64 v) {
     enum { READ = 1, WRITE = 2, COPY = 16 };
     // tables lie in constant pages, in ones the library writes too (they must stay writable), or the runtime allocated them
@@ -614,10 +660,19 @@ static void nil_fault(const char *what, u32 i) {
     char b[160];
     if (verbose) write(2, b, (size_t)snprintf(b, sizeof b, "m27aot swift[%s:%d]: %s %s\n", aot_name, (int)getpid(), what, nil_types[i].type));
 }
+static void begin_data(void) { // by itself: Foundation can come with a later image
+    u8 *const *md = dlsym(RTLD_DEFAULT, "$s10Foundation4DataVN");
+    u64 *slot = md ? (u64 *)md[-1] + 6 : NULL;
+    if (!slot || translated((const void *)*slot)) return;
+    data_was = (get_tag_t *)*slot;
+    data_put = (put_tag_t *)slot[1];
+    if ((!set_word(slot, (u64)data_tag) || !set_word(slot + 1, (u64)data_store)) && verbose) write(2, "m27aot swift: can't write Data's table\n", 39);
+}
 static void begin(void) {
     const void *(*by_name)(const char *, size_t, const void *, const void *);
     *(void **)&by_name = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
     if (!by_name || off()) return;
+    begin_data();
     for (u32 i = 0; i < NIL_TYPES; i++) {
         const void *md = by_name(nil_types[i].type, strlen(nil_types[i].type), NULL, NULL);
         u64 *slot = md ? (u64 *)((u8 *const *)md)[-1] + 6 : NULL; // getEnumTagSinglePayload
