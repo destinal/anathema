@@ -12,7 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use plist::{Dictionary, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tree::{basename, dirname, join, load_manifest, Content};
+use tree::{dirname, join, load_manifest, Content};
 pub mod home;
 pub use tree::{Data, Inode, MemFs, Meta, Node, Tree};
 
@@ -925,22 +925,6 @@ impl Applier {
             }
         }
 
-        say("== fix104: BTAudioHALPlugin");
-        self.t.mkdir_p("/usr/local/disabled")?;
-        let mut found = Vec::new();
-        for start in ["/System/Library/Audio", "/Library/Audio"] {
-            self.find_bt(start, 0, &mut found);
-        }
-        for f in found {
-            if !self.t.lexists(&f) {
-                continue; // an ancestor already went
-            }
-            match self.t.mv(&f, "/usr/local/disabled/") {
-                Ok(_) => say(&format!("moved {}", rel(&f))),
-                Err(e) => eprintln!("warning: moving {f}: {e:#}"),
-            }
-        }
-
         // The installer has asked the first user already. Only them: a user added later gets Apple's Setup Assistant.
         // .skipbuddy is Apple's own way to leave one account out. MiniBuddyLaunch = false in the user's preferences
         // isn't one: at the first login the login window's plugin sees a new account and sets it to true.
@@ -1509,23 +1493,6 @@ impl Applier {
     fn read_dict(&self, p: &str) -> Result<Value> {
         let bytes = self.t.read(p)?;
         Ok(pl::load(&bytes).with_context(|| format!("parsing {p}"))?.0)
-    }
-
-    /// `find START -maxdepth 4 -name 'BTAudioHALPlugin*'`: START is depth 0, symlinks are not followed
-    fn find_bt(&self, p: &str, depth: u32, out: &mut Vec<String>) {
-        let key = self.t.resolve(p, false);
-        if !self.t.key_exists(&key) {
-            return;
-        }
-        if basename(&key).starts_with("BTAudioHALPlugin") {
-            out.push(key.clone());
-        }
-        let is_dir = self.t.key_is_dir(&key);
-        if is_dir && depth < 4 {
-            for n in self.t.list(&key) {
-                self.find_bt(&join(&key, &n), depth + 1, out);
-            }
-        }
     }
 }
 

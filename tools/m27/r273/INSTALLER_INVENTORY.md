@@ -74,7 +74,7 @@ Notation: **KEEP** = needed for the current desktop; **REMOVE** = diagnostic/pro
 | 1.13 | `/Library/Preferences/com.apple.loginwindow` `autoLoginUser=anathema`, `/etc/kcpassword` | fix89 | TEST BUILDS ONLY (`M27_AUTOLOGIN=1`, `m27-apply --autologin`); shipped builds stop at the login window |
 | 1.14 | User password hash + admin group membership (dslocal) | fix37 (re-run by fix273b) | KEEP |
 | 1.15 | `UAUPlugins/ScreenTimeUAU.bundle` -> `UAUPlugins.off/` | fix93 | KEEP |
-| 1.16 | `BTAudioHALPlugin.driver` moved to `/usr/local/disabled` (coreaudiod spin) | fix104 | KEEP |
+| 1.16 | `BTAudioHALPlugin.driver` moved to `/usr/local/disabled` (coreaudiod spin) | fix104 | REMOVED: without it no Bluetooth headset is a sound device. `com.anathema.btstub` answers its service when there is no adapter |
 | 1.17 | `MiniBuddyLaunch=false` in `/Library/Preferences/com.apple.loginwindow` (mode 600 root) and `~anathema/Library/Preferences/com.apple.loginwindow` (501:20, 600) | fix105 | KEEP |
 | 1.18 | `/usr/local/bin/m27diag.sh` + `com.anathema.m27diag` LaunchDaemon (from `build_overlay.py`), `winprobe_pl` | every fN, fix106 | REMOVE (diag; fix106 also adds `winlist`) |
 

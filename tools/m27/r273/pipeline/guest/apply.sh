@@ -205,12 +205,6 @@ for b in ScreenTimeUAU CalendarMigrationUserAccountUpdaterPlugin; do
 	[ -d $CS/UAUPlugins/$b.bundle ] && /bin/mv $CS/UAUPlugins/$b.bundle $CS/UAUPlugins.off/ && say "off $b"
 done
 
-say "== fix104: BTAudioHALPlugin (coreaudiod spins on it)"
-/bin/mkdir -p $MP/usr/local/disabled
-for p in $(/usr/bin/find $MP/System/Library/Audio $MP/Library/Audio -maxdepth 4 -name "BTAudioHALPlugin*" 2>/dev/null); do
-	/bin/mv "$p" $MP/usr/local/disabled/ && say "moved ${p#$MP/}"
-done
-
 # The installer has asked the first user already. Only them: a user added later gets Apple's Setup Assistant.
 # .skipbuddy is Apple's own way to leave one account out. MiniBuddyLaunch = false in the user's preferences isn't one:
 # at the first login the login window's plugin sees a new account and sets it to true.

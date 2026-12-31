@@ -527,8 +527,9 @@ pub fn run(a: &Args) -> Result<()> {
     // 28: Apple's Bluetooth service starts through our launcher when an adapter is there;
     // 29: FAT and exFAT volumes are unmounted before launchd stops the programs behind them (the shutdown helper);
     // 30: the Bluetooth launcher has a place of its own, /usr/libexec/anathema-bluetooth;
-    // 31: a new account's screen saver is one that draws without Metal
-    const ROOT_REV: u32 = 31;
+    // 31: a new account's screen saver is one that draws without Metal;
+    // 32: Core Audio's Bluetooth plug-in stays where macOS has it
+    const ROOT_REV: u32 = 32;
     let installer_stamp = if installed {
         "installed".to_string()
     } else {

@@ -73,6 +73,9 @@ pub struct Parts {
     /// sha256 of every file of [`LAUNCHER`], by its place in it, when the version before has it in [`LAUNCHER_OFF`]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub launcher: BTreeMap<String, String>,
+    /// the same for [`BT_SOUND`] and [`BT_SOUND_OFF`]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bt_sound: BTreeMap<String, String>,
 }
 
 /// What a start stands on beside the kext collection, which every update of the whole system brings. One of another
@@ -107,10 +110,38 @@ pub const OUR_JOBS: [&str; 12] = [
 /// macOS's own plugin that brings the Setup Assistant to a new account. Our installer up to 0.1.3 put it aside, because logins
 /// waited for it for ever; 0.2.0 leaves it where macOS has it. So it comes back with the new files and goes aside again with
 /// them, never earlier: the old system must not find it. This one folder and no other, and only when it holds exactly
-/// the files the signed list names; any other stays where it is ([`System::launcher_aside`]).
+/// the files the signed list names; any other stays where it is ([`System::is_aside`]).
 pub const LAUNCHER_OFF: &str = "/System/Library/CoreServices/UAUPlugins.off/MiniLauncherPlugin.bundle";
 pub const LAUNCHER: &str = "/System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle";
-const LAUNCHER_FILES: usize = 16;
+/// Core Audio's plug-in for Bluetooth: without it a headset connects and is no sound device. Up to 0.1.3 our installer put
+/// it aside, because nobody had the name of its service and coreaudiod asked for it without a pause. Since 0.2.0
+/// com.anathema.btstub has that name when there is no adapter. It comes back and goes aside again as the one above.
+pub const BT_SOUND_OFF: &str = "/usr/local/disabled/BTAudioHALPlugin.driver";
+pub const BT_SOUND: &str = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver";
+
+/// A bundle of macOS's that versions before had in another place.
+struct Aside {
+    off: &'static str,
+    on: &'static str,
+    /// what the person misses without it
+    without: &'static str,
+}
+const ASIDE: [Aside; 2] = [
+    Aside { off: LAUNCHER_OFF, on: LAUNCHER, without: "new accounts may not get the Setup Assistant" },
+    Aside { off: BT_SOUND_OFF, on: BT_SOUND, without: "Bluetooth headphones and speakers play nothing" },
+];
+const ASIDE_FILES: usize = 16;
+impl Aside {
+    fn name(&self) -> &'static str {
+        self.on.rsplit_once('/').unwrap().1
+    }
+}
+impl Parts {
+    /// the lists of files, in the order of [`ASIDE`]
+    fn aside(&self) -> [&BTreeMap<String, String>; 2] {
+        [&self.launcher, &self.bt_sound]
+    }
+}
 
 /// The label, when this is the file of one of our jobs in `folder`. APFS ignores case.
 fn our_job(p: &str, folder: &str) -> Option<&'static str> {
@@ -263,6 +294,9 @@ struct Journal {
     /// the inode number of the folder that comes from [`LAUNCHER_OFF`]; 0: none does
     #[serde(default)]
     launcher: u64,
+    /// the same for [`BT_SOUND_OFF`]
+    #[serde(default)]
+    bt_sound: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,11 +428,13 @@ impl Parts {
             return Err("the list of boot files: bad entry".into());
         }
         let inside = |f: &String| path_ok(&format!("/usr/{f}"));
-        if p.launcher.len() > LAUNCHER_FILES || p.launcher.iter().any(|(f, h)| !inside(f) || !hash(h)) {
-            return Err(format!("{LAUNCHER}: bad entry"));
-        }
-        if !p.launcher.is_empty() && p.files.iter().any(|f| [LAUNCHER, LAUNCHER_OFF].iter().any(|d| f.path.to_lowercase().starts_with(&d.to_lowercase()))) {
-            return Err(format!("{LAUNCHER}: there twice"));
+        for (a, list) in ASIDE.iter().zip(p.aside()) {
+            if list.len() > ASIDE_FILES || list.iter().any(|(f, h)| !inside(f) || !hash(h)) {
+                return Err(format!("{}: bad entry", a.on));
+            }
+            if !list.is_empty() && p.files.iter().any(|f| [a.on, a.off].iter().any(|d| f.path.to_lowercase().starts_with(&d.to_lowercase()))) {
+                return Err(format!("{}: there twice", a.on));
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         for s in &p.settings {
@@ -751,11 +787,13 @@ impl System<'_> {
             files.push(Entry { path: p.path.clone(), was, old: old.map_or(0, |m| m.ino()), new: laid.map_or(0, |m| m.ino()) });
         }
         let settings = settings::plan(&parts.settings, &|p| self.paths.system(p), &|w| self.note(&parts.version, &w));
-        let launcher = self.launcher_aside(parts, &root).unwrap_or_else(|e| {
-            self.note(&parts.version, &format!("MiniLauncherPlugin.bundle stays as it is, new accounts may not get the Setup Assistant: {e}"));
-            0
+        let [launcher, bt_sound] = [0, 1].map(|i| {
+            self.is_aside(&ASIDE[i], parts.aside()[i], &parts.version, &root).unwrap_or_else(|e| {
+                self.note(&parts.version, &format!("{} stays as it is, {}: {e}", ASIDE[i].name(), ASIDE[i].without));
+                0
+            })
         });
-        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new(), launcher, firmware: Added::default() })
+        self.save(&Journal { version: parts.version.clone(), stage: Stage::Ready, begun_in: String::new(), back_in: String::new(), moved_in: String::new(), files, homes: Vec::new(), old_items: false, settings, look_again: false, boxes: Boxes::Same, met: Vec::new(), launcher, bt_sound, firmware: Added::default() })
     }
 
     /// Before the first change to the boot partition: the login keychains are copied, and from now on the next start
@@ -796,7 +834,7 @@ impl System<'_> {
         }
         self.already_asked();
         // after .skipbuddy, or who has an account would be asked like a new one
-        self.turn_launcher(&j, true);
+        self.turn_aside(&j, true);
         let brought = j.files.iter().any(|f| f.path == PACK && f.new != 0);
         let mut added = std::mem::take(&mut j.firmware);
         let said = self.add_firmware(brought, &mut added, &|a| self.save(&Journal { firmware: a.clone(), ..j.clone() }));
@@ -1000,7 +1038,7 @@ impl System<'_> {
             j.boxes = Boxes::Same;
         }
         self.save(j)?;
-        self.turn_launcher(j, false);
+        self.turn_aside(j, false);
         self.move_all(j, false)?;
         self.firmware_back(&j.firmware);
         // one with something of the person's in it stays
@@ -1023,17 +1061,17 @@ impl System<'_> {
         self.save(j)
     }
 
-    /// The inode number of the folder that will come from [`LAUNCHER_OFF`], 0 when there is nothing to do.
-    fn launcher_aside(&self, parts: &Parts, root: &Path) -> Result<u64, String> {
-        if parts.launcher.is_empty() {
+    /// The inode number of the folder that will come from `a.off`, 0 when there is nothing to do.
+    fn is_aside(&self, a: &Aside, files: &BTreeMap<String, String>, version: &str, root: &Path) -> Result<u64, String> {
+        if files.is_empty() {
             return Ok(0);
         }
-        let (off, on) = (self.paths.system(LAUNCHER_OFF), self.paths.system(LAUNCHER));
+        let (off, on) = (self.paths.system(a.off), self.paths.system(a.on));
         if fs::symlink_metadata(&on).is_ok() {
             // the person or an update before has brought it back; what is beside it is nobody's business
             return Ok(0);
         }
-        for (at, place) in [(&off, LAUNCHER_OFF), (&on, LAUNCHER)] {
+        for (at, place) in [(&off, a.off), (&on, a.on)] {
             // a link on the way would lead somewhere else
             if fs::canonicalize(at.parent().unwrap()).ok() != Some(root.join(place[1..].rsplit_once('/').unwrap().0)) {
                 return Err(format!("{place}: its folder is not where it should be"));
@@ -1044,30 +1082,33 @@ impl System<'_> {
             0 => Err("it is in neither place".into()),
             n => {
                 // 0.1.3's disks have such a file: version.plist, whose bytes other bundles have too
-                for at in known_files(&off, &parts.launcher, uid)? {
+                for at in known_files(&off, files, uid)? {
                     (self.before_write)();
-                    own_file(&at, &self.prepared(&parts.version).with_extension("own"), &self.before_write)?;
+                    own_file(&at, &self.prepared(version).with_extension("own"), &self.before_write)?;
                 }
-                holds_exactly(&off, &parts.launcher, uid).map(|()| n)
+                holds_exactly(&off, files, uid).map(|()| n)
             }
         }
     }
 
-    /// One rename, so a power cut leaves it in one of the two places, and the next start does it again or not. No reason
-    /// to stop an update or the way back: without it only a new account's Setup Assistant is missing.
-    fn turn_launcher(&self, j: &Journal, forward: bool) {
-        let (off, on) = (self.paths.system(LAUNCHER_OFF), self.paths.system(LAUNCHER));
-        let (from, to) = if forward { (off, on) } else { (on, off) };
-        if j.launcher == 0 || folder_ino(&from) != j.launcher {
-            return;
-        }
-        if fs::symlink_metadata(&to).is_ok() {
-            return self.note(&j.version, "MiniLauncherPlugin.bundle is in both places and stays as it is");
-        }
-        (self.before_write)();
-        let moved = fs::rename(&from, &to).map_err(fe).and_then(|()| sync_dir(to.parent().unwrap())).and_then(|()| sync_dir(from.parent().unwrap()));
-        if let Err(e) = moved {
-            self.note(&j.version, &format!("MiniLauncherPlugin.bundle: {e}"));
+    /// One rename each, so a power cut leaves it in one of the two places, and the next start does it again or not. No
+    /// reason to stop an update or the way back: without them only what [`Aside::without`] says is missing.
+    fn turn_aside(&self, j: &Journal, forward: bool) {
+        for (a, ino) in ASIDE.iter().zip([j.launcher, j.bt_sound]) {
+            let (off, on) = (self.paths.system(a.off), self.paths.system(a.on));
+            let (from, to) = if forward { (off, on) } else { (on, off) };
+            if ino == 0 || folder_ino(&from) != ino {
+                continue;
+            }
+            if fs::symlink_metadata(&to).is_ok() {
+                self.note(&j.version, &format!("{} is in both places and stays as it is", a.name()));
+                continue;
+            }
+            (self.before_write)();
+            let moved = fs::rename(&from, &to).map_err(fe).and_then(|()| sync_dir(to.parent().unwrap())).and_then(|()| sync_dir(from.parent().unwrap()));
+            if let Err(e) = moved {
+                self.note(&j.version, &format!("{}: {e}", a.name()));
+            }
         }
     }
 

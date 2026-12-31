@@ -116,8 +116,8 @@ class Moved(unittest.TestCase):
 
 
 class Plugin(unittest.TestCase):
-    """macOS's plugin for new accounts: aside in 0.1.3, in its place since."""
-    FILES = {"Contents/Info.plist": ("f", 0o644, 5, "a"), "Contents/MacOS/MiniLauncherPlugin": ("f", 0o755, 9, "b")}
+    """macOS's plugin for new accounts and Core Audio's for Bluetooth: aside in 0.1.3, in their places since."""
+    FILES = {"Contents/Info.plist": ("f", 0o644, 5, "a"), "Contents/MacOS/plugin": ("f", 0o755, 9, "b")}
 
     def disk(self, *places, **change):
         d = types.SimpleNamespace(files={"/usr/bin/x": ("f", 0o755, 1, "x")})
@@ -125,25 +125,29 @@ class Plugin(unittest.TestCase):
         return d
 
     def test_it_comes_back_and_is_no_file_of_the_list(self):
-        old, older, new = self.disk(s.LAUNCHER_OFF), self.disk(s.LAUNCHER_OFF), self.disk(s.LAUNCHER)
-        self.assertEqual(s.launcher([old, older], new), {"Contents/Info.plist": "a", "Contents/MacOS/MiniLauncherPlugin": "b"})
-        for d in (old, older, new): self.assertEqual(list(d.files), ["/usr/bin/x"])
+        for off, on in s.ASIDE.values():
+            old, older, new = self.disk(off), self.disk(off), self.disk(on)
+            self.assertEqual(s.aside([old, older], new, off, on), {"Contents/Info.plist": "a", "Contents/MacOS/plugin": "b"})
+            for d in (old, older, new): self.assertEqual(list(d.files), ["/usr/bin/x"])
 
     def test_all_else_stays_and_is_refused(self):
         other = {**self.FILES, "Contents/Info.plist": ("f", 0o644, 5, "c")}; mode = {**self.FILES, "Contents/Info.plist": ("f", 0o600, 5, "a")}
         more = {**self.FILES, "Contents/x": ("f", 0o644, 1, "d")}; link = {**self.FILES, "Contents/Info.plist": ("l", 0o644, 0, "a")}
-        off, on = s.LAUNCHER_OFF, s.LAUNCHER
+        for off, on in s.ASIDE.values(): self.refused(off, on, other, mode, more, link)
+
+    def refused(self, off, on, other, mode, more, link):
         for old, new in ((self.disk(on), self.disk(on)), (self.disk(off), self.disk()), (self.disk(), self.disk(on)), (self.disk(off, on), self.disk(on)),
                          (self.disk(off), self.disk(off, on)), (self.disk(on), self.disk(off)), (self.disk(off), self.disk(off)),
                          *((self.disk(off, files=x), self.disk(on)) for x in (other, mode, more)), (self.disk(off, files=link), self.disk(on, files=link))):
             was = dict(old.files), dict(new.files)
-            self.assertEqual(s.launcher([old], new), {})
+            self.assertEqual(s.aside([old], new, off, on), {})
             self.assertEqual((old.files, new.files), was)
-        self.assertEqual(s.launcher([self.disk(off), self.disk(on)], self.disk(on)), {})
+        self.assertEqual(s.aside([self.disk(off), self.disk(on)], self.disk(on), off, on), {})
 
-    def test_the_updater_moves_the_same_one(self):
+    def test_the_updater_moves_the_same_ones(self):
         rust = open(os.path.join(s.REPO, "crates/anathema-update/src/system.rs"), encoding="utf-8").read()
-        for name in ("LAUNCHER_OFF", "LAUNCHER"): self.assertEqual(re.search(rf'pub const {name}: &str = "([^"]+)"', rust)[1], getattr(s, name))
+        for name in ("LAUNCHER_OFF", "LAUNCHER", "BT_SOUND_OFF", "BT_SOUND"): self.assertEqual(re.search(rf'pub const {name}: &str = "([^"]+)"', rust)[1], getattr(s, name))
+        for name in s.ASIDE: self.assertIn(f"    pub {name}: BTreeMap<String, String>,", rust)
 
 
 class Helper(unittest.TestCase):

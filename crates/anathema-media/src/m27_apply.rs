@@ -1127,29 +1127,6 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
         }
     }
     t.mkdir(&format!("{CS}/UAUPlugins.off"))?;
-    t.say("== fix104: BTAudioHALPlugin");
-    t.mkdir("usr/local/disabled")?;
-    for base in ["System/Library/Audio", "Library/Audio"] {
-        let mut found = vec![];
-        let mut st = vec![(base.to_string(), 0)];
-        while let Some((d, depth)) = st.pop() {
-            let Ok(rd) = fs::read_dir(t.p(&d)) else { continue };
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                let r = format!("{d}/{n}");
-                if n.starts_with("BTAudioHALPlugin") {
-                    found.push(r);
-                } else if depth < 3 && e.file_type().map(|f| f.is_dir()).unwrap_or(false) {
-                    st.push((r, depth + 1));
-                }
-            }
-        }
-        for r in found {
-            let n = r.rsplit('/').next().unwrap().to_string();
-            t.rename(&r, &format!("usr/local/disabled/{n}"))?;
-            t.say(format!("moved {r}"));
-        }
-    }
     first_user_was_asked(t, &c.user)?;
     let home = format!("Users/{}", c.user);
     t.say("== fix273h..wv: m27aot builds");

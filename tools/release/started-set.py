@@ -33,10 +33,12 @@ OLD_JOBS, JOBS = "/Library/LaunchDaemons/", "/System/Library/LaunchDaemons/"
 OUR_JOBS = ("com.anathema.bootfix", "com.anathema.bootlog", "com.anathema.necp", "com.anathema.netdetect",
             "net.summyt.anathema.battery-empty", "net.summyt.anathema.brightness", "net.summyt.anathema.driver", "net.summyt.anathema.login-audio", "net.summyt.anathema.metalshaders", "net.summyt.anathema.sleep-switch", "net.summyt.anathema.updater",
             "net.summyt.anathema.wifi-return")
-# macOS's plugin for new accounts, which the installer put aside up to 0.1.3 and has left alone since. The updater moves this
-# one folder in one step and only with exactly these files in it (LAUNCHER_OFF and LAUNCHER in
-# crates/anathema-update/src/system.rs; the tests hold the names against each other)
+# macOS's plugin for new accounts and Core Audio's for Bluetooth, which the installer put aside up to 0.1.3 and has left alone
+# since. The updater moves each of these two folders in one step and only with exactly these files in it (the same names in
+# crates/anathema-update/src/system.rs; the tests hold them against each other)
 LAUNCHER_OFF, LAUNCHER = "/System/Library/CoreServices/UAUPlugins.off/MiniLauncherPlugin.bundle", "/System/Library/CoreServices/UAUPlugins/MiniLauncherPlugin.bundle"
+BT_SOUND_OFF, BT_SOUND = "/usr/local/disabled/BTAudioHALPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"
+ASIDE = {"launcher": (LAUNCHER_OFF, LAUNCHER), "bt_sound": (BT_SOUND_OFF, BT_SOUND)}  # by their names in parts.json
 # the one link of Apple's that is another one since 0.2.0. No update brings it: the helper sets it at each start, on every
 # system (login_picture in crates/anathema-update/src/wallpaper.rs; the names are anathema-rootapply's, the tests compare)
 LOGIN_PICTURE, LOGIN_HEIC, LOGIN_JPEG = "/System/Library/CoreServices/DefaultDesktop.heic", "/System/Library/Wallpapers/.default/DefaultAerial.heic", "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
@@ -313,14 +315,14 @@ def moved(files):
     return [one(e) if e["path"] in pairs else e for e in files if e["path"] not in pairs.values()]
 
 
-def launcher(before_all, new):
-    """The files of that plugin (place in it -> hash) when every version before has it aside and the new one the very same
+def aside(before_all, new, off, on):
+    """The files of such a plugin (place in it -> hash) when every version before has it aside and the new one the very same
     in its place; they are then no files of the list any more. Anything else stays in both and is refused there."""
     inside = lambda d, at: {q[len(at) + 1:]: f for q, f in d.files.items() if q.startswith(at + "/")}
-    want = inside(new, LAUNCHER)
-    if not want or inside(new, LAUNCHER_OFF) or any(f[0] != "f" for f in want.values()): return {}
-    if any(inside(d, LAUNCHER_OFF) != want or inside(d, LAUNCHER) for d in before_all): return {}
-    for d, at in ((new, LAUNCHER), *((d, LAUNCHER_OFF) for d in before_all)):
+    want = inside(new, on)
+    if not want or inside(new, off) or any(f[0] != "f" for f in want.values()): return {}
+    if any(inside(d, off) != want or inside(d, on) for d in before_all): return {}
+    for d, at in ((new, on), *((d, off) for d in before_all)):
         for r in want: del d.files[f"{at}/{r}"]
     return {r: f[3] for r, f in sorted(want.items())}
 
@@ -349,7 +351,7 @@ def main():
     there = {}
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
-    plugin = launcher(before_all, new)
+    plugins = {k: v for k, places in ASIDE.items() if (v := aside(before_all, new, *places))}
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
     unlike = [q for d in before_all for q in d.files if q in new.files and another_kind(d.files[q], new.files[q])]
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))
@@ -420,12 +422,12 @@ def main():
             open(os.path.join(a.out, "trustcache.bin"), "wb").write(t)
     w = lambda name, v: json.dump(v, open(os.path.join(a.out, name), "w"), indent=0, sort_keys=True)
     prefs = settings(old, new, tmp[0], also)
-    w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot, "settings": prefs, **({"launcher": plugin} if plugin else {})})
+    w("parts.json", {"format": 1, "version": a.version, "files": files, "boot": boot, "settings": prefs, **plugins})
     w("recipe-part.json", dict(translate=translate, place={k: v for k, v in PLACE.items() if k in translate}, patch=patch, insert=insert, copy=copy, strings=strings, link=link, apple=apple, absent=a.absent))
-    w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False), e.get("was")] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs, "launcher": plugin, "layer": new.layer})
+    w("started.json", {"from": a.oldest, "files": {e["path"]: [e.get("new"), e.get("mode", 0), e.get("own", False), e.get("was")] for e in files}, "boot": boot, "boot_before": before, "collection": bare, "programs": programs, "settings": prefs, "aside": plugins, "layer": new.layer})
     open(os.path.join(a.out, "own.txt"), "w").write("".join(q + "\n" for q in own))
     for s in prefs: print(f"setting {s['key']} of {s['file']}: {' or '.join(map(str, s['old']))} -> {s['new']}")
-    if plugin: print(f"{LAUNCHER} comes back from {os.path.dirname(LAUNCHER_OFF)}")
+    for k in plugins: print(f"{ASIDE[k][1]} comes back from {os.path.dirname(ASIDE[k][0])}")
     print(f"{len(files)} files: {len(translate)} translated, {sum(map(len, patch.values()))} runs of bytes in {len(patch)} cache files, {len(insert)} with a switch more, {len(copy)} copied, {len(apple)} Apple's as they are, {len(own)} ours, {len(files) - len([e for e in files if 'new' in e])} gone; {len(programs)} programs on its list, {struct.unpack_from('<I', t, 24)[0]} with the replaced ones; boot files that change: {[f for f in BOOT if boot[f] != before[f]]}")
 
 

@@ -22,7 +22,8 @@ def main(started, parts, kc, *brought):
         elif f not in have and s["boot"][f] != s["boot_before"][f]: wrong.append(f"{f} is missing: the installation's is another one than the version before has")
     if p.get("boot") != s["boot"]: wrong.append(f"{parts} does not name the installation's boot files")
     if p.get("settings", []) != s.get("settings", []): wrong.append(f"{parts} does not have the installation's settings")
-    if p.get("launcher", {}) != s.get("launcher", {}): wrong.append(f"{parts} does not say the same about {S.LAUNCHER} as the installation")
+    for k, (_, on) in S.ASIDE.items():
+        if p.get(k, {}) != s.get("aside", {}).get(k, {}): wrong.append(f"{parts} does not say the same about {on} as the installation")
     wrong += S.layer_wrong(s, (p.get("layer") or {}).get("files", []))
     bare, programs = S.collection(open(kc, "rb").read())
     if bare != s["collection"]: wrong.append("the kext collection is not the installation's")

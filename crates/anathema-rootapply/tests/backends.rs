@@ -226,7 +226,9 @@ fn apply_gives_the_same_tree_on_both_backends() {
     assert!(a["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist.off"].starts_with("f "));
     assert!(a["/System/Library/dyld/dyld_shared_cache_x86_64"].starts_with("f patched cache same-as"));
     assert!(a["/usr/libexec/init_featureflags.real"].starts_with("f x86 featureflags"));
-    assert!(a["/usr/local/disabled/BTAudioHALPlugin.driver"].starts_with("d "));
+    // without it a Bluetooth headset connects and is no sound device
+    assert!(a["/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/Contents/bin"].starts_with("f bt"));
+    assert!(!a.keys().any(|p| p.starts_with("/usr/local/disabled/")));
     assert!(a["/usr/bin/b"].contains("same-as /usr/bin/a"));
     assert!(!a.contains_key("/System/Installation"));
     assert!(a["/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"].starts_with("f menubar"));
