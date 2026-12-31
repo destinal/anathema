@@ -624,8 +624,9 @@ def main():
     plist_off = (total + PAGE - 1) & ~(PAGE - 1)
     blob = bytearray(plist_off) + plist
     blob[:total] = block
-    if len(plist) > PLIST_RESERVE:
-        sys.exit("plist larger than the reserved %#x bytes" % PLIST_RESERVE)
+    room = PLIST_RESERVE - 0x2000  # the loader clears the last 8 KB and keeps the sandbox tables there
+    if len(plist) > room:
+        sys.exit("plist larger than the reserved %#x bytes" % room)
     blob += bytes(PLIST_RESERVE - len(plist))
     blob += bytes(0x2000)  # two spare pages: stub efi runtime table, stand-in amfi interface
     ccs = [e for e in entries if e["bid"] == "com.apple.kec.corecrypto" and e["exe"]]

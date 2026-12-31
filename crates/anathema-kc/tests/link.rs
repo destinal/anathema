@@ -210,6 +210,42 @@ fn a_list_of_600_kb_links() {
     assert!(end <= rd64(&x, 56) - 0x4000, "the loader's sandbox tables would overwrite the list");
 }
 
+/// A collection whose list is exactly `len` bytes long, linked by both linkers: the list's room each one saw, or None when it refused.
+fn list_of(tag: &str, len: u64) -> [Option<u64>; 2] {
+    let dir = temp_dir(tag);
+    let ext = dir.join("ext");
+    let set = |pad: usize| {
+        let extra = format!("<key>Pad</key><string>{}</string>", "x".repeat(pad));
+        bundle(&ext, "A", "com.test.a", Some(&build_kext(&spec_a())), &[], &extra);
+        cfg(&dir, vec![ext.clone()], &["com.test.a"])
+    };
+    // free bytes between the end of the list and the 8 KB the loader takes
+    let room = |x: &[u8]| (rd64(x, 56) - 0x4000).checked_sub(rd64(x, 24) + rd64(x, 32)).expect("the loader's tables overwrite the list");
+    let short = rd64(&link(&set(0)).unwrap().xkc, 32);
+    let c = set((len - short) as usize);
+    let ours = match link(&c) {
+        Ok(o) => Some(o.xkc),
+        Err(e) => { assert!(e.to_string().contains(link::PLIST_FULL), "{e}"); None }
+    };
+    let out = dir.join("py.bin");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/kcbuild.py");
+    let r = std::process::Command::new("python3").arg(script).arg("--kernel").arg(&c.kernel).arg("--ext").arg(&ext)
+        .args(["--base", &format!("{BASE:#x}"), "com.test.a", "--out"]).arg(&out).output().expect("python3");
+    let theirs = if r.status.success() { Some(fs::read(&out).unwrap()) } else {
+        let e = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert!(e.contains(link::PLIST_FULL), "{e}");
+        None
+    };
+    [ours, theirs].map(|x| x.map(|x| { assert_eq!(rd64(&x, 32), len); room(&x) }))
+}
+
+/// the loader clears the last 8 KB of the reserve, so a list may end right before them and not one byte later
+#[test]
+fn the_list_stops_where_the_loaders_tables_begin() {
+    assert_eq!(list_of("listfits", 0xbe000), [Some(0), Some(0)]);
+    assert_eq!(list_of("listlong", 0xbe001), [None, None]);
+}
+
 #[test]
 fn header_layout() {
     let dir = temp_dir("hdr");
