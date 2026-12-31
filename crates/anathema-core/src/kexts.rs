@@ -413,16 +413,17 @@ mod tests {
             let mine: Vec<_> = rows.iter().filter(|r| r.contains(&k.name.as_str())).collect();
             assert!(!mine.is_empty(), "{} is not in a table of docs/hardware.md", k.name);
             // one driver can have several rows (Wi-Fi: one per maker): the best state belongs to one of them, the others may only be worse
+            const CARD: &str = "Tried on a real card in a virtual machine";
             const MODEL: &str = "Tried on a model only";
             let (state, worse) = match (k.ship, k.tested.as_str()) {
-                (Ship::No, _) => ("Not supported", "Not supported"),
-                (_, "pc") => ("Works on a real PC", "Works on a real PC"),
-                (_, "card") => ("Tried on a real card in a virtual machine", MODEL),
-                _ => (MODEL, MODEL),
+                (Ship::No, _) => ("Not supported", ["Not supported"; 2]),
+                (_, "pc") => ("Works on a real PC", [CARD, MODEL]),
+                (_, "card") => (CARD, [MODEL; 2]),
+                _ => (MODEL, [MODEL; 2]),
             };
             assert!(mine.iter().any(|r| r.contains(&state)), "docs/hardware.md: no row of {} says {state}, as kexts.json does", k.name);
             for r in mine {
-                assert!(r.contains(&state) || r.contains(&worse), "docs/hardware.md shows {} as {:?}, kexts.json says {state}", k.name, r);
+                assert!(r.contains(&state) || worse.iter().any(|w| r.contains(w)), "docs/hardware.md shows {} as {:?}, kexts.json says {state}", k.name, r);
             }
         }
     }
