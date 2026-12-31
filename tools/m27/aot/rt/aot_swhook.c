@@ -627,6 +627,23 @@ static get_tag_t *const nil_tag[NIL_TYPES] = {EACH_NIL(NIL_NAME)};
 #define NIL_STORE(i) nil_store_##i,
 static put_tag_t *const nil_store[NIL_TYPES] = {EACH_NIL(NIL_STORE)};
 
+// Foundation's Data: its nil is the plain one of a Data?, and still another word, as the two sides have different spare bits.
+static get_tag_t *data_was;
+static put_tag_t *data_put;
+static u64 data_nil(u64 tag, int arm) { return (tag == 1 ? 0xf000000000000000ull : 0xb000000000000000ull) | (arm ? 0 : 0x0f00000000000000ull); }
+static u32 data_tag(const void *v, u32 empties, const void *md) {
+    u64 w[2];
+    memcpy(w, v, 16);
+    if (!w[0]) for (u32 tag = 1; tag <= 2; tag++) if (w[1] == data_nil(tag, 1) && tag <= empties) return tag; // x86_64 has no such word
+    return data_was(v, empties, md);
+}
+static void data_store(void *v, u32 tag, u32 empties, const void *md) {
+    data_put(v, tag, empties, md);
+    u64 *w = v;
+    const u64 *frame = __builtin_frame_address(0);
+    if (tag - 1 < 2 && w[1] == data_nil(tag, 0) && code_of((const void *)frame[1], 1) != C_PROGRAM && nil_program(v, frame)) w[1] = data_nil(tag, 1);
+}
+
 static int set_word(u64 *at, u64 v) {
     enum { READ = 1, WRITE = 2, COPY = 16 };
     // tables lie in constant pages, in ones the library writes too (they must stay writable), or the runtime allocated them
@@ -643,10 +660,19 @@ static void nil_fault(const char *what, u32 i) {
     char b[160];
     if (verbose) write(2, b, (size_t)snprintf(b, sizeof b, "m27aot swift[%s:%d]: %s %s\n", aot_name, (int)getpid(), what, nil_types[i].type));
 }
+static void begin_data(void) { // by itself: Foundation can come with a later image
+    u8 *const *md = dlsym(RTLD_DEFAULT, "$s10Foundation4DataVN");
+    u64 *slot = md ? (u64 *)md[-1] + 6 : NULL;
+    if (!slot || translated((const void *)*slot)) return;
+    data_was = (get_tag_t *)*slot;
+    data_put = (put_tag_t *)slot[1];
+    if ((!set_word(slot, (u64)data_tag) || !set_word(slot + 1, (u64)data_store)) && verbose) write(2, "m27aot swift: can't write Data's table\n", 39);
+}
 static void begin(void) {
     const void *(*by_name)(const char *, size_t, const void *, const void *);
     *(void **)&by_name = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
     if (!by_name || off()) return;
+    begin_data();
     for (u32 i = 0; i < NIL_TYPES; i++) {
         const void *md = by_name(nil_types[i].type, strlen(nil_types[i].type), NULL, NULL);
         u64 *slot = md ? (u64 *)((u8 *const *)md)[-1] + 6 : NULL; // getEnumTagSinglePayload
