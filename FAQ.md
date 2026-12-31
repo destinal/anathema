@@ -58,7 +58,7 @@ Use a spare machine and disks you can erase. The [tester guide](docs/install.md)
 
 ### Is there a download?
 
-The repository contains source and build tools. The [Linux pipeline](docs/m27-linux.md) can extract the 26C62 installer and build the disk on the host. Check the [media formats](docs/install.md#building-the-stick) before writing anything.
+Yes, a beta: the 0.1.x [releases](https://github.com/summythq/anathema/releases) install macOS 27.3 from a USB drive. The repository also contains the source and build tools. The [Linux pipeline](docs/m27-linux.md) can extract the 26C62 installer and build the disk on the host. Check the [media formats](docs/install.md#building-the-stick) before writing anything.
 
 ### Can I build it on a Mac?
 
@@ -84,7 +84,7 @@ Don't count on it. Apple services check the machine's identity, and Anathema shi
 
 ### Can it install to my internal SSD?
 
-The experimental installer can erase an internal disk and copy the system to it. The Dell report shows the agreement sheet. It does not establish that the copy completed or that the destination booted. Read the [installer warnings](docs/install.md#the-installer-app) first.
+Yes, the experimental installer can erase an internal disk and install to it. Complete installs on real PCs have worked (see [where it stands](README.md#where-it-stands)); other PCs stop while macOS starts. Read the [installer warnings](docs/install.md#the-installer-app) first.
 
 ## Trust, safety and legal
 
