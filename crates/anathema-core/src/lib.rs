@@ -32,6 +32,8 @@ mod root;
 mod rt;
 mod seals;
 mod stick;
+#[cfg(unix)]
+mod tree;
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -175,6 +177,9 @@ fn run(argv: &[String]) -> Result<i32> {
         "compare-direct" => compare::run(&a)?,
         // development: do two machines translate the same programs to the same bytes (root.rs)
         "translate" => root::translate(&a)?,
+        // tools/devtools: a folder of arm64 programs in place (tree.rs)
+        #[cfg(unix)]
+        "tree" => tree::run(&a)?,
         // the update helper (anathema-update): the files of an update of the whole system
         #[cfg(unix)]
         "prepare" => prepare::run(&a)?,
