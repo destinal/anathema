@@ -40,9 +40,19 @@ pub fn notices<'a>(licence: &'a Value, files: &'a [&'a Value]) -> impl Iterator<
     rows(licence, "notices").filter(move |n| files.iter().any(|f| folder(f) == folder(n)))
 }
 
-/// The SHA-256 of all that the driver `kext` wants for these PCI cards, licences and notices with it.
-pub fn for_cards(list: &Value, kext: &str, pci: &[(u16, u16)]) -> BTreeSet<String> {
-    let here = |c: &Value| rows(c, "pci").filter_map(Value::as_str).any(|r| pci.iter().any(|(v, d)| takes(r, *v, *d)));
+/// The SHA-256 of all that the driver `kext` wants for these PCI cards and USB devices, licences and notices with it.
+/// A range of USB ids is a maker's whole number space: it names no device here.
+pub fn for_cards(list: &Value, kext: &str, pci: &[(u16, u16)], usb: &[(u16, u16)]) -> BTreeSet<String> {
+    let any = |c: &Value, k: &str, ids: &[(u16, u16)]| rows(c, k).filter_map(Value::as_str).any(|r| (k == "pci" || !r.contains('-')) && ids.iter().any(|(v, d)| takes(r, *v, *d)));
+    wanted(list, kext, &|c| any(c, "pci", pci) || any(c, "usb", usb))
+}
+
+/// The same for every card the driver takes.
+pub fn for_driver(list: &Value, kext: &str) -> BTreeSet<String> {
+    wanted(list, kext, &|_| true)
+}
+
+fn wanted(list: &Value, kext: &str, here: &dyn Fn(&Value) -> bool) -> BTreeSet<String> {
     let cards = rows(list, "cards").filter(|c| c["on"] != false && rows(c, "kexts").any(|k| k == kext) && here(c));
     let names: BTreeSet<&str> = cards.flat_map(|c| rows(c, "files")).filter_map(Value::as_str).collect();
     let mut all = BTreeSet::new();

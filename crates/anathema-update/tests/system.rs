@@ -57,6 +57,7 @@ struct Mac {
     stays: Option<usize>,
     /// its PCI cards
     pci: Vec<(u16, u16)>,
+    usb: Vec<(u16, u16)>,
     free: Option<u64>,
 }
 
@@ -175,7 +176,7 @@ impl Mac {
         fs::write(r.join(KC), "kc old").unwrap();
         before_prefs().to_file_xml(r.join(PREFS[0])).unwrap();
         fs::set_permissions(r.join(PREFS[0]), fs::Permissions::from_mode(0o640)).unwrap();
-        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: plugin_list(false), bt_sound: plugin_list(true), launcher_empty: plugin_empty(false), bt_sound_empty: plugin_empty(true) }, no_progress: false, stays: None, pci: Vec::new(), free: None }
+        Mac { dir, parts: Parts { format: 1, version: v.into(), files, layer: None, boot: Default::default(), settings: settings(), launcher: plugin_list(false), bt_sound: plugin_list(true), launcher_empty: plugin_empty(false), bt_sound_empty: plugin_empty(true) }, no_progress: false, stays: None, pci: Vec::new(), usb: Vec::new(), free: None }
     }
     fn pref(&self, i: usize) -> Option<plist::Dictionary> {
         fs::read(self.root().join(PREFS[i])).ok().map(|b| plist::from_bytes(&b).unwrap())
@@ -201,7 +202,7 @@ impl Mac {
         let s = System { paths: Paths::new(self.root()), session: session.into(), first_uid: uid, before_write: &step, forget_items: &|u, k| {
             assert_eq!(u, uid);
             fs::write(k, fs::read_to_string(k).unwrap().replace("old", "old, less")).unwrap();
-        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap(), pmset: &|a| self.pmset(a), apps: AppSide { boxed: &|| self.version_now() == "new", ..NO_BOXES }, cards: CardSide { pci: &|| self.pci.clone(), free: &|_| self.free, list: &firmware::list } };
+        }, login_list: &|| fs::write(self.root().join("login-list"), "").unwrap(), pmset: &|a| self.pmset(a), apps: AppSide { boxed: &|| self.version_now() == "new", ..NO_BOXES }, cards: CardSide { pci: &|| self.pci.clone(), usb: &|| self.usb.clone(), free: &|_| self.free, list: &firmware::list } };
         let done = catch_unwind(AssertUnwindSafe(|| f(&s))).ok();
         self.each_job_once(before);
         (done, n.get())
@@ -1159,13 +1160,15 @@ fn the_list_of_a_plugin_stays_inside_it() {
     }
 }
 
-/// The firmware of the Wi-Fi card, which the update adds by itself.
+/// The firmware of the Wi-Fi card and of every Bluetooth adapter, which the update adds by itself.
 mod firmware {
     use super::*;
 
     const DIR: &str = "private/var/db/anathema/firmware";
     const CARD: (u16, u16) = (0x8086, 0x06f0);
-    const ALL: [&str; 4] = ["LICENCE.w", "chip-Notice.txt", "w.pnvm", "w.ucode"];
+    const ALL: [&str; 7] = ["LICENCE.b", "LICENCE.w", "b.sfi", "c.sfi", "chip-Notice.txt", "w.pnvm", "w.ucode"];
+    /// what every PC gets, whatever is plugged in
+    const BT: [&str; 3] = ["LICENCE.b", "b.sfi", "c.sfi"];
 
     pub fn list() -> serde_json::Value {
         json!({
@@ -1174,16 +1177,17 @@ mod firmware {
                          {"name": "LICENCE.b", "sha256": sha(b"terms b")}, {"name": "LICENCE.n", "sha256": sha(b"terms n"), "dir": "/private/var/db/nvclean"}],
             "files": [{"file": "w.ucode", "path": "chip/w.ucode", "sha256": sha(b"ucode"), "licence": "LICENCE.w"}, {"file": "w.pnvm", "path": "chip/w.pnvm", "sha256": sha(b"pnvm"), "licence": "LICENCE.w"},
                       {"file": "other.ucode", "path": "other/w.ucode", "sha256": sha(b"other"), "licence": "LICENCE.w"},
-                      {"file": "b.sfi", "path": "b.sfi", "sha256": sha(b"pnvm"), "licence": "LICENCE.b"}, {"file": "n.bin", "path": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"}],
+                      {"file": "b.sfi", "path": "b.sfi", "sha256": sha(b"pnvm"), "licence": "LICENCE.b"}, {"file": "c.sfi", "path": "c.sfi", "sha256": sha(b"second"), "licence": "LICENCE.b"}, {"file": "n.bin", "path": "n.bin", "sha256": sha(b"nnn"), "licence": "LICENCE.n"}],
             "cards": [{"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:06f0"], "files": ["w.ucode", "w.pnvm"]},
                       {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:2723"], "files": ["other.ucode"]},
                       {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "pci": ["8086:7000"], "on": false, "files": ["other.ucode"]},
-                      {"kexts": ["AnathemaBTFirmware"], "usb": ["8086:06f0"], "files": ["b.sfi"]}, {"kexts": ["NVClean"], "pci": ["10de:2480-24ff"], "files": ["n.bin"]}],
+                      {"kexts": ["AnathemaBTFirmware"], "usb": ["8086:06f0"], "files": ["b.sfi", "c.sfi"]},
+                      {"kexts": ["AnathemaWiFi", "AnxWiFi80211"], "usb": ["0bda:b812", "0bda:0000-00ff"], "files": ["other.ucode"]}, {"kexts": ["NVClean"], "pci": ["10de:2480-24ff"], "files": ["n.bin"]}],
         })
     }
 
     fn all() -> Vec<Vec<u8>> {
-        [&b"terms"[..], b"notice", b"other notice", b"terms b", b"terms n", b"ucode", b"pnvm", b"other", b"nnn"].map(<[u8]>::to_vec).to_vec()
+        [&b"terms"[..], b"notice", b"other notice", b"terms b", b"terms n", b"ucode", b"pnvm", b"other", b"nnn", b"second"].map(<[u8]>::to_vec).to_vec()
     }
 
     /// A Mac with these cards whose update brings `pack`.
@@ -1234,15 +1238,45 @@ mod firmware {
         assert!(m.root().join("private/var/db").exists() && !m.root().join("private/var/db/anathema").exists());
     }
 
-    /// No card, one the list doesn't have, one that is switched off there, a graphics card: those are not for this.
+    /// No card, one the list doesn't have, one that is switched off there, a graphics card: those get nothing. Bluetooth
+    /// gets all its files nevertheless, for an adapter plugged in later.
     #[test]
-    fn no_wifi_card_of_ours_and_nothing_is_added() {
+    fn without_a_card_only_bluetooths_files_are_added() {
         for pci in [&[][..], &[(0x8086, 0x1234)], &[(0x8086, 0x7000)], &[(0x10de, 0x2488)]] {
             let m = good(pci);
             update(&m);
-            assert!(!m.root().join("private/var/db/anathema").exists() && !m.root().join("private/var/db/nvclean").exists(), "{pci:x?}");
+            assert_eq!(there(&m), BT, "{pci:x?} {}", log(&m));
+            assert!(!m.root().join("private/var/db/nvclean").exists(), "{pci:x?}");
             undo(&m);
+            assert!(!m.root().join("private/var/db/anathema").exists(), "{pci:x?}");
         }
+    }
+
+    /// A USB stick is known by its own id; a range of ids names none.
+    #[test]
+    fn a_usb_wifi_stick_finds_its_firmware() {
+        for (usb, found) in [((0x0bda, 0xb812), true), ((0x0bda, 0x0001), false)] {
+            let mut m = good(&[]);
+            m.usb = vec![usb];
+            update(&m);
+            assert_eq!(there(&m).iter().any(|f| f == "other.ucode"), found, "{usb:x?} {:?} {}", there(&m), log(&m));
+            undo(&m);
+            assert!(!m.root().join("private/var/db/anathema").exists());
+        }
+    }
+
+    /// Of the many Bluetooth files, one that is there with something else in it keeps only itself away.
+    #[test]
+    fn another_bluetooth_file_stays_and_the_rest_is_added() {
+        let m = good(&[]);
+        fs::create_dir_all(m.root().join(DIR)).unwrap();
+        fs::write(m.root().join(DIR).join("b.sfi"), "another version").unwrap();
+        update(&m);
+        assert_eq!(there(&m), BT, "{}", log(&m));
+        assert_eq!(fs::read(m.root().join(DIR).join("b.sfi")).unwrap(), b"another version");
+        undo(&m);
+        assert_eq!(fs::read(m.root().join(DIR).join("b.sfi")).unwrap(), b"another version");
+        assert!(!m.root().join(DIR).join("c.sfi").exists());
     }
 
     /// Whatever is wrong, the update comes to its end, nothing of the firmware is there, and the log says why.
@@ -1258,8 +1292,8 @@ mod firmware {
         for (what, pack) in [("a changed file", changed), ("a changed index", index), ("no licence", without(b"terms")), ("no notice", without(b"notice")), ("a file missing", without(b"pnvm")), ("cut off", pack()[..70_000].to_vec()), ("empty", Vec::new()), ("no pack", b"firmware".to_vec())] {
             let m = mac(&[CARD], pack);
             update(&m);
-            assert!(!m.root().join("private/var/db/anathema").exists(), "{what}: {:?}", there(&m));
-            assert!(log(&m).contains("no Wi-Fi firmware added"), "{what}: {}", log(&m));
+            assert!(!there(&m).iter().any(|f| f.starts_with("w.")), "{what}: {:?}", there(&m));
+            assert!(log(&m).contains("firmware added, the app offers it"), "{what}: {}", log(&m));
             undo(&m);
         }
         let mut m = good(&[CARD]);
@@ -1278,7 +1312,7 @@ mod firmware {
             symlink(&away, &at).unwrap();
             update(&m);
             assert_eq!(fs::read_dir(&away).unwrap().count(), 0, "{what}");
-            assert!(log(&m).contains("no Wi-Fi firmware added"), "{what}: {}", log(&m));
+            assert!(log(&m).contains("no firmware added"), "{what}: {}", log(&m));
             undo(&m);
             assert!(fs::symlink_metadata(&at).unwrap().is_symlink());
         }
@@ -1298,7 +1332,7 @@ mod firmware {
             fs::write(m.root().join(DIR).join(n), b).unwrap();
         }
         update(&m);
-        assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "mine", "w.pnvm", "w.ucode"]);
+        assert_eq!(there(&m), ["LICENCE.b", "LICENCE.w", "b.sfi", "c.sfi", "chip-Notice.txt", "mine", "w.pnvm", "w.ucode"]);
         undo(&m);
         // w.ucode was there without its notice; the texts stay as long as a file is under them
         assert_eq!(there(&m), ["LICENCE.w", "chip-Notice.txt", "mine", "w.ucode"]);
@@ -1307,7 +1341,7 @@ mod firmware {
         fs::create_dir_all(m.root().join(DIR)).unwrap();
         fs::write(m.root().join(DIR).join("w.ucode"), "another version").unwrap();
         update(&m);
-        assert_eq!(there(&m), ["w.ucode"], "{}", log(&m));
+        assert_eq!(there(&m), ["LICENCE.b", "b.sfi", "c.sfi", "w.ucode"], "{}", log(&m));
         assert_eq!(fs::read(m.root().join(DIR).join("w.ucode")).unwrap(), b"another version");
     }
 
@@ -1376,7 +1410,7 @@ mod firmware {
             let id = c["pci"][0].as_str().unwrap();
             let (v, d) = id.split_once(':').unwrap();
             let hex = |t: &str| u16::from_str_radix(&t[..4], 16).unwrap();
-            let got = anathema_firmware::for_cards(&raw, "AnxWiFi80211", &[(hex(v), hex(d))]);
+            let got = anathema_firmware::for_cards(&raw, "AnxWiFi80211", &[(hex(v), hex(d))], &[]);
             let places: Vec<_> = got.iter().flat_map(|s| list.get(s).unwrap().1).collect();
             for f in c["files"].as_array().unwrap() {
                 assert!(places.iter().any(|p| p.name == f.as_str().unwrap()), "{id}: {f}");
@@ -1388,6 +1422,21 @@ mod firmware {
             n += 1;
         }
         assert!(n > 20, "{n}");
+    }
+
+    /// The list as it is shipped: all of Bluetooth, each file with its licence, and each USB Wi-Fi stick's files.
+    #[test]
+    fn bluetooth_and_usb_sticks_of_the_real_list() {
+        let raw = anathema_firmware::ours();
+        let list = anathema_firmware::List::of(&raw);
+        let places: Vec<_> = anathema_firmware::for_driver(&raw, "AnathemaBTFirmware").iter().flat_map(|s| list.get(s).unwrap().1).collect();
+        let bt = |p: &&&anathema_firmware::Place| p.part == Some("Bluetooth adapter");
+        assert!(places.iter().filter(bt).count() > 100);
+        for p in places.iter().filter(bt) {
+            assert!(places.iter().any(|l| l.part.is_none() && l.name == p.licence), "{} without {}", p.name, p.licence);
+        }
+        let stick = anathema_firmware::for_cards(&raw, "AnxWiFi80211", &[], &[(0x0bda, 0xb812)]);
+        assert!(stick.iter().any(|s| list.part(s) == Some("Wi-Fi card")));
     }
 }
 

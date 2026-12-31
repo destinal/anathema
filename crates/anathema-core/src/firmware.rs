@@ -109,6 +109,27 @@ fn wanted<'a>(l: &'a List, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool) -> Ve
         .collect()
 }
 
+/// The driver whose files an installation takes for every PC: an adapter is often bought later, and all of them are 23 MB.
+const BLUETOOTH: &str = "AnathemaBTFirmware";
+
+/// All Bluetooth files that `want` doesn't have yet, after it, into `d`. No card here asks for them: nothing of it fails
+/// the run or counts as missing on the drive, and whatever can't be had is said once.
+fn spares(l: &List, d: &Path, want: &[Want], driver: &dyn Fn(&str) -> bool, stick: Option<Stick>) {
+    let mut all = wanted(l, None, &|k| k == BLUETOOTH && driver(k));
+    for w in &mut all {
+        w.files.retain(|f| !want.iter().any(|x| x.files.iter().any(|g| g["file"] == f["file"])));
+    }
+    let mut failed = None;
+    for w in all.iter().filter(|w| !w.files.is_empty()) {
+        if let Err(e) = take(l, d, std::slice::from_ref(w), stick) {
+            failed.get_or_insert(e);
+        }
+    }
+    if let Some(e) = failed {
+        ev::warn(format!("not all Bluetooth firmware for an adapter plugged in later is here, the app offers it then: {e:#}"));
+    }
+}
+
 /// The PC's Wi-Fi cards, for the log. The native driver goes into every collection, also without a card: one that is put in
 /// later has a driver then, and the app offers its firmware (it asks only for drivers macOS came with).
 pub fn wifi_cards(pci: Option<&[(u16, u16)]>) -> String {
@@ -311,9 +332,12 @@ fn fetch(l: &List, d: &Path, pc: Option<&Pc>, driver: &dyn Fn(&str) -> bool, sti
     }
     if want.is_empty() {
         ev::log("no card of this PC needs a firmware file");
-        return Ok(0);
+    } else {
+        take(l, d, &want, stick)?;
     }
-    take(l, d, &want, stick)?;
+    if pc.is_some() {
+        spares(l, d, &want, driver, stick);
+    }
     Ok(0)
 }
 
@@ -520,6 +544,36 @@ mod tests {
     }
 
     /// Bluetooth: Intel's by its id, Realtek's by its class or by the id another maker gave it, and no other USB device.
+    /// A list of its own, so that a drive with these very bytes can be made.
+    #[test]
+    fn an_installation_takes_all_bluetooth_files_whatever_is_plugged_in() {
+        let sha = |t: &str| hash::sha256(t.as_bytes());
+        let file = |n: &str, licence: &str| json!({"file": n, "path": n, "sha256": sha(n), "size": n.len(), "licence": licence});
+        let l = List(json!({
+            "licences": [{"name": "LA", "path": "LA", "sha256": sha("LA")}, {"name": "LB", "path": "LB", "sha256": sha("LB")}, {"name": "LW", "path": "LW", "sha256": sha("LW")}],
+            "files": [file("a", "LA"), file("b", "LB"), file("w", "LW")],
+            "cards": [{"kexts": [BLUETOOTH], "usb": ["1111:0001"], "files": ["a"]}, {"kexts": [BLUETOOTH], "usb": ["1111:0002"], "files": ["b"]},
+                      {"kexts": ["AnxWiFi80211"], "pci": ["2222:0001"], "files": ["w"]}],
+        }));
+        let t = std::env::temp_dir().join(format!("anx-fw-spares-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let run = |name: &str, pc: Option<&Pc>, gone: &str, kext: bool| {
+            let d = t.join(name);
+            let read = |h: &str| ["LA", "LB", "LW", "a", "b", "w"].into_iter().find(|n| sha(n) == h && *n != gone).map(|n| n.as_bytes().to_vec()).context("not on the drive");
+            assert_eq!(fetch(&l, &d, pc, &|k| kext || k != BLUETOOTH, Some(Stick { read: &read, offline: true })).unwrap(), 0);
+            ["LA", "LB", "LW", "a", "b", "w"].into_iter().filter(|n| d.join(n).is_file()).collect::<Vec<_>>()
+        };
+        let none = Pc::default();
+        assert_eq!(run("none", Some(&none), "", true), ["LA", "LB", "a", "b"]);
+        let both = Pc { pci: vec![(0x2222, 1)], usb: vec![(0x1111, 1, true)] };
+        assert_eq!(run("cards", Some(&both), "", true), ["LA", "LB", "LW", "a", "b", "w"]);
+        // one the drive lacks: the installation goes on, the others are there
+        let without_b = run("lacks", Some(&none), "b", true);
+        assert!(without_b.contains(&"a") && !without_b.contains(&"b"), "{without_b:?}");
+        assert!(run("no kext", Some(&none), "", false).is_empty(), "no driver for them in this installation");
+        fs::remove_dir_all(&t).unwrap();
+    }
+
     #[test]
     fn a_pc_gets_the_files_of_its_bluetooth_controller() {
         let l = List::ours();

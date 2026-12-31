@@ -46,6 +46,16 @@ pub fn idle() -> Option<std::time::Duration> {
 
 /// (vendor, device) of every PCI card.
 pub fn pci_cards() -> Vec<(u16, u16)> {
+    ids(c"IOPCIDevice", ["vendor-id", "device-id"])
+}
+
+/// (vendor, product) of every USB device.
+pub fn usb_devices() -> Vec<(u16, u16)> {
+    ids(c"IOUSBHostDevice", ["idVendor", "idProduct"])
+}
+
+/// The two ids of every service of `class`: PCI's are bytes, USB's are numbers.
+fn ids(class: &std::ffi::CStr, keys: [&str; 2]) -> Vec<(u16, u16)> {
     let id = |entry: u32, key: &str| -> Option<u16> {
         let key = CFString::new(key);
         // SAFETY: an entry we hold; the property follows the create rule
@@ -56,14 +66,16 @@ pub fn pci_cards() -> Vec<(u16, u16)> {
             }
             CFType::wrap_under_create_rule(raw)
         };
-        let d = v.downcast::<CFData>()?;
-        d.bytes().get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+        if let Some(d) = v.downcast::<CFData>() {
+            return d.bytes().get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        }
+        v.downcast::<CFNumber>()?.to_i64().and_then(|n| u16::try_from(n).ok())
     };
     let mut all = Vec::new();
     // SAFETY: plain IOKit calls; the lookup takes the matching dictionary, the list and each entry are released
     unsafe {
         let mut list = 0;
-        if IOServiceGetMatchingServices(0, IOServiceMatching(c"IOPCIDevice".as_ptr()), &mut list) != 0 {
+        if IOServiceGetMatchingServices(0, IOServiceMatching(class.as_ptr()), &mut list) != 0 {
             return all;
         }
         loop {
@@ -71,7 +83,7 @@ pub fn pci_cards() -> Vec<(u16, u16)> {
             if entry == 0 {
                 break;
             }
-            all.extend(id(entry, "vendor-id").zip(id(entry, "device-id")));
+            all.extend(id(entry, keys[0]).zip(id(entry, keys[1])));
             IOObjectRelease(entry);
         }
         IOObjectRelease(list);
