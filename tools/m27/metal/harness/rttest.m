@@ -307,6 +307,38 @@ static int childMain(int argc, char **argv)
 		return before && cb.status == MTLCommandBufferStatusError && cb.error.code == MTLCommandBufferErrorInternal && handler &&
 		               later.status == MTLCommandBufferStatusError ? 0 : 1;
 	}
+	if ([mode isEqualToString:@"--child45"]) { // the driver cut a command buffer off, never ran one, lost the device after one (test hook)
+		NSArray<NSString *> *names = @[@"before", @"cut", @"after", @"cut-never", @"between", @"cut-lost", @"late", @"empty"];
+		const BOOL good[] = {YES, NO, YES, NO, YES, YES, NO, NO};
+		BOOL ok = mul3ok();
+		id<MTLSharedEvent> ev = [dev newSharedEvent];
+		for (NSUInteger i = 0; i < names.count; i++) {
+			__block MTLCommandBufferStatus told = MTLCommandBufferStatusNotEnqueued;
+			dispatch_semaphore_t handler = dispatch_semaphore_create(0);
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			cb.label = names[i];
+			[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { told = c.status; dispatch_semaphore_signal(handler); }];
+			const BOOL work = i + 1 < names.count; // the last one carries nothing at all
+			if (work) {
+				id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+				[en setComputePipelineState:pso(@"mul3")];
+				[en setBuffer:buf(4096) offset:0 atIndex:0];
+				[en dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+				[en endEncoding];
+				[cb encodeSignalEvent:ev value:i + 1];
+			}
+			[cb commit];
+			[cb waitUntilCompleted];
+			BOOL called = !dispatch_semaphore_wait(handler, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+			BOOL right = called && told == cb.status && (!work || ev.signaledValue == i + 1) &&
+			             (good[i] ? cb.status == MTLCommandBufferStatusCompleted && !cb.error
+			                      : cb.status == MTLCommandBufferStatusError && [cb.error.domain isEqualToString:MTLCommandBufferErrorDomain]);
+			ok = ok && right;
+			printf("%s: status %ld code %ld%s; ", [names[i] UTF8String], (long)cb.status, (long)cb.error.code, right ? "" : " WRONG");
+		}
+		printf("\n");
+		return ok ? 0 : 1;
+	}
 	if ([mode isEqualToString:@"--child41w"]) { // the watchdog (ANATHEMA_METAL_WATCHDOG_MS from the parent)
 		uint32_t iters = (uint32_t)strtoul(argv[2], NULL, 10);
 		__block BOOL handler = NO;
@@ -1092,6 +1124,13 @@ int main(int argc, char **argv)
 			BOOL ok = WIFEXITED(st) && !WEXITSTATUS(st) && secs < 10 && WIFEXITED(st2) && !WEXITSTATUS(st2) && secs2 < 10;
 			result(41, ok, @"loss (test hook): %.1f s, %@; watchdog 500 ms on a ~2 s kernel: %.1f s, %@", secs,
 			       [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "], secs2, [o2 stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
+		}
+		if (want(only, 45)) {
+			int st = 0;
+			double secs = 0;
+			NSString *o = child(@[@"--child45"], @{@"ANATHEMA_METAL_TEST_CUT": @"cut"}, 30, &st, &secs);
+			result(45, WIFEXITED(st) && !WEXITSTATUS(st), @"each command buffer answers for itself (test hook), %.1f s: %@", secs,
+			       [o stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
 		}
 		if (want(only, 43)) {
 			NSUInteger before = crashReports();

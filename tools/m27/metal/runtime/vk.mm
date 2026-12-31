@@ -142,7 +142,8 @@ bool AnaVk::init(std::string &why)
 		if (!anaDriverFits(paths[k]))
 			continue;
 		uint32_t (*drops)(void) = nullptr;
-		PFN_vkGetInstanceProcAddr g = anaOpenDriver(paths[k], &drops);
+		AnaJobStatus asks = nullptr;
+		PFN_vkGetInstanceProcAddr g = anaOpenDriver(paths[k], &drops, &asks);
 		step(strrchr(paths[k], '/') + 1);
 		auto create = g ? (PFN_vkCreateInstance)g(nullptr, "vkCreateInstance") : nullptr;
 		VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -175,7 +176,7 @@ bool AnaVk::init(std::string &why)
 			if (score > bestScore) {
 				if (!taken && instance)
 					((PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance"))(instance, nullptr);
-				bestScore = score, phys = pds[i], instance = inst, gipa = g, dropped = drops, taken = true, chosen = k;
+				bestScore = score, phys = pds[i], instance = inst, gipa = g, dropped = drops, jobStatus = asks, taken = true, chosen = k;
 			}
 		}
 		if (!taken)
@@ -1422,14 +1423,43 @@ bool AnaVk::wait(uint64_t value, uint64_t timeoutNs)
 	return r == VK_SUCCESS;
 }
 
+void AnaVk::testCut(uint64_t value, int status)
+{
+	std::lock_guard<std::mutex> g(cutLock);
+	cuts[value] = status;
+	cutting = true;
+}
+
+// how a submission ended (drivers.h). A semaphore can't say that its work was cut off, so vkWaitSemaphores calls that a success
+int AnaVk::askJob(uint64_t value, uint64_t timeoutNs)
+{
+	{
+		std::lock_guard<std::mutex> g(cutLock);
+		auto c = cuts.find(value);
+		if (c != cuts.end())
+			return c->second;
+	}
+	if (!jobStatus)
+		return cutting && completed() >= value ? 0 : ENOENT;
+	ANA_STEP("wait: how the work ended");
+	return jobStatus(dev, timeline, value, timeoutNs);
+}
+
 AnaVk::Waited AnaVk::waitProgress(uint64_t value, uint64_t limitNs)
 {
 	uint64_t seen = completed(), since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	for (;;) {
-		if (wait(value, std::min<uint64_t>(limitNs, 1000000000ull)))
-			return Waited::Done;
-		if (lost)
-			return Waited::Lost;
+		const uint64_t slice = std::min<uint64_t>(limitNs, 1000000000ull);
+		const bool reached = wait(value, slice);
+		if (reached || lost) {
+			// each submission answers for itself: this one may have been cut off although its value is reached, and may have
+			// ended well although the device was lost since
+			const int how = askJob(value, slice);
+			if (how == 0 || (how == ENOENT && reached))
+				return Waited::Done;
+			if (how != ETIME)
+				return how == ECANCELED || how == ENOENT ? Waited::Lost : Waited::CutOff;
+		}
 		uint64_t c = completed(), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		if (c != seen) {
 			seen = c;
