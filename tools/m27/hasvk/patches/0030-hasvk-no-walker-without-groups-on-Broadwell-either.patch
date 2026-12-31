@@ -1,0 +1,32 @@
+From 36936a612886cdfdd1b749cd5ac403d890d71144 Mon Sep 17 00:00:00 2001
+From: destinal <509630+destinal@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:36:52 -0700
+Subject: [PATCH] hasvk: no walker without groups on Broadwell either
+
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 64b0a97..649cdbc 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -4697,11 +4697,11 @@ void genX(CmdDispatchBase)(
+    struct anv_compute_pipeline *pipeline = cmd_buffer->state.compute.pipeline;
+    const struct elk_cs_prog_data *prog_data = get_cs_prog_data(pipeline);
+ 
+-   /* Haswell's GPGPU_WALKER hangs if there is nothing to do.
+-    * (vkCmdDispatchIndirect() has a predicate for that.)
++   /* Haswell's GPGPU_WALKER hangs if there is nothing to do, and AnathemaBDW
++    * refuses such a walker on Broadwell, too.  (For vkCmdDispatchIndirect()
++    * there is a predicate on gfx7; Broadwell takes zeros from the registers.)
+     */
+-   if (GFX_VER == 7 &&
+-       (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0))
++   if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0)
+       return;
+ 
+    anv_cmd_buffer_push_base_group_id(cmd_buffer, baseGroupX,
+-- 
+2.98.0
+

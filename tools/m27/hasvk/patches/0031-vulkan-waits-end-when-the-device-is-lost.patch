@@ -1,0 +1,176 @@
+From be50883ce8309b57ba4b42d312839c973cb2f922 Mon Sep 17 00:00:00 2001
+From: destinal <509630+destinal@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:36:52 -0700
+Subject: [PATCH] vulkan: waits end when the device is lost
+
+A submit that fails on the submit thread sets the queue lost, but its fences and semaphores are never signalled: whoever sleeps in the kernel for them, or for those of later submits, slept for ever. Waits look at the lost flag every 100 ms now, and the thread wakes vk_queue_drain() before it ends.
+---
+ src/vulkan/runtime/vk_queue.c | 24 +++++++++---
+ src/vulkan/runtime/vk_sync.c  | 69 +++++++++++++++++++++++++++++++----
+ 2 files changed, 80 insertions(+), 13 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+index c2b8fc1..cfe66d1 100644
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -761,6 +761,21 @@ done:
+    return result;
+ }
+ 
++/* The submits that are left stay in the list for vk_queue_finish().  Nobody
++ * takes them out anymore, so whoever waits in vk_queue_drain() has to hear it.
++ */
++static int
++vk_queue_submit_thread_lost(struct vk_queue *queue, const char *what)
++{
++   vk_queue_set_lost(queue, "%s", what);
++
++   mtx_lock(&queue->submit.mutex);
++   cnd_broadcast(&queue->submit.pop);
++   mtx_unlock(&queue->submit.mutex);
++
++   return 1;
++}
++
+ static int
+ vk_queue_submit_thread_func(void *_data)
+ {
+@@ -793,14 +808,12 @@ vk_queue_submit_thread_func(void *_data)
+                                  submit->wait_count, submit->waits,
+                                  VK_SYNC_WAIT_PENDING, UINT64_MAX);
+       if (unlikely(result != VK_SUCCESS)) {
+-         vk_queue_set_lost(queue, "Wait for time points failed");
+-         return 1;
++         return vk_queue_submit_thread_lost(queue, "Wait for time points failed");
+       }
+ 
+       result = vk_queue_submit_final(queue, submit);
+       if (unlikely(result != VK_SUCCESS)) {
+-         vk_queue_set_lost(queue, "queue::driver_submit failed");
+-         return 1;
++         return vk_queue_submit_thread_lost(queue, "queue::driver_submit failed");
+       }
+ 
+       /* Do all our cleanup of individual fences etc. outside the lock.
+@@ -856,7 +869,8 @@ vk_queue_stop_submit_thread(struct vk_queue *queue)
+ 
+    thrd_join(queue->submit.thread, NULL);
+ 
+-   assert(list_is_empty(&queue->submit.submits));
++   assert(list_is_empty(&queue->submit.submits) ||
++          vk_device_is_lost_no_report(queue->base.device));
+    queue->submit.mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+ }
+ 
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+index f89327e..94103e6 100644
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -342,6 +342,41 @@ __vk_sync_wait(struct vk_device *device,
+    }
+ }
+ 
++/* A job that couldn't be submitted never signals anything, nor do those queued
++ * behind it.  When a submit thread finds that out, vkQueueSubmit() has long
++ * said yes and others may be waiting already.  So no wait sleeps for longer
++ * than this without a look at whether the device is lost.
++ */
++#define VK_SYNC_LOST_CHECK_NS (100 * 1000 * 1000ull)
++
++/* Returns the end of the next part of a wait until abs_timeout_ns. */
++static uint64_t
++next_wait_part(uint64_t abs_timeout_ns)
++{
++   if (abs_timeout_ns == 0)
++      return 0;
++
++   return MIN2(abs_timeout_ns, os_time_get_nano() + VK_SYNC_LOST_CHECK_NS);
++}
++
++static VkResult
++sync_wait_or_lost(struct vk_device *device,
++                  struct vk_sync *sync,
++                  uint64_t wait_value,
++                  enum vk_sync_wait_flags wait_flags,
++                  uint64_t abs_timeout_ns)
++{
++   while (true) {
++      const uint64_t until_ns = next_wait_part(abs_timeout_ns);
++      VkResult result = __vk_sync_wait(device, sync, wait_value, wait_flags,
++                                       until_ns);
++      if (result != VK_TIMEOUT || until_ns == abs_timeout_ns)
++         return result;
++      if (vk_device_is_lost_no_report(device))
++         return VK_ERROR_DEVICE_LOST;
++   }
++}
++
+ VkResult
+ vk_sync_wait(struct vk_device *device,
+              struct vk_sync *sync,
+@@ -352,14 +387,14 @@ vk_sync_wait(struct vk_device *device,
+    uint64_t max_abs_timeout_ns = get_max_abs_timeout_ns();
+    if (abs_timeout_ns > max_abs_timeout_ns) {
+       VkResult result =
+-         __vk_sync_wait(device, sync, wait_value, wait_flags,
+-                        max_abs_timeout_ns);
++         sync_wait_or_lost(device, sync, wait_value, wait_flags,
++                           max_abs_timeout_ns);
+       if (unlikely(result == VK_TIMEOUT))
+          return vk_device_set_lost(device, "Maximum timeout exceeded!");
+       return result;
+    } else {
+-      return __vk_sync_wait(device, sync, wait_value, wait_flags,
+-                            abs_timeout_ns);
++      return sync_wait_or_lost(device, sync, wait_value, wait_flags,
++                               abs_timeout_ns);
+    }
+ }
+ 
+@@ -437,6 +472,24 @@ __vk_sync_wait_many(struct vk_device *device,
+    }
+ }
+ 
++static VkResult
++sync_wait_many_or_lost(struct vk_device *device,
++                       uint32_t wait_count,
++                       const struct vk_sync_wait *waits,
++                       enum vk_sync_wait_flags wait_flags,
++                       uint64_t abs_timeout_ns)
++{
++   while (true) {
++      const uint64_t until_ns = next_wait_part(abs_timeout_ns);
++      VkResult result = __vk_sync_wait_many(device, wait_count, waits,
++                                            wait_flags, until_ns);
++      if (result != VK_TIMEOUT || until_ns == abs_timeout_ns)
++         return result;
++      if (vk_device_is_lost_no_report(device))
++         return VK_ERROR_DEVICE_LOST;
++   }
++}
++
+ VkResult
+ vk_sync_wait_many(struct vk_device *device,
+                   uint32_t wait_count,
+@@ -447,14 +500,14 @@ vk_sync_wait_many(struct vk_device *device,
+    uint64_t max_abs_timeout_ns = get_max_abs_timeout_ns();
+    if (abs_timeout_ns > max_abs_timeout_ns) {
+       VkResult result =
+-         __vk_sync_wait_many(device, wait_count, waits, wait_flags,
+-                             max_abs_timeout_ns);
++         sync_wait_many_or_lost(device, wait_count, waits, wait_flags,
++                                max_abs_timeout_ns);
+       if (unlikely(result == VK_TIMEOUT))
+          return vk_device_set_lost(device, "Maximum timeout exceeded!");
+       return result;
+    } else {
+-      return __vk_sync_wait_many(device, wait_count, waits, wait_flags,
+-                                 abs_timeout_ns);
++      return sync_wait_many_or_lost(device, wait_count, waits, wait_flags,
++                                    abs_timeout_ns);
+    }
+ }
+ 
+-- 
+2.98.0
+
