@@ -661,7 +661,6 @@ const NECP: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist 
 const NETDETECT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.netdetect</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/sbin/networksetup</string>\n\t\t<string>-detectnewhardware</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>WatchPaths</key>\n\t<array>\n\t\t<string>/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist</string>\n\t</array>\n</dict>\n</plist>\n";
 const FUSEBOARD_FF: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>enable_skybridge</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>\n";
 const HYBRIDSEARCH_FF: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>MailIndexing</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n\t<key>ObservationIndexing</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n\t<key>PlatformDaemons</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>\n";
-pub const KSA: &str = "System/Library/CoreServices/KeyboardSetupAssistant.app";
 
 // ------------------------------------------------------------------------------------------------ headless
 /// launchd jobs the headless variant turns off. Overrides in launchd's disabled.plist, nothing is removed:
@@ -934,13 +933,12 @@ pub fn menu_bar(t: &mut Tree) -> Result<()> {
     // launchd job is off when these three features are (see guest/apply.sh)
     t.say("== hybridsearchd off (GenerativeLearningPlatform)");
     t.put("Library/Preferences/FeatureFlags/Domain/GenerativeLearningPlatform.plist", HYBRIDSEARCH_FF.as_bytes(), 0o644)?;
-    // It opens for any keyboard macOS can't identify (QEMU's, most PC keyboards), takes the front without taking the
-    // activation and leaves the session with no active app: no menu bar. Moved aside, keyboards stay ANSI.
-    t.say("== fix273ksa: Keyboard Setup Assistant can't start");
-    if t.exists(KSA) {
-        t.rename(KSA, &format!("{KSA}.disabled-by-anathema"))?;
-        t.say(format!("moved {KSA} aside"));
-    }
+    // loginwindow opens it for any keyboard macOS can't identify (QEMU's, most PC keyboards), and it left the session
+    // with no active app: no menu bar. This is loginwindow's own switch; the app stays, because Change Keyboard Type in
+    // System Settings opens it. 644 as on a Mac: after a login loginwindow may read it as the person.
+    t.say("== fix273ksa: Keyboard Setup Assistant doesn't open by itself");
+    t.defaults_write(LOGINWINDOW, anathema_rootapply::KSA_SWITCH, Value::Bool(true), 0o644)?;
+    t.set(LOGINWINDOW, Some(0), Some(0), Some(0o644));
     // siriactionsd stays on (fix273sa is gone): it exits unless its sandbox denies its own profile cache, and
     // AnathemaSandbox enforces its profile (kext/AnathemaSandbox calls.h anx_self_checker). With it off, Control
     // Center's controls crashed (no VoiceShortcuts service).
@@ -1699,7 +1697,10 @@ mod tests {
     fn menu_bar_flags_ksa_and_cmfsyncagent() {
         let tmp = Tmp::new("menubar");
         let mut t = Tree::new(&tmp.0);
-        t.put(&format!("{KSA}/Contents/MacOS/KeyboardSetupAssistant"), b"x", 0o755).unwrap();
+        let ksa = format!("{}/Contents/MacOS/KeyboardSetupAssistant", &anathema_rootapply::KSA[1..]);
+        t.put(&ksa, b"x", 0o755).unwrap();
+        // what an earlier step may have written into the same file stays
+        t.defaults_write(LOGINWINDOW, "GuestEnabled", Value::Bool(false), 0o600).unwrap();
         let cmf = format!("{LA}/com.apple.cmfsyncagent.plist");
         t.put(&cmf, b"x", 0o644).unwrap();
         let siri = format!("{LA}/com.apple.siriactionsd.plist");
@@ -1726,8 +1727,12 @@ mod tests {
         for k in ["PlatformDaemons", "ObservationIndexing", "MailIndexing"] {
             assert!(matches!(glp.get(k).and_then(|d| d.get("Enabled")), Some(Value::Bool(false))), "{k}");
         }
-        assert!(!t.exists(KSA) && t.exists(&format!("{KSA}.disabled-by-anathema/Contents/MacOS/KeyboardSetupAssistant")));
-        assert_eq!(t.meta[&format!("{KSA}.disabled-by-anathema/Contents/MacOS/KeyboardSetupAssistant")]["mode"], 0o755);
+        // System Settings finds the assistant, loginwindow doesn't open it
+        assert!(t.exists(&ksa) && !t.exists(&anathema_rootapply::KSA_OFF[1..]));
+        let (lw, _) = t.read_plist(LOGINWINDOW).unwrap();
+        assert!(matches!(lw.get("disableKeyboardSetupAssistant"), Some(Value::Bool(true))));
+        assert!(matches!(lw.get("GuestEnabled"), Some(Value::Bool(false))));
+        assert_eq!(t.mode_of(LOGINWINDOW).unwrap(), 0o644);
         // siriactionsd stays on (its sandbox is enforced by AnathemaSandbox), nothing kept per user
         assert!(t.exists(&siri) && !t.exists(&format!("{siri}.off")));
         assert!(!t.exists("private/var/db/com.apple.xpc.launchd/disabled.501.plist"));
@@ -1737,7 +1742,7 @@ mod tests {
         assert!(matches!(das.get("pluggedInPredictionInterval"), Some(Value::Real(x)) if *x == 0.0));
         assert_eq!(t.mode_of(DAS_PREFS).unwrap(), 0o600);
         assert_eq!(t.meta[DA_PREFS]["mode"].as_u64(), Some(0o644));
-        // a second pass (KSA and cmfsyncagent already moved) changes nothing and doesn't fail
+        // a second pass (cmfsyncagent already moved) changes nothing and doesn't fail
         menu_bar(&mut t).unwrap();
         assert!(t.exists(&siri) && !t.exists(&format!("{cmf}")) && t.exists(&format!("{cmf}.off")));
     }

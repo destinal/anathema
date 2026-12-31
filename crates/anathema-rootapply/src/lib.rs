@@ -367,6 +367,14 @@ fn rel(p: &str) -> &str {
     p.trim_start_matches('/')
 }
 
+/// Keyboard Setup Assistant, which System Settings > Keyboard > Change Keyboard Type opens by this path, and where
+/// versions up to 0.2.0 put it.
+pub const KSA: &str = "/System/Library/CoreServices/KeyboardSetupAssistant.app";
+pub const KSA_OFF: &str = "/System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema";
+/// Apple's own switch in com.apple.loginwindow. loginwindow is the only one that opens the assistant by itself, for each
+/// keyboard without a stored type, and asks this first; System Settings doesn't.
+pub const KSA_SWITCH: &str = "disableKeyboardSetupAssistant";
+
 /// Whether an update knows what to do about this setting. Homes have their own repair (`home`), and headless test images
 /// (`HEADLESS_OFF`) and the installer's own stick (disabled.501) are never updated.
 pub fn setting_listed(file: &str, key: &str) -> bool {
@@ -1078,10 +1086,12 @@ impl Applier {
         self.t.write_bytes(&format!("{ff}/GenerativeLearningPlatform.plist"), HYBRIDSEARCH, 0o644, 0, Some(0))?;
         say(&format!("installed {}/GenerativeLearningPlatform.plist", rel(ff)));
 
-        say("== fix273ksa: Keyboard Setup Assistant can't start");
-        let ksa = format!("{cs}/KeyboardSetupAssistant.app");
-        if self.t.is_dir(&ksa) {
-            self.t.mv(&ksa, &format!("{ksa}.disabled-by-anathema"))?;
+        // the app itself stays: Change Keyboard Type in System Settings opens it. See guest/apply.sh.
+        say("== fix273ksa: Keyboard Setup Assistant doesn't open by itself");
+        self.defaults(ll, KSA_SWITCH, Value::Boolean(true))?;
+        self.t.chmod(&format!("{ll}.plist"), 0o644);
+        if self.t.is_dir(KSA_OFF) && !self.t.is_dir(KSA) {
+            self.t.mv(KSA_OFF, KSA)?;
         }
         say(&format!("KeyboardSetupAssistant: {}", self.t.list(&cs).into_iter().filter(|x| x.starts_with("KeyboardSetupAssistant.app")).collect::<Vec<_>>().join(" ")));
 
