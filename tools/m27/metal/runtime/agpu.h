@@ -30,7 +30,7 @@
 #define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
 
 #define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
-#define AGPU_ABI_MINOR 5                        /* additions only: selectors, parameters, feature bits, struct tails */
+#define AGPU_ABI_MINOR 6                        /* additions only: selectors, parameters, feature bits, struct tails */
 /* What each number brought, for good: a line is only ever added at the end, with the next number, and never changed or used again (1.4 once
  * meant two things in two builds, and the marks of the one were refused by the other). So user space asks for "this number or higher".
  * tools/abicheck.sh compares this list, line by line, with tools/abinumbers.txt and with the copy in metal/runtime/agpu.h.
@@ -39,6 +39,7 @@
  * 1.3 AGPU_SURFACE_TWIN=0x4b AGPU_TWIN_QUERY=0 AGPU_TWIN_SET=1 AGPU_TWIN_CLEAR=2
  * 1.4 AGPU_TWIN_BUSY=3 AGPU_TWIN_IDLE=4
  * 1.5 AGPU_METAL_OFF=0x4c AGPU_METAL_NO_DEVICE=0 AGPU_METAL_NO_ANSWER=1
+ * 1.6 AGPU_SYNC_STATUS=0x23 AGPU_JOB_ENDED=0 AGPU_JOB_CUT_OFF=1 AGPU_JOB_NEVER_RAN=2 AGPU_JOB_NOT_KNOWN=3
  */
 #define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
 
@@ -65,6 +66,7 @@ enum agpu_selector {
     AGPU_SYNC_TRANSFER     = 0x20, /* struct in: agpu_sync_transfer                           (DRM_IOCTL_SYNCOBJ_TRANSFER) */
     AGPU_SYNC_EXPORT       = 0x21, /* in: handle  struct out: agpu_token                (SYNCOBJ_HANDLE_TO_FD, opaque) */
     AGPU_SYNC_IMPORT       = 0x22, /* struct in: agpu_token  out: handle                (SYNCOBJ_FD_TO_HANDLE, opaque) */
+    AGPU_SYNC_STATUS       = 0x23, /* 1.6: struct in: agpu_sync_status  out: AGPU_JOB_* */
     AGPU_BO_NEW            = 0x40, /* struct in/out: agpu_bo_new                               (DRM_NOUVEAU_GEM_NEW) */
     AGPU_BO_CPU_PREP       = 0x42, /* in: handle, flags (AGPU_BO_CPU_PREP_*)              (DRM_NOUVEAU_GEM_CPU_PREP) */
     AGPU_BO_INFO           = 0x44, /* in: handle  struct out: agpu_bo_info                    (DRM_NOUVEAU_GEM_INFO) */
@@ -346,6 +348,19 @@ struct agpu_sync_wait {                         /* anvgpu_sync_wait */
     uint64_t timeout_ns;                        /* relative; 0: poll; UINT64_MAX: for ever */
     uint32_t flags;
     uint32_t count;                             /* agpu_sync_point entries that follow (<= AGPU_PARAM_SYNC_MAX) */
+};
+
+/* A wait says that a point is reached. This says how: a lost channel's points are reached, too, so that nobody waits for ever.
+ * Waits as SYNC_WAIT does; kIOReturnTimeout: the work is known and hasn't ended. */
+#define AGPU_JOB_ENDED     0                    /* it came to its end (or the CPU signalled the point) */
+#define AGPU_JOB_CUT_OFF   1                    /* the card or the driver ended it */
+#define AGPU_JOB_NEVER_RAN 2                    /* it stood behind such a one on its channel */
+#define AGPU_JOB_NOT_KNOWN 3                    /* nothing submitted signals the point, or it's too long ago */
+struct agpu_sync_status {
+    uint32_t handle;
+    uint32_t pad;                               /* 0 */
+    uint64_t value;                             /* a timeline point, 1 for a binary object; not 0 */
+    uint64_t timeout_ns;                        /* relative; 0: poll; UINT64_MAX: for ever */
 };
 
 struct agpu_sync_transfer {                     /* drm_syncobj_transfer */

@@ -179,7 +179,7 @@ static inline int anaDrivers(char out[ANA_MAX_DRIVERS][PATH_MAX], bool processor
 
 // a driver's own way in, without a loader between
 // *dropped: our VMware driver's count of commands it left out because the card was full (absent in every other driver)
-// *jobStatus: our Radeon driver's word on how the work behind a timeline semaphore's value ended, on a lost device too: 0 well, ETIME still
+// *jobStatus: the word of our drivers for Radeon, NVIDIA and Intel's hasvk on how the work behind a timeline semaphore's value ended, on a lost device too: 0 well, ETIME still
 // at work after the timeout, ENODATA cut off by the kernel, ECANCELED never ran, ENOENT not known (absent in every other driver)
 typedef int (*AnaJobStatus)(VkDevice, VkSemaphore, uint64_t value, uint64_t timeoutNs);
 static inline PFN_vkGetInstanceProcAddr anaOpenDriver(const char *path, uint32_t (**dropped)(void), AnaJobStatus *jobStatus)
