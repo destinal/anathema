@@ -208,7 +208,7 @@ static int submit(struct Conn *c, const struct agpu_exec_push *p, const struct a
 	struct drm_i915_gem_execbuffer2 eb = { .buffers_ptr = (uintptr_t)obj, .buffer_count = n, .batch_start_offset = p->va - x->va, .batch_len = p->va_len,
 		.cliprects_ptr = (uintptr_t)&ext, .flags = I915_EXEC_RENDER | I915_EXEC_NO_RELOC | I915_EXEC_USE_EXTENSIONS, .rsvd1 = c->ctx };
 	if (xioctl(c->fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb)) {
-		if (errno == EACCES) { nBad++; return kIOReturnNotPrivileged; }
+		if (errno == EACCES) { nBad++; return NODE_ANY ? kIOReturnBadArgument : kIOReturnNotPrivileged; }   /* as the kext answers a refused batch */
 		if (errno == EIO) { c->lost = true; return kIOReturnNoDevice; }
 		fprintf(stderr, "standin: execbuffer: %m (%u buffers)\n", n);
 		return (int)0xe00002ca;
