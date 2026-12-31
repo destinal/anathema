@@ -313,10 +313,10 @@ impl LeaveOut {
         let more = if self.2 == 0 || self.1 == Safe::Stay { String::new() } else { format!("\nThese stay off: {}. {TURN_ON}", words(self.2)) };
         let text = match self.1 {
             Safe::Once => format!(
-                "The last start of macOS did not get as far as the desktop.\nThis start is without the drivers Anathema added for: {drivers}.\nThere may be no network and no sound. The next restart uses them again."
+                "The last start of macOS did not get as far as the desktop, or its EFI partition could not be written.\nThis start is without the drivers Anathema added for: {drivers}.\nThere may be no network and no sound. The next restart uses them again."
             ),
             Safe::Stay => format!(
-                "Twice macOS did not get as far as the desktop with all drivers, or the PC was turned off before that.\nThe drivers for these stay off: {drivers}.\n{TURN_ON}"
+                "Twice macOS did not get as far as the desktop with all drivers, the PC was turned off before that, or its EFI partition could not be written.\nThe drivers for these stay off: {drivers}.\n{TURN_ON}"
             ),
             _ => format!("macOS stopped several times in a row while it was starting.\nThis start is without the drivers for: {drivers}.\nThe next restart uses them again."),
         };

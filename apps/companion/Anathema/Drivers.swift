@@ -419,6 +419,8 @@ struct DriversLeftOut: Equatable {
     var back = false
     /// Added drivers that turning on doesn't bring back.
     var stayOff: [AddedDriver] = []
+    /// The last start was fine, but that couldn't be noted for the loader.
+    var untold = false
 
     /// What to say of a part whose own driver this start does without, or nil. `part` is the page's name.
     func withoutDriver(of part: String, hardware: String?, works: Bool) -> String? {
@@ -502,7 +504,10 @@ struct DriversLeftOut: Equatable {
         }
         let more = off.isEmpty || why == "stay" ? "" : " The drivers for \(listed(off)) stay off until you turn them on."
         if why == "twice" { return "macOS stopped more than once while it was starting, and the drivers for \(listed(off)) are the likely cause. They are off until you turn them on. Everything else is in use." }
+        let unnoted = "The last start got as far as the desktop, but Anathema couldn't note that, because its boot partition was mounted and nothing could be written to it."
         let text = switch why {
+        case "once" where untold: "\(unnoted) This one leaves out the drivers for \(what). The next restart uses them again. If a drive called EFI is open, eject it before you restart. Otherwise they stay off after that until you turn them on."
+        case "stay" where untold: "\(unnoted) It was the second start in a row that didn't count, so the drivers for \(what) are off until you turn them on. If a drive called EFI is open, eject it first."
         case "once": "The last start didn't get as far as the desktop, or the PC lost its power in it. This one leaves out the drivers for \(what). The next restart uses them again. If that one goes wrong too, they stay off until you turn them on."
         case "was": "The last start left some drivers out, because the one before it didn't get as far as the desktop, or the PC lost its power in it. If this start goes wrong too, they stay off until you turn them on."
         case "stay": "Twice this PC didn't get as far as the desktop with all drivers, or it was turned off or lost its power before that. The drivers for \(what) are off until you turn them on."

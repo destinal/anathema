@@ -114,7 +114,7 @@ fn no_esp(e: String) -> Bad {
 
 /// EBUSY: macOS has the partition mounted.
 fn esp_fault(e: &str) -> &'static str {
-    if e.contains(anathema_update::esp::MOUNTED) { "boot-partition-open" } else { "no-boot-partition" }
+    if e.contains(anathema_update::esp::READ_ONLY) { "boot-partition-read-only" } else if e.contains(anathema_update::esp::MOUNTED) { "boot-partition-open" } else { "no-boot-partition" }
 }
 
 /// The last line of every answer.
@@ -312,7 +312,7 @@ impl<W: World> Engine<W> {
             "turned_off": left_out.as_ref().map(|l| self.left_out_here(l)).unwrap_or_default(), "retry_waits": retry_waits,
             "this_start": if trial { "trial" } else { "normal" }, "drivers": drivers,
             "notice": s.notice, "notice_new": s.notice.is_some() && s.notice_session == s.session, "session": s.session, "left_out": s.left_out,
-            "builtin": left_out.as_ref().map(|l| self.builtin(s, l)).unwrap_or_default(),
+            "builtin": left_out.as_ref().map(|l| self.builtin(s, l)).unwrap_or_default(), "untold": self.untold_in(&self.world.session()),
         })
     }
 
@@ -668,7 +668,8 @@ impl<W: World> Engine<W> {
         if let Err(e) = self.change(|b| b.keep_trial()) {
             // the record may be there in spite of the error: then the next start takes it for kept (Store::new_start)
             let _ = fs::remove_file(&next);
-            return Err(internal(e));
+            // mounted, and there is no record to write over yet
+            return Err(if e == anathema_update::esp::MOUNTED { no_esp(e) } else { internal(e) });
         }
         self.done(&next, &s);
         self.answer(&s)
@@ -834,7 +835,8 @@ impl<W: World> Engine<W> {
         let _ = fs::remove_dir_all(self.work_dir("staged"));
         let boot = self.boot();
         // only added drivers are compared with it, and it is the long part of this look
-        let base = if s.drivers.is_empty() { String::new() } else { sha256(&self.installed()?) };
+        let base = if s.drivers.is_empty() { String::new() } else { sha256(&boot.read_anyway(USUAL).map_err(no_esp)?.ok_or_else(|| no_esp("it has no kernel collection".into()))?) };
+        let (untold, before) = (self.untold_in(&s.session), s.left_out.clone());
         let now = now_rfc3339();
         let todo = s.new_start(&Start {
             session: &session, now: &now, with, base: &base, ended_well: self.ended_well(&s.session.clone()),
@@ -844,6 +846,9 @@ impl<W: World> Engine<W> {
                 Some((why_out(&r)?, words(r.left_out()), words(r.stay_off())))
             }),
         });
+        if let Some(l) = s.left_out.as_mut().filter(|l| ["once", "stay"].contains(&l.why.as_str())) {
+            l.untold = untold.or_else(|| before.filter(|b| b.why == "stay" && l.why == b.why).and_then(|b| b.untold));
+        }
         // it can take a minute after a login until all is read, and the PC can be off again by then
         if s.left_out.as_ref().is_some_and(|l| l.new) {
             self.publish_early(&s)?;
@@ -857,6 +862,10 @@ impl<W: World> Engine<W> {
         if todo != Default::default() {
             // not "quiet": a system update that waits for its restart has nothing to do with these files
             let _held = self.world.hold_boot().ok_or(Bad("busy", json!({})))?;
+            if todo.join_again {
+                // that takes more than records: mounted, it has to wait, and must not end with the drivers switched off
+                boot.read(KEPT).map_err(no_esp)?;
+            }
             let told = todo.join_again && self.set_aside(&mut s, &now);
             let joined = (todo.join_again && s.drivers.iter().any(|d| d.state == store::KEPT)).then(|| self.joined(&s));
             changes = Some(self.changing());
@@ -1003,9 +1012,55 @@ impl<W: World> Engine<W> {
         Ok(self.boot().starts().map_err(no_esp)?.is_some_and(|r| !r.is_open()))
     }
 
+    /// Why the loader could not be told that the start `session` was good. It takes that one for a bad one then.
+    fn untold_in(&self, session: &str) -> Option<String> {
+        let t = fs::read_to_string(self.dir.join("untold")).ok()?;
+        let (of, code) = t.split_once(' ')?;
+        (of == session && !session.is_empty()).then(|| code.into())
+    }
+
+    /// Kept for the next start, which has to say why it is without drivers, and shown in the list of now. Reads nothing
+    /// from the boot partition: a shutdown can be waiting.
+    fn untold(&self, code: Option<&str>) {
+        let session = self.world.session();
+        let (at, list) = (self.dir.join("untold"), self.dir.join("state.json"));
+        let noted = match code {
+            _ if self.untold_in(&session).as_deref() == code => Ok(()),
+            Some(c) => write_atomic(&at, format!("{session} {c}").as_bytes(), 0o600).map_err(|e| e.to_string()),
+            None => fs::remove_file(&at).map_err(|e| e.to_string()),
+        };
+        let shown = || -> Option<()> {
+            let mut state: Value = serde_json::from_slice(&fs::read(&list).ok()?).ok()?;
+            // also when it was noted before: another writer of the list may not have known
+            if state["untold"].as_str() == code {
+                return None;
+            }
+            state.as_object_mut()?.insert("untold".into(), code.into());
+            write_atomic(&list, &serde_json::to_vec_pretty(&state).ok()?, 0o644).ok()
+        };
+        shown();
+        if let Err(e) = noted {
+            eprintln!("why the loader was not told was not noted: {e}");
+        }
+    }
+
     /// Somebody could use this start: the loader need not leave anything out of the next one. `going_down`: there is no
     /// time to wait for others.
     pub fn close_start(&self, going_down: bool) -> Result<bool, Bad> {
+        let r = self.close_the_start(going_down).map_err(|b| match b {
+            // no start is counted before there is a record, and that is only made without a mount: nothing is lost
+            Bad("boot-partition-open", v) if matches!(self.boot().starts(), Ok(None)) => Bad("no-starts-noted-yet", v),
+            b => b,
+        });
+        match &r {
+            Ok(_) => self.untold(None),
+            Err(Bad(code @ ("boot-partition-read-only" | "boot-partition-open"), _)) => self.untold(Some(code)),
+            Err(_) => {}
+        }
+        r
+    }
+
+    fn close_the_start(&self, going_down: bool) -> Result<bool, Bad> {
         // most often there is nothing to write, and then nobody has to be kept waiting
         if self.boot_is_closed()? {
             return Ok(false);

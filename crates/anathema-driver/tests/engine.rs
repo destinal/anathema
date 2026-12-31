@@ -74,8 +74,31 @@ impl Write for Disk {
     }
 }
 
-/// Set: the partition is mounted.
-static MOUNTED: AtomicBool = AtomicBool::new(false);
+/// macOS has the partition of this image mounted while there is a file "mount" beside it: "ro" in it, or anything else.
+fn mount(img: &Path, how: Option<&str>) {
+    let at = img.with_file_name("mount");
+    match how {
+        Some(how) => fs::write(at, how).unwrap(),
+        None => fs::remove_file(at).unwrap(),
+    }
+}
+
+/// What is on it, through the mount: nothing can be made there, moved or made longer.
+struct MountedAt(PathBuf, bool);
+impl anathema_update::mounted::Mounted for MountedAt {
+    fn read(&self, path: &str, most: u64) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(anathema_update::updater::whole(&raw(&self.0).root_dir(), path).filter(|d| d.len() as u64 <= most))
+    }
+    fn write_over(&self, path: &str, at: u64, new: &[u8]) -> std::io::Result<()> {
+        if self.1 {
+            return Err(std::io::Error::from_raw_os_error(30));
+        }
+        let mut all = self.read(path, u64::MAX)?.ok_or(std::io::ErrorKind::NotFound)?;
+        all[at as usize..][..new.len()].copy_from_slice(new);
+        put_file(&self.0, path, &all);
+        Ok(())
+    }
+}
 
 /// Set: the partition of the test "slow" gives no answer.
 static SLOW: AtomicBool = AtomicBool::new(false);
@@ -87,7 +110,7 @@ static ON_OPEN: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
 struct Image(PathBuf, Arc<AtomicI64>);
 impl EspOpener for Image {
     fn open(&self) -> Result<Box<dyn Dev>, String> {
-        if MOUNTED.load(SeqCst) && self.0.parent().is_some_and(|p| p.to_string_lossy().contains("mounted")) {
+        if self.0.with_file_name("mount").exists() {
             return Err(anathema_update::esp::MOUNTED.into());
         }
         for (_, hook) in ON_OPEN.lock().unwrap().iter_mut().filter(|h| h.0 == self.0) {
@@ -98,6 +121,10 @@ impl EspOpener for Image {
         }
         let f = fs::OpenOptions::new().read(true).write(true).open(&self.0).map_err(|e| e.to_string())?;
         Ok(Box::new(Aligned::new(Disk(f, self.1.clone()), None).map_err(|e| e.to_string())?))
+    }
+    fn mounted(&self) -> Result<Option<Box<dyn anathema_update::mounted::Mounted>>, String> {
+        let how = fs::read(self.0.with_file_name("mount")).ok();
+        Ok(how.map(|h| Box::new(MountedAt(self.0.clone(), h == b"ro")) as Box<dyn anathema_update::mounted::Mounted>))
     }
 }
 
@@ -291,8 +318,20 @@ impl anathema_xboot::update::Esp for LoaderEsp<'_> {
     }
 }
 
+/// The loader's look at it: nothing is mounted then.
 fn boxed(img: &Path) -> anathema_update::updater::Fs {
-    anathema_update::updater::open_fs(&Image(img.into(), Arc::new(AtomicI64::new(i64::MAX)))).unwrap()
+    raw(img)
+}
+
+fn raw(img: &Path) -> anathema_update::updater::Fs {
+    struct Bare(PathBuf);
+    impl EspOpener for Bare {
+        fn open(&self) -> Result<Box<dyn Dev>, String> {
+            let f = fs::OpenOptions::new().read(true).write(true).open(&self.0).map_err(|e| e.to_string())?;
+            Ok(Box::new(Aligned::new(Disk(f, Arc::new(AtomicI64::new(i64::MAX))), None).map_err(|e| e.to_string())?))
+        }
+    }
+    anathema_update::updater::open_fs(&Bare(img.into())).unwrap()
 }
 
 impl Sys {
@@ -544,9 +583,9 @@ fn keep_of_a_set_aside_driver_on_a_drive_that_takes_no_writes() {
 fn a_mounted_boot_partition() {
     let s = system("mounted");
     let k = s.mine("1.0");
-    MOUNTED.store(true, SeqCst);
+    mount(s.img(), Some("rw"));
     let (c, st) = (s.check(&k), s.state());
-    MOUNTED.store(false, SeqCst);
+    mount(s.img(), None);
     assert_eq!((c["code"].clone(), st["why_not"].clone()), (json!("boot-partition-open"), json!("boot-partition-open")));
     assert!(anathema_driver::words::fault(&c).contains("drive called EFI"));
 }
@@ -1944,6 +1983,76 @@ fn a_start_without_drivers_that_told_nobody_is_said_afterwards() {
     start(&s, Went::Hung);
     assert!(!start(&s, Went::Good).is_empty() && s.state()["left_out"]["why"] == "once");
     assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+}
+
+/// Somebody has the EFI partition mounted from the login on, at every start: the drivers stay in use. A start that hung
+/// still counts as one.
+#[test]
+fn a_good_start_with_the_boot_partition_mounted_counts() {
+    let s = with_a_kept_driver("safe-mount-rw");
+    start(&s, Went::Good);
+    start(&s, Went::Good);
+    mount(s.img(), Some("rw"));
+    for n in 0..4 {
+        assert!(start(&s, Went::Good).is_empty(), "start {n} was without the drivers");
+        assert_eq!((s.states(), s.state()["left_out"].clone(), s.state()["untold"].clone()), (vec!["1.0 kept true".to_string()], Value::Null, Value::Null));
+        assert!(s.e.boot_is_closed().unwrap());
+    }
+    for bad in [Went::Hung, Went::Black] {
+        assert!(start(&s, bad).is_empty());
+        assert!(!start(&s, Went::Good).is_empty(), "a start that hung was taken for a good one");
+        assert!(s.state()["left_out"]["why"] == "once" && s.state()["left_out"]["untold"].is_null());
+        assert!(start(&s, Went::Good).is_empty());
+        assert!(start(&s, Went::Good).is_empty());
+    }
+}
+
+/// Mounted from the first start on: there is no record yet, so the loader counts nothing and nobody is warned.
+#[test]
+fn mounted_before_there_is_a_record() {
+    let s = system("safe-mount-first");
+    mount(s.img(), Some("rw"));
+    for _ in 0..3 {
+        assert!(start(&s, Went::Black).is_empty());
+        assert_eq!(s.e.close_start(false).unwrap_err().0, "no-starts-noted-yet");
+        assert!(s.state()["untold"].is_null());
+    }
+    mount(s.img(), None);
+    for _ in 0..3 {
+        assert!(start(&s, Went::Good).is_empty());
+    }
+    assert!(s.e.boot_is_closed().unwrap());
+}
+
+/// Mounted where nothing can be written: the drivers can't be kept in use, but nobody is left to guess why.
+#[test]
+fn a_good_start_that_could_not_be_noted_is_said() {
+    let s = with_a_kept_driver("safe-mount-ro");
+    start(&s, Went::Good);
+    start(&s, Went::Good);
+    // the service had begun, nobody could close it yet
+    assert!(start(&s, Went::Black).is_empty());
+    let open = fs::read(s.img()).unwrap();
+    mount(s.img(), Some("ro"));
+    for _ in 0..2 {
+        assert_eq!(s.e.close_start(false).unwrap_err().0, "boot-partition-read-only");
+    }
+    assert!(fs::read(s.img()).unwrap() == open, "written to");
+    let listed: Value = serde_json::from_slice(&fs::read(s.d.join("Drivers/state.json")).unwrap()).unwrap();
+    assert!(listed["untold"] == "boot-partition-read-only" && s.state()["untold"] == "boot-partition-read-only", "{listed}");
+    assert!(words::untold("boot-partition-read-only").contains("Eject the drive called EFI"));
+
+    // the next one is without them and says that the last one was fine
+    mount(s.img(), None);
+    assert!(!start(&s, Went::Good).is_empty());
+    let st = s.state();
+    assert!(st["left_out"]["why"] == "once" && st["left_out"]["untold"] == "boot-partition-read-only" && st["untold"].is_null(), "{st}");
+    let (_, text, _) = words::window(&st).unwrap();
+    assert!(text.contains("got as far as the desktop") && text.contains("My Driver") && text.contains("next restart uses them again"), "{text}");
+    assert!(start(&s, Went::Good).is_empty() && s.state()["left_out"].is_null());
+    // a start that really hung is not excused by the one before
+    assert!(start(&s, Went::Good).is_empty() && start(&s, Went::Hung).is_empty() && !start(&s, Went::Good).is_empty());
+    assert!(s.state()["left_out"]["untold"].is_null());
 }
 
 #[test]

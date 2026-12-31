@@ -65,7 +65,9 @@ extension RealSource {
         // said on every PC, also while adding drivers isn't offered
         leftOutIsNew = state.leftOut?.new == true
         facts.driversLeftOut = state.leftOut.map {
-            DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
+            var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
+            out.untold = $0.untold != nil
+            return out
         }
         guard driversOffered else { return }
         facts.driversNotReadyCode = Self.systemTooOld(facts.system) != nil ? "system-too-old" : state.ready ? nil : state.whyNot ?? ""

@@ -61,6 +61,8 @@ public struct DriverState: Decodable, Sendable, Equatable {
         public var new: Bool?
         /// They were turned on again, from the next restart.
         public var back: Bool?
+        /// The last start was a good one, but its boot partition was mounted and could not be written: why, in a word.
+        public var untold: String?
     }
     /// A new driver of Anathema that is out of the collection because the starts it was tried in failed.
     public struct TurnedOff: Decodable, Sendable, Equatable { public var id, name: String }

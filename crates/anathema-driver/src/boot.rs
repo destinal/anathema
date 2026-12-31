@@ -1,9 +1,11 @@
 //! What the driver manager changes on the boot partition: the two places for a collection with added drivers and their two
 //! records (anathema-xboot's `added`). xkc.bin is only read. Every step leaves a partition the PC starts from: the
 //! collection is written and read back before the record names it, and a record is one sector written over in place.
+//! That sector is all that is written while macOS has the partition mounted, through the mount.
 
 use anathema_media::hash::sha256;
-use anathema_update::esp::EspOpener;
+use anathema_update::esp::{write_over, EspOpener, MOUNTED};
+use anathema_update::mounted::Mounted;
 use anathema_update::updater::{open_fs, remove_if, whole, Root, Untouched};
 use anathema_xboot::added::{self, Record, KEPT, PLACES, RECORD_LEN, TRIAL};
 use anathema_xboot::panicloop;
@@ -52,6 +54,22 @@ fn text<E: std::fmt::Display>(e: E) -> String {
 }
 
 impl Boot<'_> {
+    /// The mount to go through, when `e` says that there is one. Else it stays the error it was.
+    fn mount(&self, e: String) -> Result<Box<dyn Mounted>, String> {
+        if e != MOUNTED {
+            return Err(e);
+        }
+        self.0.mounted()?.ok_or(e)
+    }
+
+    /// `read`, also while macOS has the partition mounted.
+    pub fn read_anyway(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.read(path) {
+            Err(e) => self.mount(e)?.read(path, 1 << 30).map_err(|e| format!("Could not read {path}: {e}")),
+            r => r,
+        }
+    }
+
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
         let fs = open_fs(self.0)?;
         let data = whole(&fs.root_dir(), path);
@@ -61,15 +79,18 @@ impl Boot<'_> {
     /// The record in `path`. A drive that fails to read it is an error: `None` lets go of the collection it names. One that
     /// is cut short or says nothing is `None`, for the loader too.
     pub fn record(&self, path: &str) -> Result<Option<Record>, String> {
-        let fs = open_fs(self.0)?;
-        let data = or_the_drive_failed(&fs.root_dir(), path).map_err(|e| format!("Could not read {path}: {e}"))?;
+        let data = match open_fs(self.0) {
+            Ok(fs) => or_the_drive_failed(&fs.root_dir(), path),
+            Err(e) => self.mount(e)?.read(path, 1 << 16),
+        }
+        .map_err(|e| format!("Could not read {path}: {e}"))?;
         Ok(data.and_then(|r| Record::parse(&r)))
     }
 
     /// Writes over the record in place. A new file starts switched off, so that its first use is one sector too.
     fn set_record(&self, path: &str, want: &str) -> Result<(), String> {
         debug_assert_eq!(want.len(), RECORD_LEN);
-        if self.read(path)?.map(|r| r.len()) != Some(RECORD_LEN) {
+        if self.read_anyway(path)?.map(|r| r.len()) != Some(RECORD_LEN) {
             let fs = open_fs(self.0)?;
             {
                 let root = fs.root_dir();
@@ -81,7 +102,10 @@ impl Boot<'_> {
             fs.unmount().map_err(text)?;
             self.0.settle()?;
         }
-        let fs = open_fs(self.0)?;
+        let fs = match open_fs(self.0) {
+            Ok(fs) => fs,
+            Err(e) => return write_over(&*self.mount(e)?, path, 0, want.as_bytes()),
+        };
         {
             let root = fs.root_dir();
             let mut f = root.open_file(path).map_err(text)?;
@@ -99,7 +123,7 @@ impl Boot<'_> {
 
     /// How the last starts went, by the loader's own count. None: it has not written one, or half of one.
     pub fn starts(&self) -> Result<Option<panicloop::Record>, String> {
-        Ok(self.read(panicloop::RECORD)?.and_then(|r| panicloop::Record::parse(&r)))
+        Ok(self.read_anyway(panicloop::RECORD)?.and_then(|r| panicloop::Record::parse(&r)))
     }
 
     /// This start is good. True: it had to be written.
@@ -130,7 +154,7 @@ impl Boot<'_> {
     }
 
     pub fn off(&self, path: &str) -> Result<(), String> {
-        match self.read(path)? {
+        match self.read_anyway(path)? {
             None => Ok(()),
             Some(r) if added::is_off(&r) => Ok(()),
             Some(_) => self.set_record(path, &added::off()),
@@ -212,7 +236,11 @@ impl Boot<'_> {
     pub fn tidy(&self) -> Result<(), String> {
         // a record that can't be read may name one of them: then nothing is taken away
         let used = [self.record(TRIAL)?, self.record(KEPT)?].map(|r| r.map(|r| r.file));
-        let fs = open_fs(self.0)?;
+        let fs = match open_fs(self.0) {
+            // only leftovers, which can lie there: the next one put there takes the place of the last
+            Err(e) if e == MOUNTED => return Ok(()),
+            fs => fs?,
+        };
         let r = PLACES.iter().filter(|p| !used.iter().any(|u| u.as_deref() == Some(**p))).try_for_each(|p| remove_if(&fs.root_dir(), p));
         fs.unmount().map_err(text)?;
         r?;

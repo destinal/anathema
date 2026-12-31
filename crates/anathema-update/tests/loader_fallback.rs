@@ -471,3 +471,79 @@ fn an_update_of_the_kernel_or_the_collection_ends_the_spare_copy() {
     assert_eq!(updater(&env, &op, "after-fallback").confirm(), Outcome::Done);
     assert_eq!(env.install()["system"], "0.1.0");
 }
+
+/// The boot partition as macOS has it mounted: its device is busy, its files can be written over.
+struct Busy<'a>(&'a Mem, bool);
+impl EspOpener for Busy<'_> {
+    fn open(&self) -> Result<Box<dyn Dev>, String> {
+        Err(anathema_update::esp::MOUNTED.into())
+    }
+    fn mounted(&self) -> Result<Option<Box<dyn anathema_update::mounted::Mounted>>, String> {
+        Ok(Some(Box::new(Files(self.0.clone(), self.1))))
+    }
+}
+struct Files(Mem, bool);
+impl anathema_update::mounted::Mounted for Files {
+    fn read(&self, path: &str, _: u64) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(snapshot(&self.0).get(path).cloned())
+    }
+    fn write_over(&self, path: &str, at: u64, new: &[u8]) -> std::io::Result<()> {
+        if self.1 {
+            return Err(std::io::Error::from_raw_os_error(30));
+        }
+        let mut all = snapshot(&self.0)[path].clone();
+        all[at as usize..][..new.len()].copy_from_slice(new);
+        assert!(Image(self.0.clone()).write(path, &all));
+        Ok(())
+    }
+}
+
+/// Somebody has the EFI partition mounted at every start: a good update must not be taken back for that.
+#[test]
+fn an_update_that_works_is_kept_while_the_boot_partition_is_mounted() {
+    for read_only in [false, true] {
+        let (env, mem) = (Env::new(), standard_image());
+        let op = Opener::new(mem.clone());
+        apply(&env, &op, "0.2.0");
+        let new = snapshot(&mem)["anathema/xkc.bin"].clone();
+        let mut esp = Image(mem.clone());
+        for n in 0..6 {
+            let went = start(&mut esp);
+            if read_only {
+                assert!(n < 3 || went != Loader::Counted(1), "nothing could be written, and yet it counts anew");
+            } else {
+                assert_eq!(went, Loader::Counted(1), "start {n}");
+            }
+            let busy = Busy(&mem, read_only);
+            let mut u = Updater::new(env.root(), key().verifying_key(), &busy);
+            u.session = format!("start-{n}");
+            assert_eq!(u.confirm(), Outcome::Failed);
+        }
+        if !read_only {
+            assert_eq!(start(&mut esp), Loader::Counted(1));
+            assert_eq!(updater(&env, &op, "without the mount").confirm(), Outcome::Done);
+            assert_eq!((env.status()["state"].clone(), start(&mut esp)), ("confirmed".into(), Loader::Nothing));
+            assert!(snapshot(&mem)["anathema/xkc.bin"] == new);
+        }
+    }
+}
+
+/// Mounted or not, a graphics driver that has not shown a desktop yet is on trial: else a dark start would pass for a good one.
+#[test]
+fn a_new_graphics_driver_is_on_trial_while_the_boot_partition_is_mounted() {
+    let (env, mem, _) = installed_with("AnathemaRadeon", 0);
+    let mut esp = Image(mem.clone());
+    assert_eq!(start(&mut esp), Loader::Counted(1));
+    let asked = std::cell::Cell::new(0);
+    let dark = |_: &dyn Fn()| {
+        asked.set(asked.get() + 1);
+        Trial::Stuck
+    };
+    let (busy, nothing) = (Busy(&mem, false), || {});
+    let before = snapshot(&mem);
+    let mut u = Updater::new(env.root(), key().verifying_key(), &busy);
+    (u.session, u.trial, u.restart) = ("dark".into(), &dark, &nothing);
+    u.process_queue();
+    assert_eq!(asked.get(), 1, "nobody waited for a desktop");
+    assert!(snapshot(&mem) == before, "a dark start was taken for a good one");
+}

@@ -38,6 +38,7 @@ pub mod mac;
 pub mod macho;
 pub mod manifest;
 mod menu;
+pub mod mounted;
 pub mod oldlog;
 #[cfg(unix)]
 pub mod prepare;

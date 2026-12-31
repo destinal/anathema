@@ -37,6 +37,8 @@ import Testing
         real.apply(try state(#"{"why":"twice","drivers":["sound"],"off":["sound"],"new":true}"#), to: &facts)
         #expect(facts.driversLeftOut?.stay == true && facts.driversLeftOut?.title == "Some drivers are off")
         #expect(facts.driversLeftOut?.about.contains("the drivers for sound are the likely cause") == true)
+        real.apply(try state(#"{"why":"once","drivers":["graphics"],"new":true,"untold":"boot-partition-read-only"}"#), to: &facts)
+        #expect(facts.driversLeftOut?.about.contains("got as far as the desktop, but") == true && facts.driversLeftOut?.about.contains("eject it before you restart") == true)
         real.apply(try state(#"{"why":"once","drivers":["graphics","sound"],"off":["sound"],"new":true}"#), to: &facts)
         #expect(facts.driversLeftOut?.about.contains("leaves out the drivers for graphics. The next restart uses them again") == true)
         #expect(facts.driversLeftOut?.about.hasSuffix("The drivers for sound stay off until you turn them on.") == true && facts.driversLeftOut?.stay == true)
