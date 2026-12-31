@@ -267,6 +267,12 @@ fn every_start(root: &std::path::Path) {
         if let Err(e) = anathema_update::wallpaper::login_picture(root) {
             eprintln!("setting the login window's picture: {e}");
         }
+        // what System Settings opens for Change Keyboard Type, on systems installed before the installer left it in its place
+        if real {
+            if let Err(e) = anathema_update::keyboard_setup::bring_back(root, &anathema_update::keyboard_setup::switch_off) {
+                eprintln!("bringing Keyboard Setup Assistant back: {e}");
+            }
+        }
         anathema_update::staging::clear_nested(&anathema_update::state::Paths::new(root), root);
         // after home::repair_all, which makes a missing Public folder
         if real {

@@ -40,6 +40,9 @@ LAUNCHER_OFF, LAUNCHER = "/System/Library/CoreServices/UAUPlugins.off/MiniLaunch
 # the one link of Apple's that is another one since 0.2.0. No update brings it: the helper sets it at each start, on every
 # system (login_picture in crates/anathema-update/src/wallpaper.rs; the names are anathema-rootapply's, the tests compare)
 LOGIN_PICTURE, LOGIN_HEIC, LOGIN_JPEG = "/System/Library/CoreServices/DefaultDesktop.heic", "/System/Library/Wallpapers/.default/DefaultAerial.heic", "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
+# Keyboard Setup Assistant, which the installer put aside up to 0.2.0. The helper brings it back at its first start, before
+# any update of the system (crates/anathema-update/src/keyboard_setup.rs; the names are anathema-rootapply's, the tests compare)
+KSA_OFF, KSA = "/System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema", "/System/Library/CoreServices/KeyboardSetupAssistant.app"
 # what the kernel collection is linked from, for the driver manager. Mostly Apple's, so no kit holds it: each Mac links the
 # new collection itself and keeps what it linked. Without them an updated Mac could add no driver any more, and one that a
 # person has added would stay off
@@ -62,8 +65,7 @@ WIFI = "AnxWiFi80211.kext"  # IO80211_DRIVER in crates/anathema-core/src/kc.rs
 CACHES = ("/System/Library/dyld/dyld_shared_cache_x86_64", "/System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64")
 STRINGS = "/System/Library/ExtensionKit/Extensions/SoftwareUpdateSettingsExtension.appex/Contents/Resources/Localizable.loctable"
 # Apple's programs the installer keeps under a name of its own
-PLACE = {"System/Library/CoreServices/KeyboardSetupAssistant.app/Contents/MacOS/KeyboardSetupAssistant": "System/Library/CoreServices/KeyboardSetupAssistant.app.disabled-by-anathema/Contents/MacOS/KeyboardSetupAssistant",
-         "usr/libexec/init_featureflags": "usr/libexec/init_featureflags.real"}
+PLACE = {"usr/libexec/init_featureflags": "usr/libexec/init_featureflags.real"}
 # crates/anathema-update/src/system.rs BOOT_FILES
 LOADER, OWN_LOADER = "EFI/BOOT/BOOTX64.EFI", "EFI/Anathema/BOOTX64.EFI"  # as in anathema-xboot/src/update.rs
 BOOT = (LOADER, "anathema/xcp.bin", "anathema/xcp2.bin", "anathema/xcp3.bin", "anathema/xmark.bin", "anathema/xkernel")
@@ -84,6 +86,19 @@ def renamed(text):
 def by_helper(q, was, n):
     """Is this change the link the helper sets? Only from Apple's to ours: any other change of it has nobody who makes it."""
     return q == LOGIN_PICTURE and all(x and x[0] == "l" for x in (n, *was)) and n[3] == LOGIN_JPEG and all(x[3] in (LOGIN_HEIC, LOGIN_JPEG) for x in was)
+
+
+def assistant(before_all, new):
+    """Has the versions before as the helper leaves them: that app back in its place. Its files are then compared like any
+    others, and a program that is translated anew is a change of the file in its new place."""
+    inside = lambda d, at: [q for q in d.files if q.startswith(at + "/")]
+    if not inside(new, KSA) or inside(new, KSA_OFF): return
+    for d in before_all:
+        if inside(d, KSA): continue
+        for q in inside(d, KSA_OFF):
+            back = KSA + q[len(KSA_OFF):]
+            d.files[back] = d.files.pop(q); d.lies[back] = q
+        d.folders = {KSA + q[len(KSA_OFF):] if (q + "/").startswith(KSA_OFF + "/") else q for q in d.folders}
 
 
 def homeless(before_all, new):
@@ -162,7 +177,7 @@ def is_ours(efi):
 
 class Disk:
     def __init__(self, media, disk, listing):
-        self.media, self.disk, self.files, self.folders, self.started, self.prefs, self.layer = media, disk, {}, set(), False, {}, {}
+        self.media, self.disk, self.files, self.folders, self.started, self.prefs, self.layer, self.lies = media, disk, {}, set(), False, {}, {}, {}
         for l in open(listing, encoding="utf-8", errors="surrogateescape"):
             f = l.rstrip("\n").split("\t")
             if len(f) < 5 or not f[0].startswith("/"): continue
@@ -175,7 +190,7 @@ class Disk:
             if f[0] in PARTS + FIRMWARE or f[0].startswith(SYSTEM) and not f[0].startswith(NOT) and f[1] != "d": self.files[f[0]] = (f[1], int(f[2], 8), int(f[3]) if f[1] == "f" else 0, f[4])
 
     def get(self, path, tmp):
-        subprocess.run([self.media, "apfs-edit", self.disk + "@p2", "--volume", "M27", "get", path, "--out", tmp], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([self.media, "apfs-edit", self.disk + "@p2", "--volume", "M27", "get", self.lies.get(path, path), "--out", tmp], check=True, stdout=subprocess.DEVNULL)
         h = hashlib.sha256()
         with open(tmp, "rb") as f:
             while b := f.read(1 << 22): h.update(b)
@@ -349,7 +364,7 @@ def main():
     there = {}
     for q, f in old.files.items(): there.setdefault(f[3], q)
     of = {"/" + v: k for k, v in PLACE.items()}
-    plugin = launcher(before_all, new)
+    plugin = launcher(before_all, new); assistant(before_all, new)
     # a replaced file keeps its owner and mode, and no folder is made: such a change would be lost
     unlike = [q for d in before_all for q in d.files if q in new.files and another_kind(d.files[q], new.files[q])]
     if unlike: no("another kind or mode than before: " + ", ".join(unlike[:20]))

@@ -37,8 +37,11 @@ Five layers kept the 27.3 menu bar blank or partial. All are in the pipeline and
 - fix273mb (gone since 2026-12-22): with MenuBarQFA on, WindowServer waits for MenuBarAgent's bar, which did not draw, so
   a FeatureFlags override kept the agent off. The cause was in m27aot (calls to ObjC methods through their IMP, and packed
   stack arguments of SkyLight's MenuBar.init); MenuBarAgent draws the bar now.
-- fix273ksa: Keyboard Setup Assistant comes up for any keyboard it can't identify (nearly all PC keyboards) and takes
-  the front without activating. The app is renamed `.disabled-by-anathema`.
+- fix273ksa: loginwindow opens Keyboard Setup Assistant for any keyboard without a stored type (nearly all PC
+  keyboards), and it took the front without activating. Its setting `disableKeyboardSetupAssistant` in
+  `/Library/Preferences/com.apple.loginwindow` stops that. Up to 0.2.0 the app was renamed `.disabled-by-anathema`, so
+  Change Keyboard Type in System Settings found nothing. The chosen type is kept in
+  `/Library/Preferences/com.apple.keyboardtype` under `product-vendor-country`; no step of ours writes there.
 - fix273cc (`gen_standin_fixes.py`, `tools/m27/fixes/fix273cc-remap.py`): the Tahoe ControlCenter stand-in binds 5
   imports 27.3 dropped weakly to NULL and crash-loops. They are remapped to surviving symbols.
 - fix273sa (gone): siriactionsd exits 1 when its sandbox self-check fails, and ControlCenter's main thread blocked on a
