@@ -611,6 +611,15 @@ fn installed_list(image: &[u8], xkc: &Path) -> Result<Vec<u8>> {
         xkc.display(), anathema_rootapply::FIRST_WITH_LIST)
 }
 
+/// Match entries (bundle id, name) left out of every collection: these wait for an Apple SMC whenever ACPI has an
+/// embedded controller, so USB never starts on laptops. AppleSMC's own entry must stay: it takes only the ACPI device
+/// APP0001 (Macs, QEMU's isa-applesmc), and without it macOS on a real Mac can't read the fan or the temperatures.
+const DROP_PERSONALITY: [(&str, &str); 3] = [
+    ("com.apple.iokit.IOUSBHostFamily", "AppleUSBHostResourcesTypeC"),
+    ("com.apple.iokit.IOUSBHostFamily", "AppleUSBHostResourcesTypeCBPC"),
+    ("com.apple.driver.AppleBusPowerController", "AppleBusPowerController"),
+];
+
 /// OUT gets parts.tgz and parts.json: the patched kernel and kexts of the collection, all but the volume's list of system
 /// programs. They are made before the volume, which takes them along (Library/Anathema/Drivers/parts): with them the
 /// installed system can add a driver by itself. They stay on this PC, they are mostly Apple's.
@@ -694,16 +703,9 @@ pub fn parts(ctx: &Ctx, out: &Path) -> Result<()> {
         base: 0xffff_ff80_0200_0000,
         roots,
         strip: ["com.apple.security.AppleImage4", "com.apple.kext.CoreTrust"].map(|b| (b.to_string(), "AppleSecurityExtension".to_string())).to_vec(),
-        // these wait for an Apple SMC whenever ACPI has an embedded controller, so USB never starts on laptops
         // declared by apfs and IOUSBHostFamily, kexts 27.3 does not ship for x86 (and no Tahoe ones are linked)
         drop_lib: ["com.apple.driver.AppleEFINVRAM", "com.apple.driver.AppleBusPowerController"].map(str::to_string).to_vec(),
-        drop_personality: [
-            ("com.apple.iokit.IOUSBHostFamily", "AppleUSBHostResourcesTypeC"),
-            ("com.apple.iokit.IOUSBHostFamily", "AppleUSBHostResourcesTypeCBPC"),
-            ("com.apple.driver.AppleBusPowerController", "AppleBusPowerController"),
-        ]
-        .map(|(b, p)| (b.to_string(), p.to_string()))
-        .to_vec(),
+        drop_personality: DROP_PERSONALITY.map(|(b, p)| (b.to_string(), p.to_string())).to_vec(),
         personality_string: vec![(
             "com.apple.driver.AppleVirtIO".into(),
             "AppleVirtIOPCITransport".into(),
@@ -866,6 +868,13 @@ mod support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A MacBook Air's collection once lost it as a precaution, and macOS then had no driver for its fan and temperatures.
+    #[test]
+    fn apple_smc_stays_and_can_match() {
+        assert!(file_roots().iter().any(|r| r == "com.apple.driver.AppleSMC"));
+        assert!(!DROP_PERSONALITY.iter().any(|(id, _)| *id == "com.apple.driver.AppleSMC"));
+    }
 
     struct Dir(std::path::PathBuf);
     impl anathema_xboot::update::Esp for Dir {
