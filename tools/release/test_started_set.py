@@ -199,6 +199,28 @@ class Started(unittest.TestCase):
         for d in ((fresh, started), (started, fresh), (started, started, fresh)): self.assertIn("never been started", s.never_started(d))
 
 
+class LeftBehind(unittest.TestCase):
+    PHONE = "/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/AppleMobileSync.app/Contents/MacOS/AppleMobileSync"
+
+    def disk(self, *files):
+        with tempfile.NamedTemporaryFile("w", suffix=".tsv") as f:
+            for q, mode, h in files: f.write(f"{q}\tf\t{mode}\t1\t{h}\n")
+            f.flush(); return s.Disk("", "disk", f.name)
+
+    def test_a_program_the_update_would_not_bring_is_named(self):
+        with_, without, other = self.disk((self.PHONE, 755, "aa")), self.disk(), self.disk((self.PHONE, 755, "bb"))
+        self.assertEqual(s.left_behind([without], with_), [self.PHONE])
+        self.assertEqual(s.left_behind([with_, other], with_), [self.PHONE])
+        self.assertEqual(s.left_behind([with_], without), [self.PHONE])
+        self.assertEqual(s.left_behind([with_, with_], with_), [])
+
+    def test_what_comes_another_way_is_not(self):
+        """The system's own places, our helper's files, and what is no program."""
+        new = self.disk(("/usr/bin/x", 755, "aa"), ("/Library/LaunchDaemons/x", 755, "aa"), ("/Library/Anathema/anathema-driver", 755, "aa"), ("/Library/Preferences/x.plist", 644, "aa"),
+                        ("/Library/Audio/Plug-Ins/HAL/AnathemaNoSound.driver/Contents/MacOS/AnathemaNoSound", 755, "aa"))
+        self.assertEqual(s.left_behind([self.disk()], new), [])
+
+
 class Caches(unittest.TestCase):
     """0.2.0 changes eight numbers in the cache of the drivers outside the kernel too: "no way to make" stopped the kit from 0.1.3."""
     def test_every_cache_the_installer_changes_is_brought_as_bytes(self):
