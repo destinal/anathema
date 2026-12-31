@@ -22,9 +22,6 @@ The Rust build reads `tools/kc-roots.txt`, so these stay at the top of `tools/`.
 ## `xcp/`: loader stubs
 - `mkxcp.sh` / `xcplink.py` — Builds and links the flat x86_64 C stubs (`commpage_stub.c`, `commpage_enter.c`, `loadkexts.c`) into `xcp*.bin` for `anathema-xboot`.
 
-## `devtools/`: developer tools for users
-- [`install.sh`](devtools/README.md) — Adds Apple's Command Line Tools and Homebrew to an installed Anathema, by the user's own choice. Nothing of it is in our images or releases.
-
 ## `images/`
 - `patchroot2.sh` — Guest-side script that prepares the root (pmset stub, payload mount).
 

@@ -1,10 +1,9 @@
 # devtools: Apple's command line tools and Homebrew on Anathema
 
-For a Mac running Anathema 27.3 on an Intel or AMD processor. Paste this into Terminal, as an administrator:
+For a Mac running Anathema 27.3 on an Intel or AMD processor, pasted into Terminal by an administrator.
 
-```
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/summythq/anathema/main/tools/devtools/install.sh)"
-```
+**Not to be used yet:** the archive with our parts (address and hash in `install.sh`) isn't uploaded, so the script stops at that download.
+The line to paste comes back here and in `tools/README.md` with the upload.
 
 It shows Apple's licence, and goes on only after you typed `AGREE`. Then it asks whether you want Homebrew. It downloads
 about 450 MB and needs 17 GB free while it works; 7 GB stay in use. Apple makes these tools for Apple silicon only, so your Mac
