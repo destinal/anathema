@@ -383,6 +383,12 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.go(Screen::ThisPc);
         Ok(())
     })?;
+    shot("15c-this-pc-no-avx", "noavx", &|st| {
+        online(st)?;
+        st.wait("the hardware check", |s| s.hw.done)?;
+        st.app.go(Screen::ThisPc);
+        Ok(())
+    })?;
     shot("16-licence", "", &|st| {
         online(st)?;
         st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. }))?;

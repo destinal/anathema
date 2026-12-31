@@ -62,6 +62,10 @@ impl App {
                     f.back(true).button(Btn::Primary, "Next", can, Act::Next)
                 }
             },
+            // a processor macOS stops on every time: there is no way on, only out
+            Screen::ThisPc if s.hw.done && self.wont_start().is_some_and(|w| w.refused) => {
+                Foot::default().link("Save a hardware report", Act::SaveReport).back(true).button(Btn::Primary, "Shut down", true, Act::PowerOff)
+            }
             // a PC macOS probably won't start on: the safe choice is the main button, going on is the deliberate one
             Screen::ThisPc if s.hw.done && !self.tried_anyway && self.wont_start().is_some() => {
                 Foot::default().link("Save a hardware report", Act::SaveReport).back(true).button(Btn::Plain, "Try anyway", !self.looking_only || s.net.ready() || s.media.is_some(), Act::TryAnyway).button(Btn::Primary, "Shut down", true, Act::PowerOff)
@@ -737,22 +741,33 @@ impl App {
     // ---- check this PC (6.2) ---------------------------------------------------------------------------------
     /// Why macOS will probably not start on this PC, if the check says so. This warns and does not stop: it is a beta,
     /// and people may try a PC we have no hope for once they have been told plainly. What does stop an installation
-    /// is only what makes the installation itself impossible (no drive that can take it, no connection, no licence).
+    /// is only what makes the installation itself impossible (no drive that can take it, no connection, no licence), and
+    /// a Pentium or Celeron without AVX: there macOS stops at its first program every time, so an erased drive would be
+    /// all that is left of the attempt.
     pub fn wont_start(&self) -> Option<WontStart> {
         let hw = &self.snap.hw;
         hw.items.iter().find(|i| matches!(i.item.as_str(), "cpu" | "firmware") && i.status == Support::Unsupported).map(|i| match i.item.as_str() {
+            "cpu" if i.detail.contains("Pentium or Celeron without AVX") => WontStart {
+                refused: true,
+                why: format!("macOS 27 needs a processor feature called AVX, and this PC’s processor ({}) doesn’t have it. macOS would stop and restart over and over. Intel Core i3, i5 and i7 processors of the same age have AVX. Nothing has been changed on this PC.", processor_name(&i.name)),
+                short: "macOS can’t start on this PC’s processor.".into(),
+                record: format!("{}: {}", i.name, i.detail),
+            },
             // the shared table's verdict for an Intel model the macOS kernel has no entry for
             "cpu" if i.detail.contains("kernel does not know") => WontStart {
+                refused: false,
                 why: format!("macOS most likely doesn’t start on this processor ({}). The installation will probably finish all the same.", processor_name(&i.name)),
                 short: "macOS most likely doesn’t start on this PC’s processor.".into(),
                 record: format!("{}: {}", i.name, i.detail),
             },
             "cpu" => WontStart {
+                refused: false,
                 why: format!("macOS can’t run on this PC’s processor ({}). The installation may finish, but macOS won’t start. There is nothing to change in the PC for that; another PC may work.", processor_name(&i.name)),
                 short: "macOS won’t start on this PC’s processor.".into(),
                 record: format!("{}: {}", i.name, i.detail),
             },
             _ => WontStart {
+                refused: false,
                 why: "This PC was started the old way (BIOS or “legacy” mode), and macOS needs UEFI. Choose UEFI in the PC’s setup screen, then start the installer again. If you go on as it is, macOS won’t start until that is changed.".into(),
                 short: "macOS won’t start while this PC is in BIOS (“legacy”) mode.".into(),
                 record: format!("firmware: {}", i.name),
@@ -788,7 +803,9 @@ impl App {
         // the chips without full support show their ids on the page, for a photo
         let ids: Vec<Option<String>> = hw.items.iter().map(|i| (i.status != Support::Supported && !matches!(i.item.as_str(), "cpu" | "ram" | "firmware" | "secure-boot")).then(|| crate::report::id_line(&self.snap.inventory, &i.name)).flatten()).collect();
         let bad = missing(&rows);
-        if let Some(warn) = self.wont_start() {
+        if let Some(warn) = self.wont_start().filter(|w| w.refused) {
+            w::notice(ui, Tone::Warn, "macOS can’t be installed on this PC.", &warn.why, |_| {});
+        } else if let Some(warn) = self.wont_start() {
             w::notice(ui, Tone::Warn, "macOS probably won’t start on this PC.", &format!("{} Nothing has been changed so far. If you go on, the drive you choose later is erased.", warn.why), |_| {});
         } else if hw.items.iter().any(|i| i.item == "cpu" && i.status != Support::Supported) {
             let missing = if bad.is_empty() { String::new() } else { format!(" {} won’t work yet.", upper_first(&join_and(&bad))) };
@@ -2384,6 +2401,8 @@ mod tests {
 
 /// A warning that macOS will probably not start on this PC.
 pub struct WontStart {
+    /// it is certain, so the installer does not go on
+    pub refused: bool,
     /// the sentences on "Check this PC"
     pub why: String,
     /// one line for the erase question

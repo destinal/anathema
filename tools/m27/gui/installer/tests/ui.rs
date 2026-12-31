@@ -1001,6 +1001,30 @@ fn try_anyway_goes_on_is_recorded_and_the_erase_question_says_it_again() {
     assert_eq!(st.app.wont_start().map(|w| w.short), Some("macOS most likely doesn’t start on this PC’s processor.".to_string()));
 }
 
+/// A Pentium or Celeron without AVX: macOS stops at its first program every time (seen with 26C62 on a Haswell and a
+/// Skylake without AVX). The installer says so and has no way on, by button or by key, so no drive is ever erased.
+#[test]
+fn a_processor_without_avx_is_refused_before_anything_is_erased() {
+    let mut st = stage("noavx");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    let no = st.app.wont_start().expect("a refusal");
+    assert!(no.refused && no.why.contains("G1820") && no.why.contains("AVX"), "{}", no.why);
+    assert!(st.widget("Next").is_none() && st.widget("Try anyway").is_none());
+    assert!(st.widget("Shut down").is_some() && st.widget("Save a hardware report").is_some());
+    st.app.act(anathema_installer::app::Act::TryAnyway, 0.0);
+    st.settle();
+    assert_eq!(st.app.screen, Screen::ThisPc);
+    assert!(!st.app.tried_anyway);
+    // looked at from the network page it is the same
+    assert!(st.click("Back"));
+    st.settle();
+    assert_ne!(st.app.screen, Screen::Licence);
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
+}
+
 /// The sample PC (a Haswell Intel) sees no warning and the plain "Next".
 #[test]
 fn a_known_processor_sees_no_warning() {

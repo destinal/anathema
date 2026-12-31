@@ -9,6 +9,7 @@
 //!   FAKE_CORE_FAIL=aot   stop with an error when this step starts (catalog, download, extract, aot, ...)
 //!   FAKE_CORE_PC=weak    the hardware check of a PC that cannot run macOS 27
 //!   FAKE_CORE_PC=newcpu  the sample PC with an Intel processor the macOS kernel does not know
+//!   FAKE_CORE_PC=noavx   the sample PC with a Celeron without AVX, which macOS 27 can't start on
 //!   FAKE_CORE_LEAK=1     print the account password and the names in the log, as a misbehaving core might
 
 use std::io::{Read, Write};
@@ -136,7 +137,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-fn check(weak: bool, new_cpu: bool) {
+fn check(weak: bool, new_cpu: bool, no_avx: bool) {
     let item = |id: &str, name: &str, status: &str, detail: &str, class: u32| {
         emit(&serde_json::json!({"event": "check", "item": id, "name": name, "status": status, "detail": detail, "class": class}).to_string());
     };
@@ -156,6 +157,8 @@ fn check(weak: bool, new_cpu: bool) {
             // the wording of the shared table (crates/anathema-core/data/compat.json) for an Intel model outside the
             // kernel's list
             item("cpu", "13th Gen Intel(R) Core(TM) i5-13400", "unsupported", "the macOS 27 kernel does not know this processor; the loader presents it as Haswell. 12th to 14th generation and low-power Pentium, Celeron and Atom most likely stop while starting, others have not been reported", 0);
+        } else if no_avx {
+            item("cpu", "Intel(R) Celeron(R) CPU G1820 @ 2.70GHz", "unsupported", "a Pentium or Celeron without AVX: macOS 27 stops while it starts, over and over. A Core i3, i5 or i7 of the same generation has AVX", 0);
         } else {
             item("cpu", "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
         }
@@ -181,7 +184,7 @@ fn main() {
     let fail_at = std::env::var("FAKE_CORE_FAIL").ok();
     let fail_at = fail_at.as_deref();
     match args.first().map(String::as_str) {
-        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("newcpu")),
+        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("newcpu"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("noavx")),
         Some("fetch") => {
             let accepted = args.iter().any(|a| a == "--accept-license");
             match opt(&args, "--media") {

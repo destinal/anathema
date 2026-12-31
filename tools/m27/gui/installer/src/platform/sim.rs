@@ -56,6 +56,8 @@ pub struct Scenario {
     pub stick: String,
     /// a PC whose Intel processor the macOS kernel does not know (12th generation and later)
     pub new_cpu: bool,
+    /// a Celeron without AVX: the installer must not go on
+    pub no_avx: bool,
     /// the fake core writes the account password into its log (to prove the scrubbing)
     pub leak: bool,
     /// where the drive's own copy of the log goes (tests)
@@ -110,7 +112,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, late_wifi: false, patience: None, slow_scan: false, room: false, unfinished: false, tight: false, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false, stick: String::new() }
+        Scenario { net_start: false, boot_entry: String::new(), other: false, several: false, odd: false, net: SimNet::Wired, no_disks: false, ours: None, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, no_avx: false, leak: false, log_dir: None, side_by_side: false, hot: false, private_ca: false, no_pack: false, late_wifi: false, patience: None, slow_scan: false, room: false, unfinished: false, tight: false, cut: None, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false, media: false, zone: None, rtc: None, twins: false, rebar: false, laptop: false, firmware: false, stick: String::new() }
     }
 }
 
@@ -149,6 +151,7 @@ impl Scenario {
                 "firmware" => sc.firmware = true,
                 "stick" => sc.stick = v.to_string(),
                 "newcpu" => sc.new_cpu = true,
+                "noavx" => sc.no_avx = true,
                 "leak" => sc.leak = true,
                 "logdir" => sc.log_dir = Some(v.into()),
                 "bootentry" => sc.boot_entry = v.to_string(),
@@ -717,6 +720,9 @@ impl Platform for Sim {
         }
         if !self.sc.stick.is_empty() {
             env.push(("FAKE_CORE_STICK".into(), self.sc.stick.clone()));
+        }
+        if self.sc.no_avx {
+            env.push(("FAKE_CORE_PC".into(), "noavx".into()));
         }
         if self.sc.new_cpu {
             env.push(("FAKE_CORE_PC".into(), "newcpu".into()));
