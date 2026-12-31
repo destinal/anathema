@@ -1933,7 +1933,8 @@ void aot_jit_call(cpu_t *c, u64 target, u32 how) {
             }
             break;
         case 2:
-            if ((c->x[4] & VM_PROT_EXECUTE_) && !aot_jit_ok("vm_protect VM_PROT_EXECUTE")) {
+            /* another task's memory is not ours to judge: a debugger puts a page back to r-x after writing its breakpoint */
+            if ((c->x[4] & VM_PROT_EXECUTE_) && (u32)c->x[0] == (u32)mach_task_self() && !aot_jit_ok("vm_protect VM_PROT_EXECUTE")) {
                 c->x[0] = KERN_PROTECTION_FAILURE_;
                 return;
             }
