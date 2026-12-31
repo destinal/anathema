@@ -140,7 +140,15 @@ extension RealSource {
             await finish(end, on: model)
             // what was begun of a whole update is still there
             if app, model.facts.updateProblem != nil { await resumeWhole(model) }
+            // the drive may have been filled since the look
+            if !app, model.facts.updateProblem != nil, measureRoom(model) { await resumeWhole(model) }
         }
+    }
+
+    /// True when there is too little.
+    @discardableResult func measureRoom(_ model: PCModel) -> Bool {
+        model.facts.roomToFree = answer?.system.flatMap(installing.roomToFree)
+        return model.facts.roomToFree != nil
     }
 
     /// The rest of "Update All", after the new app has opened and looked.

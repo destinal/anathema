@@ -1,3 +1,4 @@
+import AnathemaEngine
 import SwiftUI
 
 struct UpdatesPage: View {
@@ -221,13 +222,13 @@ struct UpdatesPage: View {
         if model.facts.needsAdministrator {
             Row(title: "Only an administrator of this PC can install it", about: "Ask them to log in and open Updates in Anathema.", symbol: "person.badge.key.fill", color: .orange) {}
         } else if let room = model.facts.roomToFree {
-            Row(title: "There is not enough free space", about: "Free up \(room.formatted(.byteCount(style: .file))) more, then press Check Now.", symbol: "externaldrive.fill.badge.exclamationmark", color: .orange) {}
+            Row(title: "There is not enough free space", about: "Free up \(WholeNeeds.shown(room)) more, then press Check Now.", symbol: "externaldrive.fill.badge.exclamationmark", color: .orange) {}
         }
     }
 
     private func checkAgain(afterFreeing room: Int64) -> some View {
         Button("Check Now") { model.checkAgain() }
-            .accessibilityHint("Free up \(room.formatted(.byteCount(style: .file))) more first.")
+            .accessibilityHint("Free up \(WholeNeeds.shown(room)) more first.")
     }
 
     private func top(_ title: String, _ about: String, @ViewBuilder _ trailing: () -> some View) -> some View {
@@ -255,7 +256,7 @@ private struct WholeNeedsText: View {
                     Text("It comes in two steps. First the Anathema app, which takes a moment. The app then opens again and offers you the second step, the system.")
                 }
                 Text("Getting the system ready takes \(whole.time ?? "a while"). You can keep using your PC and stop at any time. A laptop should be plugged in, and it pauses while it is closed.")
-                if whole.room > 0 { Text("It needs \(whole.room.formatted(.byteCount(style: .file))) of free space.") }
+                if whole.room > 0 { Text("It needs \(WholeNeeds.shown(whole.room)) of free space.") }
                 Text("Your PC restarts twice at the end, and only when you say so. The version you have now is kept, so you can undo the update.")
                 if whole.fromApple > 0 { Text("Most of the download comes from Apple, which can see your IP address.") }
             }

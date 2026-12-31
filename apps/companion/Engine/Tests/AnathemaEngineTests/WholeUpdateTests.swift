@@ -12,6 +12,8 @@ private final class Helper: @unchecked Sendable {
     var answers: [HelperAction: [HelperStatus]] = [:]
     var begun: String?
     var free = 100_000_000_000
+    /// What is free once the helper was asked.
+    var freeThen: Int?
     var steps: [InstallStep] = []
     var time = Date(timeIntervalSince1970: 1_000_000)
     private var asked: [HelperAction: Int] = [:]
@@ -42,6 +44,7 @@ private final class Helper: @unchecked Sendable {
     private func answer(_ action: HelperAction, _ at: Date) -> HelperStatus? {
         lock.withLock {
             take()
+            free = freeThen ?? free
             guard let list = answers[action], !list.isEmpty else { return nil }
             let turn = asked[action, default: 0]
             asked[action] = turn + 1
@@ -89,7 +92,10 @@ final class WholeUpdateTests: XCTestCase {
         let feed = Feed()
         try feed.whole("0.3.0")
         let offer = await feed.updates.check(app: "0.2.0", system: "0.2.0").system
-        XCTAssertEqual(offer?.whole, WholeNeeds(minutes: 40, room: 30_000_000_000, fromApple: 12_000_000_000))
+        let ours = (offer?.bytes ?? 0) - 12_000_000_000
+        XCTAssertGreaterThan(ours, 0)
+        XCTAssertEqual(offer?.whole, WholeNeeds(minutes: 40, room: 30_250_000_000 + 2 * ours, fromApple: 12_000_000_000),
+                       "our own files are on the drive twice before the helper looks")
         XCTAssertEqual(offer?.whole?.time, "about 40 minutes")
         XCTAssertGreaterThan(offer?.bytes ?? 0, 12_000_000_000, "what comes from Apple is downloaded too")
         feed.releases = []
@@ -114,6 +120,40 @@ final class WholeUpdateTests: XCTestCase {
         XCTAssertEqual(installer.roomToFree(for: offer), 2_000_000_000)
         helper.begun = "0.3.0"
         XCTAssertNil(installer.roomToFree(for: offer), "the files that are there already count, and only the helper knows them")
+        // the helper said what it takes
+        let failed = #"{"state":"failed","action":"prepare","version":"0.3.0","message":"","progress":0,"at":"2026-12-31T00:00:00Z","room":4000000000}"#
+        try helper.status(failed)
+        XCTAssertNil(installer.roomToFree(for: offer))
+        helper.free = 3_100_000_000
+        XCTAssertEqual(installer.roomToFree(for: offer), 900_000_000)
+        try helper.status(failed.replacingOccurrences(of: "0.3.0", with: "0.2.9"))
+        XCTAssertNil(installer.roomToFree(for: offer), "said of another version")
+    }
+
+    /// Seen with 0.2.0: Update All was offered at 9.29 GB free, and half a minute later the helper wanted 9.11 of the 8.8 that were left.
+    func testTheFirstLookCountsTheKitToo() {
+        let need = WholeNeeds.room(9_109_530_346, with: 248_000_000)
+        XCTAssertGreaterThan(need, 9_290_000_000)
+        XCTAssertGreaterThanOrEqual(need - 540_000_000, 9_109_530_346, "what was on the drive by then")
+        XCTAssertEqual(WholeNeeds.room(0, with: 248_000_000), 0, "not known")
+    }
+
+    func testRoomIsRoundedUp() {
+        let said = [1, 99_999_999, 900_000_000, 1_000_000_001, 9_855_530_346, 12_000_000_000].map { WholeNeeds.shown($0) }
+        XCTAssertEqual(said, [100_000_000, 100_000_000, 900_000_000, 1_100_000_000, 9_900_000_000, 12_000_000_000]
+            .map { Int64($0).formatted(.byteCount(style: .file)) })
+    }
+
+    func testAFullDriveIsSaidEvenWhenTheHelperCannotAnswer() async throws {
+        let feed = Feed(), helper = try Helper(), installer = helper.installer(feed)
+        try feed.whole("0.3.0")
+        var end = await installer.install(.system, installed: "0.2.0") { _ in }
+        guard case .failed(let other) = end else { return XCTFail("\(end)") }
+        XCTAssertFalse(other.message.contains("free space"), "the drive has room")
+        helper.freeThen = 100_000_000
+        end = await installer.install(.system, installed: "0.2.0") { _ in }
+        guard case .failed(let why) = end else { return XCTFail("\(end)") }
+        XCTAssertTrue(why.message.contains("There isn't enough free space on this PC"), why.message)
     }
 
     func testTheFilesAreMadeFirstAndPutInPlaceOnlyWhenAsked() async throws {
@@ -196,6 +236,9 @@ final class WholeUpdateTests: XCTestCase {
         try helper.status(#"{"state":"done","action":"apply-app","version":"0.3.0","at":"2026-12-27T00:00:00Z"}"#)
         end = await resumed()
         XCTAssertEqual(end, .paused, "another job was done since")
+        try helper.status(#"{"state":"failed","action":"prepare","version":"0.3.0","at":"2026-12-31T00:00:00Z","room":4000000000}"#)
+        end = await resumed()
+        XCTAssertEqual(end, .paused, "with enough room it goes on")
         helper.begun = "0.2.9"
         end = await resumed()
         XCTAssertNil(end)

@@ -587,14 +587,16 @@ public struct HelperStatus: Decodable, Equatable, Sendable {
     public var step: String?
     public var progress: Double
     public var at: Date?
+    /// Bytes that have to be free before the preparation of an update can go on: only when it ended for lack of them.
+    public var room: Int64?
 
     public init(state: HelperState, action: HelperAction? = nil, version: String? = nil, message: String = "", step: String? = nil,
-                progress: Double = 0, at: Date? = nil) {
+                progress: Double = 0, at: Date? = nil, room: Int64? = nil) {
         self.state = state; self.action = action; self.version = version; self.message = message; self.step = step
-        self.progress = progress; self.at = at
+        self.progress = progress; self.at = at; self.room = room
     }
 
-    enum CodingKeys: String, CodingKey { case state, action, version, message, step, progress, at }
+    enum CodingKeys: String, CodingKey { case state, action, version, message, step, progress, at, room }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -606,6 +608,7 @@ public struct HelperStatus: Decodable, Equatable, Sendable {
         let p = ((try? c.decodeIfPresent(Double.self, forKey: .progress)) ?? nil) ?? 0
         progress = min(1, max(0, p.isFinite ? p : 0))
         at = (try? c.decodeIfPresent(String.self, forKey: .at)).flatMap { $0 }.flatMap(RFC3339.parse)
+        room = (try? c.decodeIfPresent(Int64.self, forKey: .room)).flatMap { $0 }
     }
 
     public static func parse(_ data: Data) -> HelperStatus? { try? JSONDecoder().decode(HelperStatus.self, from: data) }

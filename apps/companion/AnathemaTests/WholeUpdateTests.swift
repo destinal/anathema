@@ -141,6 +141,22 @@ import Testing
         #expect(log.installs == 0 && model.updateStep == .waiting)
     }
 
+    /// The page said "couldn't start the update" with an active Update All, and nothing of the drive.
+    @Test func aDriveThatFillsUpMeanwhileHoldsTheSystemToo() async {
+        var room: Int64?
+        let (model, _, log) = pc(system) { $0.roomToFree = { _ in room } }
+        (log.end, log.resume) = (.failed(InstallProblem("Stopped.", details: "")), .paused)
+        await look(model)
+        #expect(model.canStart(model.updates))
+        room = 7
+        model.continueUpdate()
+        await until("paused") { model.updateStep == .paused }
+        #expect(model.facts.roomToFree == 7 && model.facts.updateProblem?.message == "Stopped." && !model.canStart(model.updates))
+        room = nil
+        await look(model)
+        #expect(model.facts.roomToFree == nil && model.canStart(model.updates))
+    }
+
     @Test func onlyAnAdministratorCanInstall() async {
         let (model, _, log) = pc(system) { $0.needsAdministrator = { true } }
         await look(model)
