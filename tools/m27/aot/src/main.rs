@@ -1290,6 +1290,12 @@ fn real_main() -> Result<(), String> {
         }
         mtypes.extend(rpc);
     }
+    // the program's own number and money facets, called by libc++ (libcxx.rs)
+    let facets = libcxx::facet_entries(&m, |a| p.entry_of.contains_key(&a));
+    if !facets.is_empty() {
+        eprintln!("m27aot: {} functions of the program's own locale facets return a string to native code", facets.len());
+    }
+    mtypes.extend(facets);
     let typed = |s: &u64| mtypes.get(s).is_some_and(|enc| objc::needs_typed(enc));
 
     // Lift.
