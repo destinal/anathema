@@ -60,6 +60,8 @@ pub mod updater;
 #[cfg(unix)]
 pub mod wallpaper;
 #[cfg(unix)]
+pub mod wrongcache;
+#[cfg(unix)]
 pub mod whole;
 #[cfg(unix)]
 pub mod wifi_return;

@@ -481,7 +481,7 @@ impl App {
             Act::Restart => self.backend.send(Cmd::Power { off: false }),
             Act::PowerOff => self.backend.send(Cmd::Power { off: true }),
             Act::TryAnyway => {
-                if let Some(w) = self.wont_start() {
+                if let Some(w) = self.wont_start().filter(|w| !w.refused) {
                     self.backend.continued_despite(&w.record);
                     self.tried_anyway = true;
                     self.next();

@@ -101,8 +101,9 @@ fn main() {
     // a test root has no accounts of its own
     #[cfg(unix)]
     if root == std::path::Path::new("/") {
-        use anathema_update::{home, state::Paths};
+        use anathema_update::{home, state::Paths, wrongcache};
         home::repair_all(&Paths::new(&root), home::FIRST_UID, &home::home_of);
+        wrongcache::clear_all(&Paths::new(&root), wrongcache::f16c(), home::FIRST_UID, &home::home_of);
     }
     anathema_update::oldlog::clear_once(&anathema_update::state::Paths::new(&root), &*opener);
     let going_down = std::cell::Cell::new(false);

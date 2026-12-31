@@ -218,6 +218,7 @@ impl Backend {
             s.versions = versions;
             // known from the first moment, whichever way the network comes up
             s.net.wifi.pack = pack;
+            s.net.wifi.looking = true;
         });
         let s2 = sh.clone();
         std::thread::Builder::new().name("director".into()).spawn(move || {
@@ -858,8 +859,12 @@ fn net_watch(sh: &Arc<Shared>) {
     // settings by hand are used again when their link comes back
     let mut by_hand: Option<(String, Ipv4)> = None;
     let mut seen: std::collections::HashSet<u32> = Default::default();
+    let started = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(2));
+        if sh.state.lock().unwrap().net.wifi.looking && started.elapsed() >= sh.platform.wifi_patience() {
+            sh.set(|s| s.net.wifi.looking = false);
+        }
         // An adapter or a phone that was plugged in just now is switched off, and one that is off shows no link. (Before
         // this, a phone that was unplugged and plugged in again was never seen again.) An iPhone's is told to ask the
         // phone for one only while it is on.

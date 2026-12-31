@@ -111,6 +111,11 @@ impl Paths {
         self.abs("/Library/Anathema/install-log-cleared")
     }
 
+    /// There once the wrong caches of `whose` (an account's number, or "system") are gone (`wrongcache`).
+    pub fn cache_cleared(&self, whose: &str) -> PathBuf {
+        self.abs(&format!("/Library/Anathema/e5rt-cleared-{whose}"))
+    }
+
     /// what has been copied into this account's containers
     pub fn boxes(&self, uid: u32) -> PathBuf {
         self.abs(&format!("Library/Anathema/Updates/boxes-{uid}.json"))

@@ -165,7 +165,7 @@ pub use again::arm_retry;
 /// At the end of the `new-drivers=` line, which every loader copies into its marker.
 const SECOND_TRY: &str = " (second try)";
 /// Those of the new drivers that draw the screen (`screen` in anathema-core's kexts.json).
-pub const GRAPHICS: [&str; 3] = ["NVClean", "AnathemaRadeon", "AnathemaHSW"];
+pub const GRAPHICS: [&str; 4] = ["NVClean", "AnathemaRadeon", "AnathemaHSW", "AnathemaXe"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverTrial {
