@@ -34,9 +34,9 @@ This list is checked by a test against `crates/anathema-core/data/kexts.json`, t
 | Realtek 2.5 and 5 gigabit: RTL8125, RTL8126, Killer E3000 | AnathemaRGE | Works on a real PC | An earlier version, on one RTL8125B board, at 1 gigabit. 2.5 gigabit and the other chips only on models. |
 | Intel 2.5 gigabit: I225, I226 | AnathemaIGC | Tried on a model only | |
 | Killer E2200 to E2500, Atheros AR816x, AR817x | AnathemaALC | Tried on a model only | Marked "New". |
-| Atheros AR8131, AR8132, AR8151, AR8152 | AnathemaALC | Not proven on real hardware | Marked "New". There is no model of these chips: their code ran on the AR8171 model with their number. |
+| Atheros AR8131, AR8132, AR8151, AR8152 | AnathemaALC | Tried on a model only | Marked "New", not proven on real hardware. There is no model of these chips: their code ran on the AR8171 model with their number. |
 | Broadcom BCM57765 family | AnathemaBGE | Tried on a model only | Marked "New". |
-| Older Broadcom, BCM5721 to BCM57790 | AnathemaBGE | Not proven on real hardware | Marked "New". There is no model of these chips: their code ran on the BCM57766 model with their number. Not driven: BCM5906 and the server chips BCM5717 to 5720, 5725, 5727, 5761, 5762. |
+| Older Broadcom, BCM5721 to BCM57790 | AnathemaBGE | Tried on a model only | Marked "New", not proven on real hardware. There is no model of these chips: their code ran on the BCM57766 model with their number. Not driven: BCM5906 and the server chips BCM5717 to 5720, 5725, 5727, 5761, 5762. |
 | Aquantia 2.5 to 10 gigabit | AnathemaAQ | Tried on a model only | Marked "New". |
 | Intel 10 gigabit: 82599, X540, X550 | AnathemaIX | Tried on a model only | Marked "New". |
 | Marvell Yukon 2 | AnathemaMSK | Tried on a model only | Marked "New". |
