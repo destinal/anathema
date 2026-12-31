@@ -93,4 +93,29 @@ import Testing
         await real.openDrivers(model, again: false)
         #expect(model.facts.driversNotReady == DriverTrouble.sentence("no-boot-partition"))
     }
+
+    /// A network port whose driver this start does without isn't "Works", even when macOS shows an interface for it.
+    @Test func aPortWhoseDriverIsLeftOutIsNotSaidToWork() throws {
+        let model = PCModel(source: source(DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json"))))
+        func shown(_ hardware: String, _ works: Works, _ out: DriversLeftOut?) throws -> Part {
+            model.facts.hardware = [Part.cable("Network chip", works, problem: nil).with(id: hardware)]
+            model.facts.driversLeftOut = out
+            return try #require(model.parts.first)
+        }
+        let all = ["Realtek Ethernet", "Intel gigabit Ethernet", "Aquantia Ethernet", "Intel graphics"]
+        let once = DriversLeftOut(why: "once", drivers: all)
+        for (hardware, works) in [("pci:8086:10d3", Works.works), ("pci:10ec:8168", .notYet)] {
+            let part = try shown(hardware, works, once)
+            #expect(part.works == .off && part.problem?.contains("Restart your PC") == true, "\(hardware)")
+        }
+        #expect(try shown("pci:8086:10d3", .works, DriversLeftOut(why: "stay", drivers: all)).problem?.contains("Turn On") == true)
+        // as before: nothing left out, the note is over, another maker's driver, Apple's own driver, no chip id
+        #expect(try shown("pci:8086:10d3", .works, nil).works == .works)
+        #expect(try shown("pci:8086:10d3", .works, DriversLeftOut(why: "was", drivers: all)).works == .works)
+        #expect(try shown("pci:8086:10d3", .works, DriversLeftOut(why: "once", drivers: ["Realtek Ethernet", "Intel graphics"])).works == .works)
+        #expect(try shown("pci:1d6a:07b1", .works, once).works == .works)
+        #expect(try shown("usb:0bda:8153", .works, once).works == .works)
+        model.facts.hardware = []
+        #expect(model.parts.isEmpty)
+    }
 }

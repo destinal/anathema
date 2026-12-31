@@ -420,6 +420,19 @@ struct DriversLeftOut: Equatable {
     /// Added drivers that turning on doesn't bring back.
     var stayOff: [AddedDriver] = []
 
+    /// What to say of a network port whose own driver this start does without, or nil.
+    func withoutDriver(hardware: String?, works: Bool) -> String? {
+        let id = hardware?.split(separator: ":") ?? []
+        let makers = ["10ec": "Realtek", "8086": "Intel", "1969": "Atheros", "1d6a": "Aquantia", "14e4": "Broadcom", "11ab": "Marvell", "15ad": "VMware"]
+        guard !over, id.count == 3, id[0] == "pci", let maker = makers[String(id[1])],
+              (drivers + off).contains(where: { $0.hasSuffix(" Ethernet") && $0.contains(maker) }),
+              // Apple drives these two itself: with ours left out, a port that works is Apple's doing
+              !(works && (maker == "Aquantia" || maker == "Broadcom")) else { return nil }
+        if back { return "Its driver isn't in use yet. Restart your PC." }
+        if stay { return "Its driver is off, so the network may not work. On Your PC, click Turn On, then restart." }
+        return "This start is without its driver, so the network may not work. Restart your PC."
+    }
+
     /// Some stay off until a person turns them on.
     var stay: Bool { why == "stay" || !off.isEmpty }
 
