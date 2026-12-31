@@ -127,6 +127,13 @@ const DRIVER_FILES: [&str; 3] = ["/Library/Anathema/Drivers/parts/parts.tgz", "/
 /// a card that is put in later starts without a download.
 const FIRMWARE_FILES: [&str; 2] = ["/Library/Anathema/Firmware/macos.firmware", "/Library/Anathema/Firmware/macos.firmware.txt"];
 
+/// Apple's programs outside the system's own folders, translated since 0.2.0; their bundles have always been there. These two
+/// files only: everything else around them is the user's or other makers'.
+const LIBRARY_PROGRAMS: [&str; 2] = [
+    "/Library/Application Support/Script Editor/Templates/Cocoa-AppleScript Applet.app/Contents/MacOS/CocoaApplet",
+    "/Library/Image Capture/Support/LegacyDeviceDiscoveryHelpers/AirScanLegacyDiscovery.app/Contents/MacOS/AirScanLegacyDiscovery",
+];
+
 /// The small pictures of the wallpapers on System Settings' Wallpaper page, there since 0.2.0: Apple's, each Mac takes them
 /// from Apple's download.
 const THUMBNAILS: &str = "/System/Library/Desktop Pictures/.thumbnails";
@@ -147,7 +154,7 @@ fn our_leftover(p: &str) -> bool {
 }
 
 fn place_ok(p: &str) -> bool {
-    path_ok(p) || DRIVER_FILES.contains(&p) || FIRMWARE_FILES.contains(&p) || MORE_PLACES.iter().any(|d| p.strip_prefix(d).is_some_and(|r| path_ok(&format!("/usr/{r}"))))
+    path_ok(p) || DRIVER_FILES.contains(&p) || FIRMWARE_FILES.contains(&p) || LIBRARY_PROGRAMS.contains(&p) || MORE_PLACES.iter().any(|d| p.strip_prefix(d).is_some_and(|r| path_ok(&format!("/usr/{r}"))))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

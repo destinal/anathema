@@ -683,6 +683,14 @@ fn the_list_only_names_system_files() {
     }
     let brings = |path: &str| Parts::parse(format!(r#"{{"format":1,"version":"0.1.3","files":[{{"path":"{path}","new":"{}","mode":420}}]}}"#, sha(b"a")).as_bytes(), "0.1.3").is_ok();
     assert!(brings(&new) && !brings(&old) && !brings(&old.to_uppercase().replace("/LIBRARY/LAUNCHDAEMONS", "/Library/LaunchDaemons")));
+    // Apple's programs in /Library, these and nothing beside them
+    let (applet, scan) = ("/Library/Application Support/Script Editor/Templates/Cocoa-AppleScript Applet.app/Contents", "/Library/Image Capture/Support/LegacyDeviceDiscoveryHelpers/AirScanLegacyDiscovery.app/Contents");
+    for p in [format!("{applet}/MacOS/CocoaApplet"), format!("{scan}/MacOS/AirScanLegacyDiscovery"), "/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/AppleMobileSync.app/Contents/MacOS/AppleMobileSync".into()] {
+        assert!(brings(&p), "{p}");
+    }
+    for p in [format!("{applet}/MacOS/other"), format!("{applet}/Info.plist"), format!("{scan}/MacOS/AirScanLegacyDiscovery/x"), "/Library/Application Support/x".into(), "/Library/Image Capture/Devices/x".into()] {
+        assert!(!brings(&p), "{p}");
+    }
     for p in ["/Library/Anathema/Firmware/x", "/Library/Anathema/Drivers/state.json", "/Library/Anathema/Drivers/added/x", "/Library/Anathema/install.json", "/Library/LaunchDaemons/../../Users/ada/x", "/Library/LaunchDaemons", "/Library/Preferences/com.apple.loginwindow.plist", "/Users/ada/x", "/usr/../Users/ada/x", "/private/var/db/dslocal/nodes/Default/users/ada.plist", "/System/Volumes/Data/Users/x", "usr/bin/a"] {
         assert!(parse(p, "0.1.3").is_err(), "{p}");
     }

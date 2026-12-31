@@ -21,7 +21,9 @@ import argparse, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
-SYSTEM = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/LaunchDaemons/", "/Library/LaunchAgents/", "/Library/Preferences/FeatureFlags/", "/Library/Extensions/")
+SYSTEM = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/LaunchDaemons/", "/Library/LaunchAgents/", "/Library/Preferences/FeatureFlags/", "/Library/Extensions/",
+          # Apple's programs in /Library; of the last two the updater permits single files (LIBRARY_PROGRAMS in crates/anathema-update/src/system.rs)
+          "/Library/Apple/System/", "/Library/Application Support/Script Editor/", "/Library/Image Capture/Support/LegacyDeviceDiscoveryHelpers/")
 # caches macOS writes, what it downloads for itself, views of other volumes, and the link the installer makes for the Rosetta image
 NOT = ("/System/Library/Caches/", "/System/Library/AssetsV2/", "/System/Volumes/", "/System/Cryptexes/Rosetta/")
 # the Metal layer: metal-layer.py puts all of it into the update, and the updater makes its folders, which carry its mark

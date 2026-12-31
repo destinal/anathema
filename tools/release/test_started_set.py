@@ -200,7 +200,16 @@ class Started(unittest.TestCase):
 
 
 class LeftBehind(unittest.TestCase):
-    PHONE = "/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/AppleMobileSync.app/Contents/MacOS/AppleMobileSync"
+    OTHER = "/Library/Other/Tool.app/Contents/MacOS/Tool"
+    BROUGHT = ("/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/A/AppleMobileSync.app/Contents/MacOS/AppleMobileSync",
+               "/Library/Application Support/Script Editor/Templates/Cocoa-AppleScript Applet.app/Contents/MacOS/CocoaApplet",
+               "/Library/Image Capture/Support/LegacyDeviceDiscoveryHelpers/AirScanLegacyDiscovery.app/Contents/MacOS/AirScanLegacyDiscovery")
+
+    def test_apples_programs_in_library_are_brought(self):
+        """0.2.0 translates them; the first test update to it left them out and said nothing."""
+        new = self.disk(*((q, 755, "aa") for q in self.BROUGHT))
+        self.assertEqual(sorted(new.files), sorted(self.BROUGHT))
+        self.assertEqual(s.left_behind([self.disk()], new), [])
 
     def disk(self, *files):
         with tempfile.NamedTemporaryFile("w", suffix=".tsv") as f:
@@ -208,10 +217,10 @@ class LeftBehind(unittest.TestCase):
             f.flush(); return s.Disk("", "disk", f.name)
 
     def test_a_program_the_update_would_not_bring_is_named(self):
-        with_, without, other = self.disk((self.PHONE, 755, "aa")), self.disk(), self.disk((self.PHONE, 755, "bb"))
-        self.assertEqual(s.left_behind([without], with_), [self.PHONE])
-        self.assertEqual(s.left_behind([with_, other], with_), [self.PHONE])
-        self.assertEqual(s.left_behind([with_], without), [self.PHONE])
+        with_, without, other = self.disk((self.OTHER, 755, "aa")), self.disk(), self.disk((self.OTHER, 755, "bb"))
+        self.assertEqual(s.left_behind([without], with_), [self.OTHER])
+        self.assertEqual(s.left_behind([with_, other], with_), [self.OTHER])
+        self.assertEqual(s.left_behind([with_], without), [self.OTHER])
         self.assertEqual(s.left_behind([with_, with_], with_), [])
 
     def test_what_comes_another_way_is_not(self):
