@@ -3,6 +3,7 @@
 //! Device access sits behind `DiskSource` so this is tested on images.
 
 use crate::blockdev::{Dev, SECTOR};
+use crate::mounted::Mounted;
 use std::io::{Read, SeekFrom};
 
 /// Hands out the ESP device for the updater. Called again when the first handle must be reopened.
@@ -11,6 +12,11 @@ pub trait EspOpener {
     /// What was written is on the disk when this returns, not only on its way there.
     fn settle(&self) -> Result<(), String> {
         Ok(())
+    }
+    /// The partition through the mount macOS has it in, when that is why [`Self::open`] says [`MOUNTED`]. None: it is not
+    /// mounted, or nobody can say where.
+    fn mounted(&self) -> Result<Option<Box<dyn Mounted>>, String> {
+        Ok(None)
     }
 }
 
@@ -24,6 +30,10 @@ pub trait DiskSource {
     fn partition_path(&self, disk: &str, number: usize) -> String;
     /// `len` is the size in bytes when known (partitions), None for whole disks.
     fn open(&self, path: &str, write: bool, len: Option<u64>) -> std::io::Result<Box<dyn Dev>>;
+    /// Where the partition with this device path is mounted. By the device, never by a name: any stick can be called EFI.
+    fn mounted(&self, _path: &str) -> std::io::Result<Option<Box<dyn Mounted>>> {
+        Ok(None)
+    }
 }
 
 const ESP_GUID: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
@@ -89,10 +99,24 @@ fn read_xargs(dev: Box<dyn Dev>) -> Option<String> {
     Some(s)
 }
 
+struct Found {
+    path: String,
+    len: u64,
+    /// macOS has it mounted: the device can't be opened
+    mount: Option<Box<dyn Mounted>>,
+}
+
 /// Path and size of the one ESP whose xargs.txt carries `boot_uuid`.
 pub fn discover(src: &dyn DiskSource, boot_uuid: &str) -> Result<(String, u64), String> {
+    match look(src, boot_uuid)? {
+        Found { mount: Some(_), .. } => Err(MOUNTED.into()),
+        f => Ok((f.path, f.len)),
+    }
+}
+
+fn look(src: &dyn DiskSource, boot_uuid: &str) -> Result<Found, String> {
     let want = boot_uuid.trim().trim_matches('"').to_ascii_lowercase();
-    let mut found: Vec<(String, u64)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     // a partition macOS has mounted can't be opened: then "not found" would send people looking for the wrong fault
     let mut busy = None;
     for disk in src.whole_disks() {
@@ -108,19 +132,25 @@ pub fn discover(src: &dyn DiskSource, boot_uuid: &str) -> Result<(String, u64), 
         }
         for (path, len) in cands {
             // read-only: these are the EFI partitions of every drive, other systems' included
-            let dev = match src.open(&path, false, len) {
-                Ok(d) => d,
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::ResourceBusy {
+            let (xargs, mount) = match src.open(&path, false, len) {
+                Ok(d) => (read_xargs(d), None),
+                Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => match src.mounted(&path) {
+                    Ok(Some(m)) => match m.read("anathema/xargs.txt", 1 << 16) {
+                        Ok(x) => (x.and_then(|x| String::from_utf8(x).ok()), Some(m)),
+                        Err(_) => {
+                            busy = Some(e);
+                            continue;
+                        }
+                    },
+                    _ => {
                         busy = Some(e);
+                        continue;
                     }
-                    continue;
-                }
+                },
+                Err(_) => continue,
             };
-            if let Some(x) = read_xargs(dev) {
-                if boot_uuid_of(&x).as_deref() == Some(want.as_str()) {
-                    found.push((path, len.unwrap_or(0)));
-                }
+            if xargs.is_some_and(|x| boot_uuid_of(&x).as_deref() == Some(want.as_str())) {
+                found.push(Found { path, len: len.unwrap_or(0), mount });
             }
         }
     }
@@ -143,6 +173,17 @@ fn not_opened(e: &std::io::Error) -> String {
 }
 
 pub const MOUNTED: &str = "Anathema's boot partition is open. Eject the drive called EFI in Finder and try again.";
+
+/// Mounted where nothing can be written: not even the few notes for the loader.
+pub const READ_ONLY: &str = "Anathema's boot partition is open and can't be written to. Eject the drive called EFI in Finder and try again.";
+
+/// Writes `new` over what `path` has at `at`, on the partition macOS has mounted.
+pub fn write_over(m: &dyn Mounted, path: &str, at: u64, new: &[u8]) -> Result<(), String> {
+    m.write_over(path, at, new).map_err(|e| match e.kind() {
+        std::io::ErrorKind::ReadOnlyFilesystem => READ_ONLY.into(),
+        _ => format!("{MOUNTED} {path} was not written: {e}"),
+    })
+}
 
 /// Opener that discovers once and then reuses the partition it found.
 pub struct Discovering<S: DiskSource> {
@@ -171,6 +212,10 @@ impl<S: DiskSource> EspOpener for Discovering<S> {
         }
         let (path, len) = slot.clone().unwrap();
         self.source.open(&path, true, (len > 0).then_some(len)).map_err(|e| not_opened(&e))
+    }
+    /// Looked for anew each time: it may have been taken away, and another one mounted, since.
+    fn mounted(&self) -> Result<Option<Box<dyn Mounted>>, String> {
+        Ok(look(&self.source, &self.boot_uuid)?.mount)
     }
 }
 
@@ -215,6 +260,64 @@ mod tests {
         // mounted after it was found
         let late = Discovering { source: Mounted, boot_uuid: "x".into(), found: Some(("disk1s1".into(), 0)).into() };
         assert_eq!(late.open().err().unwrap(), MOUNTED);
+    }
+
+    /// Several disks with one EFI partition each; Some: mounted, with the boot-uuid of its xargs.txt and what was written.
+    type Written = std::rc::Rc<std::cell::RefCell<Vec<(&'static str, String)>>>;
+    struct Several(Vec<(&'static str, Option<&'static str>, bool)>, Written);
+    struct At(&'static str, &'static str, bool, Written);
+    impl crate::mounted::Mounted for At {
+        fn read(&self, path: &str, _: u64) -> std::io::Result<Option<Vec<u8>>> {
+            Ok((path == "anathema/xargs.txt").then(|| format!("-v boot-uuid={}", self.1).into_bytes()))
+        }
+        fn write_over(&self, path: &str, _: u64, _: &[u8]) -> std::io::Result<()> {
+            if self.2 {
+                return Err(std::io::Error::from_raw_os_error(30));
+            }
+            self.3.borrow_mut().push((self.0, path.into()));
+            Ok(())
+        }
+    }
+    impl DiskSource for Several {
+        fn whole_disks(&self) -> Vec<String> {
+            self.0.iter().map(|d| d.0.into()).collect()
+        }
+        fn partition_path(&self, disk: &str, number: usize) -> String {
+            format!("{disk}s{number}")
+        }
+        fn open(&self, path: &str, _: bool, _: Option<u64>) -> std::io::Result<Box<dyn Dev>> {
+            match self.0.iter().any(|d| d.0 == path) {
+                true => Ok(Box::new(disk(2, 40, 2087))),
+                false => Err(std::io::Error::from_raw_os_error(16)),
+            }
+        }
+        fn mounted(&self, path: &str) -> std::io::Result<Option<Box<dyn crate::mounted::Mounted>>> {
+            let d = self.0.iter().find(|d| format!("{}s1", d.0) == path);
+            Ok(d.and_then(|d| d.1.map(|uuid| Box::new(At(d.0, uuid, d.2, self.1.clone())) as Box<dyn crate::mounted::Mounted>)))
+        }
+    }
+
+    #[test]
+    fn only_the_mounted_partition_of_this_install_is_written() {
+        const OURS: &str = "aaaa-1";
+        let one = |disks: &[(&'static str, Option<&'static str>, bool)]| {
+            let w = Written::default();
+            let esp = Discovering { source: Several(disks.to_vec(), w.clone()), boot_uuid: "AAAA-1".into(), found: None.into() };
+            assert!(esp.open().is_err());
+            let r = esp.mounted().and_then(|m| m.ok_or("none".to_string())).and_then(|m| write_over(&*m, "note", 0, b"x"));
+            let w = w.borrow().clone();
+            (r, w)
+        };
+        // Windows' own or a stick's EFI partition is mounted too, before or after ours
+        for disks in [[("disk0", Some("bbbb-2"), false), ("disk1", Some(OURS), false)], [("disk1", Some(OURS), false), ("disk2", Some("bbbb-2"), false)]] {
+            assert_eq!(one(&disks), (Ok(()), vec![("disk1", "note".to_string())]));
+        }
+        assert_eq!(one(&[("disk1", Some(OURS), true)]), (Err(READ_ONLY.into()), vec![]));
+        // somebody else's only, a copy of ours beside it, or busy and nobody can say where
+        assert!(one(&[("disk0", Some("bbbb-2"), false)]).0.unwrap_err().starts_with("Could not find the boot partition"));
+        assert!(one(&[("disk1", Some(OURS), false), ("disk2", Some(OURS), false)]).0.unwrap_err().starts_with("More than one"));
+        assert_eq!(one(&[("disk1", None, false)]), (Err(MOUNTED.into()), vec![]));
+        assert_eq!(discover(&Several(vec![("disk1", Some(OURS), false)], Default::default()), OURS).unwrap_err(), MOUNTED);
     }
 
     #[test]

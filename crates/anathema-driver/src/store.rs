@@ -103,6 +103,9 @@ pub struct LeftOut {
     pub new: bool,
     /// somebody turned them on since: the next start uses them
     pub back: bool,
+    /// the start before this one was a good one after all, and this is why the loader could not be told (engine.rs, `untold`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -308,6 +311,7 @@ impl Store {
             off,
             added: self.drivers.iter().filter(|d| why == "once" && d.state == KEPT && !d.running).map(|d| d.shown_name().into()).collect(),
             back: false,
+            untold: None,
         });
         for same in news.chunk_by(|a, b| a.0 == b.0) {
             let about: Vec<Driver> = same.iter().map(|(_, d)| d.clone()).collect();

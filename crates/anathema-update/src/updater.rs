@@ -1245,6 +1245,7 @@ impl<'a> Updater<'a> {
             Err(e) => {
                 // still counted by the loader, which takes the update back if this goes on
                 self.log(&format!("confirm error: {e}"));
+                self.not_confirmed_yet(&e);
                 return Outcome::Failed;
             }
         }
@@ -1356,6 +1357,7 @@ impl<'a> Updater<'a> {
             Ok(None) => Outcome::Nothing,
             Err(e) => {
                 self.log(&format!("confirm error: {e}"));
+                self.not_confirmed_yet(&e);
                 Outcome::Failed
             }
         }
@@ -1382,9 +1384,42 @@ impl<'a> Updater<'a> {
             self.set("done", "apply", version, "check", 1.0, &installed_says(version));
         }
     }
+    /// Somebody could use this start, but nothing can be moved on a boot partition that macOS has mounted. The first start
+    /// without the mount confirms the update; until then the loader must not count these starts and take it back.
+    fn not_confirmed_yet(&self, e: &str) {
+        if e == crate::esp::MOUNTED {
+            self.start_does_not_count("the boot partition is mounted, so the update is confirmed at a start where it is not");
+        }
+    }
     fn starts_anew(&self, why: &str, this_one: bool) {
+        // one digit in its place: a power cut leaves the old count or the new one
+        let edits = |text: &str| {
+            let find = |k: &str| text.find(k).map(|i| (i + k.len(), text[i + k.len()..].lines().next().unwrap_or("")));
+            let mut edits = Vec::new();
+            // a graphics driver has one start, not three: that one is given back, not more
+            let anew = if find(&format!("\n{NEW_DRIVERS}")).is_some() && find("\ntries=").is_some_and(|(_, n)| n == "2" || n == "3") { "2" } else { "0" };
+            if let Some((at, _)) = find("\ntries=").filter(|(_, n)| n.len() == 1 && *n != anew) {
+                edits.push((at, anew.to_string()));
+            }
+            // cut in between it names no start at all, which is an earlier one
+            if let Some((at, _)) = find("\nsession=").filter(|(_, s)| this_one && s.len() == self.session.len() && *s != self.session) {
+                edits.push((at, self.session.clone()));
+            }
+            edits
+        };
         let r = (|| -> Result<bool, String> {
-            let fs = open_fs(self.esp)?;
+            let fs = match open_fs(self.esp) {
+                Err(e) if e == crate::esp::MOUNTED => {
+                    let m = self.esp.mounted()?.ok_or(e)?;
+                    let text = m.read(PENDING, 1 << 16).map_err(|e| format!("Could not read {PENDING}: {e}"))?;
+                    let edits = text.and_then(|t| String::from_utf8(t).ok()).map(|t| edits(&t)).unwrap_or_default();
+                    for (at, new) in &edits {
+                        crate::esp::write_over(&*m, PENDING, *at as u64, new.as_bytes())?;
+                    }
+                    return Ok(!edits.is_empty());
+                }
+                fs => fs?,
+            };
             let root = fs.root_dir();
             if !exists(&root, PENDING)? {
                 return Ok(false);
@@ -1392,18 +1427,7 @@ impl<'a> Updater<'a> {
             let mut f = root.open_file(PENDING).map_err(fe)?;
             let mut text = String::new();
             f.read_to_string(&mut text).map_err(fe)?;
-            // one digit in its place: a power cut leaves the old count or the new one
-            let find = |k: &str| text.find(k).map(|i| (i + k.len(), text[i + k.len()..].lines().next().unwrap_or("")));
-            let mut edits = Vec::new();
-            // a graphics driver has one start, not three: that one is given back, not more
-            let anew = if find(&format!("\n{NEW_DRIVERS}")).is_some() && find("\ntries=").is_some_and(|(_, n)| n == "2" || n == "3") { "2" } else { "0" };
-            if let Some((at, _)) = find("\ntries=").filter(|(_, n)| n.len() == 1 && *n != anew) {
-                edits.push((at, anew));
-            }
-            // cut in between it names no start at all, which is an earlier one
-            if let Some((at, _)) = find("\nsession=").filter(|(_, s)| this_one && s.len() == self.session.len() && *s != self.session) {
-                edits.push((at, self.session.as_str()));
-            }
+            let edits = edits(&text);
             if edits.is_empty() {
                 return Ok(false);
             }
@@ -1454,11 +1478,18 @@ impl<'a> Updater<'a> {
     /// The installer's new graphics driver has had a start, or this is the first one without it: like new system files it
     /// is good only once somebody got in. With a driver that leaves the screen dark macOS runs on, and so does this helper.
     pub(crate) fn drivers_on_trial(&self) -> Option<DriverTrial> {
-        let fs = open_fs(self.esp).ok()?;
-        let root = fs.root_dir();
+        // mounted or not: a start with a dark screen must not pass for a good one because of that
+        let (fs, mount) = match open_fs(self.esp) {
+            Ok(fs) => (Some(fs), None),
+            Err(e) if e == crate::esp::MOUNTED => (None, Some(self.esp.mounted().ok()??)),
+            Err(_) => return None,
+        };
         let read = |p: &str| {
             let mut text = String::new();
-            root.open_file(p).ok()?.read_to_string(&mut text).ok()?;
+            match (&fs, &mount) {
+                (Some(fs), _) => drop(fs.root_dir().open_file(p).ok()?.read_to_string(&mut text).ok()?),
+                (_, m) => text = String::from_utf8(m.as_ref()?.read(p, 1 << 16).ok()??).ok()?,
+            }
             text.lines().find(|l| *l == "end")?;
             let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("");
             let graphics = field(NEW_DRIVERS).trim_end_matches(SECOND_TRY).split(',').any(|n| GRAPHICS.contains(&n));

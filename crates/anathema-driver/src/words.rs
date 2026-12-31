@@ -58,6 +58,7 @@ pub fn fault(v: &Value) -> String {
         "disk-full" => "The macOS drive is full. Free some space and try again. Nothing was changed.".into(),
         "update-waiting" => "An update is waiting for a restart. Restart first, then try again.".into(),
         "boot-partition-open" => "Anathema's boot partition is open. Eject the drive called EFI and try again.".into(),
+        "boot-partition-read-only" => "Anathema's boot partition is open and can't be written to. Eject the drive called EFI and try again.".into(),
         "no-boot-partition" => "Anathema's boot partition wasn't found.".into(),
         "not-in-trial" => "\"keep\" works only while the driver is being tried, after the restart.".into(),
         "trial-running" => "Another driver is being tried right now. Keep or remove it first.".into(),
@@ -163,6 +164,12 @@ pub fn window(state: &Value) -> Option<(String, String, bool)> {
     Some((title, text.into(), !matches!(code, "trial-over" | "rejoined" | "set-aside")))
 }
 
+/// While the start that couldn't be noted as a good one still runs.
+pub fn untold(code: &str) -> String {
+    let how = if code == "boot-partition-read-only" { "is mounted, and nothing can be written to it" } else { "is in use by another program" };
+    format!("Anathema couldn't note that this start went well: its boot partition {how}. Eject the drive called EFI before you restart. Otherwise the next start is without the drivers Anathema added, and there may be no network in it.")
+}
+
 pub fn listed(all: &[&str]) -> String {
     match all.split_last() {
         None => String::new(),
@@ -183,7 +190,18 @@ pub fn left_out(l: &Value) -> Option<(String, String, bool)> {
         what += &format!(". It is also without {added}, which you added");
     }
     let by_hand = "open Terminal and type:\n\nanathema-driver use-all\n\nThen restart. Or open Anathema in Applications and click Turn On.";
+    let untold = l["untold"].as_str().map(|_| "The last start got as far as the desktop, but Anathema couldn't note that: its boot partition was mounted, and nothing could be written to it.");
     let (title, text, wrong) = match l["why"].as_str()? {
+        "once" if untold.is_some() => (
+            "This start is without some drivers".into(),
+            format!("{} So this one leaves out the drivers for {what}. There may be no network and no sound.\n\nThe next restart uses them again. If a drive called EFI is open, eject it before: otherwise they stay off after that until you turn them on.", untold?),
+            true,
+        ),
+        "stay" if untold.is_some() => (
+            "Some drivers are off".into(),
+            format!("{} It was the second start in a row that didn't count, so the drivers for {what} are off until you turn them on. There may be no network and no sound.\n\nIf a drive called EFI is open, eject it first. To turn the drivers on, {by_hand}", untold?),
+            true,
+        ),
         "twice" => return Some((
             "Some drivers are off".into(),
             format!("macOS stopped more than once while it was starting, and the drivers for {off} are the likely cause. They are off until you turn them on. Everything else is in use.\n\nTo turn them on, {by_hand} If macOS then stops twice in a row again, they are off again."),

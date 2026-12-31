@@ -353,6 +353,9 @@ pub fn run(args: Vec<String>) -> i32 {
                     };
                     println!("{}{id} {}: {}", d["name"].as_str().unwrap_or("?"), d["version"].as_str().unwrap_or(""), words::state(d).to_string() + &words::unused(d));
                 }
+                if let Some(w) = v["state"]["untold"].as_str() {
+                    println!("{}", words::untold(w));
+                }
                 if let Some(w) = v["state"]["why_not"].as_str() {
                     println!("{}", words::fault(&json!({"code": w})));
                 }

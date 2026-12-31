@@ -2,6 +2,7 @@
 
 use crate::blockdev::{Aligned, Dev};
 use crate::esp::DiskSource;
+use crate::mounted::{Folder, Mounted};
 use core_foundation::base::{kCFAllocatorDefault, CFType, CFTypeRef, TCFType};
 use core_foundation::data::CFData;
 use core_foundation::number::CFNumber;
@@ -211,5 +212,33 @@ impl DiskSource for MacDisks {
     fn open(&self, path: &str, write: bool, len: Option<u64>) -> std::io::Result<Box<dyn Dev>> {
         let f = std::fs::OpenOptions::new().read(true).write(write).open(path)?;
         Ok(Box::new(Aligned::new(f, Some(len.unwrap_or(1 << 62)))?))
+    }
+    fn mounted(&self, path: &str) -> std::io::Result<Option<Box<dyn Mounted>>> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // SAFETY: both end in a zero, which the kernel writes
+        let is = |s: &libc::statfs| unsafe { CStr::from_ptr(s.f_mntfromname.as_ptr()).to_bytes() == path.as_bytes() && CStr::from_ptr(s.f_fstypename.as_ptr()) == c"msdos" };
+        // SAFETY: plain numbers and arrays of them
+        let empty: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: asks for the number only
+        let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        // some more, for what is mounted in between
+        let mut all = vec![empty; usize::try_from(n).map_err(|_| std::io::Error::last_os_error())? + 16];
+        // SAFETY: room for that many bytes
+        let n = unsafe { libc::getfsstat(all.as_mut_ptr(), std::mem::size_of_val(&all[..]) as libc::c_int, libc::MNT_NOWAIT) };
+        all.truncate(usize::try_from(n).map_err(|_| std::io::Error::last_os_error())?);
+        let Some(m) = all.iter().find(|m| is(m)) else { return Ok(None) };
+        // SAFETY: as above
+        let at = std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(m.f_mntonname.as_ptr()) }.to_bytes());
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(at)?;
+        // it can be gone by now, and this the empty folder it was mounted on, or another drive's
+        let mut now = empty;
+        // SAFETY: an open descriptor and room for the answer
+        if unsafe { libc::fstatfs(f.as_raw_fd(), &mut now) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ours = is(&now) && f.metadata()?.dev() == std::fs::metadata(path)?.rdev();
+        Ok(ours.then(|| Box::new(Folder(f)) as Box<dyn Mounted>))
     }
 }

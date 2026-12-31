@@ -402,6 +402,8 @@ fn hold_boot(seconds: u32) -> Option<Box<dyn Any>> {
 struct Reached {
     watch: Mutex<Watch>,
     closed: AtomicBool,
+    /// what was logged last: it is tried again every few seconds
+    said: Mutex<String>,
 }
 
 impl Reached {
@@ -417,7 +419,15 @@ impl Reached {
                     println!("this start is good, the loader knows");
                 }
             }
-            Err(b) => eprintln!("the loader was not told that this start is good: {b:?}"),
+            Err(b) => {
+                let more = if matches!(b.0, "boot-partition-read-only" | "boot-partition-open") { crate::words::untold(b.0) } else { String::new() };
+                let now = format!("the loader was not told that this start is good: {b:?} {more}");
+                let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+                if *said != now {
+                    eprintln!("{now}");
+                    *said = now;
+                }
+            }
         }
     }
 }
