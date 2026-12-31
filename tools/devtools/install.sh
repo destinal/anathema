@@ -223,10 +223,11 @@ translate() {
 # What Apple's tools have for Apple silicon only, or need to know here
 add_parts() {
     local b="$WORK/new/usr/bin" p="$WORK/parts"
+    # no "*" here: this shell can't look into $WORK, only root can
     # Apple's compiler believes it runs on Apple silicon: the starter before it tells it what to build for
     as_root test -f "$b/swift-frontend-aot" || as_root mv "$b/swift-frontend" "$b/swift-frontend-aot" &&
-    as_root cp "$p/usr/bin/"* "$b/" &&
-    as_root cp "$p/usr/lib/swift/macosx/"* "$WORK/new/usr/lib/swift/macosx/" &&
+    as_root cp -R "$p/usr/bin/." "$b/" &&
+    as_root cp -R "$p/usr/lib/swift/macosx/." "$WORK/new/usr/lib/swift/macosx/" &&
     as_root cp "$p/bin/debugserver" "$WORK/new/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver" &&
     as_root install -d -m 755 "$WORK/new/usr/lib/swift/macosx/prebuilt-modules"
 }

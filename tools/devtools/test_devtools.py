@@ -44,7 +44,8 @@ FAKES = {
     "uname": 'case $1 in -m) echo ${T_MACHINE:-x86_64} ;; *) echo Darwin ;; esac',
     "sw_vers": "echo ${T_VERSION:-27.3}",
     "id": 'case $1 in -u) echo ${T_UID:-$(command -p id -u)} ;; *) echo ${T_GROUPS:-staff admin} ;; esac',
-    "sudo": 'echo "$*" >> "$T/sudo.log"; [ "$1" != -v ] || exit ${T_NOPASSWORD:-0}; [ "$1" != -n ] || { [ -z "$T_NOPASSWORD" ] || exit 1; shift; }; [ "$1" != -- ] || shift; exec "$@"',
+    # the work folder is root's own: the user's shell can't look into it (a "*" there finds nothing), a command after sudo can
+    "sudo": 'echo "$*" >> "$T/sudo.log"; [ "$1" != -v ] || exit ${T_NOPASSWORD:-0}; [ "$1" != -n ] || { [ -z "$T_NOPASSWORD" ] || exit 1; shift; }; [ "$1" != -- ] || shift; W="$T/root/Library/Developer/.anathema-devtools"; if unshare -c --keep-caps true 2> /dev/null; then unshare -c --keep-caps -- "$@"; r=$?; [ ! -d "$W" ] || chmod 0 "$W"; exit $r; fi; exec "$@"',
     "shasum": 'shift 2; exec sha256sum "$@"',   # Linux may lack it
     "chown": ":", "chgrp": ":", "sleep": 'case $1 in 50) exec /bin/sleep 1 ;; esac',
     "install": 'a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done; exec "$T/real/install" "${a[@]}"',
@@ -166,6 +167,8 @@ class DevTools(unittest.TestCase):
     def run_(self, *args, inp="AGREE\ny\n", rc=0, **kw):
         r = subprocess.run(["/bin/bash", "-c", open(self.script).read(), "bash", *args], input=inp, capture_output=True, text=True, env=self.env(kw), timeout=60)
         self.out = r.stdout + r.stderr
+        if os.path.isdir(self.work):
+            os.chmod(self.work, 0o700)          # closed by the stand-in for sudo; the tests look into it
         self.assertEqual(r.returncode, rc, self.out)
         self.assertEqual(os.listdir(self.t + "/tmp"), [])
         self.assertFalse(os.path.exists(self.cache + "/lock"))
