@@ -64,6 +64,9 @@ extension RealSource {
     func apply(_ state: DriverState, to facts: inout PCFacts) {
         // said on every PC, also while adding drivers isn't offered
         leftOutIsNew = state.leftOut?.new == true
+        facts.driversLeftOut = state.leftOut.map {
+            DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
+        }
         guard driversOffered else { return }
         facts.driversNotReadyCode = Self.systemTooOld(facts.system) != nil ? "system-too-old" : state.ready ? nil : state.whyNot ?? ""
         facts.driverRestartNeeded = state.restartNeeded
@@ -90,11 +93,7 @@ extension RealSource {
                                running: driver.running, reason: driver.reason, inUse: driver.inUse,
                                instead: driver.deviceHas.flatMap { $0.id == driver.id ? nil : $0.name })
         }
-        facts.driversLeftOut = state.leftOut.map {
-            var out = DriversLeftOut(why: $0.why, drivers: $0.drivers, off: $0.off ?? [], added: $0.added ?? [], back: $0.back == true)
-            out.stayOff = facts.addedDrivers.filter { $0.state == .leftOut }
-            return out
-        }
+        facts.driversLeftOut?.stayOff = facts.addedDrivers.filter { $0.state == .leftOut }
         facts.builtInDrivers = (state.builtin ?? []).map { driver in
             let by = state.drivers.first { $0.id == driver.replacedBy }
             let about = by.map { $0.inUse == false ? "\($0.name) replaces it, but isn't in use" : "\($0.name) runs in its place" }

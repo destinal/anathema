@@ -261,6 +261,9 @@ final class PCModel {
             var part = one
             if let count = seen[one.name], count > 1 { part.name = "\(one.name) \(count)" }
             if driversOffAtStart.contains(part.name) { return part.now(.off, "You turned this off.") }
+            if let text = facts.driversLeftOut?.withoutDriver(of: one.name, hardware: part.hardwareID, works: part.works == .works) {
+                return part.now(.off, text)
+            }
             return source.now(part, in: situation)
         }
     }
