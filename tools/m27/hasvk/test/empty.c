@@ -1,5 +1,6 @@
 /* empty: dispatches without groups (CTS: compute.pipeline.basic.empty_workgroup_*), and what a program sees when the kernel refuses a batch.
  *   empty zero              every way to say "no groups" is taken: vkCmdDispatch, vkCmdDispatchBase, vkCmdDispatchIndirect, with 0 in each place
+ *   empty between           the same between two real jobs in one command buffer: the job before and the job after it must be done, once each
  *   empty lost [HOW]        the first job is refused (stand-in: HSW_REFUSE=2; job 1 is the one that sets up the device): the submit or the wait must say VK_ERROR_DEVICE_LOST, and everything ends.
  *                           HOW: fence, idle, sem (a second thread already waits for a value the job should bring), thread (Mesa
  *                           sends the jobs from its own thread; the fence is that of the job after the refused one)
@@ -30,14 +31,27 @@ static VkBuffer buffer(VkPhysicalDevice pd, VkBufferUsageFlags u, uint32_t **to)
 	VkDeviceMemory m; CK(vkAllocateMemory(d, &ma, 0, &m)); CK(vkBindBufferMemory(d, b, m, 0)); CK(vkMapMemory(d, m, 0, VK_WHOLE_SIZE, 0, (void **)to)); memset(*to, 0, 4096); return b;
 }
 enum { DIRECT, BASE, INDIRECT };
-static VkCommandBuffer dispatch(int how, const uint32_t *n, int k)
+static VkCommandBuffer begin(void)
 {
 	VkCommandBufferAllocateInfo a = {S(COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1}; VkCommandBufferBeginInfo bi = {S(COMMAND_BUFFER_BEGIN_INFO)}; VkCommandBuffer c;
 	CK(vkAllocateCommandBuffers(d, &a, &c)); CK(vkBeginCommandBuffer(c, &bi));
-	vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pi); vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, 0);
+	vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pi); vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, 0); return c;
+}
+static void one(VkCommandBuffer c, int how, const uint32_t *n, int k)
+{
 	if (how == DIRECT) vkCmdDispatch(c, n[0], n[1], n[2]);
 	else if (how == BASE) vkCmdDispatchBase(c, 0, 0, 0, n[0], n[1], n[2]);
 	else { memcpy(iw + 4 * k, n, 12); vkCmdDispatchIndirect(c, ib, 16 * k); }
+}
+static VkCommandBuffer dispatch(int how, const uint32_t *n, int k) { VkCommandBuffer c = begin(); one(c, how, n, k); CK(vkEndCommandBuffer(c)); return c; }
+// group 4, the one under test, group 5: each group counts in a place of its own
+static VkCommandBuffer between(int how, const uint32_t *n, int k)
+{
+	VkCommandBuffer c = begin(); VkMemoryBarrier mb = {S(MEMORY_BARRIER), .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+	for (int j = 0; j < 3; j++) {
+		if (j) vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, 0, 0, 0);
+		if (j == 1) one(c, how, n, k); else vkCmdDispatchBase(c, j ? 5 : 4, 0, 0, 1, 1, 1);
+	}
 	CK(vkEndCommandBuffer(c)); return c;
 }
 static VkSemaphore sem;
@@ -45,7 +59,7 @@ static VkResult semr = 1000;
 static void *waiter(void *x) { (void)x; const uint64_t v = 2; VkSemaphoreWaitInfo wi = {S(SEMAPHORE_WAIT_INFO), .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &v}; semr = vkWaitSemaphores(d, &wi, UINT64_MAX); return 0; }
 int main(int argc, char **argv)
 {
-	const char *what = argc > 1 ? argv[1] : "zero", *how = argc > 2 ? argv[2] : "fence"; const int lost = !strcmp(what, "lost");
+	const char *what = argc > 1 ? argv[1] : "zero", *how = argc > 2 ? argv[2] : "fence"; const int lost = !strcmp(what, "lost"), mid = !strcmp(what, "between");
 	signal(SIGALRM, late); alarm(10);
 	VkApplicationInfo ai = {S(APPLICATION_INFO), .apiVersion = VK_API_VERSION_1_2}; VkInstanceCreateInfo ic = {S(INSTANCE_CREATE_INFO), .pApplicationInfo = &ai};
 	VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t one = 1; VkPhysicalDevice pd; if (vkEnumeratePhysicalDevices(in, &one, &pd) < 0 || !one) { fprintf(stderr, "empty: no device\n"); return 2; }
@@ -68,14 +82,14 @@ int main(int argc, char **argv)
 		static const char *const name[3] = {"vkCmdDispatch", "vkCmdDispatchBase", "vkCmdDispatchIndirect"};
 		static const uint32_t n[5][3] = {{0, 2, 3}, {2, 0, 3}, {2, 3, 0}, {0, 0, 0}, {1, 1, 1}};    // the last one shows that the others don't pass because nothing is ever sent
 		for (int h = 0; h < 3; h++) for (int k = 0; k < 5; k++) {
-			w[0] = 0; VkCommandBuffer c = dispatch(h, n[k], k); VkSubmitInfo si = {S(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &c};
+			memset(w, 0, 64); VkCommandBuffer c = mid ? between(h, n[k], k) : dispatch(h, n[k], k); VkSubmitInfo si = {S(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &c};
 			VkResult r = AT(vkQueueSubmit(q, 1, &si, f)); if (!r) r = AT(vkWaitForFences(d, 1, &f, VK_TRUE, UINT64_MAX));
-			const bool ran = w[0] != 0, wrong = r || (!getenv("NOCHIP") && ran != (k == 4));
-			if (wrong) printf("%s(%u, %u, %u): %d, shader %s\n", name[h], n[k][0], n[k][1], n[k][2], r, ran ? "ran" : "did not run"); bad += wrong;
-			if (r) { printf("empty: lost, the rest can't be tried\n"); return 1; }
+			const bool ran = w[0] != 0, wrong = r || (!getenv("NOCHIP") && (ran != (k == 4) || (mid && (w[4] != 1 || w[5] != 1))));
+			if (wrong) printf("%s(%u, %u, %u): %d, shader %s\n", name[h], n[k][0], n[k][1], n[k][2], r, ran ? "ran" : "did not run"); if (wrong && mid) printf("  the job before it %u, after it %u (1 is right)\n", w[4], w[5]); bad += wrong;
+			if (r) { if (mid) printf("  both real jobs are lost with it\n"); printf("empty: lost, the rest can't be tried\n"); return 1; }
 			CK(vkResetFences(d, 1, &f));
 		}
-		CK(vkDeviceWaitIdle(d)); vkDestroyDevice(d, 0); printf("empty zero: %d wrong\n", bad); return bad != 0;
+		CK(vkDeviceWaitIdle(d)); vkDestroyDevice(d, 0); printf("empty %s: %d wrong\n", mid ? "between" : "zero", bad); return bad != 0;
 	}
 	const uint32_t n[3] = {1, 1, 1}; VkCommandBuffer c = dispatch(DIRECT, n, 0), c2 = dispatch(DIRECT, n, 0); const uint64_t v1 = 1, v2 = 2; pthread_t t; VkResult r[4];
 	const bool other = !strcmp(how, "sem"), behind = !strcmp(how, "thread");
