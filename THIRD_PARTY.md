@@ -760,6 +760,38 @@ MediaTek's USB ids are from usb.ids 2026.12.25 (GPL-2+ or BSD-3-Clause) and Free
 2001-2009 Maksim Yevmenkin). The firmware files are in no kext and not in this repository.
 A release brings them on the installer's drive: see the "Firmware for macOS" section below.
 
+What `btfw_qca.c` sends to a QCA6174 or QCA9377 follows Fuchsia's `src/connectivity/bluetooth/hci/vendor/atheros`
+(bt-hci-atheros, `device.cc` at commit 28998e617c60), whose notice is at the top of the file too:
+
+> Copyright 2018 The Fuchsia Authors. All rights reserved.
+> Copyright 2019 The Fuchsia Authors.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are
+> met:
+>
+>    * Redistributions of source code must retain the above copyright
+> notice, this list of conditions and the following disclaimer.
+>    * Redistributions in binary form must reproduce the above
+> copyright notice, this list of conditions and the following disclaimer
+> in the documentation and/or other materials provided with the
+> distribution.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+> "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+> LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+> A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+> OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+> SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+> LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+> DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+> THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+> (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+> OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+What it sends to a WCN6855 or WCN785x was written from this project's own description of what goes over the wire, made by somebody else than
+the author of the driver; no code of others is in it. `qca2066-*.bin` are the files of linux-firmware's `qca/QCA2066`, renamed, not changed.
+
 ## Cranelift (m27aot's experimental backend)
 
 `tools/m27/aot` can be built with the cargo feature `cranelift` (off by default). It then links Cranelift 0.138
@@ -779,6 +811,8 @@ for macOS guests; no source of theirs is in this repository except our patches t
   summary of the licences of its parts is `docs/license.rst`). `mesa/vn_renderer_anathema.c` follows Mesa's
   `src/virtio/vulkan/vn_renderer_virtgpu.c` (Copyright 2020 Google LLC, MIT) and keeps that notice; the patches
   `mesa/0001`-`0005` are ours, MIT, applied to Mesa's MIT files.
+- Mesa 27.0.0-devel (commit `103bc1356299`): the Intel Vulkan driver ANV, MIT, built apart by
+  `mesa/anv/build-anv.sh` and in no package. `mesa/anv/0001` is ours, MIT, applied to Mesa's MIT files.
 - Vulkan-Loader, Vulkan-Tools (vulkaninfo) and Vulkan-Headers 1.4.363 (https://github.com/KhronosGroup), Apache-2.0
   (the headers Apache-2.0 OR MIT).
 - LLVM 23.1.5 (https://llvm.org), Apache-2.0 WITH LLVM-exception, linked statically into lavapipe.
@@ -786,6 +820,13 @@ for macOS guests; no source of theirs is in this repository except our patches t
 The package carries their licence texts in `/Library/Anathema/Vulkan/LICENSES`; a copy of the package must keep them.
 Every system anathema-core builds from assets that have the package and the Metal bundle (`tools/m27/metal/assets.sh`)
 installs both, and the GUI installer image carries both in its assets, licence texts included.
+
+## Linux xe (Intel Xe-LP graphics)
+
+`tools/m27/kext/AnathemaXe` is our own driver. Two sets of tables in it are data from the Linux xe driver
+(`drivers/gpu/drm/xe`), MIT, Copyright (c) 2021-2022 Intel Corporation: the register layouts of a context image
+(`xe_lrc_tables.inc`, from `xe_lrc.c`; the notice is in the file) and the cache attributes (`programCaches`, from
+`xe_mocs.c` and `xe_pat.c`). Register offsets and command formats were read from Intel's public manuals and that driver.
 
 ## LLVM and SPIRV-Headers in the Metal layer (tools/m27/metal)
 

@@ -8,6 +8,8 @@
 #   [{"kext": "build/Net.kext", "match": {"pci": [{"vendor": "10ec", "device": "8125", "subsystem": "1043:87d7"}]}}]
 # match also takes "acpi": ["PNP0C50"], "usb": [{"vendor": "0bda", "product": "8153"}] and
 # "cpu": {"vendor": "AuthenticAMD", "features": ["avx2"]}. Any rule within a kind matches, every kind must match.
+# A driver may also say "level": "approved" or "test" (the default), "title" and "version" (for people), "about"
+# (a short text) and "macos": ["26C62"] (the builds it is for).
 # The key is the Ed25519 private key in PEM that system-update.sh uses.
 set -euo pipefail
 
@@ -91,14 +93,26 @@ def match_ok(m):
         return False
     return all(v is None or kinds[k](v) for k, v in m.items())
 
+def text(v, most):
+    return isinstance(v, str) and 0 < len(v) <= most and not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in v)
+
+def build(v):
+    return isinstance(v, str) and re.fullmatch(r"[0-9]{1,3}[A-Z][0-9]{1,5}[a-z]?", v) is not None
+
+ABOUT = {"level": lambda v: v in ("approved", "test"), "title": lambda v: text(v, 64), "version": lambda v: text(v, 32),
+         "about": lambda v: text(v, 300), "macos": lambda v: rules(v, build)}
+
 spec = sys.argv[1]
 entries = json.load(open(spec, encoding="utf-8"))
 if not isinstance(entries, list) or not 1 <= len(entries) <= 32:
     die("the spec is a list of 1 to 32 drivers")
 seen = set()
 for e in entries:
-    if not isinstance(e, dict) or set(e) != {"kext", "match"}:
+    if not isinstance(e, dict) or not {"kext", "match"} <= set(e) <= {"kext", "match", *ABOUT}:
         die('each driver has "kext" and "match"')
+    for k in set(e) & set(ABOUT):
+        if not ABOUT[k](e[k]):
+            die("bad " + k + " for " + str(e["kext"]))
     if not match_ok(e["match"]):
         die("bad match for " + str(e["kext"]))
     path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(spec)), e["kext"]))
@@ -134,6 +148,7 @@ PY
 names=()
 while IFS=$'\t' read -r path name; do
     [ -z "$(find "$path" -type f -links +1)" ] || die "$path has hard linked files"
+    python3 -I "$(dirname "$0")/check-paths.py" "$path"
     # ustar has no extended attributes and no sparse records; COPYFILE_DISABLE stops the ._ files
     COPYFILE_DISABLE=1 tar --format ustar --exclude '._*' --exclude .DS_Store \
         -cf "$out/$name.tar" -C "$(dirname "$path")" "$name"
@@ -150,8 +165,10 @@ for e in json.load(open(spec, encoding="utf-8")):
     data = open(os.path.join(out, name), "rb").read()
     if len(data) > 256 * 1024 * 1024:
         sys.exit("drivers-update.sh: " + name + " is larger than 256 MiB")
-    files.append({"name": name, "target": "esp:anathema/drivers/" + name, "sha256": hashlib.sha256(data).hexdigest(),
-                  "size": len(data), "component": "kexts", "match": e["match"]})
+    entry = {"name": name, "target": "esp:anathema/drivers/" + name, "sha256": hashlib.sha256(data).hexdigest(),
+             "size": len(data), "component": "kexts", "match": e["match"]}
+    entry.update({k: e[k] for k in ("level", "title", "version", "about", "macos") if k in e})
+    files.append(entry)
 m = {"format": 1, "kind": "drivers", "version": version,
      "released": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
      "notes": notes}

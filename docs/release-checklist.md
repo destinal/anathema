@@ -108,7 +108,7 @@ names your home folder.
 The app holds `anathema-flash` for both Macs, so build that first. It needs only the Command Line Tools:
 
 ```sh
-VERSION=0.2.1
+VERSION=0.2.0
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 for t in aarch64-apple-darwin x86_64-apple-darwin; do cargo build --locked --release -p anathema-flash --target $t; done

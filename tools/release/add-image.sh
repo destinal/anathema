@@ -34,6 +34,7 @@ for file in "$@"; do
         *) die "$name is not a file of $tag (the names are at the top of this script)" ;;
     esac
     [ -f "$file" ] || die "no file $file"
+    python3 -I "$(dirname "$0")/check-paths.py" "$file" || die "$name failed the check for paths of a build machine"
     # a truncated file would be signed otherwise
     case $name in
         *.zst) if command -v zstd > /dev/null; then zstd -tq "$file" || die "$name is not a valid zstd file"; fi ;;

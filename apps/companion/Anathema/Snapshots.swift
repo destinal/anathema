@@ -35,8 +35,12 @@ enum Snapshots {
             await picture("Drivers empty")
             pc.tryDriver(files[0]); await picture("Drivers waiting")
             pc.restartForDrivers(); await picture("Drivers trying")
+            pc.changingDriver = DriverChange(id: pc.facts.addedDrivers[0].id, step: RealSource.changeStep("password")); await picture("Drivers keeping")
+            pc.changingDriver = nil
             pc.keepDriver(pc.facts.addedDrivers[0]); pc.tryDriver(files[1]); pc.driverStartedBadly()
             await picture("Drivers kept and left out")
+            pc.changingDriver = DriverChange(id: pc.facts.addedDrivers.first { $0.state == .kept }?.id ?? "", step: RealSource.changeStep("building")); await picture("Drivers removing")
+            pc.changingDriver = nil
             let off = Demo(); off.go(.drivers)
             off.facts.turnedOffDrivers = ["AMD Radeon Graphics"]
             for (name, admin) in [("Drivers turned off", true), ("Drivers turned off, no administrator", false)] {
@@ -50,7 +54,8 @@ enum Snapshots {
             let other = Demo(); other.go(.drivers)
             await save(DriversPage().formStyle(.grouped).environment(other).environment(log), CGSize(width: 508, height: 900), after: 0.5, folder, "Drivers with test")
             UserDefaults.standard.removeObject(forKey: "showTestDrivers")
-            other.look(at: other.needs(withTest: true)[0].drivers[0], for: other.needs(withTest: true)[0].part)
+            other.look(at: other.needs(withTest: true)[0].drivers[0])
+            while other.lookingAt?.isReading == true { try? await Task.sleep(for: .milliseconds(20)) }
             for (i, looking) in [other.lookingAt!, .found(files[2]), .found(files[4])].enumerated() {
                 await save(DriverSheet(looking: looking).environment(other), nil, after: 0.4, folder, "Drivers sheet \(i + 1)")
             }

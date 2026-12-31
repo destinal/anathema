@@ -36,6 +36,18 @@ pub struct FileEntry {
     /// Drivers only: the hardware this driver is for (see `check_match`).
     #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
     pub matching: Option<Value>,
+    /// Drivers only, for people, all optional: "approved" or "test" (the default), a name, a version and a short text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// Drivers only: the macOS builds it is for. Without it the driver service's own check of the driver decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos: Option<Vec<String>>,
 }
 
 /// The macOS build a system update is made for.
@@ -167,9 +179,23 @@ fn check_macos(m: &MacOs) -> bool {
     let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_digit());
     let parts: Vec<&str> = m.version.split('.').collect();
     let version = parts.len() <= 3 && parts.iter().all(|p| digits(p, 4));
-    let b = m.build.strip_suffix(|c: char| c.is_ascii_lowercase()).unwrap_or(&m.build);
-    let build = b.find(|c: char| c.is_ascii_uppercase()).is_some_and(|i| digits(&b[..i], 3) && digits(&b[i + 1..], 5));
-    version && build
+    version && check_build(&m.build)
+}
+
+fn check_build(build: &str) -> bool {
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_digit());
+    let b = build.strip_suffix(|c: char| c.is_ascii_lowercase()).unwrap_or(build);
+    b.find(|c: char| c.is_ascii_uppercase()).is_some_and(|i| digits(&b[..i], 3) && digits(&b[i + 1..], 5))
+}
+
+/// What a driver says about itself for people.
+fn check_about(f: &FileEntry) -> bool {
+    let text = |t: &Option<String>, max: usize| t.as_ref().map_or(true, |t| !t.is_empty() && t.chars().count() <= max && !t.chars().any(char::is_control));
+    f.level.as_ref().map_or(true, |l| l == "approved" || l == "test")
+        && text(&f.title, 64)
+        && text(&f.version, 32)
+        && text(&f.about, 300)
+        && f.macos.as_ref().map_or(true, |b| !b.is_empty() && b.iter().all(|b| check_build(b)))
 }
 
 /// Whether a system update's file goes to the boot partition, not to the volume.
@@ -250,6 +276,9 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         if !drivers && f.matching.is_some() {
             return Err(format!("{}: only drivers say which hardware they are for", f.name));
         }
+        if !drivers && (f.level.is_some() || f.title.is_some() || f.version.is_some() || f.about.is_some() || f.macos.is_some()) {
+            return Err(format!("{}: only drivers have a level, a title, a version, a text and macOS builds", f.name));
+        }
         let driver_path;
         let path = if drivers {
             if !f.name.strip_suffix(".kext.tar").is_some_and(|s| !s.is_empty() && !s.starts_with('.')) {
@@ -261,6 +290,9 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
             }
             if !f.matching.as_ref().is_some_and(check_match) {
                 return Err(format!("bad or missing match for {}", f.name));
+            }
+            if !check_about(f) {
+                return Err(format!("bad level, title, version, text or macOS builds for {}", f.name));
             }
             &driver_path
         } else if !app && f.target == PROGRAMS_TARGET {

@@ -518,12 +518,16 @@ pub fn region(dir: &Path, zone: Option<&str>, country: Option<&str>, language: O
 }
 
 /// A still picture through the wallpaper image extension: no GPU for aerials (gen_wallpaper_index.py).
-/// And Apple's "Hello" as the screen saver: an image is none, so without a choice of its own the idle screen falls back
-/// to Apple's video, which decodes on the processor for as long as nobody is there. This is what a new account starts
-/// with, in the shape System Settings writes; the person's next choice there replaces it.
+/// And Apple's "Computer Name" as the screen saver: an image is none, so without a choice of its own the idle screen falls
+/// back to Apple's video, which decodes on the processor for as long as nobody is there. It is the one that draws on every
+/// PC: "Hello" (here before), Drift, Shell and Arabesque stay black in a program without a Metal device, which is every
+/// PC without acceleration and a Radeon whose driver lets only the desktop in, and look like a PC that hangs. Flurry,
+/// Message and Word of the Day draw, but keep a processor busy where the desktop is drawn in software; this one takes 2 to
+/// 4 % of one. It is what a new account starts with, in the shape System Settings writes; the person's next choice there
+/// replaces it, and nobody's choice is touched.
 fn wallpaper_index() -> Result<Vec<u8>> {
     const PICTURE: &str = "file:///System/Library/Wallpapers/.default/DefaultAerial.jpg";
-    const SAVER: &str = "file:///System/Library/ExtensionKit/Extensions/Hello.appex";
+    const SAVER: &str = "file:///System/Library/ExtensionKit/Extensions/Computer%20Name.appex";
     let s = |v: &str| Value::String(v.into());
     let color = Value::Array([0.2549019607843137, 0.4117647058823529, 0.6666666666666666, 1.0].map(Value::Real).to_vec());
     let image = bplist(&dict([
@@ -1166,9 +1170,10 @@ mod tests {
         assert_eq!(base64(b"abc"), "YWJj");
     }
 
-    /// The idle screen needs a choice of its own: an image is no screen saver, and macOS then plays its video
+    /// The idle screen needs a choice of its own: an image is no screen saver, and macOS then plays its video. And one that
+    /// draws without Metal: Hello, Drift, Shell and Arabesque leave the screen black there
     #[test]
-    fn a_new_account_starts_with_a_still_desktop_and_a_light_screen_saver() {
+    fn a_new_account_starts_with_a_still_desktop_and_a_screen_saver_that_draws_without_metal() {
         let v = Value::from_reader(std::io::Cursor::new(wallpaper_index().unwrap())).unwrap();
         for k in ["AllSpacesAndDisplays", "SystemDefault"] {
             let part = |w: &str| {
@@ -1181,7 +1186,7 @@ mod tests {
             assert_eq!(provider, "com.apple.wallpaper.choice.screen-saver");
             let c = Value::from_reader(std::io::Cursor::new(config)).unwrap();
             let url = c.as_dictionary().unwrap()["module"].as_dictionary().unwrap()["relative"].as_string().unwrap();
-            assert_eq!(url, "file:///System/Library/ExtensionKit/Extensions/Hello.appex");
+            assert_eq!(url, "file:///System/Library/ExtensionKit/Extensions/Computer%20Name.appex");
         }
     }
 

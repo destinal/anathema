@@ -120,10 +120,12 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "core-foundation 0.10.1",
+ "ed25519-dalek",
  "fatfs",
  "libc",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
 ]
 
@@ -142,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "anathema-flash"
-version = "0.2.1"
+version = "0.2.0"
 dependencies = [
  "anathema-mediapack",
  "base64 0.22.1",

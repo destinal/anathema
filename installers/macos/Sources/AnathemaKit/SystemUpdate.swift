@@ -48,6 +48,12 @@ public struct UpdateFile: Equatable, Sendable {
     public var component: String
     /// Drivers only: the hardware this driver is for.
     public var match: DriverMatch? = nil
+    /// Drivers only, for people: "approved" or "test", a name, a version, a short text and the macOS builds it is for.
+    public var level: String? = nil
+    public var title: String? = nil
+    public var version: String? = nil
+    public var about: String? = nil
+    public var macos: [String]? = nil
 }
 
 /// Any rule within a kind matches, every kind present must match. Ids are 4 lower case hex digits.
@@ -262,6 +268,19 @@ public enum ManifestRules {
                 let stem = name.dropLast(".kext.tar".count)
                 guard name.hasSuffix(".kext.tar"), !stem.isEmpty, !stem.hasPrefix("."), match != nil else { throw bad("file \(name): not a driver") }
             }
+            func said(_ key: String, _ most: Int) throws -> String? {
+                guard let raw = f[key], !(raw is NSNull) else { return nil }
+                guard drivers, let s = raw as? String, !s.isEmpty, s.unicodeScalars.count <= most,
+                      !s.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { throw bad("file \(name): bad \(key)") }
+                return s
+            }
+            let level = try said("level", 8), title = try said("title", 64), own = try said("version", 32), about = try said("about", 300)
+            guard level == nil || level == "approved" || level == "test" else { throw bad("file \(name): bad level") }
+            var builds: [String]?
+            if let raw = f["macos"], !(raw is NSNull) {
+                guard drivers, let b = Self.list(raw, { ($0 as? String).flatMap { $0.wholeMatch(of: #/[0-9]{1,3}[A-Z][0-9]{1,5}[a-z]?/#) != nil ? $0 : nil } }) else { throw bad("file \(name): bad macos") }
+                builds = b
+            }
             // the list of system programs, which has to name them, is in the kext collection
             let programs = kind == nil && collection && name == SystemUpdate.programsTar && f["target"] as? String == SystemUpdate.programsTarget
             // system files, their list and the kext collection only change together
@@ -277,7 +296,8 @@ public enum ManifestRules {
             guard let comp = f["component"] as? String, app ? comp == SystemUpdate.appKind : drivers ? comp == "kexts" : programs ? comp == "programs" : system ? comp == SystemUpdate.systemComponent : components.contains(comp) else { throw bad("file \(name): bad component") }
             guard names.insert(name.lowercased()).inserted else { throw bad("file \(name): listed twice") }
             guard targets.insert(target.lowercased()).inserted else { throw bad("file \(name): target used twice") }
-            files.append(UpdateFile(name: name, target: target, sha256: sha, size: size, component: comp, match: match))
+            files.append(UpdateFile(name: name, target: target, sha256: sha, size: size, component: comp, match: match,
+                                    level: level, title: title, version: own, about: about, macos: builds))
         }
         return UpdateManifest(kind: kind, version: version, released: o["released"] as? String ?? "", notes: o["notes"] as? String ?? "",
                               minFrom: minFrom, files: files, macos: macos, prepare: prepare)

@@ -2,7 +2,7 @@
 
 Find what your screen shows. In each list, try the first thing first.
 
-These pages are about the Anathema installer 0.2.1 (beta). The website has the same answers with pictures: [anathema.summyt.net/help](https://anathema.summyt.net/help/).
+These pages are about the Anathema installer 0.2.0 (beta). The website has the same answers with pictures: [anathema.summyt.net/help](https://anathema.summyt.net/help/).
 
 - [Making the USB drive](#making-the-usb-drive)
 - [While you install](#while-you-install)
@@ -82,7 +82,7 @@ A power cut within the first five minutes at the login window looks the same to 
 2. Try once more. A crash during start has happened on a real PC where the next start was fine.
 3. Still restarting? Tell us what the screen said last. A phone video helps.
 
-PCs with low-power Pentium, Celeron and Atom processors stopped while macOS starts up to 0.1.4. 0.2.0 has new start code for them that has only been tried in virtual machines. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
+PCs with low-power Pentium, Celeron and Atom processors stopped while macOS starts up to 0.1.4. 0.2.0 has new start code for them that has only been tried in virtual machines. Desktop Pentium and Celeron processors of the 4th to 10th generation have no AVX, which macOS 27 needs: the 0.2.0 installer refuses them before it changes anything, earlier versions installed and then started over and over. 11th to 14th generation Intel processors have new start code in 0.1.3 that has not been tried on a real PC: tell us how yours does.
 
 ## Which system starts
 
@@ -157,9 +157,11 @@ Choose "Not Now". On a PC without a graphics driver the picture freezes if you t
 
 Already frozen? Hold the power button to turn the PC off. Start it again, then press "Turn Off" in the bar at the top of Safari.
 
-### The screen stays black after the screen saver
+### The screen turns black after some minutes
 
-Restart the PC. Keep the black screen saver on a PC without a graphics driver.
+That is "Hello", the screen saver of an installation made before 0.2.0. It stays black on a PC without a graphics driver and on AMD Radeon. Press a key and type your password. To see something instead, choose "Computer Name" as the screen saver in System Settings. New installations have it already.
+
+Still black after a key? Restart the PC. Without a graphics driver do not choose one of the video screen savers.
 
 ### A black bar stays on the desktop
 

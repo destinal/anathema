@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate the user's wallpaper store Index.plist: a static Golden Gate picture through the image extension, and
-Apple's "Hello" as the screen saver.
+Apple's "Computer Name" as the screen saver.
 
 usage: gen_wallpaper_index.py OUT
 
@@ -10,6 +10,7 @@ colorSpace: bplist of CGColorSpaceCopyPropertyList}} when `Files` is non-empty. 
 no network), so the default aerial must be replaced. No host data (paths, bookmarks) is involved.
 An image is no screen saver: without an `Idle` choice the idle screen falls back to Apple's video, decoded on the
 processor (2.8 cores) for as long as nobody is there. System Settings writes the same shape and replaces it.
+"Hello" stays black without a Metal device; "Computer Name" draws everywhere (payload.rs, wallpaper_index).
 """
 import datetime, plistlib, sys
 
@@ -18,7 +19,7 @@ import datetime, plistlib, sys
 # under the cpus=1 login load it often loses that race; the Dock's later setDisplaySpacesInfo rebuild then succeeds,
 # so allow 4 to 5 min for the picture on a cold boot.
 PICTURE = 'file:///System/Library/Wallpapers/.default/DefaultAerial.jpg'
-SAVER = 'file:///System/Library/ExtensionKit/Extensions/Hello.appex'
+SAVER = 'file:///System/Library/ExtensionKit/Extensions/Computer%20Name.appex'
 
 
 def bpl(v):
