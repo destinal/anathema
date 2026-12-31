@@ -1248,6 +1248,27 @@ fn a_free_space_just_too_small_is_said_with_both_sizes() {
 }
 
 #[test]
+fn free_space_in_pieces_names_the_largest_and_the_total() {
+    let mut st = tall_stage("speed=900,tight=two");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    st.wait("the look for other systems", |s| !matches!(s.other, OtherSystem::Looking)).unwrap();
+    st.settle();
+    assert!(st.app.chosen_disk().unwrap().regions().is_empty());
+    let said = page(&st);
+    assert!(said.replace('\n', " ").contains("The largest free space in one piece on this drive is 60 GB (114 GB free in 2 pieces), but installing next to Windows needs 88 GB in one piece."), "{said}");
+    // where one of the pieces is big enough it is offered, and nothing is said to be short
+    let mut st = tall_stage("speed=900,tight=wide");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    st.settle();
+    let d = st.app.chosen_disk().unwrap();
+    assert_eq!(d.regions().len(), 1, "{:?}", d.regions());
+    assert_eq!(human_size(d.regions()[0].size), "110 GB");
+    assert!(!page(&st).contains("free space in one piece"), "{}", page(&st));
+}
+
+#[test]
 fn an_unfinished_installation_can_be_erased_after_a_confirmation_and_nothing_else_is() {
     let mut st = tall_stage("speed=900,unfinished");
     to_disk_screen(&mut st);

@@ -2052,7 +2052,13 @@ fn erase_warning(d: &Disk) -> (String, String) {
         // never the same figure twice: a few MB less than needed round to the same GB
         let free = if human_size(free) == human_size(REGION_MIN) { free.min(REGION_MIN - 1_000_000_000) } else { free };
         let keep = if others.is_empty() { "what is on it".to_string() } else { join_and(&others) };
-        let why = format!("The free space on this drive is {}, but installing next to {keep} needs {}.", human_size(free), human_size(REGION_MIN));
+        // the figure is the largest stretch: where the free space is split, say so, or it reads as all there is
+        let (pieces, total) = d.free_pieces();
+        let why = if pieces > 1 {
+            format!("The largest free space in one piece on this drive is {} ({} free in {pieces} pieces), but installing next to {keep} needs {} in one piece.", human_size(free), human_size(total), human_size(REGION_MIN))
+        } else {
+            format!("The free space on this drive is {}, but installing next to {keep} needs {}.", human_size(free), human_size(REGION_MIN))
+        };
         body = if body.is_empty() { why } else { format!("{why} {body}") };
     }
     (format!("Installing now erases everything on this drive{included}."), body)
