@@ -33,6 +33,12 @@ fn only_fat_volumes_and_never_by_force() {
     put("diskutil", format!("#!/bin/sh\n[ \"$2\" = /dev/disk0s1 ] && sleep 1\necho \"$*\" >> {d}/calls\n[ \"$2\" != /dev/disk4s1 ]\n"));
     // what umount does is refused by a volume Spotlight has open
     put("umount", format!("#!/bin/sh\necho \"umount $*\" >> {d}/calls\n"));
+    // Disk Arbitration waits 10 s for a suspended widget that listens for unmounts, more than the limit here: pkill notes
+    // which of these programs the script's pattern would end
+    let widget = "/System/Applications/Photos.app/Contents/PlugIns/PhotosReliveWidget.appex/Contents/MacOS/PhotosReliveWidget -BSServiceDomains {}";
+    let keep = "/System/Library/ExtensionKit/Extensions/msdos.appex/Contents/MacOS/com.apple.fskit.msdos\n/Applications/X.app/Contents/PlugIns/w.appex/Contents/MacOS/w\n/System/Applications/Photos.app/Contents/MacOS/Photos";
+    fs::write(dir.join("running"), format!("{widget}\n{keep}\n")).unwrap();
+    put("pkill", format!("#!/bin/sh\necho pkill >> {d}/calls\n[ \"$1 $2\" = \"-9 -f\" ] && grep -E \"$3\" {d}/running >> {d}/ended\n"));
     put("timeout", "#!/bin/sh\n[ \"$1 $2 $3\" = \"-k 1 4\" ] || exit 99\nshift 3\nexec \"$@\"\n".into());
     let path = "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n";
     assert!(SCRIPT.contains(path) && SCRIPT.contains("> /dev/console\n"));
@@ -41,10 +47,18 @@ fn only_fat_volumes_and_never_by_force() {
     assert!(run.success(), "launchd goes on in any case");
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
     let mut calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls.first(), Some(&"pkill"), "widgets go before the first unmount: {calls:?}");
+    calls.remove(0);
+    assert_eq!(fs::read_to_string(dir.join("ended")).unwrap(), format!("{widget}\n"), "only the system's widgets and app extensions");
     assert_eq!(calls.last(), Some(&"unmount /dev/disk0s1"), "the slow one is waited for, and holds up nobody: {calls:?}");
     calls.sort();
     assert_eq!(calls, ["unmount /dev/disk0s1", "unmount /dev/disk3s1", "unmount /dev/disk4s1", "unmount /dev/disk5s1"]);
     let said = fs::read_to_string(dir.join("console")).unwrap();
     assert!(said.contains("/dev/disk0s1 before the shutdown: 0\n") && said.contains("/dev/disk4s1 before the shutdown: 1\n"), "{said}");
+    // nothing to unmount: nothing is ended
+    fs::write(dir.join("mounts"), "/dev/disk1s1 on / (apfs, sealed, local, read-only, journaled)\n").unwrap();
+    fs::remove_file(dir.join("calls")).unwrap();
+    assert!(Command::new("/bin/sh").args(["-c", &script]).status().unwrap().success());
+    assert!(!dir.join("calls").exists());
     fs::remove_dir_all(&dir).unwrap();
 }
