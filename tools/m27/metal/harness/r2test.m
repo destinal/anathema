@@ -11,6 +11,7 @@
 //                                     queuespi (setCompletionQueue:/setSubmissionQueue:/setGPUPriority:, SPI CoreDisplay uses),
 //                                     msaa (four samples resolved by store actions, by an empty pass, by shaders),
 //                                     pixel-coords (samplers with pixel coordinates where one texel gives way to the next), uniform-promise,
+//                                     empty-dispatch (no groups at all between two real jobs, direct and indirect),
 //                                     argument-arrays (an argument encoder's arrays of pointers, constants and structs),
 //                                     cdlib (CoreDisplay's own metallib, what its MetalDevice builds: gpu-cleanroom spec 01/03),
 //                                     import (IOSurfaces and client memory, used in place where the driver can)
@@ -142,6 +143,12 @@ static NSString *const kRsSource = @"#include <metal_stdlib>\nusing namespace me
 	"fragment float4 rs_all(RsOut in [[stage_in]], texture2d_ms<float> t [[texture(0)]], constant RsParams &o [[buffer(0)]]) {\n"
 	"  uint2 p = uint2(in.uv * float2(t.get_width(), t.get_height())); uint n = t.get_num_samples(); float4 c = 0; for (uint i = 0; i < n; i++) c += t.read(p, i);\n"
 	"  c /= float(n); if (o.gray) c = float4(c.rrr, c.a); return c; }\n";
+
+static NSString *const kEmptySource = @"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"kernel void first(device uint *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] = 1000 + i; }\n"
+	"kernel void spoil(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]], uint i [[thread_position_in_grid]]) { a[i] = 7; b[i] = 7; }\n"
+	"kernel void second(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]], uint i [[thread_position_in_grid]]) { b[i] = 2 * a[i] + 1; }\n";
 
 // samplers with pixel coordinates at the places where one texel gives way to the next: the whole numbers (MPS's convolutions
 // sample there; a card whose sampler gets y / height rounded down answers with the row above) and just before the next one
@@ -300,6 +307,54 @@ static void drawTri(id<MTLTexture> target, MTLClearColor cc, id<MTLRenderPipelin
 }
 
 static BOOL want(NSSet *only, NSString *n) { return !only.count || [only containsObject:n]; }
+
+// A dispatch without groups between two real ones, the second of which reads what the first wrote. Metal takes it and does nothing. Intel's engine hangs on such a walker, and
+// a kernel driver that refuses it throws the whole command buffer away, real jobs included
+static void emptyDispatchCases(void)
+{
+	NSError *le = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:kEmptySource options:nil error:&le];
+	id<MTLComputePipelineState> k[3];
+	for (int i = 0; i < 3; i++) {
+		id<MTLFunction> f = [l newFunctionWithName:@[ @"first", @"spoil", @"second" ][i]];
+		k[i] = f ? [dev newComputePipelineStateWithFunction:f error:&le] : nil;
+		if (!k[i]) { result("empty-dispatch", NO, @"no pipeline: %@", le.description); return; }
+	}
+	static const uint32_t none[4][3] = {{0, 2, 3}, {2, 0, 3}, {2, 3, 0}, {0, 0, 0}};
+	id<MTLBuffer> ind = [dev newBufferWithBytes:none length:sizeof none options:MTLResourceStorageModeShared];
+	const char *const how[3] = {"empty-dispatch-groups", "empty-dispatch-threads", "empty-dispatch-indirect"};
+	const MTLSize per = MTLSizeMake(8, 1, 1);
+	enum { N = 64 };
+	for (int h = 0; h < 3; h++) {
+		NSString *why = @"";
+		for (int apart = 0; apart < 3; apart++) // all in one encoder, an encoder each, a command buffer each
+			for (int z = 0; z < 4; z++) {
+				id<MTLBuffer> a = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared], b = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
+				NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray array];
+				id<MTLComputeCommandEncoder> e = nil;
+				for (int j = 0; j < 3; j++) {
+					if (!j || apart == 2) [cbs addObject:[queue commandBuffer]];
+					if (!j || apart) e = [cbs.lastObject computeCommandEncoder];
+					[e setComputePipelineState:k[j]];
+					[e setBuffer:a offset:0 atIndex:0];
+					[e setBuffer:b offset:0 atIndex:1];
+					const MTLSize no = MTLSizeMake(none[z][0], none[z][1], none[z][2]);
+					if (j != 1) [e dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:per];
+					else if (h == 0) [e dispatchThreadgroups:no threadsPerThreadgroup:per];
+					else if (h == 1) [e dispatchThreads:no threadsPerThreadgroup:per];
+					else [e dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:z * 12 threadsPerThreadgroup:per];
+					if (j == 2 || apart) [e endEncoding];
+					if (j == 2 || apart == 2) [cbs.lastObject commit];
+				}
+				[cbs.lastObject waitUntilCompleted];
+				uint32_t wa = 0, wb = 0, lost = 0;
+				for (id<MTLCommandBuffer> c in cbs) { [c waitUntilCompleted]; lost += c.status != MTLCommandBufferStatusCompleted; }
+				for (uint32_t i = 0; i < N; i++) wa += ((uint32_t *)a.contents)[i] != 1000 + i, wb += ((uint32_t *)b.contents)[i] != 2 * (1000 + i) + 1;
+				if (lost || wa || wb) why = [why stringByAppendingFormat:@" [layout %d, %u %u %u: %u command buffers failed, %u and %u of %d wrong]", apart, none[z][0], none[z][1], none[z][2], lost, wa, wb, N];
+			}
+		result(how[h], !why.length, @"12 ways, both jobs around it%@", why.length ? why : @" right");
+	}
+}
 
 static id<MTLLibrary> texLib;
 static id<MTLComputePipelineState> kernelNamed(NSString *n)
@@ -3719,6 +3774,7 @@ int main(int argc, char **argv)
 			}
 			lib = keep;
 		}
+		if (want(only, @"empty-dispatch")) emptyDispatchCases();
 		if (want(only, @"argument-arrays")) { // every element of an array has an index of its own, whatever the array is made of
 			NSError *le = nil;
 			id<MTLLibrary> l = [dev newLibraryWithSource:kArgArrays options:nil error:&le];
