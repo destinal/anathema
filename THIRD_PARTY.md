@@ -1178,3 +1178,9 @@ OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 `tools/m27/kext/AnathemaRNDIS/AnathemaRNDIS.cpp` follows OpenBSD's `sys/dev/usb/if_urndis.c` 1.75: the RNDIS messages
 and their order, the walk over received messages and the classes it matches. ISC, Copyright (c) 2010 Jonathan Armani,
 Fabien Romano and Michael Knudsen; the notice is at the top of the file.
+
+## FreeBSD hwpstate_intel(4), est(4) and powerd(8) (AnathemaIntelSpeed, the speed of Intel processors)
+
+`tools/m27/kext/AnathemaIntelSpeed/speed.h` follows FreeBSD's `sys/x86/cpufreq/hwpstate_intel.c` (Copyright (c) 2018 Intel
+Corporation), `sys/x86/cpufreq/est.c` and `usr.sbin/powerd/powerd.c` (both Copyright (c) 2004 Colin Percival, Copyright (c) 2005
+Nate Lawson). BSD-2-Clause; the notice is at the top of the file.

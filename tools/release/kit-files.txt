@@ -82,6 +82,8 @@ assets/AnathemaIGC.kext/Contents/Info.plist	built tools/m27/kext/AnathemaIGC
 assets/AnathemaIGC.kext/Contents/MacOS/AnathemaIGC	built tools/m27/kext/AnathemaIGC
 assets/AnathemaIX.kext/Contents/Info.plist	built tools/m27/kext/AnathemaIX
 assets/AnathemaIX.kext/Contents/MacOS/AnathemaIX	built tools/m27/kext/AnathemaIX
+assets/AnathemaIntelSpeed.kext/Contents/Info.plist	built tools/m27/kext/AnathemaIntelSpeed
+assets/AnathemaIntelSpeed.kext/Contents/MacOS/AnathemaIntelSpeed	built tools/m27/kext/AnathemaIntelSpeed
 assets/AnathemaMSK.kext/Contents/Info.plist	built tools/m27/kext/AnathemaMSK
 assets/AnathemaMSK.kext/Contents/MacOS/AnathemaMSK	built tools/m27/kext/AnathemaMSK
 assets/AnathemaPS2.kext/Contents/Info.plist	built tools/m27/kext/AnathemaPS2
