@@ -283,6 +283,7 @@ Offsets are of the first patched byte; old and new are the bytes that change.
 |---|---|---|---|---|---|
 | fix40 CoreDisplay `UseIOPresentment` | main | 127250272 | 127225696 | `CoreDisplay::UseIOPresentment+0x0` | `803d16` -> `31c0c3` |
 | fix42 MetalDevice assert | main | 127477335 | 127452759 | `_CoreDisplay_CreateDisplayForCGXDisplayDevice+0xb24` | `740a` -> `9090` |
+| fix273vd virtual display slot keeps its framebuffer | main | - | 127402867 | `virtual_display_destroy(VFBPriv*)+0x298` (CoreDisplay) | `e848b9ffff` -> `0f1f440000` |
 | fix43 display-state header decode | main | 96363027 | 96375315 | `get_current_display_system_state+0x4dc` | `e8c030faff` -> `0f1f440000` |
 | fix45 mode gate | main | 96365144 | 96377432 | `get_current_display_system_state+0xd21` | `05` -> `7f` |
 | fix45 record gate | main | 96366544 | 96378832 | `get_current_display_system_state+0x1299` | `04` -> `7f` |
