@@ -72,6 +72,9 @@ std::vector<uint32_t> anaWrittenIndices(const air2spv::KernelInfo &info); // the
 - (void)recordFailed;                // something could not be encoded: nothing of this command buffer runs, it ends with an error
 - (void)useIndirect:(id<MTLResource>)r usage:(MTLResourceUsage)u; // useResource: of an encoder
 - (void)keepObject:(id)o;
+// fixed bindings: the handles that b takes out of argument buffers, as they are now (vk.h StageBindings). a: the stage's argument block;
+// buffer: what is bound at an index, nil for setBytes data
+- (const uint64_t *)readHandles:(const std::vector<air2spv::Binding> &)b args:(const ana_args &)a buffer:(AnaBuffer *(^)(uint32_t))buffer into:(std::vector<uint64_t> &)out;
 - (void)encoderEnded;
 - (void)fenceUpdated:(AnaFence *)f;
 - (void)fenceWaited:(AnaFence *)f;

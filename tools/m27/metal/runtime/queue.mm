@@ -222,6 +222,9 @@ struct AnaSlot {
 	}
 	if (_vk->fixedBindings) {
 		AnaVk::StageBindings b = [_pipe stageBindings:&a];
+		std::vector<uint64_t> handles;
+		__unsafe_unretained AnaComputeEncoder *me = self;
+		b.handles = [_cb readHandles:*b.bindings args:a buffer:^AnaBuffer *(uint32_t i) { return me->_slots[i].buf; } into:handles];
 		_vk->pushBindings(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _pipe.layout, &b, 1);
 	}
 	if (ind) {
@@ -761,6 +764,8 @@ static void anaHoldSurfaces(const std::vector<uint32_t> &ids, double cost)
 	AnaBoundState _bound;
 	std::vector<uint64_t> _encoderMemory;
 	NSMutableArray *_objects;
+	struct HandleRead { __strong AnaBuffer *buf; uint64_t offset, value; };
+	std::unordered_map<uint64_t, HandleRead> _handleReads; // by address, see readHandles:
 	NSMutableSet<AnaBuffer *> *_noCopy, *_noCopyOut; // copied buffers over the program's memory; those the GPU may write
 	NSMutableArray *_scheduledHandlers, *_completedHandlers;
 	std::mutex _hlock;
@@ -925,6 +930,62 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 }
 
 - (uint64_t)upload:(const void *)data length:(size_t)n { return [self upload:data length:n buffer:nullptr offset:nullptr]; }
+
+// Metal reads an argument buffer when the GPU runs; a pushed descriptor is what it was when it was recorded. A program that fills
+// its argument buffers before it encodes, or uses other memory for other contents, sees no difference. For one that changes them after
+// the draw was encoded the old texture is used: checkHandles: says so. Shaders may not write them on such a device (tier 1)
+- (const uint64_t *)readHandles:(const std::vector<air2spv::Binding> &)b args:(const ana_args &)a buffer:(AnaBuffer *(^)(uint32_t))buffer into:(std::vector<uint64_t> &)out
+{
+	bool any = false;
+	for (const air2spv::Binding &x : b) any |= x.buffer >= 0;
+	if (!any)
+		return nullptr;
+	out.assign(b.size(), 0);
+	for (size_t i = 0; i < b.size(); i++) {
+		const air2spv::Binding &x = b[i];
+		if (x.buffer < 0 || x.buffer >= ANA_MAX_BUFFERS || (uint64_t)x.offset + 8 > a.buffer_len[x.buffer])
+			continue; // nothing bound, or it ends before: no texture, the default sampler
+		AnaBuffer *buf = buffer((uint32_t)x.buffer);
+		const uint64_t addr = a.buffer_addr[x.buffer] + x.offset;
+		const uint8_t *p = (const uint8_t *)(buf ? buf.contents : [self uploadPointerFor:addr]);
+		if (!p) {
+			static std::atomic<int> said{0};
+			if (said++ < 10) anaLog("a texture out of an argument buffer the CPU cannot read (buffer %d + %u): nothing is bound", x.buffer, x.offset);
+			continue;
+		}
+		if (buf) p += addr - buf.gpuAddress;
+		memcpy(&out[i], p, 8);
+		if (!buf)
+			continue;
+		if (_handleReads.empty()) {
+			__unsafe_unretained AnaCommandBuffer *me = self;
+			[self onComplete:^{ [me checkHandles:"while the GPU ran"]; }];
+		}
+		auto [it, fresh] = _handleReads.try_emplace(addr, HandleRead{buf, addr - buf.gpuAddress, out[i]});
+		if (!fresh && it->second.value != out[i]) {
+			[self handleChanged:"between two uses in one command buffer" at:it->second.offset];
+			it->second.value = out[i];
+		}
+	}
+	return out.data();
+}
+- (void)handleChanged:(const char *)when at:(uint64_t)offset
+{
+	static std::atomic<int> said{0};
+	if (said++ < 10)
+		anaLog("an argument buffer changed %s (offset %llu): on a device without descriptor indexing the textures are those from when each draw was encoded",
+		       when, (unsigned long long)offset);
+}
+- (void)checkHandles:(const char *)when
+{
+	for (auto &[addr, r] : _handleReads) {
+		uint64_t now;
+		memcpy(&now, (const uint8_t *)r.buf.contents + r.offset, 8);
+		if (now == r.value) continue;
+		[self handleChanged:when at:r.offset];
+		r.value = now;
+	}
+}
 
 - (void)onComplete:(dispatch_block_t)block
 {
@@ -1299,6 +1360,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	if (_encoderOpen)
 		anaLog("commit with an open encoder");
 	[self enqueue];
+	if (!_handleReads.empty()) [self checkHandles:"after it was encoded"];
 	if (_writtenSurfaces.count) {
 		VkCommandBuffer cb = [self vkcb];
 		fullBarrier(_vk, cb);

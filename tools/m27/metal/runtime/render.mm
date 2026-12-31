@@ -1590,6 +1590,11 @@ static MTLRenderPassColorAttachmentDescriptor *colorAttachment(MTLRenderPassColo
 				for (uint32_t i : [_pipe sampledIndices:s])
 					if (_stage[s].texObj[i] && [self isTarget:_stage[s].texObj[i]]) a[s].texture[i] = _stage[s].texObj[i].loopSlot;
 		AnaVk::StageBindings b[2] = {[_pipe stageBindings:0 args:&a[0]], [_pipe stageBindings:1 args:&a[1]]};
+		std::vector<uint64_t> handles[2];
+		for (int s = 0; s < 2; s++) {
+			const AnaBinding *bound = _stage[s].buffers;
+			b[s].handles = [_cb readHandles:*b[s].bindings args:a[s] buffer:^AnaBuffer *(uint32_t i) { return bound[i].buf; } into:handles[s]];
+		}
 		_vk->pushBindings(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, _pipe.layout, b, 2);
 	}
 	for (uint32_t bi : _pipe.vertexBindings) {
