@@ -288,13 +288,23 @@ fn from_apple(recipe: &Value) -> Result<Vec<&str>> {
     Ok(l)
 }
 
+/// The name in Apple's archive of a file the installer puts at `path`: what is not on the system volume (/Library) lies in
+/// the data volume's template there, and root.rs takes it from nowhere else.
+fn in_archive(path: &str) -> String {
+    let system = matches!(path.split('/').next(), Some("System" | "usr" | "bin" | "sbin"));
+    if system { path.into() } else { format!("{}{path}", crate::root::TEMPLATE) }
+}
+
 /// `kit-index --source PACKAGE --build B --recipe recipe-part.json --out files.txt`, for whoever makes the update: where every
 /// program and file of the recipe is in Apple's package. One that is not found stops the release, not each Mac.
 pub fn kit_index(a: &crate::Args) -> Result<()> {
     let source = a.need("source")?;
     let recipe: Value = serde_json::from_slice(&fs::read(a.need("recipe")?)?)?;
     let want = from_apple(&recipe)?;
-    let mut ix = anathema_media::sysindex::make(anathema_media::m27::open_any(source)?, a.need("build")?, &|p| want.contains(&p))?;
+    let names: std::collections::HashMap<String, &str> = want.iter().map(|p| (in_archive(p), *p)).collect();
+    let mut ix = anathema_media::sysindex::make(anathema_media::m27::open_any(source)?, a.need("build")?, &|p| names.contains_key(p))?;
+    // a Mac asks by the place in the system
+    ix.files = std::mem::take(&mut ix.files).into_iter().map(|(p, at)| (names[&p].to_string(), at)).collect();
     let out = PathBuf::from(a.need("out")?);
     from_images(source, &want, &out.with_extension("app"), &mut |p, from| {
         let sha256 = hash_of(from)?.with_context(|| format!("{p} is not in its image"))?;
@@ -569,6 +579,16 @@ mod tests {
         // a Mac reads 1.6 GB instead of 22 MB when the pinned index doesn't name them
         let ix = anathema_media::chunkindex::pinned().iter().find(|i| i.member.ends_with("cryptex-system-arm64e")).unwrap();
         assert!(crate::root::CRYPTEX_OS_PROGRAMS.iter().all(|p| ix.only.iter().any(|o| o == p)));
+    }
+
+    /// The first kit that was to bring Apple's programs in /Library stopped at "not in Apple's package" for all seven.
+    #[test]
+    fn programs_in_library_lie_in_the_template_of_the_data_volume() {
+        let p = "Library/Image Capture/Support/LegacyDeviceDiscoveryHelpers/AirScanLegacyDiscovery.app/Contents/MacOS/AirScanLegacyDiscovery";
+        assert_eq!(in_archive(p), format!("System/Library/Templates/Data/{p}"));
+        for p in ["System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "usr/bin/x", "bin/ls", "sbin/mount"] {
+            assert_eq!(in_archive(p), p);
+        }
     }
 
     /// Files of Apple's that no program is made of (the wallpapers' small pictures) come out of the same download.
