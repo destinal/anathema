@@ -3,7 +3,9 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
+use std::time::Duration;
 
 const SCRIPT: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-unmount-fat.sh");
 const MOUNTS: &str = "\
@@ -29,10 +31,25 @@ fn only_fat_volumes_and_never_by_force() {
     };
     fs::write(dir.join("mounts"), MOUNTS).unwrap();
     put("mount", format!("#!/bin/sh\ncat {d}/mounts\n"));
-    // a volume in use is refused and one hangs for a while: the others still have to go, and not after it
-    put("diskutil", format!("#!/bin/sh\n[ \"$2\" = /dev/disk0s1 ] && sleep 1\necho \"$*\" >> {d}/calls\n[ \"$2\" != /dev/disk4s1 ]\n"));
-    // what umount does is refused by a volume Spotlight has open
-    put("umount", format!("#!/bin/sh\necho \"umount $*\" >> {d}/calls\n"));
+    // after a log-out Disk Arbitration waits for programs that get no turn to answer: whoever only asks it is too late
+    put("diskutil", format!("#!/bin/sh\necho \"diskutil $*\" >> {d}/calls\nexit 1\n"));
+    // refused as long as somebody has the volume open; one hangs for a while: the others still have to go, and not after it
+    put("umount", format!("#!/bin/sh\n[ $1 = /dev/disk0s1 ] && sleep 1\necho \"umount $*\" >> {d}/calls\n[ ! -e {d}/open-${{1##*/}} ]\n"));
+    // Spotlight's indexer has two volumes open, on one of them a program that doesn't heed TERM; somebody's copy has a third
+    let holder = |disk: &str, run: &str| {
+        let mut child = Command::new("/bin/sh").args(["-c", &format!("{run}; : > {d}/up-{disk}; for i in $(seq 100); do sleep 0.1; done")]).spawn().unwrap();
+        while !dir.join(format!("up-{disk}")).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (open, id) = (dir.join(format!("open-{disk}")), child.id());
+        fs::write(&open, id.to_string()).unwrap();
+        (id, std::thread::spawn(move || (child.wait().unwrap().signal(), fs::remove_file(open).unwrap()).0))
+    };
+    let (_, index) = holder("disk3s1", ":");
+    let (_, deaf) = holder("disk5s1", "trap '' TERM");
+    let (copy_id, copy) = holder("disk4s1", ":");
+    // lsof is asked for the indexer's programs only, by the volume's whole name
+    put("lsof", format!("#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6 $7\" = \"-t -a -c mds -c mdworker --\" ] || exit 1\ncase $8 in '/Volumes/MY STICK (2)') cat {d}/open-disk3s1 ;; /Volumes/EX) cat {d}/open-disk5s1 ;; *) exit 1 ;; esac\n"));
     // Disk Arbitration waits 10 s for a suspended widget that listens for unmounts, more than the limit here: pkill notes
     // which of these programs the script's pattern would end
     let widget = "/System/Applications/Photos.app/Contents/PlugIns/PhotosReliveWidget.appex/Contents/MacOS/PhotosReliveWidget -BSServiceDomains {}";
@@ -50,11 +67,17 @@ fn only_fat_volumes_and_never_by_force() {
     assert_eq!(calls.first(), Some(&"pkill"), "widgets go before the first unmount: {calls:?}");
     calls.remove(0);
     assert_eq!(fs::read_to_string(dir.join("ended")).unwrap(), format!("{widget}\n"), "only the system's widgets and app extensions");
-    assert_eq!(calls.last(), Some(&"unmount /dev/disk0s1"), "the slow one is waited for, and holds up nobody: {calls:?}");
-    calls.sort();
-    assert_eq!(calls, ["unmount /dev/disk0s1", "unmount /dev/disk3s1", "unmount /dev/disk4s1", "unmount /dev/disk5s1"]);
+    assert!(calls.iter().all(|c| ["umount /dev/disk0s1", "umount /dev/disk3s1", "umount /dev/disk4s1", "umount /dev/disk5s1", "diskutil unmount /dev/disk4s1"].contains(c)), "FAT only, never by force: {calls:?}");
+    let first = calls.iter().position(|c| *c == "umount /dev/disk0s1");
+    assert!(first > calls.iter().position(|c| *c == "umount /dev/disk5s1"), "the slow one is waited for, and holds up nobody: {calls:?}");
     let said = fs::read_to_string(dir.join("console")).unwrap();
-    assert!(said.contains("/dev/disk0s1 before the shutdown: 0\n") && said.contains("/dev/disk4s1 before the shutdown: 1\n"), "{said}");
+    for (disk, rc) in [("disk0s1", 0), ("disk3s1", 0), ("disk5s1", 0), ("disk4s1", 1)] {
+        assert!(said.contains(&format!("/dev/{disk} before the shutdown: {rc}\n")), "{disk}: {said}");
+    }
+    assert_eq!((index.join().unwrap(), deaf.join().unwrap()), (Some(15), Some(9)), "the indexer is asked first, then ended");
+    assert!(!copy.is_finished(), "nobody else is ended");
+    assert!(Command::new("kill").arg(copy_id.to_string()).status().unwrap().success());
+    copy.join().unwrap();
     // nothing to unmount: nothing is ended
     fs::write(dir.join("mounts"), "/dev/disk1s1 on / (apfs, sealed, local, read-only, journaled)\n").unwrap();
     fs::remove_file(dir.join("calls")).unwrap();
