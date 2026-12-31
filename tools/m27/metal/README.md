@@ -34,6 +34,9 @@ without the plugin:
 - WindowServer, in every mode: only when the GPU display path is on (AnathemaGA has display pipes and CoreDisplay's
   `useIOP`/`useIOP_onIG` are not set to NO). Otherwise it gets no Metal device of ours and composites in software.
 
+A command buffer whose job the kernel driver cut off, or that never ran, ends with an error where the Vulkan driver exports
+`vk_icdAnathemaJobStatus` (NVK, hasvk). Venus: no per-job answer in the protocol, so there the program is not told.
+
 When WindowServer has display pipes but the layer can't draw (no driver may be used or none works, only a CPU device in the
 default mode, or the layer itself is broken), its gate has AnathemaGA take the plugin and the pipes off for the boot (`kext/AnathemaAccel/metal_switch.h`; one switch,
 whatever the display's driver is) and ends. AnathemaGA also does it by itself when WindowServers with pipes end one after the other (a driver that
