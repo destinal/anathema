@@ -27,9 +27,11 @@ static inline bool btpick_board(const char *id, long len) {
 
 // bluetoothd ends itself when it can't use what is there, and launchd would start it again for good: about every 15 s, each
 // time with a burst of work and log lines. After TRIES short runs in a row with the same adapters the stub answers until
-// another adapter comes, or a rest is over: a PC that was only too busy to answer in time must not lose Bluetooth until its
-// next start. Then one try; if that is short too, a rest twice as long.
-enum { BTPICK_SHORT = 120, BTPICK_TRIES = 4, BTPICK_REST = 600, BTPICK_REST_MAX = 3600 }; // seconds (some of its failed starts take 90), runs, seconds
+// another adapter comes, or a rest is over. Then one try; if that is short too, the next rest. The first ones are short: it also
+// hangs now and then with a good adapter when Bluetooth is switched off and on, is ended three times in a row for that, and a
+// built-in adapter can't be plugged in again. Later ones are long, for an adapter it can never use.
+enum { BTPICK_SHORT = 120, BTPICK_TRIES = 4 }; // seconds (some of its failed starts take 90), runs
+static const uint16_t btpick_rests[] = { 20, 60, 180, 600, 1800, 3600 }; // seconds; the last one for good
 
 struct btpick {
 	uint64_t adapters; // which ones were there: a sum over their registry ids, which are never used twice
@@ -41,10 +43,8 @@ struct btpick {
 // at rest: seconds until the next try; else 0
 static inline uint64_t btpick_left(const struct btpick *b, uint64_t now) {
 	if (b->fails < BTPICK_TRIES) return 0;
-	uint64_t rest = BTPICK_REST, over;
-	for (uint32_t i = 1; i < b->given_up && rest < BTPICK_REST_MAX; i++) rest *= 2;
-	if (rest > BTPICK_REST_MAX) rest = BTPICK_REST_MAX;
-	over = b->started + rest;
+	const uint32_t last = sizeof btpick_rests / sizeof *btpick_rests - 1, i = b->given_up ? b->given_up - 1 : 0;
+	uint64_t over = b->started + btpick_rests[i < last ? i : last];
 	return over > now ? over - now : 0;
 }
 
