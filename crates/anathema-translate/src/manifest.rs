@@ -9,6 +9,8 @@ pub enum State {
     Queued,
     Ready,
     Failed,
+    /// Its signature can't be read in full, so what it may not do isn't known: nothing of its app is installed.
+    Refused,
 }
 
 impl State {
@@ -17,12 +19,14 @@ impl State {
             State::Queued => "queued",
             State::Ready => "ready",
             State::Failed => "failed",
+            State::Refused => "refused",
         }
     }
     fn from(s: &str) -> State {
         match s {
             "ready" => State::Ready,
             "failed" => State::Failed,
+            "refused" => State::Refused,
             _ => State::Queued,
         }
     }

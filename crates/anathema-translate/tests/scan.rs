@@ -483,6 +483,40 @@ fn later(old_install: bool) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Any file of an app with a signature that can't be read in full (m27aot's exit code 5, whichever of its two runs says it):
+/// nothing of the app is installed, now or when it is looked at again, and it counts as failed.
+#[cfg(unix)]
+#[test]
+fn an_app_with_an_unreadable_signature_stays_as_it_is() {
+    for file in ["Contents/MacOS/demo", "Contents/Helpers/late", "Contents/PlugIns/p.bundle/Contents/MacOS/p"] {
+        // which of the two runs says it, as the shell asks for it
+        for (asked, at, run) in [("the identifier", "$2", "="), ("the translation", "$1", "!=")] {
+            let root = tmp(&format!("unreadable-{}-{}", file.replace('/', "-"), &at[1..]));
+            let app = app(&root);
+            put(&app, "Contents/Helpers/late", &thin(ARM, &["/usr/lib/late"], &[]));
+            put(&app, file, &thin(ARM, &["/usr/lib/this-one"], &[]));
+            let read = |f: &str| std::fs::read(app.join(f)).unwrap();
+            let (exe, lazy) = (app.canonicalize().unwrap().join("Contents/MacOS/demo"), "Contents/Frameworks/lazy.dylib");
+            let before = (read("Contents/MacOS/demo"), read(file), read(lazy));
+            let fake = translator(&root, "");
+            let script = format!("[ \"$1\" {run} --dump-ident ] && grep -q this-one \"{at}\" && {{ echo unreadable >&2; exit 5; }}\n");
+            let whole = std::fs::read_to_string(&fake).unwrap().replacen('\n', &format!("\n{script}"), 1);
+            std::fs::write(&fake, whole).unwrap();
+            for _ in 0..2 {
+                let d = Daemon::new(root.join("state"), fake.clone()).unwrap().installing(true);
+                d.process(&app).unwrap();
+                assert!((read("Contents/MacOS/demo"), read(file), read(lazy)) == before, "{file} {asked}");
+                assert_eq!(d.status(&exe), "failed", "{file} {asked}");
+            }
+            // repaired by an update: then it is translated like any other
+            put(&app, file, &thin(ARM, &[], &[]));
+            Daemon::new(root.join("state"), fake).unwrap().installing(true).process(&app).unwrap();
+            assert_eq!(kind(&read(lazy)), Kind::HasX86, "{file} {asked}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
 #[cfg(unix)]
 fn the_slot(root: &Path) -> PathBuf {
     std::fs::read_dir(root.join("state/apps")).unwrap().next().unwrap().unwrap().path()

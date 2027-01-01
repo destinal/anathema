@@ -26,6 +26,26 @@ fn copy_no_follow(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// m27aot's exit code 5: the file has a signature that can't be read in full. Translated anyway it could run without its
+/// sandbox, and an app without this one file could run with fewer limits than it came with.
+#[derive(Debug)]
+struct Unreadable(String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "not translated: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// The last lines of what a run said.
+fn tail(stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    let tail: Vec<&str> = err.lines().rev().take(5).collect();
+    tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
+}
+
 pub struct Daemon {
     state: PathBuf,
     translator: PathBuf,
@@ -121,6 +141,9 @@ impl Daemon {
         let report = self.state.join("logs").join(format!("{}.json", output.file_name().unwrap_or_default().to_string_lossy()));
         let run = || format!("run {}", self.translator.display());
         let ident = Command::new(&self.translator).arg("--dump-ident").arg(input).output().with_context(run)?;
+        if ident.status.code() == Some(5) {
+            return Err(Unreadable(tail(&ident.stderr)).into());
+        }
         let mut cmd = Command::new(&self.translator);
         cmd.arg(input).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--report").arg(&report);
         // --name: the input is a blob named by hash, so logs and crash lines need the real name (m27aot #217)
@@ -137,22 +160,23 @@ impl Daemon {
         let out = out?;
         if !out.status.success() {
             let _ = std::fs::remove_file(&tmp);
+            if out.status.code() == Some(5) {
+                return Err(Unreadable(tail(&out.stderr)).into());
+            }
             let why = match out.status.code() {
                 Some(2) => "input not supported",
                 Some(3) => "translation failed",
                 Some(4) => "out of memory or disk",
                 _ => "translator error",
             };
-            let err = String::from_utf8_lossy(&out.stderr);
-            let tail: Vec<&str> = err.lines().rev().take(5).collect();
-            anyhow::bail!("{why} ({}): {}", out.status, tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
+            anyhow::bail!("{why} ({}): {}", out.status, tail(&out.stderr));
         }
         std::fs::rename(&tmp, output)?;
         Ok(())
     }
 
     /// Translates whatever in `app` isn't translated yet, and installs the result if asked to.
-    /// One failed file doesn't stop the rest.
+    /// One failed file doesn't stop the rest, except one with a signature that can't be read: then the app stays as it is.
     pub fn process(&self, app: &Path) -> Result<()> {
         let app = app.canonicalize()?;
         #[cfg(unix)]
@@ -226,6 +250,10 @@ impl Daemon {
         let before = install::fingerprint(app)?;
         install::clone_tree(app, clone).with_context(|| format!("clone {}", app.display()))?;
         let items = self.translate_items(app, clone)?;
+        if let Some((_, live, _)) = items.iter().find(|(_, _, e)| e.state == State::Refused) {
+            eprintln!("{}: not installed, the signature of {} can't be read in full", app.display(), live.display());
+            return Ok(());
+        }
         let mut ready = vec![];
         for (item, live, entry) in items {
             if entry.state == State::Ready {
@@ -336,7 +364,7 @@ impl Daemon {
             let old = self.manifest.lock().unwrap().entries.get(&live).cloned();
             // a failure is retried only once the file or the translator changes
             if let Some(e) = old {
-                let settled = e.state == State::Failed || (e.state == State::Ready && e.output.is_file());
+                let settled = matches!(e.state, State::Failed | State::Refused) || (e.state == State::Ready && e.output.is_file());
                 if e.input == sha && e.translator == translator && settled {
                     done.push((item, live, e));
                     continue;
@@ -363,7 +391,7 @@ impl Daemon {
                 Ok(()) => State::Ready,
                 Err(e) => {
                     eprintln!("{}: {e:#}", live.display());
-                    State::Failed
+                    if e.is::<Unreadable>() { State::Refused } else { State::Failed }
                 }
             };
             eprintln!("{} {:?} {}", if entry.state == State::Ready { "translated" } else { "failed" }, item.phase, live.display());
@@ -378,9 +406,12 @@ impl Daemon {
     pub fn status(&self, exe: &Path) -> String {
         let m = self.manifest.lock().unwrap();
         let Some(main) = m.entries.get(exe) else { return "unknown".into() };
-        let launch: std::collections::HashSet<PathBuf> = scan::scan(&main.app)
-            .map(|items| items.into_iter().filter(|i| i.phase == Phase::Launch).map(|i| i.path).collect())
-            .unwrap_or_default();
+        let items = scan::scan(&main.app).unwrap_or_default();
+        // one of these, wherever it is in the app, and nothing is installed
+        if items.iter().any(|i| m.entries.get(&i.path).is_some_and(|e| e.state == State::Refused)) {
+            return "failed".into();
+        }
+        let launch: std::collections::HashSet<PathBuf> = items.into_iter().filter(|i| i.phase == Phase::Launch).map(|i| i.path).collect();
         let set: Vec<&Entry> =
             m.entries.iter().filter(|(p, e)| e.app == main.app && (*p == exe || launch.contains(*p))).map(|(_, e)| e).collect();
         if set.iter().any(|e| e.state == State::Failed) {
