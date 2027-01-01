@@ -2806,8 +2806,6 @@ mod uefi_app {
             .and_then(|b| core::str::from_utf8(&b).ok().and_then(|t| t.trim().parse().ok()))
             .filter(|&n: &u64| (10..=7200).contains(&n));
         let want_tsc_patch = fs.read(cstr16!("\\anathema\\xpatch-tsc")).is_ok();
-        // \anathema\xpat-wc: PAT entry 6 write-combining in the amd "fix PAT" patches (framebuffer no longer uncached)
-        let want_pat_wc = fs.read(cstr16!("\\anathema\\xpat-wc")).is_ok();
         // "AuthenticAMD": the intel kernel needs its cpu identification patched on amd processors
         let is_amd = {
             let r = core::arch::x86_64::__cpuid(0);
@@ -2820,6 +2818,13 @@ mod uefi_app {
         let amd_set_asked = fs.read(cstr16!("\\anathema\\xpatch-amd")).is_ok()
             || fs.read(cstr16!("\\anathema\\xpatch-spoof")).is_ok();
         let want_amd_patch = is_amd || intel_takes_msr_patches(leaf1_eax, amd_set_asked);
+        // PAT entry 6 write-combining in the amd "fix PAT" patches, as xnu itself has it on intel
+        let (want_pat_wc, pat_why) = if is_amd {
+            let displays = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0).map(|(ecam, first, last)| unsafe { rebar::display_ids(ecam, first, last) });
+            anathema_xboot::patches::pat_wc(&args, displays.as_deref())
+        } else {
+            (false, String::new())
+        };
         // core, thread and cache counts for the kernel; \\anathema\\xamdflat reports every thread as its own package
         let topo = if !is_amd {
             None
@@ -4057,12 +4062,15 @@ mod uefi_app {
         hw.push_str(&nosmt_note);
         hw.push_str(&screens_note);
         hw.push_str(&gop_note);
-        if want_pat_wc {
-            let _ = writeln!(hw, "pat: \\anathema\\xpat-wc: {}", if want_amd_patch {
-                "the amd fix PAT patches write PAT 0x0001010600070106 (PA6 write-combining)"
+        if is_amd {
+            let note = alloc::format!("pat: {}: {pat_why} (anxpatwc=0 or 1 decides by hand)\n", if want_pat_wc {
+                "0x0001010600070106, entry 6 write-combining as xnu wants it"
             } else {
-                "no amd patches, xnu's own pat_init makes PA6 write-combining anyway"
+                "0x0007010600070106, entry 6 uncached"
             });
+            print!("{note}");
+            com1(&note);
+            hw.push_str(&note);
         }
         // the first two decide whether a pc without a serial port starts at all, so they are not only reported on that
         // port; without the third one macOS starts and then computes wrong numbers in silence

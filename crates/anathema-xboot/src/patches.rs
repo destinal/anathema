@@ -681,11 +681,62 @@ pub fn vm_patches(hypervisor: bool) -> &'static [Patch] {
     }
 }
 
-// \anathema\xpat-wc: the "fix PAT" value above is Linux's PAT layout (PA1/PA5 WC, PA6 UC-), but xnu's pat_init sets
-// PA6 to WC and its pmap maps VM_WIMG_WCOMB pages (PAT+PCD) through entry 6, so with it every write-combined mapping,
-// the framebuffer first of all, is uncached. Byte 10 of both replacements is PA6 (edx imm32 byte 2).
+// The "fix PAT" value above is Linux's PAT layout (PA1/PA5 WC, PA6 UC-), but xnu's pat_init sets PA6 to WC and its pmap
+// maps VM_WIMG_WCOMB pages (PAT+PCD) through entry 6: with amd_vanilla's value every write-combined mapping, the
+// framebuffer first of all, is uncached on amd. Byte 10 of both replacements is PA6 (edx imm32 byte 2).
 pub const PAT_PA6_OFF: usize = 10;
 pub const PAT_WC: u8 = 0x01;
+
+/// The driver of ours that may take the display device `id` (vendor, device) with these boot arguments. In doubt it does:
+/// then the card keeps the memory type it was tried with. The rules are the drivers' own: shared/radeon_desk.h and
+/// AnathemaFB/probe_policy.h, NVClean's fb.cpp (from Turing's first id on).
+pub fn our_driver(id: (u16, u16), args: &str) -> Option<&'static str> {
+    let values = |key: &'static str| args.split_whitespace().filter_map(move |a| a.strip_prefix(key));
+    // said at least once, and never anything else: which of two the kernel takes doesn't matter then
+    let only = |key: &'static str, ok: fn(&str) -> bool| values(key).next().is_some() && values(key).all(ok);
+    match id {
+        (0x1002, 0x1638) | (0x1002, 0x15e7) => {
+            // Barcelo is left alone unless asked for
+            if id.1 == 0x15e7 && values("radeonbarcelo=").all(|v| v == "0") {
+                return None;
+            }
+            let off = only("radeon=", |v| v == "off") || only("anx_off=", |v| v.split(',').any(|n| n == "radeon"));
+            // every installation has anfb=5, it asks for nothing; another value gives AnathemaFB the panel without the 3D side
+            let panel = values("anfb=").any(|v| v != "0" && v != "5");
+            (!off || panel).then_some("AnathemaRadeon")
+        }
+        (0x10de, 0x1e00..) => (!only("nvc=", |v| v == "0")).then_some("NVClean"),
+        // an amd processor has no intel graphics inside, so this is a card, and none of them was tried here
+        (0x8086, _) => Some("the Intel drivers"),
+        // virtio-gpu and vmware's SVGA II
+        (0x1af4, 0x1050) | (0x15ad, 0x0405) => (!only("anfb=", |v| v == "0")).then_some("AnathemaFB"),
+        // qemu's standard VGA
+        (0x1234, 0x1111) => values("anfb=").any(|v| v != "0").then_some("AnathemaFB"),
+        _ => None,
+    }
+}
+
+/// Whether PAT entry 6 becomes write-combining on an amd processor, and why. `anxpatwc=1` yes, `anxpatwc=0` no. Without
+/// either: only if none of our graphics drivers takes one of `displays` (all of the PC's, None: they could not be read).
+/// The entry counts for the whole PC. Radeon cards were seen to hang with another driver where write-combined and cached
+/// mappings of the same memory met, and ours have only run with the entry uncached.
+pub fn pat_wc(args: &str, displays: Option<&[(u16, u16)]>) -> (bool, alloc::string::String) {
+    match args.split_whitespace().find_map(|a| a.strip_prefix("anxpatwc=")) {
+        Some("0") => return (false, "anxpatwc=0".into()),
+        Some("1") => return (true, "anxpatwc=1".into()),
+        _ => {}
+    }
+    // asked for a stage of AnathemaRadeon: whatever card it is meant for
+    if args.split_whitespace().filter_map(|a| a.strip_prefix("radeon=")).any(|v| v != "off") {
+        return (false, "radeon= starts AnathemaRadeon".into());
+    }
+    let Some(displays) = displays else { return (false, "the graphics cards could not be read".into()) };
+    match displays.iter().find_map(|&id| our_driver(id, args).map(|who| (id, who))) {
+        Some(((v, d), who)) => (false, alloc::format!("{who} takes {v:04x}:{d:04x}")),
+        None if displays.is_empty() => (false, "no graphics card found".into()),
+        None => (true, "no graphics card with a driver of ours".into()),
+    }
+}
 
 /// Makes PA6 write-combining in a "fix PAT" site that holds the patch's replacement; false if it does not.
 pub fn pat_pa6_wc(site: &mut [u8], pt: &Patch) -> bool {

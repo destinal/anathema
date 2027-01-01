@@ -298,6 +298,14 @@ pub unsafe fn nvidia_display(ecam: u64, first: u8, last: u8) -> bool {
     displays(ecam, first, last).iter().any(|&(_, _, _, at)| Ecam(at).read32(0) & 0xffff == 0x10de)
 }
 
+/// Vendor and device of every display function
+///
+/// # Safety
+/// As for [`displays`].
+pub unsafe fn display_ids(ecam: u64, first: u8, last: u8) -> Vec<(u16, u16)> {
+    displays(ecam, first, last).iter().map(|&(_, _, _, at)| Ecam(at).read32(0)).map(|id| (id as u16, (id >> 16) as u16)).collect()
+}
+
 /// Bus, device, function and ECAM address of every display function (class 03, header type 0)
 ///
 /// # Safety
