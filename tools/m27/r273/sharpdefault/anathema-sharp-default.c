@@ -5,6 +5,8 @@
 // UUID macOS makes for it, nothing else) goes into Library/Application Support/Anathema/sharp-default of the account.
 // To undo: pick another size in System Settings > Displays.
 #include <ApplicationServices/ApplicationServices.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -122,6 +124,10 @@ int main(void) {
     CGDisplayRegisterReconfigurationCallback(changed, NULL);
     soon();
     dispatch_resume(later);
-    CFRunLoopRun();
+    // AppKit's event loop, without a Dock icon or a menu: a plain run loop is told of our own changes only, never of a
+    // display that is plugged in
+    id app = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+    ((BOOL (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2 /* prohibited */);
+    ((void (*)(id, SEL))objc_msgSend)(app, sel_registerName("run"));
     return 0;
 }

@@ -17,6 +17,9 @@ int main(void) {
     assert(what(&one, 489, 1) == kLeave && what(&one, 488, 1) == kSwitch);
     // no width, or a made up small one
     assert(what(&one, 0, 1) == kLeave && what(&one, 169, 1) == kLeave && what(&one, 170, 1) == kSwitch);
+    // macOS's 72 dots an inch stand-in for a size it does not take over
+    assert(what(&wide, 903.1, 1) == kSwitch);
+    assert(what(&wide, 915, 1) == kLeave && what(&wide, 890, 1) == kLeave);
     // small panels stay
     const Shape hd = {1920, 1080, 1920, 1080, 1}, low = {2560, 1200, 2560, 1200, 1}, narrow = {1920, 1280, 1920, 1280, 1};
     assert(what(&hd, 310, 1) == kLeave && what(&low, 310, 1) == kLeave && what(&narrow, 250, 1) == kLeave);

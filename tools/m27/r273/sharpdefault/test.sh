@@ -7,10 +7,12 @@ n=0; while IFS=@ read -r a b; do n=$((n+1)); mkdir "$T/$n"; cp test.c "$T/$n"
   A=$a B=$b python3 -I -c 'import os,sys; s=open("when.h").read(); a=os.environ["A"]; assert a in s, a; sys.stdout.write(s.replace(a, os.environ["B"], 1))' > "$T/$n/when.h"
   if one "$T/$n" > /dev/null 2>&1; then echo "NOT noticed: $a -> $b"; exit 1; fi
 done <<'M'
-mmWide >= 170@1
-pixelsWide >= 2048@1
-pixelsHigh >= 1280@1
+mmWide < 170@0
+pixelsWide < 2048@0
+pixelsHigh < 1280@0
 > 133@> 100
+ppi > 71.5@ppi > 0
+ppi < 72.5@ppi < 133
 other->pixelsWide == now->pixelsWide@1
 other->width * 2 == other->pixelsWide@1
 other->height * 2 == other->pixelsHigh;@1;

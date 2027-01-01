@@ -9,9 +9,13 @@ typedef struct {
 } Shape;
 
 // A panel with small dots: over 133 an inch and at least 2048x1280, the rule by which our drivers offer the sharp size
-// (AnathemaFB/sharp.h). Without a width (no EDID, or under 170 mm, which is not a panel's) the density is not known.
+// (AnathemaFB/sharp.h). mmWide is CGDisplayScreenSize's, which is not always the EDID's: for some panels macOS answers
+// with 72 dots an inch, its stand-in, although the EDID has the size (seen with a 16" 2560x1600 one). No panel of that
+// many dots has dots that large, so then the driver's offer is believed. Without a width (under 170 mm) nothing is done.
 static int dense(unsigned pixelsWide, unsigned pixelsHigh, double mmWide) {
-    return mmWide >= 170 && pixelsWide >= 2048 && pixelsHigh >= 1280 && pixelsWide * 25.4 / mmWide > 133;
+    if (mmWide < 170 || pixelsWide < 2048 || pixelsHigh < 1280) return 0;
+    const double ppi = pixelsWide * 25.4 / mmWide;
+    return ppi > 133 || (ppi > 71.5 && ppi < 72.5);
 }
 
 // The panel's own size drawn at 2x
