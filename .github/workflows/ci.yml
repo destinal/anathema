@@ -165,9 +165,6 @@ jobs:
           targets: x86_64-unknown-uefi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked -p anathema-bootlog
-      - name: Updater (signed ESP updates)
-        if: runner.os != 'Windows'
-        run: cargo test --locked -p anathema-update -p anathema-driver
       - name: Check diagnostic image and interrupted saves
         if: runner.os == 'Linux'
         run: |
@@ -189,27 +186,7 @@ jobs:
           name: windows-bootlog
           if-no-files-found: error
           path: target/release/anathema-bootlog.exe
-      # the outside APFS checkers, built from pinned sources (GPL, used only to check our images, never shipped):
-      # without them the apfsck and apfs-fuse tests would have nothing to check with
-      - name: Build apfsck and apfs-fuse
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq cmake fuse3 libfuse3-dev zlib1g-dev libbz2-dev
-          cd "$RUNNER_TEMP"
-          fetch() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "https://github.com/$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
-          fetch apfsprogs linux-apfs/apfsprogs b9c4cb404f88ffab6c4f260bbab29a8fb4784907
-          git -C apfsprogs apply "$GITHUB_WORKSPACE/tools/apfsck/type8.patch"  # apfsck rejects type 8 forks without it
-          make -s -C apfsprogs/apfsck
-          fetch apfs-fuse sgan81/apfs-fuse 66b86bd525e8cb90f9012543be89b1f092b75cf3
-          git -C apfs-fuse submodule update -q --init --depth 1
-          cmake -S apfs-fuse -B apfs-fuse/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-include cstdint" > /dev/null
-          cmake --build apfs-fuse/build --target apfs-fuse -j"$(nproc)" > /dev/null
-          echo "APFSCK=$RUNNER_TEMP/apfsprogs/apfsck/apfsck" >> "$GITHUB_ENV"
-          echo "APFS_FUSE=$RUNNER_TEMP/apfs-fuse/build/apfs-fuse" >> "$GITHUB_ENV"
       # nothing here runs on Windows any more: the media tools are linux/macOS build-machine code
-      - run: cargo test -p anathema-media
-        if: runner.os != 'Windows'
       - run: cargo test --locked -p anathema-core
         if: runner.os == 'Linux'
       - run: cargo test -p anathema-kc
@@ -225,6 +202,97 @@ jobs:
         if: runner.os != 'Windows'
       - run: cargo check -p anathema-setup --bin anathema-esp
         if: runner.os != 'Windows'
+
+  # the updater's and the media tools' tests need the better part of an hour in one job: they run in jobs of
+  # their own (Linux only, as before), and "Split host tests" below says whether those ran every test
+  updater-tests:
+    name: Updater tests (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [updater-1of2, updater-2of2]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Updater (signed ESP updates)
+        run: python3 -I tools/ci/host_parts.py run ${{ matrix.part }} "$RUNNER_TEMP/${{ matrix.part }}.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-part-${{ matrix.part }}
+          path: ${{ runner.temp }}/${{ matrix.part }}.log
+          if-no-files-found: error
+
+  media-tests:
+    name: Media tools tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Tools for disk images
+        run: |
+          if ! command -v sgdisk || ! command -v sfdisk || ! command -v mkfs.vfat || ! command -v mcopy; then
+            sudo apt-get update && sudo apt-get install -y gdisk fdisk dosfstools mtools
+          fi
+      # the outside APFS checkers, built from pinned sources (GPL, used only to check our images, never shipped):
+      # without them the apfsck and apfs-fuse tests would have nothing to check with
+      - name: Build apfsck and apfs-fuse
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq cmake fuse3 libfuse3-dev zlib1g-dev libbz2-dev
+          cd "$RUNNER_TEMP"
+          fetch() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "https://github.com/$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+          fetch apfsprogs linux-apfs/apfsprogs b9c4cb404f88ffab6c4f260bbab29a8fb4784907
+          git -C apfsprogs apply "$GITHUB_WORKSPACE/tools/apfsck/type8.patch"  # apfsck rejects type 8 forks without it
+          make -s -C apfsprogs/apfsck
+          fetch apfs-fuse sgan81/apfs-fuse 66b86bd525e8cb90f9012543be89b1f092b75cf3
+          git -C apfs-fuse submodule update -q --init --depth 1
+          cmake -S apfs-fuse -B apfs-fuse/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-include cstdint" > /dev/null
+          cmake --build apfs-fuse/build --target apfs-fuse -j"$(nproc)" > /dev/null
+          echo "APFSCK=$RUNNER_TEMP/apfsprogs/apfsck/apfsck" >> "$GITHUB_ENV"
+          echo "APFS_FUSE=$RUNNER_TEMP/apfs-fuse/build/apfs-fuse" >> "$GITHUB_ENV"
+      - run: python3 -I tools/ci/host_parts.py run media "$RUNNER_TEMP/media.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-part-media
+          path: ${{ runner.temp }}/media.log
+          if-no-files-found: error
+
+  host-parts:
+    name: Split host tests
+    needs: [updater-tests, media-tests]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: every part passed
+        run: test "${{ needs.updater-tests.result }}" = success && test "${{ needs.media-tests.result }}" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: host-part-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/host-parts
+      - name: the parts together are all the tests
+        run: python3 -I tools/ci/host_parts.py check "$RUNNER_TEMP/host-parts"
 
   flash:
     name: USB flasher (${{ matrix.os }})
