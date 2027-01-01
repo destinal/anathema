@@ -240,7 +240,7 @@ Portable step 70 offers `M27_LAPTOP=1` for battery, lid and backlight. The [plat
 
 **macOS does not sleep in VMware's virtual machines.** Only the screen goes dark.
 
-**Closing the lid does not put a laptop that shows a picture to sleep yet.** The screen goes dark and is locked, and the PC stays on until the battery reaches 3 %, then it shuts down. Shut it down before you put it in a bag. On some laptops the panel only gets dim, or stays lit. None of this has been tried on a real laptop.
+**Don't count on the lid.** Where macOS can sleep, closing the lid puts it to sleep; seen in a virtual machine only. Where it cannot (Sleep is greyed out in the Apple menu), the screen goes dark and is locked, and the PC stays on until the battery reaches 3 %, then it shuts down. Shut it down before you put it in a bag. On some laptops the panel only gets dim, or stays lit. None of this has been tried on a real laptop.
 
 ### CPU
 
