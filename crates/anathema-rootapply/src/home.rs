@@ -16,6 +16,10 @@ const fn f(path: &'static str, mode: u32, localized: bool) -> Folder {
 /// The home itself. Every account is in the group staff, so others can enter it, but only reach what is open below:
 /// Public, and nothing else.
 pub const HOME_MODE: u32 = 0o750;
+/// The font service only watches folders that are there when it starts at login: without this one a font copied there by
+/// hand shows after the next login. Accounts added later get theirs from [`TEMPLATE_FONTS`].
+pub const FONTS: &str = "Library/Fonts";
+pub const TEMPLATE_FONTS: &str = "Library/User Template/Non_localized/Library/Fonts";
 pub const HOME_FOLDERS: &[Folder] = &[
     f("Desktop", 0o700, true),
     f("Documents", 0o700, true),
@@ -27,6 +31,7 @@ pub const HOME_FOLDERS: &[Folder] = &[
     f("Library/Containers", 0o700, false),
     f("Library/Daemon Containers", 0o700, false),
     f("Library/Favorites", 0o700, true),
+    f(FONTS, 0o700, false),
     f("Library/Group Containers", 0o700, false),
     f("Library/Input Methods", 0o700, true),
     f("Library/Preferences", 0o700, false),

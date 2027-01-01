@@ -458,6 +458,10 @@ fn applies_like_apply_sh() {
     // the first account and the folder new accounts are copied from get the same still picture
     for h in ["Users/alice", "Library/User Template/Non_localized"] {
         assert_eq!(fs::read(tree.join(h).join("Library/Application Support/com.apple.wallpaper/Store/Index.plist")).unwrap(), b"idx", "{h}");
+        let fonts = tree.join(h).join("Library/Fonts");
+        assert!(fonts.is_dir(), "{h}: a font service that starts without it never looks there");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&fonts).unwrap().permissions()) & 0o7777, 0o700, "{h}");
     }
     assert_eq!(fs::read_link(tree.join(&anathema_rootapply::LOGIN_PICTURE[1..])).unwrap(), Path::new(anathema_rootapply::LOGIN_JPEG));
     let (v, b) = load(&tree.join("Library/Preferences/com.apple.loginwindow.plist"));
