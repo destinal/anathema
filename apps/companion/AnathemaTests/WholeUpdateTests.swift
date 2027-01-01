@@ -132,6 +132,54 @@ import Testing
         #expect(log.restarts == 0 && model.restarting == nil && model.updateStep == .waiting)
     }
 
+    private func refusedAtTheRestart(_ resume: InstallEnd?) async -> (PCModel, Log) {
+        let log = Log()
+        log.placeEnd = .failed(InstallProblem("Almost full.", details: ""))
+        let (model, _, _) = pc(system, log)
+        await look(model)
+        model.startUpdate(model.updates)
+        await until("made") { model.updatesTop == .made }
+        log.resume = resume
+        model.placeUpdate()
+        await until("ended") { log.placed == 1 && model.updatesTop != .installing }
+        return (model, log)
+    }
+
+    /// The page offered "Update All" with its full size again, until the window was opened anew.
+    @Test func afterARefusalThePageShowsWhatIsAlreadyThere() async {
+        let (begun, _) = await refusedAtTheRestart(.paused)
+        await until("paused") { begun.updatesTop == .paused }
+        #expect(begun.facts.updateProblem?.message == "Almost full.")
+        // the network went before the restart: everything is still made
+        let (made, _) = await refusedAtTheRestart(.ready)
+        await until("ready again") { made.updatesTop == .made }
+        #expect(made.facts.updateProblem?.message == "Almost full.")
+    }
+
+    @Test func anOlderEndOfTheHelperDoesNotReplaceWhatWasJustSaid() async {
+        let (model, log) = await refusedAtTheRestart(.failed(InstallProblem("Older.", details: "")))
+        await until("asked") { log.resumed > 0 }
+        #expect(model.facts.updateProblem?.message == "Almost full." && model.updateStep == .waiting)
+    }
+
+    @Test func afterAFailureTheHelperIsAskedAgain() async {
+        var waits = false
+        var other = false
+        let log = Log()
+        log.placeEnd = .failed(InstallProblem("Not finished.", details: ""))
+        let (model, _, _) = pc(system, log) {
+            $0.waitsForRoom = { waits }
+            $0.needsAdministrator = { other }
+        }
+        await look(model)
+        model.startUpdate(model.updates)
+        await until("made") { model.updatesTop == .made }
+        (waits, other) = (true, true)
+        model.placeUpdate()
+        await until("unfinished") { model.updatesTop == .unfinished }
+        #expect(model.facts.updateProblem == nil && model.facts.needsAdministrator)
+    }
+
     @Test func aFullDriveHoldsTheSystemButNotTheApp() async {
         let (model, _, log) = pc(UpdateAnswer(app: app, system: whole, systemChecked: true)) { $0.roomToFree = { _ in 7 } }
         await look(model)
