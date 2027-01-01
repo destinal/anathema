@@ -20,5 +20,9 @@ other->height * 2 == other->pixelsHigh;@1;
 now->width != now->pixelsWide ||@
 || now->height != now->pixelsHigh@
 offered &&@
+return kKeep;@return kRemember;
+offered && !now->isDefault@offered
+now->width * 2 == now->pixelsWide && @
+&& now->height * 2 == now->pixelsHigh)@)
 M
 echo "sharp-default: $n mistakes noticed"

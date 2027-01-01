@@ -30,10 +30,15 @@ int main(void) {
     assert(what(&chosen, 310, 1) == kRemember && what(&chosen, 597, 0) == kRemember);
     // macOS starts it in 2x already (4K), or the user did
     const Shape uhd = {1920, 1080, 3840, 2160, 1};
-    assert(what(&uhd, 344, 1) == kRemember && what(&two, 310, 1) == kRemember);
+    assert(what(&uhd, 344, 1) == kRemember);
+    // 2x that is not the default: kept for this account
+    assert(what(&two, 310, 1) == kKeep && what(&two, 310, 0) == kRemember);
     const Shape half = {2560, 720, 2560, 1440, 1};
     const Shape tall = {1280, 1440, 2560, 1440, 1};
     assert(what(&half, 310, 1) == kRemember && what(&tall, 310, 1) == kRemember);
+    // 2x in one direction only is somebody's choice, nothing to store anew
+    const Shape wider = {2560, 720, 2560, 1440, 0}, taller = {1280, 1440, 2560, 1440, 0};
+    assert(what(&wider, 310, 1) == kRemember && what(&taller, 310, 1) == kRemember);
     puts("sharp-default: ok");
     return 0;
 }

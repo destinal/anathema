@@ -74,11 +74,11 @@ static void display(CGDirectDisplayID d) {
     }
     const int todo = what(&now, CGDisplayScreenSize(d).width, sharp != NULL);
     // remembered first: whatever happens to the switch, it is not tried again
-    if (todo != kLeave && remember(uuid) && todo == kSwitch) {
+    if (todo != kLeave && remember(uuid) && todo != kRemember) {
         CGDisplayConfigRef c;
         CGError e = CGBeginDisplayConfiguration(&c);
         if (!e) {
-            e = CGConfigureDisplayWithDisplayMode(c, d, sharp, NULL);
+            e = CGConfigureDisplayWithDisplayMode(c, d, todo == kKeep ? current : sharp, NULL);
             if (e) CGCancelDisplayConfiguration(c);
             else e = CGCompleteDisplayConfiguration(c, kCGConfigurePermanently);
         }

@@ -1,6 +1,7 @@
 // When anathema-sharp-default picks the sharp size, and when it keeps its hands off. No macOS calls: test.c runs it on Linux.
 
-enum { kLeave, kRemember, kSwitch }; // nothing | never look at this display again | the same, then pick the sharp size
+// nothing | never look at this display again | the same, then pick the sharp size | the same, then store the size it has
+enum { kLeave, kRemember, kSwitch, kKeep };
 
 typedef struct {
     unsigned width, height;        // points of a mode
@@ -25,6 +26,9 @@ static int sharpOf(const Shape *now, const Shape *other) {
 }
 
 static int what(const Shape *now, double mmWide, int offered) {
+    // The sharp size, and not as macOS's default. In a new account that is mostly the login window's choice handed on to
+    // the session, which macOS has not stored for the account: after a restart it came up at 1x (seen 2027-01-01).
+    if (offered && !now->isDefault && now->width * 2 == now->pixelsWide && now->height * 2 == now->pixelsHigh) return kKeep;
     // not macOS's default: somebody chose this size. Already 2x (or any scaled size): it is readable or wanted so.
     if (!now->isDefault || now->width != now->pixelsWide || now->height != now->pixelsHigh) return kRemember;
     // not remembered: a driver may offer the sharp size only after an update
