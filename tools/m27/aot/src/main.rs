@@ -1211,6 +1211,7 @@ fn real_main() -> Result<(), String> {
         eprintln!("m27aot: {} imports take or return std::string, converted between the arm and x86_64 layouts: {strs:?}", strs.len());
     }
     let p = cfg::Program::build(&m);
+    bridge::note_this(&p, &m.imports);
     tm.mark("cfg");
     let mut open = 0;
     for (n, c) in callsites::swift_calls(&m, &p) {

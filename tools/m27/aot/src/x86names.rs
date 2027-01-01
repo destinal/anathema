@@ -7,6 +7,16 @@
 //! (whose inode is an ino_t) have the same split (the SDK's libapr-1.tbd: the six `$INODE64` exports).
 
 const ALIASES: &[(&str, &str)] = &[
+    // a va_list is a `char *` on arm64 and a struct on x86_64, and a C++ name spells it: unbound, these jumped to 0
+    ("__ZN11CCLogStream4logvE16CCStreamLogLevelyPKcPc", "__ZN11CCLogStream4logvE16CCStreamLogLevelyPKcP13__va_list_tag"),
+    ("__ZN23IO80211SkywalkInterface12vlogDebugBPFEyPKcPc", "__ZN23IO80211SkywalkInterface12vlogDebugBPFEyPKcP13__va_list_tag"),
+    ("__ZN23IO80211SkywalkInterface9vlogDebugEyPKcPc", "__ZN23IO80211SkywalkInterface9vlogDebugEyPKcP13__va_list_tag"),
+    ("__ZN23IO80211VirtualInterface12vlogDebugBPFEyPKcPc", "__ZN23IO80211VirtualInterface12vlogDebugBPFEyPKcP13__va_list_tag"),
+    ("__ZN23IO80211VirtualInterface9vlogDebugEyPKcPc", "__ZN23IO80211VirtualInterface9vlogDebugEyPKcP13__va_list_tag"),
+    ("__ZThn80_N23IO80211SkywalkInterface12vlogDebugBPFEyPKcPc", "__ZThn80_N23IO80211SkywalkInterface12vlogDebugBPFEyPKcP13__va_list_tag"),
+    ("__ZThn80_N23IO80211SkywalkInterface9vlogDebugEyPKcPc", "__ZThn80_N23IO80211SkywalkInterface9vlogDebugEyPKcP13__va_list_tag"),
+    ("__ZThn80_N23IO80211VirtualInterface12vlogDebugBPFEyPKcPc", "__ZThn80_N23IO80211VirtualInterface12vlogDebugBPFEyPKcP13__va_list_tag"),
+    ("__ZThn80_N23IO80211VirtualInterface9vlogDebugEyPKcPc", "__ZThn80_N23IO80211VirtualInterface9vlogDebugEyPKcP13__va_list_tag"),
     ("___opendir2", "___opendir2$INODE64"),
     ("__dyld_lazy_load", "_aot_dyld_lazy_load"), // rt/aot_rt.c: a library this macOS lacks
     ("__readdir_unlocked", "__readdir_unlocked$INODE64"),
@@ -183,6 +193,7 @@ mod tests {
         assert_eq!(super::x86_name("_open"), "_open");
         assert_eq!(super::x86_name("_apr_stat"), "_apr_stat$INODE64");
         assert!(super::LONG_DOUBLE.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(super::x86_name("__ZN11CCLogStream4logvE16CCStreamLogLevelyPKcPc"), "__ZN11CCLogStream4logvE16CCStreamLogLevelyPKcP13__va_list_tag");
         assert_eq!(super::x86_name("_sqrtl"), "_sqrt");
         assert_eq!(super::x86_name("_strtold_l"), "_strtod_l");
         assert_eq!(super::arm_names("_nextafter").collect::<Vec<_>>(), ["_nextafterl", "_nexttoward", "_nexttowardl"]);
