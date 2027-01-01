@@ -15,6 +15,7 @@ pub mod fwcfg;
 pub mod fwvars;
 pub mod hwdump;
 pub mod irq;
+pub mod mac_firmware;
 pub mod macho;
 pub mod macid;
 pub mod panicloop;
