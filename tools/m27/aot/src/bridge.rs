@@ -516,7 +516,7 @@ fn expand(s: &str) -> String {
 fn csig(name: &str) -> Option<String> {
     let Some(&(_, s)) = CSIGS.iter().chain(unproven()).find(|(n, _)| *n == name) else {
         let db = crate::csig_db::CSIG_DB;
-        return db.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| db[i].1.to_string()).or_else(|| iorpc_sig(name));
+        return db.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| db[i].1.to_string()).or_else(|| iorpc_sig(name)).or_else(|| crate::libcxx::facet_sig(name));
     };
     Some(expand(s))
 }
@@ -889,6 +889,16 @@ const TAKES_VA_LIST: &[(&str, usize)] = &[
     ("CFStringAppendFormatAndArguments", 3),
     ("CFStringCreateWithFormatAndArguments", 3),
     ("NSLogv", 1),
+    // CoreCapture's and IO80211's (DriverKit): `this` is argument 0. Bound to their x86_64 names by x86names.rs
+    ("_ZN11CCLogStream4logvE16CCStreamLogLevelyPKcPc", 4),
+    ("_ZN23IO80211SkywalkInterface12vlogDebugBPFEyPKcPc", 3),
+    ("_ZN23IO80211SkywalkInterface9vlogDebugEyPKcPc", 3),
+    ("_ZN23IO80211VirtualInterface12vlogDebugBPFEyPKcPc", 3),
+    ("_ZN23IO80211VirtualInterface9vlogDebugEyPKcPc", 3),
+    ("_ZThn80_N23IO80211SkywalkInterface12vlogDebugBPFEyPKcPc", 3),
+    ("_ZThn80_N23IO80211SkywalkInterface9vlogDebugEyPKcPc", 3),
+    ("_ZThn80_N23IO80211VirtualInterface12vlogDebugBPFEyPKcPc", 3),
+    ("_ZThn80_N23IO80211VirtualInterface9vlogDebugEyPKcPc", 3),
     ("__vsnprintf_chk", 5),
     ("__vsprintf_chk", 4),
     // libplatform's private printf (launchd's logger formats every line with _simple_vsnprintf)
@@ -1362,6 +1372,23 @@ pub fn note_imports<'a>(names: impl IntoIterator<Item = &'a str>) {
     CLASSES.write().unwrap().extend(found);
 }
 
+/// Variadic C++ imports with a qualified name that take no `this`: static members and namespace functions.
+static NO_THIS: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+/// The name of a variadic C++ import tells its parameters, but not whether `this` comes before them: its calls do
+/// (callsites::registers_of), which set one register more for a member. Before anything is classified.
+pub fn note_this(p: &crate::cfg::Program, imports: &[crate::macho::Import]) {
+    let nested = |i: usize| crate::itanium::variadic(&imports[i].name).filter(|v| v.nested && v.fixed < 8);
+    if !(0..imports.len()).any(|i| nested(i).is_some()) {
+        return;
+    }
+    for (i, n) in crate::callsites::registers_of(p, &|i| nested(i).is_some()) {
+        if nested(i).is_some_and(|v| n == v.fixed) {
+            NO_THIS.write().unwrap().insert(imports[i].name.clone());
+        }
+    }
+}
+
 type SwiftLayout = Option<&'static [(u16, u16, u16)]>;
 /// with the registers that hold a reference the two processors number differently (swift_sig::references)
 static SWIFT_LAYOUTS: std::sync::RwLock<std::collections::BTreeMap<String, (SwiftLayout, u32)>> =
@@ -1607,6 +1634,13 @@ pub fn classify(name: &str) -> Kind {
         }
         return Kind::VaInt(n as usize);
     }
+    if let Some(v) = crate::itanium::variadic(name) {
+        let n = v.fixed + (v.nested && !NO_THIS.read().unwrap().contains(name)) as usize;
+        return match v.format {
+            Some(flavor) => Kind::VaFmt(n, n - 1, flavor),
+            None => Kind::VaInt(n),
+        };
+    }
     Kind::Generic
 }
 
@@ -1769,6 +1803,11 @@ pub(crate) fn icsig_entries(m: &crate::macho::Macho) -> Vec<(String, String)> {
     for &(n, _) in CSIGS.iter().chain(unproven()).chain(crate::csig_db::CSIG_DB.iter()) {
         if let Some(e) = csig(n) {
             out.insert(n.into(), e);
+        }
+    }
+    for n in crate::libcxx::facet_names(m) {
+        if let Some(e) = csig(&n) {
+            out.insert(n, e);
         }
     }
     out.into_iter().collect()
@@ -2377,6 +2416,8 @@ mod va_tests {
         assert!(matches!(classify("_vsnprintf"), Kind::VaListFmt(3, 0)));
         assert!(matches!(classify("_vsscanf_l"), Kind::VaListFmt(3, 4)));
         assert!(matches!(classify("_NSLogv"), Kind::VaListFmt(1, 1)));
+        assert!(matches!(classify("__ZN11CCLogStream4logvE16CCStreamLogLevelyPKcPc"), Kind::TakesVaList(4)));
+        assert!(matches!(classify("__ZThn80_N23IO80211SkywalkInterface9vlogDebugEyPKcPc"), Kind::TakesVaList(3)));
         assert!(matches!(classify("_vwprintf"), Kind::VaListFmt(1, 5)));
         assert!(matches!(classify("_sscanf"), Kind::VaFmtVia(2, "vsscanf", 4)));
         assert!(matches!(classify("_printf"), Kind::VaFmtVia(1, "vprintf", 0)));
@@ -2409,6 +2450,62 @@ mod va_tests {
         assert!(matches!(classify("_ASL_LOG"), Kind::VaFmt(2, 1, 0)));
         assert!(emit(&[(0, "_IMInsertIntsToXPCDictionary".into())]).1.contains("aot_call_pairs(c, (u64)t_0, 2, 0)"));
     }
+    /// What 27.3's programs import of this kind and the tables did not know: all of it went through the generic bridge, which
+    /// leaves the variable arguments on the stack.
+    #[test]
+    fn variadic_imports_without_a_table() {
+        // (name, fixed arguments with `this`, format flavor); the format is the last fixed one
+        for (name, n, f) in [
+            ("__Z12IO80211PrintP11CCLogStream16CCStreamLogLevelyjPcmmPKcz", 8, 0),
+            ("__Z17PKLocalizedStringP8NSStringS0_z", 2, 1),
+            ("__Z24PKLocalizedAquamanStringP8NSStringS0_z", 2, 1),
+            ("__Z24PKLocalizedFeatureStringP8NSString19PKFeatureIdentifierS0_z", 3, 1),
+            ("__Z24PKLocalizedPaymentStringP8NSStringS0_z", 2, 1),
+            ("__Z27PKLocalizedCredentialStringP8NSStringS0_z", 2, 1),
+            ("__Z28PKLocalizedPeerPaymentStringP8NSStringS0_z", 2, 1),
+            ("__Z28PKLocalizedVirtualCardStringP8NSStringS0_z", 2, 1),
+            ("__Z29PKLocalizedAppleBalanceStringP8NSStringS0_z", 2, 1),
+            ("__Z30PKLocalizedPaymentOffersStringP8NSStringS0_z", 2, 1),
+            ("__Z31PKLocalizedMerchantTokensStringP8NSStringS0_z", 2, 1),
+            ("__Z35PKLocalizedPeerPaymentReceiptStringP8NSStringS0_z", 2, 1),
+            ("__Z36PKLocalizedShareableCredentialStringP8NSStringS0_z", 2, 1),
+            ("__Z37PKLocalizedPeerPaymentRecurringStringP8NSStringS0_z", 2, 1),
+            ("__Z39PKPassLocalizedStringForStateWithFormatP8NSStringP19PKSecureElementPass25PKPaymentApplicationStateS0_z", 4, 1),
+            ("__Z41PKLocalizedRemoteNetworkPaymentHostStringP8NSStringS0_z", 2, 1),
+            ("__ZN11CCLogStream10logAlertIfEyPKcz", 3, 0),
+            ("__ZN11CCLogStream11logNoticeIfEyPKcz", 3, 0),
+            ("__ZN11CCLogStream12logEmergencyEPKcz", 2, 0),
+            ("__ZN11CCLogStream3logE16CCStreamLogLevelPKcz", 3, 0),
+            ("__ZN11CCLogStream5logIfE16CCStreamLogLevelyPKcz", 4, 0),
+            ("__ZN11CCLogStream7logCritEPKcz", 2, 0),
+            ("__ZN11CCLogStream7logInfoEPKcz", 2, 0),
+            ("__ZN11CCLogStream7logWarnEPKcz", 2, 0),
+            ("__ZN11CCLogStream8logAlertEPKcz", 2, 0),
+            ("__ZN11CCLogStream8logDebugEPKcz", 2, 0),
+            ("__ZN11CCLogStream9logCritIfEyPKcz", 3, 0),
+            ("__ZN11CCLogStream9logInfoIfEyPKcz", 3, 0),
+            ("__ZN11CCLogStream9logNoticeEPKcz", 2, 0),
+            ("__ZN11CCLogStream9logWarnIfEyPKcz", 3, 0),
+            ("__ZN15CCFaultReporter11reportFaultEjPKcjS1_P12OSDictionaryiS1_z", 8, 0),
+            ("__ZN17IO80211Controller10logLQMToCCEPKcz", 2, 0),
+            ("__ZN23IO80211VirtualInterface8logDebugEPKcz", 2, 0),
+        ] {
+            assert!(matches!(classify(name), Kind::VaFmt(k, i, g) if (k, i, g) == (n, n - 1, f)), "{name}");
+        }
+        for (name, n, f) in [("_io80211_os_log", 1, 0), ("_IOLog", 1, 0), ("_BIO_printf", 2, 0), ("_archive_set_error", 3, 0), ("_KeychainAddFormatted", 2, 2)] {
+            assert!(matches!(classify(name), Kind::VaFmt(k, i, g) if (k, i, g) == (n, n - 1, f)), "{name}");
+        }
+        assert!(matches!(classify("_TSUCheckedClassAndProtocolCast"), Kind::VaInt(3)));
+        assert!(matches!(classify("_xo_emit"), Kind::VaInt(1)));
+        // no format: pointers and integers; a thunk is the function it leads to; the same name not variadic
+        assert!(matches!(classify("__Z3sumiz"), Kind::VaInt(1)));
+        assert!(matches!(classify("__ZThn80_N1A3logEyPKcz"), Kind::VaFmt(3, 2, 0)));
+        assert!(matches!(classify("__ZN1A3logEyPKc"), Kind::Generic));
+        // a static member or a namespace's function, as its calls showed
+        NO_THIS.write().unwrap().insert("__ZN2ns3logEiPKcz".into());
+        assert!(matches!(classify("__ZN2ns3logEiPKcz"), Kind::VaFmt(2, 1, 0)));
+    }
+
     #[test]
     fn sandbox_checks() {
         // launchd gates every bootstrap lookup on these; the audit token is a 32-byte struct by reference on arm64

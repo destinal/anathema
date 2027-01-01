@@ -1211,6 +1211,7 @@ fn real_main() -> Result<(), String> {
         eprintln!("m27aot: {} imports take or return std::string, converted between the arm and x86_64 layouts: {strs:?}", strs.len());
     }
     let p = cfg::Program::build(&m);
+    bridge::note_this(&p, &m.imports);
     tm.mark("cfg");
     let mut open = 0;
     for (n, c) in callsites::swift_calls(&m, &p) {
@@ -1290,6 +1291,12 @@ fn real_main() -> Result<(), String> {
         }
         mtypes.extend(rpc);
     }
+    // the program's own number and money facets, called by libc++ (libcxx.rs)
+    let facets = libcxx::facet_entries(&m, |a| p.entry_of.contains_key(&a));
+    if !facets.is_empty() {
+        eprintln!("m27aot: {} functions of the program's own locale facets return a string to native code", facets.len());
+    }
+    mtypes.extend(facets);
     let typed = |s: &u64| mtypes.get(s).is_some_and(|enc| objc::needs_typed(enc));
 
     // Lift.
@@ -1577,20 +1584,6 @@ fn real_main() -> Result<(), String> {
         files.push(work.join("dkit.c"));
     }
     let mut inc_dir = rtdir.clone();
-    // a missing compiler only matters if something is left to compile (the Cranelift backend needs none)
-    let mut cc_missing = None;
-    let portable_cc = if portable {
-        match find_cc() {
-            Ok(c) => Some(c),
-            Err(e) if backend == "cranelift" => {
-                cc_missing = Some(e);
-                None
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        None
-    };
     let mut rt_prebuilt: Vec<PathBuf> = vec![];
     if portable {
         // --rt-objs, else M27AOT_RT_OBJS, else rt/ beside this program (an installed m27aot), else the source tree's prebuilt/
@@ -1681,9 +1674,9 @@ fn real_main() -> Result<(), String> {
         });
         eprintln!("m27aot: glue made without a C compiler ({} bridges, {} generic)", imps.len() + hinted.len() - g.generic.len(), g.generic.len());
     }
-    if let (Some(e), false) = (&cc_missing, files.is_empty()) {
-        return Err(e.clone());
-    }
+    // Looked for only when something is left to compile (the Cranelift backend leaves nothing): on a Mac without
+    // developer tools `clang` is Apple's placeholder, and starting it opens a window that says the tools are missing.
+    let portable_cc = if portable && !files.is_empty() { Some(find_cc()?) } else { None };
     tm.mark("gen");
     // Compile in parallel.
     eprintln!("m27aot: compiling {} files with {jobs} jobs", files.len());

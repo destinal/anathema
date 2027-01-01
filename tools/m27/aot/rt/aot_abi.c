@@ -30,6 +30,8 @@ typedef struct aty {
     u8 nleaf;
     u8 bad;   /* bit 0: could not be classified (opaque struct, union with floats...); bit 1: more than MAXLEAF
                * members, which only matters while the type is small enough to travel in registers */
+    u8 ld;    /* a long double: a double on arm64, an x87 value on x86_64's stack */
+    u8 str;   /* a pointer to a libc++ string of characters this wide, which the callee only reads */
     leaf l[MAXLEAF];
 } aty;
 
@@ -40,6 +42,7 @@ typedef struct asig {
     aty args[MAXARG];
     int variadic;
     int swift_indirect; /* Swift indirect result: arm x8 -> x86 rax (encoding prefix '>') */
+    int str; /* the result is a libc++ string of characters this wide ({astr=, {awstr=): its layout is converted too */
 } asig;
 
 /* ---------- encoding parser ---------- */
@@ -104,6 +107,9 @@ static u16 add_bits(aty *t, u16 off, unsigned bits) {
     return (u16)(off + n);
 }
 
+/* The size of the characters of a type libcxx.rs names as a string, else 0. */
+static u8 str_width(const char *enc) { return !strncmp(enc, "{astr=", 6) ? 1 : !strncmp(enc, "{awstr=", 7) ? 4 : 0; }
+
 static const char *parse_type(const char *p, aty *t) {
     memset(t, 0, sizeof *t);
     p = skip_quals(p);
@@ -119,6 +125,7 @@ static const char *parse_type(const char *p, aty *t) {
     case 'Q': t->kind = K_INT; t->size = t->align = 8; break;
     case 'f': t->kind = K_FLOAT; t->size = t->align = 4; break;
     case 'd': case 'D': t->kind = K_DOUBLE; t->size = t->align = 8; break;
+    case 'e': t->kind = K_DOUBLE; t->size = t->align = 8; t->ld = 1; break; /* libcxx.rs's; @encode writes D */
     case 'v': t->kind = K_VOID; break;
     /* not @encode's, which writes nothing at all for a vector: m27aot's own signatures (Z in the header tables, w in
      * bridge.rs; simd_float4x4 is {?=ZZZZ}: v0..v3 on arm64, memory on x86_64) and vec_fix */
@@ -132,6 +139,7 @@ static const char *parse_type(const char *p, aty *t) {
         else if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
         break;
     case '^': {
+        t->str = str_width(p);
         aty dummy;
         if (*p == '?') p++;
         else p = parse_type(p, &dummy);
@@ -253,6 +261,7 @@ static void vec_fix(aty *t, int size) {
 /* Method encoding: ret, then args, each followed by an offset. */
 static int parse_sig(const char *enc, asig *s) {
     memset(s, 0, sizeof *s);
+    s->str = str_width(enc);
     const char *p = parse_type(enc, &s->ret);
     int total = atoi(p), prev = 0;
     p = skip_digits(p);
@@ -275,6 +284,9 @@ static int parse_sig(const char *enc, asig *s) {
     for (int i = 0; i < s->nargs; i++) if (ty_unusable(&s->args[i])) return -1;
     return 0;
 }
+
+static void aot_alt_to_std(const u64 *a, u64 *x, unsigned w);
+static void aot_std_to_alt(const u64 *x, u64 *a, unsigned w);
 
 /* ---------- classification ---------- */
 
@@ -496,6 +508,17 @@ typedef struct xcur {
 } xcur;
 
 static void x86_put(xframe *f, xcur *x, const aty *t, const u8 *buf) {
+    if (t->ld) {
+        double d;
+        memcpy(&d, buf, 8);
+        long double v = d;
+        if (x->cap && x->nstk + 3 > x->cap) { aot_err("m27aot: typed call stack arguments overflow\n"); abort(); }
+        if (x->nstk & 1) x->stk[x->nstk++] = 0;
+        memset(&x->stk[x->nstk], 0, 16);
+        memcpy(&x->stk[x->nstk], &v, 10);
+        x->nstk += 2;
+        return;
+    }
     if (is_vec(t) && x->fp < 8) { memcpy(&f->xmm[x->fp++], buf, 16); return; }
     u8 cls[2];
     int n = x86_classes(t, cls);
@@ -591,8 +614,15 @@ static void call_typed_va(cpu_t *c, u64 target, u64 stret_target, const asig *s,
         f.gpr[x.gp++] = (u64)retbuf;
         if (stret_target) target = stret_target;
     }
-    for (int i = 0; i < s->nargs; i++)
-        x86_put(&f, &x, &s->args[i], argp[i]);
+    u64 str[3], *strp = str; /* no signature has two */
+    for (int i = 0; i < s->nargs; i++) {
+        const u8 *arg = argp[i];
+        if (s->args[i].str) {
+            aot_alt_to_std(*(const u64 *const *)arg, str, s->args[i].str);
+            arg = (const u8 *)&strp;
+        }
+        x86_put(&f, &x, &s->args[i], arg);
+    }
     const u64 *va = (const u64 *)((a.nsaa + 7) & ~7ull);
     for (int i = 0; i < nva && x.nstk + 3 <= XSTK; i++) {
         char k = kinds ? kinds[i] : 'i';
@@ -635,6 +665,7 @@ static void call_typed_va(cpu_t *c, u64 target, u64 stret_target, const asig *s,
             memcpy(retbuf + i * 8, &w, 8);
         }
     }
+    if (s->str) aot_std_to_alt((u64 *)retbuf, (u64 *)retbuf, (unsigned)s->str);
     arm_set_ret(c, &s->ret, retbuf, x8);
 }
 
@@ -1711,6 +1742,11 @@ void aot_enter_typed_c(eframe *f) {
     } else if (mem) {
         u8 fk;
         if (hfa(&s->ret, &fk)) arm_get_ret(c, &s->ret, (u8 *)sret, 0); /* HFA > 16 bytes: v0..v3 on arm, memory on x86 */
+        if (s->str) {
+            u64 a[3];
+            memcpy(a, (void *)sret, sizeof a);
+            aot_alt_to_std(a, (u64 *)sret, (unsigned)s->str);
+        }
         f->orax = sret;
     } else if (is_vec(&s->ret)) {
         f->oxmm[0] = c->v[0];
@@ -1742,7 +1778,8 @@ void aot_enter_typed_c(eframe *f) {
  * (cap: the size of the allocation, which libc++ keeps even). Both keep at most 22 characters in place, so a string
  * converts either way without allocating: a long one hands over its buffer. Arm code builds its strings inline, so a
  * C++ library function that takes one gets the alternate layout unless the bridge converts it (CoreLocationAgent:
- * a long message name read as a short string of pointer bytes, a nil key, an uncaught exception; KNOWN-ISSUES C3). */
+ * a long message name read as a short string of pointer bytes, a nil key, an uncaught exception; KNOWN-ISSUES C3).
+ * w: the size of a character. A short wstring has its characters at byte 0 or byte 4, at most 4 of them. */
 typedef struct { u64 w[3], arm; } aot_xstr;
 
 int aot_peek(u64 a, void *buf, u64 n) {
@@ -1783,7 +1820,7 @@ static int aot_alt_kind(u64 p, u64 w[3]) {
         if (!b[i]) return 0;
     return n ? 2 : 1;
 }
-static void aot_alt_to_std(const u64 *a, u64 *x) {
+static void aot_alt_to_std(const u64 *a, u64 *x, unsigned w) {
     if (a[2] >> 63) {
         x[0] = (a[2] & ~(1ull << 63)) | 1, x[1] = a[1], x[2] = a[0];
         return;
@@ -1792,9 +1829,9 @@ static void aot_alt_to_std(const u64 *a, u64 *x) {
     unsigned n = ((const unsigned char *)a)[23];
     memset(x, 0, 24);
     b[0] = (unsigned char)(n << 1);
-    memcpy(b + 1, a, n);
+    memcpy(b + w, a, n * w);
 }
-static void aot_std_to_alt(const u64 *x, u64 *a) {
+static void aot_std_to_alt(const u64 *x, u64 *a, unsigned w) {
     if (x[0] & 1) {
         u64 d = x[2], n = x[1], cap = x[0] & ~1ull;
         a[0] = d, a[1] = n, a[2] = cap | (1ull << 63);
@@ -1803,8 +1840,8 @@ static void aot_std_to_alt(const u64 *x, u64 *a) {
     const unsigned char *b = (const unsigned char *)x;
     unsigned char t[24] = {0};
     unsigned n = b[0] >> 1;
-    if (n > 22) n = 22;
-    memcpy(t, b + 1, n);
+    if (n > 23 / w - 1) n = 23 / w - 1;
+    memcpy(t, b + w, n * w);
     t[23] = (unsigned char)n;
     memcpy(a, t, 24);
 }
@@ -1815,7 +1852,7 @@ void aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s) {
     u64 p = c->x[reg], a[3];
     s->arm = 0;
     if (!aot_alt_kind(p, a)) return;
-    aot_alt_to_std(a, s->w);
+    aot_alt_to_std(a, s->w, 1);
     s->arm = p;
     c->x[reg] = (u64)s->w;
 }
@@ -1831,7 +1868,7 @@ u32 aot_xstr_static(cpu_t *c, u32 reg) {
  * it into a new buffer (freeing the old one) or moved the buffer out: the caller's string takes what the copy holds
  * now. A `const std::string &` was only read. */
 void aot_xstr_out(aot_xstr *s, int back) {
-    if (s->arm && back) aot_std_to_alt(s->w, (u64 *)s->arm);
+    if (s->arm && back) aot_std_to_alt(s->w, (u64 *)s->arm, 1);
 }
 
 /* A `const std::string &` the callee returned: an alternate-layout view of it, one per string address (the caller
@@ -1850,7 +1887,7 @@ u64 aot_xstr_ret(u64 s) {
         k = aot_xret_next++ % AOT_XRET;
         aot_xret[k].key = s;
     }
-    aot_std_to_alt((const u64 *)s, aot_xret[k].a);
+    aot_std_to_alt((const u64 *)s, aot_xret[k].a, 1);
     u64 r = (u64)aot_xret[k].a;
     __atomic_clear(&aot_xret_lock, __ATOMIC_RELEASE);
     return r;

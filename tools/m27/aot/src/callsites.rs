@@ -272,6 +272,28 @@ pub fn cut_calls(p: &Program, given: &dyn Fn(Option<usize>, u64) -> Option<u32>,
     out
 }
 
+/// How many of x0..x7 the callers of the imports `which` says yes to set since the call before, counted to the highest:
+/// the most any call shows. A caller that passes on its own arguments shows fewer than there are.
+pub fn registers_of(p: &Program, which: &dyn Fn(usize) -> bool) -> std::collections::BTreeMap<usize, usize> {
+    let mut out: std::collections::BTreeMap<usize, usize> = Default::default();
+    let mut w = vec![];
+    for (&a, (_, ins)) in &p.insns {
+        if matches!(ins, Insn::Br { .. } | Insn::B { .. }) {
+            continue; // the import's own stub, or a tail call
+        }
+        if let Some(i) = callee(p, a).filter(|&i| which(i)) {
+            w.clear();
+            for b in before(p, a, 400) {
+                writes(&p.insns[&b].1, &mut w);
+            }
+            let n = w.iter().filter(|&&r| r < 8).map(|&r| r as usize + 1).max().unwrap_or(0);
+            let e = out.entry(i).or_default();
+            *e = n.max(*e);
+        }
+    }
+    out
+}
+
 /// What a call to an import shows about arguments the generic bridge's register-by-register mapping cannot carry. Only the
 /// callee's signature decides (bridge.rs CSIGS), so these are candidates for one, found at the call (`--dump-boundary-calls`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1058,6 +1080,23 @@ mod tests {
         // locals at [sp] before some of the calls only, and a buffer whose address is passed
         assert_eq!(calls(&[VARIADIC, PLAIN]), []);
         assert_eq!(calls(&[&[0xf900_03e8, 0x9100_03e0]]), []);
+    }
+
+    #[test]
+    fn the_registers_set_before_a_call_are_counted() {
+        let most = |calls: &[&[u32]]| {
+            let mut code = vec![];
+            for b in calls {
+                code.extend(b.iter().chain(&[ADRP_X9, LDR_X9, BLR_X9]));
+            }
+            code.push(RET);
+            registers_of(&Program::build(&image(&code)), &|_| true).into_values().collect::<Vec<_>>()
+        };
+        const X0: u32 = 0xd280_0000; // mov x0, #0, and the next ones
+        assert_eq!(most(&[&[X0, X0 + 1]]), [2]);
+        // what is set for one call is gone after it; the fullest call counts
+        assert_eq!(most(&[&[X0, X0 + 1, X0 + 2], &[X0]]), [3]);
+        assert_eq!(most(&[&[X0], &[X0 + 2]]), [3]);
     }
 
     #[test]

@@ -609,9 +609,8 @@ impl D<'_> {
     }
 }
 
-/// The function's name and its parameter types; None for a name this does not read to its end.
-fn function(name: &str) -> Option<(Name, Option<Ty>, Vec<Ty>)> {
-    let n = name.strip_prefix("__Z").or_else(|| name.strip_prefix("_Z"))?;
+/// The function's name from `n` (without `_Z`), and the reader standing behind it.
+fn named(n: &str) -> Option<(D<'_>, Name)> {
     let mut d = D { s: n.as_bytes(), i: 0, subs: vec![], targs: vec![] };
     let f = match d.at(0)? {
         b'N' => d.nested(true)?,
@@ -619,6 +618,12 @@ fn function(name: &str) -> Option<(Name, Option<Ty>, Vec<Ty>)> {
         b'S' if d.at(1)? == b't' => d.unscoped(true)?,
         _ => return None,
     };
+    Some((d, f))
+}
+
+/// The function's name and its parameter types; None for a name this does not read to its end.
+fn function(name: &str) -> Option<(Name, Option<Ty>, Vec<Ty>)> {
+    let (mut d, f) = named(name.strip_prefix("__Z").or_else(|| name.strip_prefix("_Z"))?)?;
     let ret = if f.template && !f.ctor_dtor { Some(d.ty()?.1) } else { None };
     let mut params = vec![];
     while d.i < d.s.len() {
@@ -685,6 +690,47 @@ pub fn string_args(name: &str, is_class: &dyn Fn(&str) -> bool) -> Option<StrSig
         return None;
     }
     Some(StrSig { args, ret_ref, maybe_static: !f.member && f.prefix.is_some() })
+}
+
+/// What the name of a variadic C++ function says about it (the parameter list ends in `z`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Variadic {
+    /// general registers the parameters before the `...` take, without `this`
+    pub fixed: usize,
+    /// the last of them, when its type can be a format: 0 a C string, 1 an NSString or CFString
+    pub format: Option<u8>,
+    /// a qualified name: a member with `this` in x0, or else a static member or a namespace's function
+    pub nested: bool,
+}
+
+/// The `...` of C++ function `name`; None when it has none, or a parameter before it that is no general register. A class
+/// by value is taken for an enum, which is what it nearly always is here.
+pub fn variadic(name: &str) -> Option<Variadic> {
+    let n = name.strip_prefix("__Z").or_else(|| name.strip_prefix("_Z")).filter(|n| n.ends_with('z'))?;
+    // a thunk for a second base: `Thn80_` and the function's own name
+    let n = match n.strip_prefix("Th") {
+        Some(t) => &t[t.find('_')? + 1..],
+        None => n,
+    };
+    let (mut d, f) = named(n)?;
+    if f.template && !f.ctor_dtor {
+        d.ty()?;
+    }
+    let (mut fixed, mut last) = (0, String::new());
+    while d.i + 1 < d.s.len() {
+        let (k, t) = d.ty()?;
+        if !matches!(t, Ty::Gpr | Ty::Func | Ty::Class(_)) {
+            return None;
+        }
+        fixed += 1;
+        last = k;
+    }
+    let format = match last.as_str() {
+        "PKc" | "Pc" => Some(0),
+        "PNSString" | "PK__CFString" => Some(1),
+        _ => None,
+    };
+    (d.i + 1 == d.s.len()).then_some(Variadic { fixed, format, nested: f.prefix.is_some() })
 }
 
 #[cfg(test)]
