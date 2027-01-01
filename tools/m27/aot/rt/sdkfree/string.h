@@ -35,7 +35,13 @@ char *strtok(char *, const char *);
 #define memcpy(d, s, n) __builtin___memcpy_chk(d, s, n, __builtin_object_size(d, 0))
 #define memmove(d, s, n) __builtin___memmove_chk(d, s, n, __builtin_object_size(d, 0))
 #define memset(d, c, n) __builtin___memset_chk(d, c, n, __builtin_object_size(d, 0))
+#if __has_builtin(__builtin___strlcpy_chk)
 #define strlcpy(d, s, n) __builtin___strlcpy_chk(d, s, n, __builtin_object_size(d, 0))
+#else /* clang 18 (Ubuntu 24.04) doesn't know that builtin: the same choice by hand */
+size_t __strlcpy_chk(char *, const char *, size_t, size_t);
+#define strlcpy(d, s, n) \
+    (__builtin_object_size(d, 0) == (size_t)-1 ? strlcpy(d, s, n) : __strlcpy_chk(d, s, n, __builtin_object_size(d, 0)))
+#endif
 #endif
 #ifdef __cplusplus
 }
