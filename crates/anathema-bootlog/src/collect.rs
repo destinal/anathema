@@ -40,6 +40,8 @@ fn sample(mut read: impl FnMut(&str, &[&str]) -> io::Result<Vec<u8>>) -> String 
     for (program, args) in [
         ("/sbin/dmesg", &[][..]),
         ("/usr/bin/uptime", &[]),
+        // "unproven" or "lost" above 0: the permission service did not answer when an app wanted the user's folders
+        ("/usr/sbin/sysctl", &["security.mac.sandbox.ask"]),
         ("/bin/ps", &["-A", "-r", "-c", "-o", "pid,pcpu,comm"]),
         ("/bin/launchctl", &["list"]),
         ("/usr/bin/log", &["show", "--last", "20s", "--style", "compact", "--predicate",
