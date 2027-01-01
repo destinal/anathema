@@ -1001,6 +1001,9 @@ impl Applier {
         let s = "/Library/User Template/Non_localized/Library/Application Support/com.apple.wallpaper/Store";
         self.t.mkdir_p(s)?;
         self.t.write_bytes(&format!("{s}/Index.plist"), &idx, 0o644, 0, Some(0))?;
+        let s = format!("/{}", home::TEMPLATE_FONTS);
+        self.t.mkdir_p(&s)?;
+        self.t.chmod(&s, 0o700);
         self.helper_dir()?;
         for (np, text) in [("/Library/Anathema/anathema-wallpaper.js", WALLPAPER_JS), ("/System/Library/LaunchAgents/net.summyt.anathema.wallpaper.plist", WALLPAPER_PLIST)] {
             self.t.write_bytes(np, text.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;

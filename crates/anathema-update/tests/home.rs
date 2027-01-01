@@ -1,6 +1,6 @@
 #![cfg(unix)]
 //! The repair of a home made by an older installer, in a temp folder as the user who runs the test.
-use anathema_update::home::{repair, repair_all, repair_once};
+use anathema_update::home::{repair, repair_all, repair_once, template_fonts};
 use anathema_update::state::Paths;
 use std::cell::Cell;
 use std::fs;
@@ -148,6 +148,50 @@ fn runs_once_and_says_so() {
     chmod(&h.join("Pictures"), 0o755);
     repair_once(&paths, uid(), &home_of);
     assert_eq!((mode(&h), mode(h.join("Pictures")), asked.get()), (0o755, 0o755, 1));
+}
+
+/// An account repaired before the Fonts folder was one of ours gets it once, and nothing else changes.
+#[test]
+fn a_home_repaired_earlier_gets_the_fonts_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let h = old_home(t.path());
+    dir(&t.path().join("Library/Anathema"), 0o755);
+    let paths = Paths::new(t.path());
+    let home_of = |_| Some("/Users/ada".to_string());
+    fs::write(paths.home_repaired(uid()), b"1\n").unwrap();
+    repair_once(&paths, uid(), &home_of);
+    let fonts = h.join("Library/Fonts");
+    assert_eq!(
+        (mode(&fonts), mode(&h), mode(h.join("Library"))),
+        (0o700, 0o755, 0o755)
+    );
+    assert!(!h.join("Pictures").exists());
+    // taken away again: their choice
+    fs::remove_dir(&fonts).unwrap();
+    repair_once(&paths, uid(), &home_of);
+    assert!(!fonts.exists());
+    // one that is there keeps its mode
+    dir(&fonts, 0o755);
+    fs::write(paths.home_repaired(uid()), b"1\n").unwrap();
+    repair_once(&paths, uid(), &home_of);
+    assert_eq!(mode(&fonts), 0o755);
+}
+
+#[test]
+fn the_template_for_later_accounts_gets_it_too() {
+    let t = tempfile::tempdir().unwrap();
+    let paths = Paths::new(t.path());
+    let fonts = t
+        .path()
+        .join("Library/User Template/Non_localized/Library/Fonts");
+    template_fonts(&paths);
+    assert!(!fonts.exists());
+    dir(fonts.parent().unwrap(), 0o755);
+    template_fonts(&paths);
+    assert_eq!(mode(&fonts), 0o700);
+    chmod(&fonts, 0o755);
+    template_fonts(&paths);
+    assert_eq!(mode(&fonts), 0o755);
 }
 
 /// Accounts are found by the folders they own in /Users, and each has a mark of its own.

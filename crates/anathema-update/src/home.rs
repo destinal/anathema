@@ -7,13 +7,13 @@
 //! nothing below these folders is looked at.
 
 use crate::state::{log_line, write_atomic, Paths};
-use anathema_rootapply::home::{Folder, HOME_FOLDERS, HOME_MODE};
+use anathema_rootapply::home::{Folder, FONTS, HOME_FOLDERS, HOME_MODE, TEMPLATE_FONTS};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
 /// The account the installer made; people's accounts count up from it, macOS's own are below.
@@ -202,6 +202,38 @@ pub fn repair(users: &Path, name: &str, uid: u32) -> Result<Report> {
     Ok(r)
 }
 
+/// Makes ~/Library/Fonts where it is missing; one that is there stays as it is.
+fn add_fonts(users: &Path, name: &str, uid: u32) -> Result<bool> {
+    let home = open_at(&File::open(users)?, &cstr(name)?, dir_flags(), 0)?;
+    if home.metadata()?.uid() != uid || walk(&home, "Library")?.metadata()?.uid() != uid {
+        return Err(Error::other("it belongs to someone else"));
+    }
+    match walk(&home, FONTS) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        d => return d.map(|_| false),
+    }
+    let f = HOME_FOLDERS
+        .iter()
+        .find(|f| f.path == FONTS)
+        .ok_or(ErrorKind::NotFound)?;
+    create(&home, f, uid).map(|_| true)
+}
+
+/// The folder accounts added later are copied from gets it too, on a disk installed without.
+pub fn template_fonts(paths: &Paths) {
+    let dir = paths.root().join(TEMPLATE_FONTS);
+    // no template of ours to add to
+    if !dir.parent().is_some_and(Path::is_dir) {
+        return;
+    }
+    let made = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    if let Err(e) = made {
+        if e.kind() != ErrorKind::AlreadyExists {
+            log_line(paths, &format!("could not make {}: {e}", dir.display()));
+        }
+    }
+}
+
 /// Runs [`repair_once`] for every account from `first` up that owns a folder in /Users.
 pub fn repair_all(paths: &Paths, first: u32, home_of: &dyn Fn(u32) -> Option<String>) {
     let Ok(dir) = std::fs::read_dir(paths.users()) else { return };
@@ -212,19 +244,44 @@ pub fn repair_all(paths: &Paths, first: u32, home_of: &dyn Fn(u32) -> Option<Str
     }
 }
 
-/// Runs [`repair`] on an account's home unless that account's has been done. `home_of` gives an account's home.
+/// Runs [`repair`] on an account's home unless that account's has been done. `home_of` gives an account's home. The mark
+/// says how far: "1" is a repair from before [`add_fonts`], which such an account gets alone.
 pub fn repair_once(paths: &Paths, uid: u32, home_of: &dyn Fn(u32) -> Option<String>) {
     let marker = paths.home_repaired(uid);
-    if marker.exists() {
+    let done = std::fs::read(&marker).ok();
+    if done.as_deref().is_some_and(|d| d != b"1\n") {
         return;
     }
     // without an account (or before directory services answer) the next start tries again
     let Some(home) = home_of(uid) else { return };
     let Some(name) = home.strip_prefix("/Users/").filter(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('.') && !n.eq_ignore_ascii_case("Shared")) else {
         log_line(paths, &format!("home rights: account {uid} has no home of its own in /Users, left alone"));
-        let _ = write_atomic(&marker, b"1\n", 0o644);
+        let _ = write_atomic(&marker, b"2\n", 0o644);
         return;
     };
+    let mark = |m: &[u8]| {
+        if let Err(e) = write_atomic(&marker, m, 0o644) {
+            log_line(paths, &format!("could not write {}: {e}", marker.display()));
+        }
+    };
+    let fonts = || match add_fonts(&paths.users(), name, uid) {
+        Ok(made) => {
+            if made {
+                log_line(paths, &format!("home of {name}: ~/{FONTS} made"));
+            }
+            true
+        }
+        Err(e) => {
+            log_line(paths, &format!("home of {name}: ~/{FONTS}: {e}"));
+            false
+        }
+    };
+    if done.is_some() {
+        if fonts() {
+            mark(b"2\n");
+        }
+        return;
+    }
     match repair(&paths.users(), name, uid) {
         Ok(r) => {
             let what = if r.changed.is_empty() { "nothing to change".to_string() } else { r.changed.join(", ") };
@@ -234,9 +291,7 @@ pub fn repair_once(paths: &Paths, uid: u32, home_of: &dyn Fn(u32) -> Option<Stri
             }
             // Library is the one that matters: with it open, try again at the next start
             if !r.failed.iter().any(|f| f.starts_with("~/Library:")) {
-                if let Err(e) = write_atomic(&marker, b"1\n", 0o644) {
-                    log_line(paths, &format!("could not write {}: {e}", marker.display()));
-                }
+                mark(if fonts() { b"2\n" } else { b"1\n" });
             }
         }
         Err(e) => log_line(paths, &format!("home rights of {name}: {e}")),

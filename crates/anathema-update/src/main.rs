@@ -102,6 +102,7 @@ fn main() {
     #[cfg(unix)]
     if root == std::path::Path::new("/") {
         use anathema_update::{home, state::Paths, wrongcache};
+        home::template_fonts(&Paths::new(&root));
         home::repair_all(&Paths::new(&root), home::FIRST_UID, &home::home_of);
         wrongcache::clear_all(&Paths::new(&root), wrongcache::f16c(), home::FIRST_UID, &home::home_of);
     }

@@ -8,7 +8,7 @@
 //! default owner is 0:0, so only non-root owners need entries.
 use crate::plist::Value;
 use crate::plist_io::{dict_remove, dict_set, parse_any, write_any};
-use anathema_rootapply::home::{HOME_FOLDERS, HOME_MODE};
+use anathema_rootapply::home::{HOME_FOLDERS, HOME_MODE, TEMPLATE_FONTS};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{Map, Value as J};
 use std::fs;
@@ -1155,6 +1155,8 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     // macOS copies this folder into every new home: without it a later account gets the moving wallpaper, which needs a
     // GPU and stays white here
     t.put("Library/User Template/Non_localized/Library/Application Support/com.apple.wallpaper/Store/Index.plist", &still, 0o644)?;
+    t.mkdir(TEMPLATE_FONTS)?;
+    t.set(TEMPLATE_FONTS, None, None, Some(0o700));
     // and the job that gives Settings the picture's name and preview, once per account at login
     t.mkdir("Library/Anathema")?;
     t.set("Library/Anathema", Some(0), Some(0), Some(0o755));
@@ -1498,6 +1500,7 @@ mod tests {
             ("Users/ada/Library/Containers", 0o700),
             ("Users/ada/Library/Application Support", 0o755),
             ("Users/ada/Documents", 0o700),
+            ("Users/ada/Library/Fonts", 0o700),
             ("Users/ada/Pictures", 0o700),
             ("Users/ada/Public", 0o755),
             ("Users/ada/Public/Drop Box", 0o733),
