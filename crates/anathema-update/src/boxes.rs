@@ -12,7 +12,7 @@
 //! It runs as root inside a folder the person controls: every step goes from an open folder to the next name without
 //! following links. Every change is a rename of something whole, so after a power cut the next start goes on.
 
-use crate::home::{cstr, dir_flags, open_at, walk};
+use crate::home::{cstr, dir_flags, open_at, walk, way, way_flags};
 use crate::macho;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
@@ -236,7 +236,7 @@ fn names(d: &File) -> Result<Vec<CString>> {
     }
 }
 
-fn rename_new(a: &File, an: &CStr, b: &File, bn: &CStr) -> Result<()> {
+pub(crate) fn rename_new(a: &File, an: &CStr, b: &File, bn: &CStr) -> Result<()> {
     // SAFETY: open folders and NUL terminated names
     #[cfg(target_os = "macos")]
     let r = unsafe { libc::renameatx_np(a.as_raw_fd(), an.as_ptr(), b.as_raw_fd(), bn.as_ptr(), libc::RENAME_EXCL) } as i64;
@@ -327,7 +327,7 @@ fn make(home: &File, path: &str) -> Result<File> {
 /// one place anyway (macOS links most of Library out of a box).
 fn parent(home: &File, path: &str) -> Result<Option<(File, String)>> {
     let (d, n) = path.rsplit_once('/').unwrap_or(("", path));
-    let d = if d.is_empty() { home.try_clone() } else { walk(home, d) };
+    let d = if d.is_empty() { home.try_clone() } else { way(home, d) };
     match d {
         Ok(d) => Ok(Some((d, n.into()))),
         Err(e) if e.kind() == ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => Ok(None),
@@ -490,7 +490,7 @@ impl Mover<'_> {
             let c = cstr(n)?;
             match kind(&at, &c)? {
                 None => return Ok(false),
-                Some(Kind::Dir) => at = open_at(&at, &c, dir_flags(), 0)?,
+                Some(Kind::Dir) => at = open_at(&at, &c, way_flags(), 0)?,
                 Some(_) => return Ok(true),
             }
         }

@@ -312,3 +312,28 @@ fn settings_come_along_and_the_newer_ones_come_back() {
     h.into_boxes(None, false, "");
     assert_eq!(h.read(inside), "its own");
 }
+
+/// Where macOS asks before a program reads Documents, the helper can't be asked about and is refused: on every start it found
+/// nothing out about the books there, and tried again. Going through the folder is allowed, as it is here.
+#[test]
+fn documents_are_gone_through_not_read() {
+    // SAFETY: no arguments, no failure
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root may read everything here
+    }
+    const BOOKS: &str = "Documents/BKLibrary/list.sqlite";
+    const BOOKS_IN: &str = "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary/list.sqlite";
+    for books in [false, true] {
+        let h = Home::new();
+        h.write("Documents/letter.txt", "dear");
+        if books {
+            h.write(BOOKS, "my books");
+        }
+        fs::set_permissions(h.at("Documents"), fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(File::open(h.at("Documents")).is_err());
+        let whole = h.into_boxes(None, true, "").0;
+        fs::set_permissions(h.at("Documents"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(whole, Some(true), "{:?}", h.said.borrow());
+        assert_eq!(h.read(BOOKS_IN), if books { "my books" } else { "-" });
+    }
+}

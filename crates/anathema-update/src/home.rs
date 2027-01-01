@@ -6,6 +6,7 @@
 //! following links. A mode is changed only where it is exactly what our installer set, nothing else is touched, and
 //! nothing below these folders is looked at.
 
+use crate::boxes::rename_new;
 use crate::state::{log_line, write_atomic, Paths};
 use anathema_rootapply::home::{Folder, FONTS, HOME_FOLDERS, HOME_MODE, TEMPLATE_FONTS};
 use std::collections::BTreeSet;
@@ -30,6 +31,22 @@ const RESTORED: &[&str] = &["Desktop", "Documents", "Downloads", "Movies", "Musi
 
 pub(crate) fn dir_flags() -> i32 {
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+}
+
+/// To open a folder only to go on from it to a name in it. Where macOS asks the user before a program reads Documents, Desktop or
+/// Downloads, one that can't ask, as this helper, is refused when it opens them for reading, but not for this.
+pub(crate) fn way_flags() -> i32 {
+    #[cfg(target_os = "macos")]
+    const WAY: i32 = libc::O_SEARCH;
+    #[cfg(not(target_os = "macos"))]
+    const WAY: i32 = libc::O_PATH | libc::O_DIRECTORY;
+    WAY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+}
+
+/// To open a folder whose owner and rights are looked at or changed, never what is in it. The same as [`way_flags`] on macOS;
+/// Linux, where only the tests run, can't change a folder opened like that.
+fn rights_flags() -> i32 {
+    if cfg!(target_os = "macos") { way_flags() } else { dir_flags() }
 }
 
 pub(crate) fn open_at(dir: &File, name: &CStr, flags: i32, mode: u32) -> Result<File> {
@@ -61,22 +78,54 @@ pub(crate) fn cstr(s: &str) -> Result<CString> {
 }
 
 /// Opens `path` below `home`, one name at a time.
-pub(crate) fn walk(home: &File, path: &str) -> Result<File> {
+fn walk_as(home: &File, path: &str, flags: i32) -> Result<File> {
+    let (way, last) = path.rsplit_once('/').unwrap_or(("", path));
     let mut at = home.try_clone()?;
-    for name in path.split('/') {
-        at = open_at(&at, &cstr(name)?, dir_flags(), 0)?;
+    for name in way.split('/').filter(|n| !n.is_empty()) {
+        at = open_at(&at, &cstr(name)?, way_flags(), 0)?;
     }
-    Ok(at)
+    open_at(&at, &cstr(last)?, flags, 0)
 }
 
-/// Makes a folder of a new home. It stays root's and closed until it is complete.
-fn create(home: &File, f: &Folder, uid: u32) -> Result<File> {
-    let gid = home.metadata()?.gid();
+/// The folder `path` below `home`, open for reading.
+pub(crate) fn walk(home: &File, path: &str) -> Result<File> {
+    walk_as(home, path, dir_flags())
+}
+
+/// The folder `path` below `home`, only to go on from it.
+pub(crate) fn way(home: &File, path: &str) -> Result<File> {
+    walk_as(home, path, way_flags())
+}
+
+/// Makes a folder of a new home. It is made complete under another name first: under its own, macOS may refuse to hand
+/// Documents, Desktop or Downloads over to the user, and a folder that stays root's locks them out.
+fn create(home: &File, f: &Folder, uid: u32) -> Result<()> {
     let (parent, name) = f.path.rsplit_once('/').unwrap_or(("", f.path));
-    let parent = if parent.is_empty() { home.try_clone()? } else { walk(home, parent)? };
-    let name = cstr(name)?;
+    let parent = if parent.is_empty() { home.try_clone()? } else { way(home, parent)? };
+    let part = cstr(&format!(".anathema-new-{name}"))?;
+    // left from a start that was cut short
+    unmake(&parent, &part);
+    let done = fill(&parent, &part, f, home.metadata()?.gid(), uid).and_then(|()| rename_new(&parent, &part, &parent, &cstr(name)?));
+    if done.is_err() {
+        unmake(&parent, &part);
+    }
+    done
+}
+
+/// Takes away what [`fill`] makes and nothing else: a folder somebody put something into stays.
+fn unmake(parent: &File, name: &CStr) {
+    if let Ok(d) = open_at(parent, name, way_flags(), 0) {
+        // SAFETY: open folders and NUL terminated names
+        unsafe {
+            libc::unlinkat(d.as_raw_fd(), c".localized".as_ptr(), 0);
+            libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+        }
+    }
+}
+
+fn fill(parent: &File, name: &CStr, f: &Folder, gid: u32, uid: u32) -> Result<()> {
     check(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) })?;
-    let d = open_at(&parent, &name, dir_flags(), 0)?;
+    let d = open_at(parent, name, rights_flags(), 0)?;
     if f.localized {
         let l = open_at(&d, c".localized", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644)?;
         set_mode(&l, 0o644)?;
@@ -84,7 +133,8 @@ fn create(home: &File, f: &Folder, uid: u32) -> Result<File> {
     }
     check(unsafe { libc::fchown(d.as_raw_fd(), uid, gid) })?;
     set_mode(&d, f.mode)?;
-    Ok(d)
+    acl::add(&d, f.path, uid)?;
+    Ok(())
 }
 
 /// The access control lists of a new home: nobody deletes the standard folders by accident, and what others drop into
@@ -164,10 +214,9 @@ pub fn repair(users: &Path, name: &str, uid: u32) -> Result<Report> {
     }
     for f in HOME_FOLDERS {
         let one = || -> Result<Option<String>> {
-            let d = match walk(&home, f.path) {
+            let d = match walk_as(&home, f.path, rights_flags()) {
                 Err(e) if e.kind() == ErrorKind::NotFound && RESTORED.contains(&f.path) => {
-                    let d = create(&home, f, uid)?;
-                    acl::add(&d, f.path, uid)?;
+                    create(&home, f, uid)?;
                     return Ok(Some(format!("~/{} made", f.path)));
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),

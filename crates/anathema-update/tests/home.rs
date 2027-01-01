@@ -263,3 +263,21 @@ fn the_access_control_lists_are_a_new_homes() {
     let drop = format!("1: user:{} allow list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,writesecurity,chown,file_inherit,directory_inherit", me.trim());
     assert_eq!(acl(&h.join("Public/Drop Box")), [keep.to_string(), drop]);
 }
+
+/// A folder appears under its name only when it is complete; what a cut left is used up, what isn't ours is left alone.
+#[test]
+fn a_missing_folder_is_made_beside_its_place() {
+    let t = tempfile::tempdir().unwrap();
+    let h = old_home(t.path());
+    dir(&h.join(".anathema-new-Movies"), 0o700);
+    fs::write(h.join(".anathema-new-Movies/.localized"), b"").unwrap();
+    dir(&h.join(".anathema-new-Music"), 0o700);
+    fs::write(h.join(".anathema-new-Music/song"), b"la").unwrap();
+    let r = repair(&t.path().join("Users"), "ada", uid()).unwrap();
+    assert_eq!(r.failed.len(), 1, "{r:?}");
+    assert!(r.failed[0].starts_with("~/Music: "), "{r:?}");
+    assert_eq!(mode(h.join("Movies")), 0o700);
+    assert!(h.join("Movies/.localized").is_file() && !h.join(".anathema-new-Movies").exists());
+    assert_eq!(fs::read(h.join(".anathema-new-Music/song")).unwrap(), b"la");
+    assert!(!h.join("Music").exists());
+}
