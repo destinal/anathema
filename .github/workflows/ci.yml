@@ -209,6 +209,8 @@ jobs:
       # nothing here runs on Windows any more: the media tools are linux/macOS build-machine code
       - run: cargo test -p anathema-media
         if: runner.os != 'Windows'
+      - run: cargo test --locked -p anathema-core
+        if: runner.os == 'Linux'
       - run: cargo test -p anathema-kc
         if: runner.os != 'Windows'
       - run: cargo test -p anathema-xboot
