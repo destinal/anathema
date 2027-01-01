@@ -516,7 +516,7 @@ fn expand(s: &str) -> String {
 fn csig(name: &str) -> Option<String> {
     let Some(&(_, s)) = CSIGS.iter().chain(unproven()).find(|(n, _)| *n == name) else {
         let db = crate::csig_db::CSIG_DB;
-        return db.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| db[i].1.to_string()).or_else(|| iorpc_sig(name));
+        return db.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| db[i].1.to_string()).or_else(|| iorpc_sig(name)).or_else(|| crate::libcxx::facet_sig(name));
     };
     Some(expand(s))
 }
@@ -1803,6 +1803,11 @@ pub(crate) fn icsig_entries(m: &crate::macho::Macho) -> Vec<(String, String)> {
     for &(n, _) in CSIGS.iter().chain(unproven()).chain(crate::csig_db::CSIG_DB.iter()) {
         if let Some(e) = csig(n) {
             out.insert(n.into(), e);
+        }
+    }
+    for n in crate::libcxx::facet_names(m) {
+        if let Some(e) = csig(&n) {
+            out.insert(n, e);
         }
     }
     out.into_iter().collect()

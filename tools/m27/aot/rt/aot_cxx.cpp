@@ -220,18 +220,47 @@ static error_code aot_fix_ec(error_code e) {
     return error_code(e.value(), system_category());
   return e;
 }
+// `ec == std::errc::...` asks these two through the vtable. The dylib's set al alone, arm code tests the whole register:
+// two different errors could compare equal.
+extern "C" aot_u64 aot_cat_equiv_cond(const error_category *c, int ev, const error_condition &d) __asm__(
+    "__ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE");
+aot_u64 aot_cat_equiv_cond(const error_category *c, int ev, const error_condition &d) {
+  return c->default_error_condition(ev) == d ? 1 : 0;
+}
+extern "C" aot_u64 aot_cat_equiv_code(const error_category *c, const error_code &code, int cond) __asm__(
+    "__ZNKSt3__114error_category10equivalentERKNS_10error_codeEi");
+aot_u64 aot_cat_equiv_code(const error_category *c, const error_code &code, int cond) {
+  error_code e = aot_fix_ec(code);
+  return *c == e.category() && e.value() == cond ? 1 : 0;
+}
+// A method that returns a string, of a class of arm code: the result's address goes in x8, which aot_enter takes from
+// rax. A plain virtual call puts it first and every argument one place late.
+extern "C" int aot_is_entry(aot_u64 target);
+extern "C" void aot_call_x8(const void *self, long long arg, void *fn, void *result) __asm__("_aot_call_x8");
+__asm__(R"(
+	.section __TEXT,__text,regular,pure_instructions
+	.private_extern _aot_call_x8
+_aot_call_x8:
+	movq %rcx, %rax
+	jmpq *%rdx
+)");
 // A category's message in our layout. The dylib's code calls message() and takes its layout, so whatever builds a
 // message from an error_code (error_code::message, the system_error constructors) is here: ours answer in our layout,
-// the dylib's other categories (iostream, future) in theirs.
+// the dylib's other categories (iostream, future) in theirs, and one the program defines is arm code (LLVM's have the
+// texts of its errors: llvm-nm crashed on every file that is no object file).
 static string aot_message(const error_category &c, int ev) {
   static const error_category *io = &aot_dylib_cat("_ZNSt3__117iostream_categoryEv");
   static const error_category *fu = &aot_dylib_cat("_ZNSt3__115future_categoryEv");
   error_code e = aot_fix_ec(error_code(ev, c));
+  void *slot = (*(void *const *const *)&e.category())[6]; // message
+  alignas(8) unsigned char r[24];
+  if (aot_is_entry((aot_u64)slot)) {
+    aot_call_x8(&e.category(), ev, slot, r);
+    return std::move(*(string *)r);
+  }
   if (&e.category() != io && &e.category() != fu)
     return e.category().message(ev);
-  alignas(8) unsigned char r[24];
-  auto m = (void (*)(void *, const error_category *, int))(*(void *const *const *)&e.category())[6]; // message
-  m(r, &e.category(), ev);
+  ((void (*)(void *, const error_category *, int))slot)(r, &e.category(), ev);
   return aot_from_x86(r);
 }
 string error_code::message() const { return aot_message(category(), value()); }
