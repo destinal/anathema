@@ -33,7 +33,7 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(model.kind.smallPicture).resizable().scaledToFit().frame(width: 40, height: 34).accessibilityHidden(true)
+                Image(nsImage: model.kind.smallPicture).resizable().scaledToFit().frame(width: 40, height: 34).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(model.name).font(.headline)
                     Text(model.headline).font(.subheadline).foregroundStyle(.secondary)

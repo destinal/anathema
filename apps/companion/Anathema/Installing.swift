@@ -140,10 +140,6 @@ extension RealSource {
             // not when the person quit meanwhile: then no app opens
             if more, end == .relaunch, !Installing.quitWaits { notes.goOn(at: .now) }
             await finish(end, on: model)
-            // what was begun of a whole update is still there
-            if app, model.facts.updateProblem != nil { await resumeWhole(model) }
-            // the drive may have been filled since the look
-            if !app, model.facts.updateProblem != nil, measureRoom(model) { await resumeWhole(model) }
         }
     }
 
@@ -192,7 +188,10 @@ extension RealSource {
         let end = await installing.resume(version) { step in await MainActor.run { Self.show(step, of: .system, on: model) } }
         // the person may have started something meanwhile
         switch model.updateStep {
-        case .waiting, .making: if let end { await finish(end, on: model) }
+        case .waiting, .making:
+            // still waiting: the helper only repeats how an earlier try ended, and what was just said is newer
+            if case .failed = end, model.updateStep == .waiting, model.facts.updateProblem != nil { return }
+            if let end { await finish(end, on: model) }
         default: break
         }
     }
@@ -277,16 +276,31 @@ extension RealSource {
         model.updating = []
         model.facts.updateProblem = problem
         quitIfItWaited()
+        await askAgain(model)
+    }
+
+    /// A try that ended badly may leave new files already made, or a helper that waits for room. Ask as a window that has
+    /// just opened does, or the page offers what a newly opened one wouldn't.
+    private func askAgain(_ model: PCModel) async {
+        readHelper(model)
+        // the top of the page says this one itself
+        if model.facts.waitsForRoom { model.facts.updateProblem = nil }
+        measureRoom(model)
+        await resumeWhole(model)
+    }
+
+    private func readHelper(_ model: PCModel) {
+        model.facts.earlier = installing.ready() ? installing.earlier() : nil
+        model.facts.earlierHasOwnPasswords = installing.earlierHasOwnPasswords()
+        model.facts.needsAdministrator = installing.ready() && installing.needsAdministrator()
+        model.facts.waitsForRoom = installing.waitsForRoom()
     }
 
     private func quitIfItWaited() { if Installing.workDone() { installing.quitNow() } }
 
     /// What the helper did while the app was closed.
     func showWhatHappened(_ model: PCModel) {
-        model.facts.earlier = installing.ready() ? installing.earlier() : nil
-        model.facts.earlierHasOwnPasswords = installing.earlierHasOwnPasswords()
-        model.facts.needsAdministrator = installing.ready() && installing.needsAdministrator()
-        model.facts.waitsForRoom = installing.waitsForRoom()
+        readHelper(model)
         switch installing.lastResult() {
         case .restartWaiting:
             if model.updateStep == .waiting { model.updateStep = .ready }
