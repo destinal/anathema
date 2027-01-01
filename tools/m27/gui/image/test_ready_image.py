@@ -53,18 +53,20 @@ class ReleaseRefusal(unittest.TestCase):
                 self.assertEqual((r.returncode, "went on" in r.stdout, "TEST build" in r.stderr), (rc, rc == 0, rc == 1), r.stderr)
 
     def test_the_update_kit_checks_both_cores_before_it_writes(self):
-        for bad in (None, "bin", "tools"):
+        for bad in (None, "bin", "tools", "m27aot"):
             with tempfile.TemporaryDirectory() as d:
                 for n in ("bin", "tools", "assets", "rt", "kdk"):
                     Path(d, n).mkdir()
                 for n in ("bin", "tools"):
                     Path(d, n, "anathema-core").write_bytes(CORE + (ready.MAGIC if n == bad else b""))
+                    Path(d, n, "m27aot").write_bytes(b"" if bad == "m27aot" else b"/cranelift-codegen-0/")
                 for n in ("disk", "notes"):
                     Path(d, n).touch()
                 o = {"new": "disk", "old": "disk", "notes": "notes", "out": "out", **{n: n for n in ("bin", "tools", "assets", "rt", "kdk")}}
                 r = subprocess.run([sys.executable, HERE / "../../../release/make-kit.py", *(x for k, v in o.items() for x in (f"--{k}", f"{d}/{v}")),
                                     "--version", "0", "--source", "x", "--test"], capture_output=True, text=True)
-                self.assertEqual("TEST build" in r.stderr, bad is not None, r.stderr)
+                self.assertEqual("TEST build" in r.stderr, bad in ("bin", "tools"), r.stderr)
+                self.assertEqual("can't translate on a Mac" in r.stderr, bad == "m27aot", r.stderr)
                 self.assertEqual(Path(d, "out/input.json").exists(), bad is None, r.stderr)   # it stops later, at the empty disk
                 self.assertEqual(Path(d, "out").exists(), bad is None)
 
