@@ -913,6 +913,27 @@ void aot_task_info(cpu_t *c, u64 target) {
     aot_call_generic(c, target);
 }
 
+/* libsandbox's sandbox_check_process_signal_target(audit_token_t requester, int signal, audit_token_t target, int): the
+ * tokens' addresses on arm64, copies on the stack on x86_64. launchd asks it before it stops or restarts a job for
+ * somebody, and for kickstart -k it asks nothing else: a wrong 0 lets any user restart root's services. The answer comes
+ * from the Sandbox kext, and an AnathemaSandbox that does not decide this (or none) says 0 to everybody. So only one
+ * that says it does (security.mac.sandbox.signal_target = 1) is asked; without it the answer is 1, no. */
+void aot_signal_target(cpu_t *c, u64 target) {
+    typedef struct { u32 val[8]; } token;
+    int on = 0;
+    size_t n = sizeof on;
+    if (sysctlbyname("security.mac.sandbox.signal_target", &on, &n, NULL, 0) || n != sizeof on || on != 1) {
+        c->x[0] = 1;
+        return;
+    }
+    if (aot_is_entry(target)) { /* a translated libsandbox asks the same kext */
+        aot_call_generic(c, target);
+        return;
+    }
+    int r = ((int (*)(token, int, token, int))target)(*(token *)c->x[0], (int)c->x[1], *(token *)c->x[2], (int)c->x[3]);
+    c->x[0] = (u64)(u32)r;
+}
+
 /* thread_get_state with arm64's flavors, which mean other things to an x86_64 kernel (6 is x86_EXCEPTION_STATE64: a
  * sampler read its 4 words as registers). The registers are the thread's arm ones as last stored, with sp in the stack
  * aot_pthread_stack reports; pc is the real one. */

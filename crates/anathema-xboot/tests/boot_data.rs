@@ -520,6 +520,43 @@ fn stick_scripts_check_the_amfi_takeover() {
     assert!(!portable.contains("no AnathemaAMFI ($KEXT_HOW)"), "70-stick-portable.sh goes on without a kext compiler");
 }
 
+/// Who may stop a job is decided by two halves: launchd's bridge (aot_signal_target) asks, AnathemaSandbox answers. The
+/// bridge without the kext's half refuses every stop, and a kext that says it decides but lacks a rule would let too much
+/// through. So a tree with the first must have all of the second, in the files and in the commit this tree pins: both move
+/// in one commit.
+#[test]
+fn launchds_stop_question_has_its_kext() {
+    if !include_str!("../../../tools/m27/aot/rt/aot_rt.c").contains("void aot_signal_target(") {
+        return;
+    }
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let whole = |s: &str, from: &str| {
+        for rule in [
+            "SYSCTL_INT(_security_mac_sandbox, OID_AUTO, signal_target,", // says that it decides
+            "if (anx_call2_is_signal(a, op)) return anx_signal_target(arg);",
+            "static int anx_apple_program(", // Apple's folders
+            "anx_proc_names_profile(r)",     // rules not known: no
+            "\"another program by now\"",
+        ] {
+            assert!(s.contains(rule), "launchd asks who may stop a job, and AnathemaSandbox ({from}) lacks: {rule}. Move tools/m27/kext in the same commit");
+        }
+    };
+    let file = format!("{root}/tools/m27/kext/AnathemaSandbox/sandbox.c");
+    whole(&std::fs::read_to_string(file).expect("The drivers are missing (tools/m27/kext is empty). Run: git submodule update --init"), "the files");
+    // the files can be newer than what the commit pins. An unpacked archive has no git: then the files are what counts
+    let git = |dir: &str, args: &[&str]| {
+        let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    if !std::path::Path::new(&format!("{root}/.git")).exists() {
+        return;
+    }
+    let pin = git(root, &["ls-files", "-s", "tools/m27/kext"]).expect("git ls-files");
+    let pin = pin.strip_prefix("160000 ").and_then(|p| p.split_whitespace().next()).expect("tools/m27/kext is no submodule");
+    let pinned = git(&format!("{root}/tools/m27/kext"), &["show", &format!("{pin}:AnathemaSandbox/sandbox.c")]);
+    whole(&pinned.unwrap_or_else(|| panic!("tools/m27/kext: no commit {pin} here. Run: git submodule update --init")), "the pinned commit");
+}
+
 /// The loader refuses a collection without the volume's list, so the stick scripts make none by accident: they ask
 /// config.sh before they build anything, and a stick without a list on purpose carries the loader's argument for it.
 #[test]

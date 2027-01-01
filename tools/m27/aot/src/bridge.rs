@@ -831,6 +831,8 @@ const RT_FN: &[(&str, &str)] = &[
     ("ffi_closure_alloc", "aot_ffi_closure_alloc"),
     ("ffi_prep_cif", "aot_ffi_prep_cif"),
     ("ffi_prep_cif_var", "aot_ffi_prep_cif_var"),
+    // never as a plain prototype: see the function, and the test signal_target_asks_first
+    ("sandbox_check_process_signal_target", "aot_signal_target"),
     ("task_info", "aot_task_info"),
     ("thread_get_state", "aot_thread_get_state"),
 ];
@@ -2504,6 +2506,21 @@ mod va_tests {
         // a static member or a namespace's function, as its calls showed
         NO_THIS.write().unwrap().insert("__ZN2ns3logEiPKcz".into());
         assert!(matches!(classify("__ZN2ns3logEiPKcz"), Kind::VaFmt(2, 1, 0)));
+    }
+
+    /// launchd's question "may this process signal that one": with a plain bridge an AnathemaSandbox that does not decide it
+    /// answered yes to everybody, and `launchctl kickstart -k` let any user restart root's services
+    #[test]
+    fn signal_target_asks_first() {
+        assert!(matches!(classify("_sandbox_check_process_signal_target"), Kind::Rt("aot_signal_target")));
+        assert!(csig("sandbox_check_process_signal_target").is_none());
+        let rt = include_str!("../rt/aot_rt.c");
+        let f = &rt[rt.find("void aot_signal_target(").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        let (ask, no, call) = (f.find("security.mac.sandbox.signal_target"), f.find("c->x[0] = 1;"), f.find("(token, int, token, int))target"));
+        assert!(ask.is_some() && ask < no && no < call, "{f}");
+        // a translated libsandbox is asked behind the same gate
+        assert!(no < f.find("aot_is_entry(target)"), "{f}");
     }
 
     #[test]

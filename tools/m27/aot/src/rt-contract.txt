@@ -139,6 +139,7 @@ aot_rt.c T _aot_pacga
 aot_rt.c T _aot_probe
 aot_rt.c T _aot_pthread_stack
 aot_rt.c T _aot_setjmp_c
+aot_rt.c T _aot_signal_target
 aot_rt.c T _aot_sret_callbacks
 aot_rt.c T _aot_svc
 aot_rt.c T _aot_task_info

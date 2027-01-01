@@ -80,5 +80,5 @@ fi
 mount_apfs -o nobrowse "/dev/$D" $M
 mount | grep -q "^/dev/$D on $M (apfs" || { say "could not mount $D at $M"; exit 1; }
 say "mounted $D at $M${1:+ ($1)}"
-# an mds that is already there has asked too soon
-[ "$1" = early ] || launchctl kickstart -k system/com.apple.metadata.mds >/dev/null 2>&1
+# an mds that is already there has asked too soon: launchd starts it again (kickstart -k is refused for Apple's own services)
+[ "$1" = early ] || killall mds >/dev/null 2>&1
