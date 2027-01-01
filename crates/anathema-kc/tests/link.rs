@@ -586,6 +586,39 @@ fn ehci_gets_its_memory_from_our_helper_and_nobody_else_does() {
     assert!(!out.report.to_string().contains("LEFT OUT"), "{}", out.report);
 }
 
+/// The same functions in AppleUSBEHCI's own class tables: its DMA command inherits prepare, complete and the copy buffer,
+/// and the direct parent's entries are Apple's. Filling in inherited slots must not take the helper out again.
+#[test]
+fn ehci_keeps_our_helper_in_its_class_tables() {
+    let (prepare, complete) = ("__ZN22AppleUSBHostDMACommand7prepareEyybb", "__ZN22AppleUSBHostDMACommand8completeEbb");
+    let (old, meta) = ("__ZN12IODMACommand4freeEv", "__ZN22AppleUSBHostDMACommand10gMetaClassE");
+    let cfg = ehci_set("ehci-tables", vec![], Some(5));
+    let ext = &cfg.ext[0];
+    let mut family = KextSpec { data: vec![0; 0x200], kmod_info_at: Some(0x4100), ..Default::default() };
+    family.exports = anathema_kc::rebind::RULES[0].binds.iter().enumerate().map(|(i, (from, _))| (*from, 0x1000 + 16 * i as u64)).collect();
+    family.exports.extend([(old, 0x1100), ("__ZTV22AppleUSBHostDMACommand", 0x4000), (meta, 0x4040)]);
+    // the parent's table: prepare, complete, its own free
+    for (at, v) in [(0x10, 0x1030u64), (0x18, 0x1040), (0x20, 0x1200)] {
+        family.data[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    family.local_relocs = vec![0x4010, 0x4018, 0x4020];
+    bundle(ext, "Family", "com.test.family", Some(&build_kext(&family)), &[], "");
+    let mut e = KextSpec { imports: ehci_imports(), data: vec![0; 0x200], kmod_info_at: Some(0x4100), ..Default::default() };
+    e.imports.extend([old, meta]);
+    e.locals = vec![("__ZTV22AppleUSBEHCIDMACommand", 0x4000), ("__ZN22AppleUSBEHCIDMACommand10superClassE", 0x4040)];
+    e.ext_relocs = [(0x4010, prepare), (0x4018, complete), (0x4020, old), (0x4040, meta)].iter().map(|(a, n)| (*a, e.import_index(n), 0, 3, false)).collect();
+    let e = build_kext(&e);
+    bundle(ext, "AppleUSBEHCI", EHCI, Some(&e), &["com.test.family"], "");
+    bundle(ext, "Neighbour", "com.test.neighbour", Some(&e), &["com.test.family"], "");
+    let out = link(&cfg).unwrap();
+    let load = |id: &str| map_load(&out.map, id);
+    let slot = |id: &str, a: u64| rd64(&out.xkc, at(load(id), a));
+    assert_eq!(slot(EHCI, 0x4010), load(USB2) + 0x1830, "prepare of AppleUSBEHCI's DMA command");
+    assert_eq!(slot(EHCI, 0x4018), load(USB2) + 0x1840, "complete of AppleUSBEHCI's DMA command");
+    assert_eq!(slot(EHCI, 0x4020), load("com.test.family") + 0x1200, "a slot without a helper still takes the parent's override");
+    assert_eq!(slot("com.test.neighbour", 0x4010), load("com.test.family") + 0x1030, "nobody else gets the helper");
+}
+
 #[test]
 fn ehci_is_left_out_whole_when_it_does_not_fit_the_helper() {
     let mut fewer = ehci_imports();

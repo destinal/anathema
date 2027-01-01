@@ -658,6 +658,8 @@ pub fn link(cfg: &Config) -> Result<Output> {
                     || Some(&want) == ksyms.get("___cxa_pure_virtual")
                     || own_method.iter().any(|m| name.starts_with(m.as_str()))
                     || (entries[ei].bid == "net.summyt.anathema.acpi" && ACPI_DT_SLOTS.iter().any(|(s, _)| s == name))
+                    // bound to one of our helpers on purpose, not for want of a header
+                    || rebind::RULES.iter().any(|r| r.kext == entries[ei].bid && r.target(name).is_some())
                 {
                     continue;
                 }

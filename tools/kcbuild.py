@@ -628,6 +628,9 @@ def main():
                 name = bound.get(own + slot)
                 if name in (None, "___cxa_pure_virtual") or want == pure or name.startswith(("__ZN" + cls, "__ZNK" + cls)):
                     continue
+                # bound to one of our helpers on purpose, not for want of a header
+                if name in REBIND.get(e["bid"], {"binds": {}})["binds"]:
+                    continue
                 if struct.unpack_from("<Q", e["img"], own + slot)[0] != want:
                     struct.pack_into("<Q", e["img"], own + slot, want)
                     count += 1
