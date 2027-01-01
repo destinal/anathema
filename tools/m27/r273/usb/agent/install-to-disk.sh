@@ -371,13 +371,44 @@ log "new volume: $NEW_DEV at $DST uuid $NEW_UUID, ESP $TGT_ESP, container store 
 run /usr/sbin/diskutil enableOwnership "$DST"
 
 # ---------------------------------------------------------------- c. copy the live root
+# what stays off the new disk, as paths from /
+LEFT_OUT="private/var/vm private/var/run private/tmp private/var/folders Volumes dev .fseventsd .Spotlight-V100
+  Library/Anathema/anathema-bootlog Library/LaunchDaemons/com.anathema.bootlog.plist private/var/log/m27-install.log"
+# tar_left_out TAR ARGS...: TAR ARGS of the current folder without LEFT_OUT. The ^ is what keeps a pattern at the top:
+# without it bsdtar leaves out every file or folder of that name at any depth (~/site/dev was lost that way)
+tar_left_out() {
+  _tar=$1; shift
+  for _p in $LEFT_OUT; do set -- "$@" --exclude "^./$_p"; done
+  "$_tar" "$@" .
+}
+# list_folders ROOT: the folders of ROOT's file system that the copy must have
+list_folders() (
+  cd "$1" || exit
+  set --
+  for _p in $LEFT_OUT; do set -- "$@" -path "./$_p" -prune -o; done
+  /usr/bin/find . -xdev "$@" -type d -print 2>/dev/null
+)
+# report_lost ROOT COPY LIST: warn about folders of LIST that ROOT still has and COPY does not
+report_lost() {
+  _n=0
+  while IFS= read -r _d; do
+    if [ ! -d "$2/$_d" ] && [ -d "$1/$_d" ]; then
+      _n=$((_n + 1))
+      [ "$_n" -gt 20 ] || log "WARNING: folder not on the new disk: ${_d#.}"
+    fi
+  done <"$3"
+  [ "$_n" = 0 ] || log "WARNING: $_n folders are missing on the new disk (up to 20 named above); keep the stick and copy them by hand"
+}
 log "copy size: $(/bin/df -k / | /usr/bin/awk 'NR==2{printf "%d", $3/1024}') MiB (approximate, for the progress bar)"
 log "copying / to $DST (tar, this takes a while)"
 if [ "$DRY" = 1 ]; then
-  echo "m27inst: + cd / && /usr/bin/tar --one-file-system -cpf - --no-xattrs --acls --fflags --mac-metadata --numeric-owner --exclude ./private/var/vm ... . | (cd $DST && /usr/bin/tar -xpf - --xattrs --acls --fflags --mac-metadata --numeric-owner)"
+  echo "m27inst: + cd / && /usr/bin/tar --one-file-system -cpf - --no-xattrs --acls --fflags --mac-metadata --numeric-owner --exclude ^./private/var/vm ... . | (cd $DST && /usr/bin/tar -xpf - --xattrs --acls --fflags --mac-metadata --numeric-owner)"
 else
   T=$(/usr/bin/mktemp -d /private/var/tmp/m27cp.XXXXXX) || fail "mktemp"
   /usr/bin/mkfifo "$T/cnt" || fail "mkfifo"
+  # listed before the copy: what a running system adds meanwhile is not counted as lost
+  LIST=$(/usr/bin/mktemp /private/var/tmp/m27ls.XXXXXX) || fail "mktemp"
+  list_folders / >"$LIST"
   /usr/bin/wc -c <"$T/cnt" >"$T/bytes" &
   WCPID=$!
   ( while :; do /bin/sleep 30; echo "m27inst: ... copying, $(/bin/df -k "$DST" | /usr/bin/awk 'NR==2{printf "%d MiB used on target", $3/1024}')"; done ) &
@@ -386,12 +417,7 @@ else
   # --no-xattrs drops nothing: --mac-metadata carries all attributes. Without it they go into the headers twice more, and the
   # unpacking tar stops ("Special header too large") at the 1 MB attributes in ~/Library/Containers, with the drive long erased
   {
-    cd / && /usr/bin/tar --one-file-system -cpf - --no-xattrs --acls --fflags --mac-metadata --numeric-owner \
-      --exclude ./private/var/vm --exclude ./private/var/run --exclude ./private/tmp \
-      --exclude ./private/var/folders --exclude ./Volumes --exclude ./dev \
-      --exclude ./.fseventsd --exclude ./.Spotlight-V100 \
-      --exclude ./Library/Anathema/anathema-bootlog --exclude ./Library/LaunchDaemons/com.anathema.bootlog.plist \
-      --exclude ./private/var/log/m27-install.log .
+    cd / && tar_left_out /usr/bin/tar --one-file-system -cpf - --no-xattrs --acls --fflags --mac-metadata --numeric-owner
     echo $? >"$T/rc1"
   } | /usr/bin/tee "$T/cnt" | {
     cd "$DST" && /usr/bin/tar -xpf - --xattrs --acls --fflags --mac-metadata --numeric-owner
@@ -425,6 +451,10 @@ if [ "$DRY" = 1 ]; then
   echo "m27inst: + leave lines for /System/Volumes/Data out of $DST/private/etc/fstab"
 else
   drop_data_line "$DST/private/etc/fstab" || fail "cannot take the stick's Data volume out of fstab on the copy"
+fi
+if [ "$DRY" = 0 ]; then
+  report_lost / "$DST" "$LIST"
+  /bin/rm -f "$LIST" "$DST$LIST"
 fi
 # the installed system must not start the installer
 run /bin/rm -f "$DST/usr/local/m27/installer-mode"

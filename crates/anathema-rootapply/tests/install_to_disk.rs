@@ -45,6 +45,49 @@ fn the_copy_does_not_name_the_sticks_data_volume() {
     assert!(SCRIPT[copy..].contains("  drop_data_line \"$DST/private/etc/fstab\" || fail "));
 }
 
+/// The script's own copy and check, run on a small tree with the names of the left out folders further down.
+/// Needs bsdtar: the fault was in how it reads a pattern, which GNU tar does differently.
+#[test]
+fn only_the_top_folders_are_left_out_of_the_copy() {
+    let Some(tar) = ["/usr/bin/bsdtar", "/bin/bsdtar"].into_iter().chain(cfg!(target_os = "macos").then_some("/usr/bin/tar")).find(|t| Path::new(t).exists()) else {
+        eprintln!("SKIPPED: no bsdtar here");
+        return;
+    };
+    let from = SCRIPT.find("LEFT_OUT=").unwrap();
+    let to = from + SCRIPT[from..].find("\nlog \"copy size").unwrap();
+    let d = scratch("leftout");
+    let (root, copy) = (d.join("root"), d.join("copy"));
+    let kept = [
+        "Users/x/site/dev", "Users/x/Volumes", "Users/x/a/private/tmp", "usr/private/var/run", "System/Volumes/VM",
+        "opt/private/var/folders/q", "Users/x/.fseventsd", "Users/x/developer", "dev-tools", "private/var/db",
+    ];
+    let gone = ["dev", "Volumes/other", "private/tmp/t", "private/var/vm", "private/var/run", "private/var/folders/f", ".fseventsd", ".Spotlight-V100", "Library/Anathema/anathema-bootlog"];
+    for f in kept.iter().chain(&gone) {
+        fs::create_dir_all(root.join(f)).unwrap();
+        fs::write(root.join(f).join("file"), "x").unwrap();
+    }
+    fs::create_dir_all(&copy).unwrap();
+    fs::write(
+        d.join("f.sh"),
+        format!("log() {{ echo \"$*\"; }}\n{}\nlist_folders \"$1\" >\"$3\"\n(cd \"$1\" && tar_left_out {tar} -cf -) | {tar} -xf - -C \"$2\"\nreport_lost \"$1\" \"$2\" \"$3\"\n", &SCRIPT[from..to]),
+    )
+    .unwrap();
+    let run = |sh: &str| String::from_utf8(Command::new("/bin/sh").arg(d.join(sh)).args([&root, &copy, &d.join("list")]).output().unwrap().stdout).unwrap();
+    assert_eq!(run("f.sh"), "", "nothing reported lost");
+    for f in kept {
+        assert!(copy.join(f).join("file").is_file(), "{f} is missing on the copy");
+    }
+    for f in gone {
+        assert!(!copy.join(f).join("file").exists(), "{f} was copied");
+    }
+    // a copy that lost a folder says so
+    fs::write(d.join("g.sh"), format!("log() {{ echo \"$*\"; }}\n{}\nreport_lost \"$1\" \"$2\" \"$3\"\n", &SCRIPT[from..to])).unwrap();
+    fs::remove_dir_all(copy.join("Users/x/site")).unwrap();
+    let said = run("g.sh");
+    assert!(said.contains("not on the new disk: /Users/x/site/dev\n") && said.contains("WARNING: 2 folders are missing"), "{said}");
+    fs::remove_dir_all(&d).unwrap();
+}
+
 /// Runs the whole script up to the erase, which the `diskutil` stand-in only notes down; it then stops there, because
 /// the stand-in has no new volume to show. `stores` is what `diskutil apfs list` says, one slice per container, and
 /// `later` what it says from the second time on. Returns the calls that change a drive, and what the script printed.
