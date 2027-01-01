@@ -434,6 +434,95 @@ fn raid_personality(generic: &plist::Dictionary, guarded: bool) -> plist::Dictio
     raid
 }
 
+/// The built-in keyboard and trackpad of the 13-inch MacBook Air of 2015 and 2017, two parts of one USB device 05ac:0291.
+/// AnathemaUSBTrackpad passes the pad on under its own number; Apple's 27.3 names neither part any more.
+const AIR: (&str, u16) = ("AnathemaUSBTrackpad", 0x291);
+const TRACKPAD_ROOTS: [&str; 2] = ["com.apple.driver.AppleTopCaseHIDEventDriver", "net.summyt.anathema.trackpad"];
+
+/// The Magic Trackpad 2's entry for a pad with a real button and no motor. ForceSupported has to stay: without it Apple's driver
+/// takes no notice of the button and there is no click at all; with it a click is a finger that presses harder, which
+/// apple_trackpad.h's frame() says while the button is down.
+fn pad_personality(apple: &Value, product: u16) -> Result<plist::Dictionary> {
+    let mut p = apple.as_dictionary().context("a personality that is no dictionary")?.clone();
+    p.insert("ProductIDArray".into(), Value::Array(vec![Value::Integer(u64::from(product).into())]));
+    let d = p.get_mut("DefaultMultitouchProperties").and_then(Value::as_dictionary_mut).context("the trackpad personality has no defaults")?;
+    ensure!(d.get("ForceSupported").and_then(Value::as_boolean) == Some(true), "the trackpad personality doesn't take a click from the pressure");
+    ensure!(d.insert("ActuationSupported".into(), Value::Boolean(false)).is_some(), "the trackpad personality doesn't say ActuationSupported");
+    Ok(p)
+}
+
+/// What is printed on the keyboard's top row, F1 to F12: brightness, Mission Control, Launchpad, keyboard light, back, play, forward,
+/// mute, quieter, louder. "0x" + page and usage of the F key, then of what it does.
+const TOP_ROW: [u32; 12] = [0xff010021, 0xff010020, 0xff010010, 0xff010004, 0x00ff0009, 0x00ff0008, 0x000c00b4, 0x000c00cd, 0x000c00b3, 0x000c00e2, 0x000c00ea, 0x000c00e9];
+
+/// Apple's entry for its USB keyboards (fn with the arrows, the delay of Caps Lock) with this one's number and top row. The driver is
+/// IOHIDFamily's own, which takes the keyboard anyway: Apple's entry wants AppleHIDKeyboard.kext, which isn't in the collection.
+/// AppleVendorSupported is what makes that driver listen to fn (IOHIDEventDriver::parseKeyboardElement).
+fn keyboard_personality(apple: &Value, product: u16) -> Result<plist::Dictionary> {
+    let mut p = apple.as_dictionary().context("a personality that is no dictionary")?.clone();
+    ensure!(p.contains_key("FnKeyboardUsageMap") && p.contains_key("DeviceUsagePairs"), "Apple's USB keyboard entry looks different");
+    let map: Vec<String> = TOP_ROW.iter().enumerate().map(|(i, to)| format!("0x{:08x},0x{to:08x}", 0x0007_003a + i)).collect();
+    for (k, v) in [
+        ("ProductIDArray", Value::Array(vec![Value::Integer(u64::from(product).into())])),
+        ("FnFunctionUsageMap", Value::String(map.join(","))),
+        ("AppleVendorSupported", Value::Boolean(true)),
+        ("IOClass", Value::String("IOHIDEventDriver".into())),
+        ("CFBundleIdentifier", Value::String("com.apple.iokit.IOHIDFamily".into())),
+    ] {
+        p.insert(k.into(), v);
+    }
+    Ok(p)
+}
+
+/// What makes them take it is one of the 185 personalities of AppleTopCaseDriverV2, whose Info.plist alone (1.4 MB) is too much
+/// for the collection: AnathemaTrackpad.kext has that one, a copy of it for the Air's pad, the keyboard's entry, and no code.
+fn air_input(k27: &Path, out: &Path, product: u16) -> Result<()> {
+    let src = find_kext(k27, "com.apple.driver.AppleTopCaseDriverV2").context("AppleTopCaseDriverV2 is not in the 27.3 KDK")?;
+    let v = Value::from_file(src.join("Contents/Info.plist"))?;
+    let v = v.as_dictionary().context("AppleTopCaseDriverV2 Info.plist")?;
+    let libs = v.get("OSBundleLibraries").and_then(Value::as_dictionary).context("AppleTopCaseDriverV2 has no libraries")?;
+    let mut need = plist::Dictionary::new();
+    for l in ["com.apple.driver.AppleMultitouchDriver", "com.apple.iokit.IOHIDFamily"] {
+        need.insert(l.into(), libs.get(l).with_context(|| format!("AppleTopCaseDriverV2 does not name {l}"))?.clone());
+    }
+    let all = v.get("IOKitPersonalities").and_then(Value::as_dictionary).context("AppleTopCaseDriverV2 has no personalities")?;
+    let mut one = all.clone();
+    one.retain(|_, p| {
+        let p = p.as_dictionary();
+        let get = |k: &str| p.and_then(|p| p.get(k));
+        let id = |a: &Vec<Value>| a.len() == 1 && a[0].as_unsigned_integer() == Some(0x340);
+        get("IOClass").and_then(Value::as_string) == Some("AppleMultitouchTrackpadHIDEventDriver") && get("ProductIDArray").and_then(Value::as_array).is_some_and(id)
+    });
+    ensure!(one.len() == 1, "expected one personality for the trackpad 05ac:0340, got {}", one.len());
+    let (name, apple) = one.into_iter().next().unwrap();
+    let mut one = plist::Dictionary::new();
+    one.insert(format!("{name} {product:04x}"), Value::Dictionary(pad_personality(&apple, product)?));
+    // for a laptop's touchpad on I2C: AnathemaI2CHID makes this trackpad of it, but only with anpadgesture=1
+    one.insert(name, apple);
+    let keys = find_kext(k27, TRACKPAD_ROOTS[0]).context("AppleTopCaseHIDEventDriver is not in the 27.3 KDK")?;
+    let keys = Value::from_file(keys.join("Contents/Info.plist"))?;
+    let usb = keys.as_dictionary().and_then(|d| d.get("IOKitPersonalities")).and_then(Value::as_dictionary).and_then(|d| d.get("Keyboard - USB/SPI"));
+    one.insert(format!("Keyboard {product:04x}"), Value::Dictionary(keyboard_personality(usb.context("Apple's USB keyboard entry is gone")?, product)?));
+    let mut d = plist::Dictionary::new();
+    for (k, v) in [
+        ("CFBundleIdentifier", TRACKPAD_ROOTS[1]),
+        ("CFBundleName", "AnathemaTrackpad"),
+        ("CFBundlePackageType", "KEXT"),
+        ("CFBundleInfoDictionaryVersion", "6.0"),
+        ("CFBundleShortVersionString", "1.0"),
+        ("CFBundleVersion", "1.0"),
+        ("OSBundleRequired", "Root"),
+    ] {
+        d.insert(k.into(), Value::String(v.into()));
+    }
+    d.insert("OSBundleLibraries".into(), Value::Dictionary(need));
+    d.insert("IOKitPersonalities".into(), Value::Dictionary(one));
+    let c = out.join("AnathemaTrackpad.kext/Contents");
+    fs::create_dir_all(&c)?;
+    Value::Dictionary(d).to_file_xml(c.join("Info.plist"))?;
+    Ok(())
+}
+
 fn overrides(k27: &Path, out: &Path, extra: &[&str], guarded: bool) -> Result<Vec<(String, PathBuf)>> {
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out)?;
@@ -692,6 +781,12 @@ pub fn parts(ctx: &Ctx, out: &Path) -> Result<()> {
     if have.iter().any(|k| k.name == "AnathemaHDA") {
         roots.push(AUDIO_ROOT.to_string());
     }
+    let mut strip = ["com.apple.security.AppleImage4", "com.apple.kext.CoreTrust"].map(|b| (b.to_string(), "AppleSecurityExtension".to_string())).to_vec();
+    if have.iter().any(|k| k.name == AIR.0) {
+        air_input(&ext27, &accel, AIR.1)?;
+        roots.extend(TRACKPAD_ROOTS.map(str::to_string));
+        strip.push((TRACKPAD_ROOTS[0].to_string(), "IOKitPersonalities".to_string())); // for Apple's own keyboards, 40 KB
+    }
     let mut undefer: Vec<String> = UNDEFER.map(str::to_string).to_vec();
     if net {
         undefer.extend(NET_UNDEFER.map(str::to_string));
@@ -703,7 +798,7 @@ pub fn parts(ctx: &Ctx, out: &Path) -> Result<()> {
         overrides: ov,
         base: 0xffff_ff80_0200_0000,
         roots,
-        strip: ["com.apple.security.AppleImage4", "com.apple.kext.CoreTrust"].map(|b| (b.to_string(), "AppleSecurityExtension".to_string())).to_vec(),
+        strip,
         // declared by apfs and IOUSBHostFamily, kexts 27.3 does not ship for x86 (and no Tahoe ones are linked)
         drop_lib: ["com.apple.driver.AppleEFINVRAM", "com.apple.driver.AppleBusPowerController"].map(str::to_string).to_vec(),
         drop_personality: DROP_PERSONALITY.map(|(b, p)| (b.to_string(), p.to_string())).to_vec(),
@@ -907,6 +1002,34 @@ mod tests {
                 assert!(list.contains(&format!("\nassets/{k}.kext/Contents/{part}")), "{k}'s {part} is missing in tools/release/kit-files.txt");
             }
         }
+    }
+
+    fn dict(v: &[(&str, Value)]) -> Value {
+        Value::Dictionary(v.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    }
+
+    #[test]
+    fn a_pad_with_a_button_keeps_what_makes_the_click() {
+        let yes = Value::Boolean(true);
+        let of = |force: bool| dict(&[("ProductIDArray", Value::Array(vec![832.into()])), ("DefaultMultitouchProperties", dict(&[("ForceSupported", force.into()), ("ActuationSupported", yes.clone()), ("MTHIDDevice", yes.clone())]))]);
+        let p = pad_personality(&of(true), 0x291).unwrap();
+        assert_eq!(p["ProductIDArray"].as_array().unwrap(), &[Value::from(0x291)]);
+        let q = p["DefaultMultitouchProperties"].as_dictionary().unwrap();
+        // without ForceSupported macOS made no click of the real MacBook's button
+        assert_eq!([&q["ForceSupported"], &q["ActuationSupported"], &q["MTHIDDevice"]].map(|v| v.as_boolean().unwrap()), [true, false, true]);
+        assert!(pad_personality(&of(false), 0x291).is_err() && pad_personality(&dict(&[]), 0x291).is_err(), "Apple changed it: look again");
+    }
+
+    #[test]
+    fn the_air_s_top_row_does_what_is_printed_on_it() {
+        let apple = dict(&[("ProductIDArray", Value::Array(vec![2.into()])), ("IOClass", "AppleHIDKeyboardEventDriverV2".into()), ("FnKeyboardUsageMap", "0x00070050,0x0007004a".into()), ("DeviceUsagePairs", Value::Array(vec![]))]);
+        let p = keyboard_personality(&apple, 0x291).unwrap();
+        let map: Vec<_> = p["FnFunctionUsageMap"].as_string().unwrap().split(',').collect();
+        assert_eq!(map.len(), 24);
+        assert_eq!([map[0], map[1], map[20], map[21], map[22], map[23]], ["0x0007003a", "0xff010021", "0x00070044", "0x000c00ea", "0x00070045", "0x000c00e9"]);
+        assert_eq!((p["AppleVendorSupported"].as_boolean(), p["IOClass"].as_string(), p["CFBundleIdentifier"].as_string()), (Some(true), Some("IOHIDEventDriver"), Some("com.apple.iokit.IOHIDFamily")), "fn is dead without the first");
+        assert_eq!(p["FnKeyboardUsageMap"].as_string(), Some("0x00070050,0x0007004a"));
+        assert!(keyboard_personality(&dict(&[]), 0x291).is_err());
     }
 
     #[test]

@@ -30,7 +30,7 @@ const OFF: &str = "off";
 const ANX_OFF: &str = "anx_off=";
 
 /// Drivers a start can do without: the end of the kext's id, for the screen, and is it a graphics driver.
-pub const DRIVERS: [(&str, &str, bool); 24] = [
+pub const DRIVERS: [(&str, &str, bool); 25] = [
     ("nvclean", "NVIDIA graphics", true),
     ("radeon", "AMD graphics", true),
     ("hsw", "Intel graphics", true),
@@ -54,6 +54,7 @@ pub const DRIVERS: [(&str, &str, bool); 24] = [
     ("usb1", "USB 1", false),
     ("usb2", "USB 2", false),
     ("rndis", "internet from a phone", false),
+    ("usbtrackpad", "a MacBook Air's trackpad", false),
     ("intelspeed", "the processor's turbo speed", false),
 ];
 /// What a start after a bad one keeps: a keyboard, a mouse or a home folder may hang on them.

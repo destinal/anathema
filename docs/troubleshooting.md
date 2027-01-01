@@ -76,6 +76,17 @@ In a start without the graphics drivers, 3D graphics (Metal) is off too, also if
 
 A power cut within the first five minutes at the login window looks the same to it: the next start is without these drivers, the one after has them again.
 
+### A Mac's own keyboard and trackpad are dead, or a Mac stops right at the start
+
+Anathema can tell a Mac's firmware that macOS is starting. Macs with Apple's T2 chip and Macs with a graphics chip of AMD or NVIDIA are told. All other Macs are not, because some of them then switch their built-in keyboard and trackpad to another connection, on which they stayed dead in macOS 27. This rule has been seen working on one real Mac, a 2017 MacBook Air.
+
+If yours needs it the other way round, add one of these to the line in `\anathema\xargs.txt` on the EFI partition of the drive that macOS starts from, then restart:
+
+- `anxsetos=0`: never tell the firmware. Try this if the built-in keyboard and trackpad are dead.
+- `anxsetos=1`: always tell it. Try this if the Mac stops before macOS starts, or its second graphics chip is missing.
+
+The loader's log has a line that begins with "firmware:" and says what it did and why. Please tell us which Mac it was. On PCs that aren't Macs this changes nothing.
+
 ### The PC restarts by itself
 
 1. Unplug all screens except one, then try again.
