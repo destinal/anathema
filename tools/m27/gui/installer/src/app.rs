@@ -1167,10 +1167,8 @@ impl App {
                     // kit: warnings get the 45 degree cut
                     w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &crate::screens::which_drive(&disk), |_| {});
                     let lost = crate::screens::what_is_lost(&disk);
-                    if lost.is_empty() {
-                        w::para(ui, Type::Body, INK2, "On it now: nothing we can read. Anything that is on it all the same will be deleted for good.");
-                    } else {
-                        w::para(ui, Type::Body, INK2, "Everything on it will be deleted for good:");
+                    w::para(ui, Type::Body, INK2, crate::screens::lost_line(&disk));
+                    if !lost.is_empty() {
                         ui.spacing_mut().item_spacing.y = S4;
                         for l in &lost {
                             bullet(ui, l);

@@ -2104,6 +2104,12 @@ pub fn what_is_lost(d: &Disk) -> Vec<String> {
     v
 }
 
+/// Stands above `what_is_lost`. That is empty for an empty drive only: one that can't be read, or holds something without
+/// a name, is `unrecognised` and has a line of its own.
+pub fn lost_line(d: &Disk) -> &'static str {
+    if what_is_lost(d).is_empty() { "This drive is empty." } else { "Everything on it will be deleted for good:" }
+}
+
 /// The drive as a bar: each partition a piece in proportion, free space left as paper. The palette has no
 /// colours to spare, so pieces alternate between ink tones and each is named in the legend.
 fn disk_map(ui: &mut Ui, d: &Disk, legend: bool) {
@@ -2329,6 +2335,18 @@ pub fn stage_row(st: &Stage, phase: Phase) -> (Mark, String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty drive used to be "nothing we can read" in the question before it is erased, while the list called it empty.
+    #[test]
+    fn an_empty_drive_is_called_empty_before_it_is_erased() {
+        let mut d = crate::platform::sim::demo_disks().remove(0);
+        assert_eq!(lost_line(&d), "Everything on it will be deleted for good:");
+        (d.parts, d.systems, d.table) = (vec![], vec![], String::new());
+        assert_eq!((contents(&d).as_str(), lost_line(&d)), ("Empty", "This drive is empty."));
+        d.unrecognised = true;
+        assert_eq!(lost_line(&d), "Everything on it will be deleted for good:");
+        assert_eq!(what_is_lost(&d), ["Data we don’t recognise. It may be encrypted."]);
+    }
 
     /// The text installer and the loader show six characters too: people compare them before they clear a drive.
     #[test]

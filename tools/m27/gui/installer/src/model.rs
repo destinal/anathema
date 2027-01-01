@@ -649,7 +649,8 @@ pub fn unread_line(on: &str, old: bool) -> String {
     if old {
         format!("{on} has an older kind of system that Anathema’s menu can’t start. You can still choose it in the boot menu.")
     } else {
-        format!("{on} couldn’t be read. A system on it can still be chosen in the boot menu.")
+        // (not "couldn't be read": mostly it was, and the drive list may call it Windows by its partitions)
+        format!("We found no system on {on} that Anathema’s menu can start. If there is one, you can still choose it in the boot menu.")
     }
 }
 
@@ -1817,6 +1818,17 @@ pub(crate) mod place_tests {
 #[cfg(test)]
 mod two_of_ours_tests {
     use super::*;
+
+    /// A drive the list calls Windows was "couldn't be read" on the Done page: read it was, only without a loader to start.
+    #[test]
+    fn a_drive_without_a_loader_is_not_called_unreadable() {
+        let on = "Samsung SSD 870";
+        for asked in [Start::Other, Start::MacOs] {
+            let text = start_text(&Outcome { other: on.into(), asked, kept: true, unread: true, old: false, earlier: false }, "HP");
+            assert!(text.starts_with(&unread_line(on, false)) && text.contains(on) && text.contains("boot menu"), "{text}");
+            assert!(!text.contains("be read"), "{text}");
+        }
+    }
 
     #[test]
     fn with_two_macos_of_ours_the_screens_speak_of_the_start_menu() {
