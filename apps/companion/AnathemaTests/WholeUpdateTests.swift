@@ -180,6 +180,10 @@ import Testing
         #expect(model.facts.updateProblem == nil && model.facts.needsAdministrator)
     }
 
+    @Test func everyKindOfPCHasAPicture() {
+        for kind in PCKind.allCases { #expect(kind.picture.size.width > 0, "\(kind.pictureName)") }
+    }
+
     @Test func aFullDriveHoldsTheSystemButNotTheApp() async {
         let (model, _, log) = pc(UpdateAnswer(app: app, system: whole, systemChecked: true)) { $0.roomToFree = { _ in 7 } }
         await look(model)

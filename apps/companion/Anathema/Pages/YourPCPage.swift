@@ -64,7 +64,7 @@ struct YourPCPage: View {
 
     private var picture: some View {
         VStack(spacing: 2) {
-            Image(model.kind.picture).resizable().scaledToFit().frame(width: 190, height: 122).padding(.bottom, 10).accessibilityHidden(true)
+            Image(nsImage: model.kind.picture).resizable().scaledToFit().frame(width: 190, height: 122).padding(.bottom, 10).accessibilityHidden(true)
             Text(model.name).font(.title.bold()).foregroundStyle(.primary)
             Text(model.headline).font(.subheadline.weight(.regular)).foregroundStyle(.secondary)
         }

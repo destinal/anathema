@@ -546,17 +546,19 @@ enum PCKind: String, CaseIterable, Identifiable {
         }
     }
 
-    var picture: ImageResource {
+    var pictureName: String {
         switch self {
-        case .tower: .pcTower
-        case .laptop: .pcLaptop
-        case .mini: .pcMini
-        case .allInOne: .pcAllInOne
-        case .unknown: .pcUnknown
+        case .tower: "PCTower"
+        case .laptop: "PCLaptop"
+        case .mini: "PCMini"
+        case .allInOne: "PCAllInOne"
+        case .unknown: "PCUnknown"
         }
     }
+    /// Asked for by name: Xcode puts the pictures into an asset catalog, a build made on Linux has only the files.
+    var picture: NSImage { Bundle.main.image(forResource: pictureName) ?? NSImage() }
     /// In the sidebar a tower or a mini PC would be a few dots, so its screen stands for it.
-    var smallPicture: ImageResource { self == .tower || self == .mini ? .pcUnknown : picture }
+    var smallPicture: NSImage { self == .tower || self == .mini ? PCKind.unknown.picture : picture }
 }
 
 struct Notice: Identifiable {

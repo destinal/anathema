@@ -191,7 +191,7 @@ private struct Sidebar: View {
 
     private var you: some View {
         HStack(spacing: 8) {
-            Image(model.kind.smallPicture).resizable().scaledToFit().frame(width: 36, height: 31).accessibilityHidden(true)
+            Image(nsImage: model.kind.smallPicture).resizable().scaledToFit().frame(width: 36, height: 31).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(model.shortName).fontWeight(.semibold).lineLimit(1)
                 if !model.underName.isEmpty { Text(model.underName).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
