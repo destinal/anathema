@@ -1106,7 +1106,7 @@ pub fn signature_of(thin: &[u8]) -> Result<(Option<String>, Option<Vec<u8>>)> {
     let sb = thin.get(dataoff..dataoff + datasize).ok_or_else(short)?;
     let be = |at: usize| -> Result<u32> { Ok(u32::from_be_bytes(sb.get(at..at + 4).ok_or_else(short)?.try_into().unwrap())) };
     if be(0)? != 0xFADE_0CC0 {
-        return Ok((None, None));
+        bail!("the code signature doesn't begin like one");
     }
     let (mut ident, mut ents) = (None, None);
     for i in 0..be(8)? as usize {
@@ -1132,7 +1132,7 @@ fn sign_with_m27aot(m27aot: &Path, original: &[u8], changed: Vec<u8>, fallback: 
     // the build's own signature says who it is and what it may do: re-signing must keep both. (m27aot's --dump-ident
     // and --dump-ents read arm64 files only; on these x86_64 builds they answered nothing, and every weakened
     // program lost its entitlements: loginwindow got no session from WindowServer and quit, so no desktop.)
-    let (own_ident, own_ents) = signature_of(original).unwrap_or((None, None));
+    let (own_ident, own_ents) = signature_of(original).context("its code signature can't be read, and signed again without all of it it could lose its sandbox")?;
     let ident = own_ident.unwrap_or_default();
     let ents = match own_ents {
         Some(x) => {
@@ -1496,6 +1496,13 @@ mod tests {
         u[16..20].copy_from_slice(&0u32.to_le_bytes());
         u[20..24].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(signature_of(&u).unwrap(), (None, None));
+        // a signature that can't be read stops the signing: m27aot isn't even started
+        for at in [dataoff, dataoff + 24] {
+            let mut bad = m.clone();
+            bad[at] = 0x7f;
+            let e = sign_with_m27aot(Path::new("/nonexistent/m27aot"), &bad, bad.clone(), "x").unwrap_err();
+            assert!(e.to_string().starts_with("its code signature can't be read"), "{at}: {e:#}");
+        }
         // a real build, when given: IC_SIG_FILE=path cargo test signature_of -- --nocapture
         if let Ok(f) = std::env::var("IC_SIG_FILE") {
             let (i, e) = signature_of(&std::fs::read(f).unwrap()).unwrap();
