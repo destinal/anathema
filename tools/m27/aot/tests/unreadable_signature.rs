@@ -46,6 +46,14 @@ fn blob(f: &[u8], slot: usize) -> usize {
     signature(f) + be(f, entry(f, slot) + 4)
 }
 
+/// Takes the blob of `slot` out of the index; the CodeDirectory keeps its hash.
+fn drop_slot(f: &mut [u8], slot: usize) {
+    let (s, e) = (signature(f), entry(f, slot));
+    let n = be(f, s + 8);
+    f.copy_within(e + 8..s + 12 + 8 * n, e);
+    set(f, s + 8, n as u32 - 1);
+}
+
 struct Dir(PathBuf);
 
 impl Drop for Dir {
@@ -115,6 +123,8 @@ const BROKEN: &[Change] = &[
     ("entitlements of another kind", |f| { let b = blob(f, 5); set(f, b, 0xfade_7173) }),
     ("DER entitlements of another kind", |f| { let (e, r) = (entry(f, 5), entry(f, 2)); f.copy_within(e + 4..e + 8, r + 4); set(f, r, 7) }),
     ("empty XML entitlements beside DER ones", |f| { let b = blob(f, 5); set(f, b + 4, 8) }),
+    ("entitlements taken out of the index", |f| { drop_slot(f, 5); drop_slot(f, 7) }),
+    ("DER entitlements taken out of the index", |f| drop_slot(f, 7)),
     ("DER entitlements only", |f| { let (e, b) = (entry(f, 5), blob(f, 5)); set(f, e, 7); set(f, b, 0xfade_7172) }),
     ("another kind of signature", |f| { let s = signature(f); set(f, s, 0xfade_0cc1) }),
     ("a signature longer than its place", |f| { let s = signature(f); set(f, s + 4, 0x7fff_0000) }),

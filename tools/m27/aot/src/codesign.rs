@@ -141,6 +141,18 @@ pub fn seal_to_keep(original: Option<[u8; 32]>, file: Option<&[u8]>) -> Result<O
     }
 }
 
+/// Has the CodeDirectory a hash (of any size) for special slot `slot`? Err: its hashes lie outside it.
+fn has_hash(cd: &[u8], slot: u32) -> Result<bool, String> {
+    let short = || "a CodeDirectory is too short".to_string();
+    let (hash_off, nspecial) = (be32(cd, 16).ok_or_else(short)? as usize, be32(cd, 24).ok_or_else(short)?);
+    if nspecial < slot {
+        return Ok(false);
+    }
+    let size = *cd.get(36).ok_or_else(short)? as usize;
+    let h = hash_off.checked_sub(size * slot as usize).and_then(|at| cd.get(at..at + size)).ok_or("a CodeDirectory's hashes lie outside it")?;
+    Ok(h.iter().any(|&b| b != 0))
+}
+
 fn be32(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?))
 }
@@ -182,7 +194,7 @@ fn parse_superblob(sb: &[u8]) -> Result<Identity, String> {
     if count > crate::applesig::MOST_BLOBS {
         return Err(format!("it has {count} blobs"));
     }
-    let mut slots = vec![];
+    let (mut slots, mut hashed) = (vec![], vec![]);
     for i in 0..count {
         let (Some(t), Some(o)) = (be32(sb, 12 + 8 * i), be32(sb, 16 + 8 * i)) else { return Err("its index is cut short".into()) };
         // a slot twice says two things: the kernel takes the first, we took the last
@@ -200,6 +212,11 @@ fn parse_superblob(sb: &[u8]) -> Result<Identity, String> {
         if m == MAGIC_CD {
             id.info_plist = id.info_plist.or(special_slot(blob, 1)?);
             id.resources = id.resources.or(special_slot(blob, 3)?);
+            for slot in [5, 7] {
+                if has_hash(blob, slot)? {
+                    hashed.push(slot);
+                }
+            }
         }
         match (t, m) {
             (0, _) => {
@@ -223,6 +240,10 @@ fn parse_superblob(sb: &[u8]) -> Result<Identity, String> {
     let nothing = |d: &[u8]| d.len() == 8 || ents_der_blob(b"<plist><dict/></plist>").is_ok_and(|e| e == d);
     if id.ents_der.as_ref().is_some_and(|d| id.ents_xml.as_ref().is_none_or(|x| x.len() == 8 && !nothing(d))) {
         return Err("it has entitlements in the DER form only".into());
+    }
+    // entitlements that were signed and aren't here, as applesig.rs refuses them too
+    if let Some(slot) = hashed.iter().find(|s| !slots.contains(s)) {
+        return Err(format!("its CodeDirectory has a hash for slot {slot} and no blob is there"));
     }
     Ok(id)
 }
@@ -1350,6 +1371,33 @@ mod blob_tests {
         // nothing is lost here
         for blobs in [&[(5, &none[..])][..], &[(5, &none), (7, &no_der)], &[(5, &none), (7, &empty_dict)], &[(5, &xml), (7, &der)]] {
             assert_eq!(read(blobs), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_hash_of_entitlements_without_their_blob_is_refused() {
+        // a CodeDirectory of seven special slots with one hash set, for SHA-1 and for SHA-256
+        let cd = |size: usize, slot: usize| {
+            let hashes = 48 + 7 * size;
+            let mut b = vec![0u8; hashes - 8];
+            let mut put = |at: usize, v: &[u8]| b[at - 8..at - 8 + v.len()].copy_from_slice(v);
+            put(16, &(hashes as u32).to_be_bytes()); // hashOffset
+            put(20, &44u32.to_be_bytes()); // identOffset
+            put(24, &7u32.to_be_bytes()); // nSpecialSlots
+            put(36, &[size as u8, if size == 20 { 1 } else { 2 }]);
+            put(44, b"x");
+            put(hashes - slot * size, &[1]);
+            blob(MAGIC_CD, &b)
+        };
+        let (xml, der) = (blob(MAGIC_ENTS, SANDBOX), ents_der_blob(SANDBOX).unwrap());
+        for size in [20, 32] {
+            for slot in [5, 7] {
+                let without = Err(format!("its CodeDirectory has a hash for slot {slot} and no blob is there"));
+                assert_eq!(read(&[(0, &cd(size, slot))]), without);
+                // the second CodeDirectory counts like the first
+                assert_eq!(read(&[(0, &cd(32, 2)), (0x1000, &cd(size, slot))]), without);
+                assert_eq!(read(&[(0, &cd(size, slot)), (5, &xml), (7, &der)]), Ok(()));
+            }
         }
     }
 }
