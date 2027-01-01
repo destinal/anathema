@@ -5,13 +5,19 @@ import Testing
 
 /// What a Release build shows: only what was read, and no button without something behind it.
 @Suite struct RealSourceTests {
+    /// Not what the PC running the tests has: an installed Anathema has both the helper and the driver service.
+    private let noService = DriverService(socketPath: "/nowhere", stateFile: URL(filePath: "/nowhere/state.json"))
+    private func installing(ready: Bool) -> Installing {
+        Installing(ready: { ready }, install: { _, _, _ in .paused }, undo: { _ in .paused }, lastResult: { nil }, earlier: { nil })
+    }
+
     /// A PC as the engine might read it, with the smallest set of facts.
-    private func model(_ change: (inout PCReading) -> Void = { _ in }) -> PCModel {
+    private func model(helper: Bool = false, _ change: (inout PCReading) -> Void = { _ in }) -> PCModel {
         var reading = PCReading()
         reading.processor = "Intel Core i5-4570"
         reading.memoryTotal = 8 << 30
         change(&reading)
-        let model = PCModel(source: RealSource())
+        let model = PCModel(source: RealSource(drivers: noService, installing: installing(ready: helper)))
         model.facts = RealSource.facts(from: reading, appVersion: "0.1")
         model.situation = .fine
         return model
@@ -24,6 +30,15 @@ import Testing
             #expect(!real.can(ability), "\(ability.rawValue)")
         }
         #expect(real.questions.allSatisfy { if case .fix = $0.action { false } else if case .open = $0.action { false } else { true } })
+    }
+
+    @Test func theHelperAddsUpdatingAndNothingElse() {
+        let real = model(helper: true)
+        #expect(real.can(.update))
+        for ability: Abilities in [.earlyUpdates, .addDrivers, .tryListed, .chooseStart, .restartInto, .makeInstaller, .goBack, .powerMode,
+                                   .fix, .tryDriver] {
+            #expect(!real.can(ability), "\(ability.rawValue)")
+        }
     }
 
     @Test func searchNeverListsWhatIsNotThere() {
@@ -62,7 +77,7 @@ import Testing
         if let automatic { defaults.set(automatic, forKey: "checkForUpdates") }
         defaults.set(false, forKey: "tellAboutUpdates")
         let asked = Asked()
-        let source = RealSource(defaults: defaults) { _, _ in await asked.ask(answer) }
+        let source = RealSource(defaults: defaults, drivers: noService, installing: installing(ready: false)) { _, _ in await asked.ask(answer) }
         let model = PCModel(source: source)
         var reading = PCReading()
         reading.loader = "0.2.0"
