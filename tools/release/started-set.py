@@ -343,15 +343,18 @@ def moved(files):
 
 
 def aside(before_all, new, off, on):
-    """The files of such a plugin (place in it -> hash) and its folders that lead to none of them, when every version before
-    has it aside and the new one the very same in its place; they are then no files of the list any more. Anything else
-    stays in both and is refused there. The updater refuses every folder it isn't told of, and Bluetooth's has 43 empty ones."""
+    """The files of such a plugin (place in it -> hash) and its folders that lead to none of them, when the new
+    version has it in its place and every version before the very same, aside or there already, one of them aside; they are
+    then no files of the list any more. The updater leaves one that is in its place alone. Anything else stays in all of
+    them and is refused there. The updater refuses every folder it isn't told of, and Bluetooth's has 43 empty ones."""
     inside = lambda d, at: {q[len(at) + 1:]: f for q, f in d.files.items() if q.startswith(at + "/")}
     folders = lambda d, at: {q[len(at) + 1:] for q in d.folders if q.startswith(at + "/")}
     want, there = inside(new, on), folders(new, on)
     if not want or inside(new, off) or any(f[0] != "f" for f in want.values()): return {}, []
-    if any(inside(d, off) != want or folders(d, off) != there or inside(d, on) or on in d.folders for d in before_all): return {}, []
-    for d, at in ((new, on), *((d, off) for d in before_all)):
+    same = lambda d, at, other: inside(d, at) == want and folders(d, at) == there and not inside(d, other) and other not in d.folders
+    at = [off if same(d, off, on) else on if same(d, on, off) else None for d in before_all]
+    if None in at or off not in at: return {}, []
+    for d, at in ((new, on), *zip(before_all, at)):
         for r in want: del d.files[f"{at}/{r}"]
     return {r: f[3] for r, f in sorted(want.items())}, sorted(d for d in there if not any(r.startswith(d + "/") for r in want))
 

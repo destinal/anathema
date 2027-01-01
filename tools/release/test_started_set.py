@@ -146,7 +146,17 @@ class Plugin(unittest.TestCase):
             was = dict(old.files), dict(new.files)
             self.assertEqual(s.aside([old], new, off, on), ({}, []))
             self.assertEqual((old.files, new.files), was)
-        self.assertEqual(s.aside([self.disk(off), self.disk(on)], self.disk(on), off, on), ({}, []))
+        # one version before has it in its place, but not the very same, or in both
+        for x in (self.disk(on, files=other), self.disk(on, files=mode), self.disk(on, files=more), self.disk(on, folders=self.FOLDERS[:-1]), self.disk(on, off), self.disk()):
+            self.assertEqual(s.aside([self.disk(off), x], self.disk(on), off, on), ({}, []))
+
+    def test_one_kit_for_versions_with_it_aside_and_in_its_place(self):
+        """0.2.1 comes after 0.1.5, which has them aside, and after 0.2.0, which has them in their places."""
+        for off, on in s.ASIDE.values():
+            for before in ((self.disk(off), self.disk(on)), (self.disk(on), self.disk(off), self.disk(off))):
+                new = self.disk(on)
+                self.assertEqual(s.aside(before, new, off, on), ({"Contents/Info.plist": "a", "Contents/MacOS/plugin": "b"}, self.EMPTY))
+                for d in (*before, new): self.assertEqual(list(d.files), ["/usr/bin/x"])
 
     def test_other_folders_than_the_new_one_has_are_refused_by_the_updater_so_no_kit_is_made(self):
         for off, on in s.ASIDE.values():
