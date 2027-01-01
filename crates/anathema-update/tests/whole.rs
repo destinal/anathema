@@ -111,6 +111,8 @@ struct Pc {
     /// somebody is logged in when the files are to be moved
     person: Cell<bool>,
     free: Cell<u64>,
+    /// somebody else fills the drive: it is full as soon as this file is there
+    fills: RefCell<Option<PathBuf>>,
 }
 
 impl Pc {
@@ -135,7 +137,7 @@ impl Pc {
         put_layer(&env.root(), OLD, true);
         fs::create_dir_all(env.root().join(format!("Library/Anathema/Shaders-{OLD}/card"))).unwrap();
         let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
-        let pc = Pc { env, mem: make_fat(fatfs::FatType::Fat16, 16, &refs), started: Cell::new(0), begun: Cell::new(0), runs: RefCell::new(old_kc()), step: Cell::new(0), person: Cell::new(false), free: Cell::new(3 << 30) };
+        let pc = Pc { env, mem: make_fat(fatfs::FatType::Fat16, 16, &refs), started: Cell::new(0), begun: Cell::new(0), runs: RefCell::new(old_kc()), step: Cell::new(0), person: Cell::new(false), free: Cell::new(3 << 30), fills: RefCell::new(None) };
         fs::create_dir_all(pc.laid("")).unwrap();
         for i in 0..N {
             fs::write(pc.at(i), p(i, 0)).unwrap();
@@ -199,7 +201,7 @@ impl Pc {
             held.set(true);
             !self.person.get()
         };
-        let free = |_: &std::path::Path| Some(self.free.get());
+        let free = |_: &std::path::Path| Some(if self.fills.borrow().as_ref().is_some_and(|f| f.exists()) { 499_999_999 } else { self.free.get() });
         (u.session, u.before_write, u.restart, u.hold, u.free) = (session.into(), &step, &again, &hold, &free);
         // the helper's own work at a start writes files the update lists
         let begins = || {
@@ -356,6 +358,18 @@ impl Pc {
 }
 
 /// `f` for each of 0..all, on every processor: each has a Mac of its own.
+/// How many writes a run may need fewer than the counted one: fatfs writes a directory entry only when its time, which goes
+/// in steps of 2 s, has changed, so the count depends on the clock (247 to 252 seen for one undo).
+const CLOCK: isize = 16;
+
+/// A run cut at write `n` of `all`: it was cut off, or it needed fewer writes than counted and got through as it should.
+fn cut_due<T: PartialEq + std::fmt::Debug>(got: Option<T>, through: T, n: isize, all: isize) {
+    if let Some(got) = got {
+        assert!(n + CLOCK >= all, "finished although the power was to go after {n} of {all} writes");
+        assert_eq!(got, through, "cut {n} of {all}");
+    }
+}
+
 fn each(all: isize, f: impl Fn(isize) + Sync) {
     let next = AtomicIsize::new(0);
     let some = || while let Some(n) = Some(next.fetch_add(1, SeqCst)).filter(|n| *n < all) { f(n) };
@@ -537,7 +551,7 @@ fn a_cut_at_every_write_of_the_whole_update() {
     let [old, new, finished] = [0; 3].map(AtomicUsize::new);
     each(all, |n| {
         let pc = Pc::new();
-        assert_eq!(pc.apply(n), None, "cut {n} of {all}");
+        cut_due(pc.apply(n), Outcome::Done, n, all);
         // what the drive holds by then says which way it goes
         let moved = fs::read(pc.at(0)).unwrap() == p(0, 1);
         assert!(!moved, "cut {n}: moved under the old kernel");
@@ -584,7 +598,7 @@ fn a_cut_at_every_write_of_the_exchange() {
     let [mixed, back] = [0; 2].map(AtomicUsize::new);
     each(all, |n| {
         let pc = installed();
-        assert_eq!(pc.helper("two", n, |u| u.process_queue()).0, None, "cut {n} of {all}");
+        cut_due(pc.helper("two", n, |u| u.process_queue()).0.map(|o| o.iter().all(|o| *o == Outcome::Done)), true, n, all);
         let moved = (0..N).filter(|i| fs::read(pc.at(*i)).unwrap() == p(*i, 1)).count();
         mixed.fetch_add((moved > 0 && moved < N) as usize, SeqCst);
         assert!(pc.starts() <= 1, "cut {n}");
@@ -685,7 +699,11 @@ fn a_cut_at_every_write_of_the_undo() {
     each(all + 1, |n| {
         let n = if n == all { ALL } else { n };
         let pc = prepare();
-        assert_eq!(pc.helper("undo", n, |u| u.rollback()).0.is_none(), n != ALL);
+        let got = pc.helper("undo", n, |u| u.rollback()).0;
+        match n {
+            ALL => assert_eq!(got, Some(Outcome::Done)),
+            _ => cut_due(got, Outcome::Done, n, all),
+        }
         pc.starts();
         if pc.env.install()["system"] == V {
             // cut before anything was written down: as if nobody had asked
@@ -753,7 +771,7 @@ fn when_a_file_cannot_be_replaced_the_boot_files_go_back_too() {
         let pc = Pc::new();
         assert_eq!(pc.apply(ALL), Some(Outcome::Done));
         assert!(pc.loader());
-        assert_eq!(pc.helper("two", n, |u| u.process_queue()).0, None);
+        cut_due(pc.helper("two", n, |u| u.process_queue()).0.map(|o| o.iter().all(|o| *o == Outcome::Done)), true, n, all);
         pc
     };
     let pc = (0..all).rev().map(cut).find(|pc| half(pc) && fs::read(pc.at(N - 1)).unwrap() == p(N - 1, 0)).unwrap();
@@ -1134,7 +1152,7 @@ fn a_cut_at_every_write_of_the_next_update_and_of_its_undo() {
     let all = writes(&pc, |u| assert_eq!(u.apply(pc.env.staged("up").to_str().unwrap()), Outcome::Done));
     each(all, |n| {
         let pc = updated();
-        assert_eq!(pc.apply(n), None, "cut {n} of {all}");
+        cut_due(pc.apply(n), Outcome::Done, n, all);
         assert!(pc.starts() <= 1, "cut {n}");
         pc.is(pc.env.install()["system"] == VERSIONS[2], &format!("cut {n} of {all}"));
     });
@@ -1147,7 +1165,7 @@ fn a_cut_at_every_write_of_the_next_update_and_of_its_undo() {
     let all = writes(&undo(), |u| assert_eq!(u.rollback(), Outcome::Done));
     each(all, |n| {
         let pc = undo();
-        assert_eq!(pc.helper("undo", n, |u| u.rollback()).0, None);
+        cut_due(pc.helper("undo", n, |u| u.rollback()).0, Outcome::Done, n, all);
         pc.starts();
         pc.is(pc.env.install()["system"] == VERSIONS[2], &format!("undo, cut {n} of {all}"));
     });
@@ -1260,6 +1278,17 @@ const MAKES: &str = r#"[ "$1 $2 $4 $6 $8" = "prepare --kit --parts --out --work"
 echo '{"event":"prepare","phase":"fetch","done":1000000000,"total":4000000000}'
 mkdir -p "$7/usr/bin" "$9/boot"; cp "$3"/made/p* "$7/usr/bin/"; mkdir -p "$7/System/Library/LaunchDaemons"; cp "$3/made/job" "$7/System/Library/LaunchDaemons/net.summyt.anathema.metalshaders.plist"; cp "$3/made/xkc.bin" "$9/boot/"; echo run >> "$9/runs""#;
 
+/// Whether the process group is gone. Killed, its members are still there until launchd (init) has taken note.
+fn gone(pid: i32) -> bool {
+    // SAFETY: only asks whether the group is still there
+    let gone = || unsafe { libc::kill(-pid, 0) } == -1;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !gone() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    gone()
+}
+
 #[test]
 fn the_mac_makes_the_new_files_itself() {
     let pc = Pc::new();
@@ -1319,14 +1348,8 @@ fn the_mac_makes_the_new_files_itself() {
     });
     assert_eq!(status()["step"], "stopped");
     let pid: i32 = fs::read_to_string(folder.join("keep/pid")).unwrap().trim().parse().unwrap();
-    // killed, they are still there until launchd (init) has taken note
     // SAFETY: only asks whether the group is still there
-    let gone = || unsafe { libc::kill(-pid, 0) } == -1;
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !gone() && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(gone(), "something still runs");
+    assert!(gone(pid), "something still runs");
 
     // the power went in the middle: the record says "working" and nobody is left who works
     let cut = json!({"state": "working", "action": "prepare", "version": V, "message": "Preparing the new system.", "step": "translate", "progress": 0.503, "at": "2026-12-24T21:07:21Z"});
@@ -1357,13 +1380,14 @@ fn the_mac_makes_the_new_files_itself() {
     says("its program says so");
     // somebody else fills the drive in the middle of a long step
     hand(&format!("{begin}; echo $$ > \"$9/pid\"; sleep 20 & wait; exit 1"), 34);
-    let had = pc.free.replace(499_999_999);
+    // not before its program has said what it needs, however long that takes on a busy machine
+    fs::remove_file(folder.join("keep/pid")).unwrap();
+    pc.fills.replace(Some(folder.join("keep/pid")));
     assert_eq!(prepare(), Outcome::Failed);
     says("the drive fills up");
     let pid: i32 = fs::read_to_string(folder.join("keep/pid")).unwrap().trim().parse().unwrap();
-    // SAFETY: only asks whether the group is still there
-    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1, "its program goes on");
-    pc.free.set(had);
+    assert!(gone(pid), "its program goes on");
+    pc.fills.replace(None);
 
     hand(MAKES, 34);
     assert_eq!(prepare(), Outcome::Done, "{}", status());
