@@ -1225,6 +1225,7 @@ const NARROW_RET: &[(&str, char)] = &[
     ("_NodeIconIsFetched", 'B'), // 2 calls: 0 cbz, 0 cmp/tbz, 2 saved; x86 setcc or and 1 to al; read only
     ("_PCSIdentityIsManatee", 'B'), // 2 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 mov al, 0x1; read only
     ("_PCSIdentityValidate", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 setcc or and 1 to al; read only
+    ("_ZN15OSMetaClassBase8IsRemoteEv", 'B'), // DriverKit, 11 of the 15 dexts; measured: eax dc500, al 0 (26C62)
     ("_ZN2PB6Reader9placeMarkERNS_10ReaderMarkE", 'B'), // 2 calls: 2 cbz, 0 cmp/tbz, 0 saved; x86 mov al, 0x1
     ("_ZNK32pxrInternal__aapl__pxrReserved__8Sdf_PoolINS_15Sdf_PathPrimTagELj24ELj8ELj16384EE6HandlecvbEv", 'B'), // 6 calls: 6 cbz, 0 cmp/tbz, 0 saved; x86 setne al
     ("_ZNK32pxrInternal__aapl__pxrReserved__8Sdf_PoolINS_15Sdf_PathPropTagELj24ELj8ELj16384EE6HandlecvbEv", 'B'), // 174 calls: 2 cbz, 0 cmp/tbz, 0 saved; x86 setne al
@@ -2101,6 +2102,9 @@ mod csig_db_tests {
         assert!(matches!(super::classify("__ISProcessIsRoot"), super::Kind::RetExt('B')));
         assert!(matches!(super::classify("_os_log_type_enabled"), super::Kind::RetExt('B')));
         assert!(matches!(super::classify("__ZNSt3__15mutex8try_lockEv"), super::Kind::RetExt('B')));
+        // what iig generates asks it first for every message: a NO read with the rest of eax was a YES, the message was taken
+        // for one to another process, and no finished transfer reached XboxGamepad.dext (a pad without a single press)
+        assert!(matches!(super::classify("__ZN15OSMetaClassBase8IsRemoteEv"), super::Kind::RetExt('B')));
         // the bridge zero-extends the low byte into a clean 32-bit w0
         let c = super::emit(&[(0, "__ISProcessIsRoot".into())]).1;
         assert!(c.contains("aot_call_generic(c, (u64)t_0); c->x[0] = (u64)(u8)c->x[0];"), "{c}");
