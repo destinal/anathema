@@ -148,11 +148,25 @@ Drivers for many built-in laptop keyboards and touchpads are included. We have t
 1. Plug in a USB keyboard and mouse.
 2. Only have a USB mouse? macOS has an on-screen keyboard, called the Accessibility Keyboard. Nobody has confirmed yet that it works here.
 
+### I forgot my password
+
+If another administrator has an account on this PC, they can log in and give you a new password in System Settings > Users & Groups. So add a second administrator while you still can.
+
+Without one we have no way back in yet. "Reset Password" in the login window only restarts the PC and brings you back to the same window, because Anathema has no macOS Recovery. Your files stay. Installing again from the USB drive erases them.
+
 ### The screen turned black
 
 macOS locks after 20 minutes without use. Press Return or click. The login window hides again after about 30 seconds.
 
 ## On the desktop
+
+### "Cannot Erase" in System Settings
+
+"Erase All Content and Settings" does not work here, and its "Install" button leads to an empty page. Nothing is deleted. To start afresh, install again from the USB drive; that erases the drive you choose.
+
+### Startup Disk lists only macOS
+
+Its Restart button stays grey. Restart the PC and choose the other system in the start menu.
 
 ### The desktop is plain white
 
