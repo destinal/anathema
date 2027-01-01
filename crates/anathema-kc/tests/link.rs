@@ -410,10 +410,10 @@ fn inherited_vtable_slot_takes_the_direct_parents_override() {
     bundle(&ext, "A", "com.test.a", Some(&build_kext(&a)), &[], "");
 
     let mut b = spec_b(vec!["__ZNK4Base7releaseEv", "__ZN4Base4freeEv", "__ZN3Mid10gMetaClassE"]);
-    // Kid : Mid defines slot 1 itself; Baby : Kid is named so that it sorts before its parent
+    // Kid : Mid defines slot 1 itself; Aby : Kid is named so that its mangled name sorts before its parent's
     b.locals = vec![
         ("__ZTV3Kid", 0x4040), ("__ZN3Kid10superClassE", 0x40c0), ("__ZN3Kid10gMetaClassE", 0x40c8), ("__ZN3Kid4freeEv", 0x1040),
-        ("__ZTV4Baby", 0x4080), ("__ZN4Baby10superClassE", 0x40d0), ("__ZN4Baby10gMetaClassE", 0x40d8),
+        ("__ZTV3Aby", 0x4080), ("__ZN3Aby10superClassE", 0x40d0), ("__ZN3Aby10gMetaClassE", 0x40d8),
     ];
     b.data[0x58..0x60].copy_from_slice(&0x1040u64.to_le_bytes());
     b.data[0xd0..0xd8].copy_from_slice(&0x40c8u64.to_le_bytes());
@@ -432,8 +432,8 @@ fn inherited_vtable_slot_takes_the_direct_parents_override() {
     let slot = |a: u64| rd64(&out.xkc, at(lb, a));
     assert_eq!(slot(0x4050), la + 0x1030, "Kid's release is Mid's, not Base's");
     assert_eq!(slot(0x4058), lb + 0x1040, "Kid's own method stays");
-    assert_eq!(slot(0x4090), la + 0x1030, "Baby's release is Mid's, through Kid");
-    assert_eq!(slot(0x4098), lb + 0x1040, "Baby's free is Kid's, in the same kext");
+    assert_eq!(slot(0x4090), la + 0x1030, "Aby's release is Mid's, through Kid");
+    assert_eq!(slot(0x4098), lb + 0x1040, "Aby's free is Kid's, in the same kext");
     assert_eq!(slot(0x4120), la + 0x1010);
     assert_eq!(rd64(&out.xkc, at(la, 0x4150)), la + 0x1030);
     let text = out.report.to_string();
