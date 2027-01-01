@@ -239,6 +239,14 @@ That is expected. Nothing is wrong.
 
 It is slow the first time you use it.
 
+### A program can't read Documents, Desktop or Downloads
+
+From 0.2 on, a program you didn't get with macOS is asked about once for each of these three folders, as on a Mac. If you chose Don't Allow, it gets "Operation not permitted" and doesn't ask again.
+
+- To change your answer: System Settings > Privacy & Security > Files & Folders. To be asked again, type `tccutil reset SystemPolicyDocumentsFolder` in Terminal (or `SystemPolicyDesktopFolder`, `SystemPolicyDownloadsFolder`), then open the program again. This forgets the answers of all programs for that folder.
+- Scripts that run in the background (from a LaunchAgent, a LaunchDaemon or cron) and commands over SSH are refused without a question. Check your backup scripts after the update. In Terminal the same script works once you have allowed Terminal.
+- To turn the questions off, add a space and `ansb_ask=1` at the end of the line in `anathema\xargs.txt` on the drive's small EFI partition, and restart. [How to open that file](copied-drive.md).
+
 ## Stay safe while you use this beta
 
 - **Privacy permissions do not protect you yet. Only run software you trust.** A program can give itself access to the microphone, camera, screen, keystrokes, other apps, all your files, Contacts, Calendar and Photos without asking you. Apps are not kept apart from each other or from your files. Don't use this beta for anything private.
