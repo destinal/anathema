@@ -124,6 +124,15 @@ jobs:
         with:
           workspaces: tools/m27/aot
           key: ${{ matrix.features }}
+      # tests make arm64 programs to translate with clang and ld64.lld; in CI they fail without them
+      - name: ld64.lld
+        run: |
+          set -euo pipefail
+          if ! command -v ld64.lld; then
+            sudo apt-get update && sudo apt-get install -y lld-18
+            sudo ln -s /usr/lib/llvm-18/bin/ld64.lld /usr/local/bin/ld64.lld
+          fi
+          clang --version && ld64.lld --version
       - name: cargo test
         working-directory: tools/m27/aot
         run: cargo test --release ${{ matrix.features == 'cranelift' && '--features cranelift' || '' }}
