@@ -108,14 +108,15 @@ pub struct Identity {
 }
 
 /// Special slot `slot` of a SHA-256 CodeDirectory (1 cdInfoSlot, 3 cdResourceDirSlot), when the signature binds one.
-fn special_slot(cd: &[u8], slot: usize) -> Option<[u8; 32]> {
-    let (hash_off, nspecial) = (be32(cd, 16)? as usize, be32(cd, 24)? as usize);
-    if cd.get(36..38)? != [32, 2] || nspecial < slot {
-        return None;
+/// Err: it says there is one, and it lies outside.
+fn special_slot(cd: &[u8], slot: usize) -> Result<Option<[u8; 32]>, String> {
+    let short = || "a CodeDirectory is too short".to_string();
+    let (hash_off, nspecial) = (be32(cd, 16).ok_or_else(short)? as usize, be32(cd, 24).ok_or_else(short)? as usize);
+    if cd.get(36..38).ok_or_else(short)? != [32, 2] || nspecial < slot {
+        return Ok(None);
     }
-    let at = hash_off.checked_sub(32 * slot)?;
-    let h: [u8; 32] = cd.get(at..at + 32)?.try_into().ok()?;
-    (h != [0; 32]).then_some(h)
+    let h = hash_off.checked_sub(32 * slot).and_then(|at| cd.get(at..at + 32)).ok_or("a CodeDirectory's hashes lie outside it")?;
+    Ok(Some(h.try_into().unwrap()).filter(|h| *h != [0; 32]))
 }
 
 /// The seal of the bundle whose main program lies at `exe`: `X.app/Contents/_CodeSignature/CodeResources`, or beside the
@@ -144,73 +145,84 @@ fn be32(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?))
 }
 
-/// Read identifier and entitlements from a thin Mach-O's embedded signature.
-pub fn read_identity(data: &[u8]) -> Identity {
-    let mut id = Identity::default();
+/// What a thin Mach-O's embedded signature says; empty when the file has none. Err: it has one that can't be read in full.
+/// That must end the translation: what wasn't read would be missing from our signature, and a program without its
+/// entitlements runs without its sandbox.
+pub fn read_identity(data: &[u8]) -> Result<Identity, String> {
     if data.len() < 32 {
-        return id;
+        return Ok(Identity::default());
     }
-    let (ncmds, mut off) = (rd32(data, 16), 32usize);
+    let (ncmds, mut off, mut found) = (rd32(data, 16), 32usize, None);
     for _ in 0..ncmds {
         if off + 8 > data.len() {
-            break;
+            return Err("the load commands end outside the file".into());
         }
         let (cmd, sz) = (rd32(data, off), rd32(data, off + 4) as usize);
         if cmd == LC_CODE_SIGNATURE {
             if sz < 16 || off + 16 > data.len() {
-                break;
+                return Err("its load command is too short".into());
             }
             let (o, n) = (rd32(data, off + 8) as usize, rd32(data, off + 12) as usize);
-            if let Some(sb) = data.get(o..o + n) {
-                parse_superblob(sb, &mut id);
+            if found.replace(data.get(o..o + n).ok_or("it lies outside the file")?).is_some() {
+                return Err("there are two".into());
             }
         }
         off += sz.max(8);
     }
-    id
+    found.map_or(Ok(Identity::default()), parse_superblob)
 }
 
-fn parse_superblob(sb: &[u8], id: &mut Identity) {
+fn parse_superblob(sb: &[u8]) -> Result<Identity, String> {
+    let mut id = Identity::default();
     if be32(sb, 0) != Some(MAGIC_SUPERBLOB) {
-        return;
+        return Err("it doesn't begin like one".into());
     }
-    let count = be32(sb, 8).unwrap_or(0) as usize;
-    // An index with a slot twice says two things (the kernel takes the first, we took the last), and nothing of it is kept.
-    let slots: Vec<u32> = (0..count.min(crate::applesig::MOST_BLOBS)).map_while(|i| be32(sb, 12 + 8 * i)).collect();
-    if count > crate::applesig::MOST_BLOBS || slots.iter().enumerate().any(|(i, s)| slots[..i].contains(s)) {
-        eprintln!("m27aot: warning: the original's signature has {count} blobs, or two for one slot: nothing of it is kept");
-        return;
+    let sb = be32(sb, 4).and_then(|n| sb.get(..n as usize)).ok_or("it is cut short")?;
+    let count = be32(sb, 8).ok_or("it is cut short")? as usize;
+    if count > crate::applesig::MOST_BLOBS {
+        return Err(format!("it has {count} blobs"));
     }
+    let mut slots = vec![];
     for i in 0..count {
-        let (Some(t), Some(o)) = (be32(sb, 12 + 8 * i), be32(sb, 16 + 8 * i)) else { return };
+        let (Some(t), Some(o)) = (be32(sb, 12 + 8 * i), be32(sb, 16 + 8 * i)) else { return Err("its index is cut short".into()) };
+        // a slot twice says two things: the kernel takes the first, we took the last
+        if slots.contains(&t) {
+            return Err(format!("slot {t:#x} is there twice"));
+        }
+        slots.push(t);
         let o = o as usize;
-        let (Some(m), Some(l)) = (be32(sb, o), be32(sb, o + 4)) else { return };
-        let Some(blob) = sb.get(o..o + l as usize) else { return };
+        let (Some(m), Some(l)) = (be32(sb, o), be32(sb, o + 4)) else { return Err(format!("the blob of slot {t:#x} lies outside it")) };
+        let blob = sb.get(o..o + l as usize).filter(|b| b.len() >= 8).ok_or_else(|| format!("the blob of slot {t:#x} lies outside it or is empty"))?;
+        if matches!(t, 0 | 5 | 7) && m != [MAGIC_CD, MAGIC_ENTS, MAGIC_DER][(t as usize)/ 3] {
+            return Err(format!("the blob of slot {t:#x} is of another kind"));
+        }
         // the CodeDirectory, or its SHA-256 alternate (0x1000..) where the first one is SHA-1
         if m == MAGIC_CD {
-            id.info_plist = id.info_plist.or_else(|| special_slot(blob, 1));
-            id.resources = id.resources.or_else(|| special_slot(blob, 3));
+            id.info_plist = id.info_plist.or(special_slot(blob, 1)?);
+            id.resources = id.resources.or(special_slot(blob, 3)?);
         }
         match (t, m) {
-            (0, MAGIC_CD) if id.ident.is_none() => {
-                id.platform = blob.get(38).copied().unwrap_or(0);
-                if let Some(io) = be32(blob, 20) {
-                    let io = io as usize;
-                    if let Some(e) = blob.get(io..).and_then(|s| s.iter().position(|&c| c == 0)) {
-                        id.ident = Some(String::from_utf8_lossy(&blob[io..io + e]).into_owned());
-                    }
-                }
+            (0, _) => {
+                id.platform = *blob.get(38).ok_or("its CodeDirectory is too short")?;
+                let name = be32(blob, 20).and_then(|io| blob.get(io as usize..)).and_then(|s| s.split(|&c| c == 0).next().filter(|n| n.len() < s.len()));
+                id.ident = Some(String::from_utf8_lossy(name.ok_or("its identifier can't be read")?).into_owned());
             }
+            // a set that isn't well formed is left out, as `reqs_ok` says: that takes nothing from a program's limits
             (2, MAGIC_REQS) if reqs_ok(blob) => {
                 let (dr, others) = designated_only(blob);
                 id.reqs = dr;
                 id.other_req_types = others;
             }
-            (5, MAGIC_ENTS) => id.ents_xml = Some(blob.to_vec()),
-            (7, MAGIC_DER) => id.ents_der = Some(blob.to_vec()),
+            (5, _) => id.ents_xml = Some(blob.to_vec()),
+            (7, _) => id.ents_der = Some(blob.to_vec()),
             _ => {}
         }
     }
+    // the system reads the DER form, ours is made from the XML one
+    if id.ents_der.is_some() && id.ents_xml.is_none() {
+        return Err("it has entitlements in the DER form only".into());
+    }
+    Ok(id)
 }
 
 /// A requirements set we are willing to copy: magic, a length that matches, a count whose index fits, and every
@@ -430,6 +442,11 @@ pub fn apples_own(file: &[u8]) -> Result<Signed, &'static str> {
 }
 
 pub fn apples_own_by(file: &[u8], root: &[u8; 32]) -> Result<Signed, &'static str> {
+    apples_own_as_read(file, root, read_identity)
+}
+
+/// `read` is read_identity; a test puts a reader in its place that makes the mistake the last check is there for.
+fn apples_own_as_read(file: &[u8], root: &[u8; 32], read: impl Fn(&[u8]) -> Result<Identity, String>) -> Result<Signed, &'static str> {
     let s = crate::applesig::verify(file, root)?;
     // a set with the one requirement of type 3, then the expression: and, ident <length, padded text>, anchor apple
     let mut want = vec![];
@@ -442,7 +459,7 @@ pub fn apples_own_by(file: &[u8], root: &[u8; 32]) -> Result<Signed, &'static st
     if s.platform == 0 || be32(&s.reqs, 8) != Some(1) || be32(&s.reqs, 12) != Some(3) || s.reqs.get(32..) != Some(&want[..]) {
         return Err("signed by Apple, but not as a program of the system");
     }
-    if !read_as_signed(&read_identity(file), &s) {
+    if !read(file).is_ok_and(|id| read_as_signed(&id, &s)) {
         return Err("its entitlements are read in another way than Apple signed them");
     }
     Ok(s)
@@ -823,6 +840,10 @@ pub fn sign(mut buf: Vec<u8>, o: &SignOpts) -> Result<Vec<u8>, String> {
 pub(crate) mod tests {
     use super::*;
 
+    fn read_identity(f: &[u8]) -> Identity {
+        super::read_identity(f).unwrap()
+    }
+
     /// A thin x86_64 MH_EXECUTE: __TEXT (one __text section at 0x1000) and __LINKEDIT at 0x2000, unsigned.
     pub(crate) fn tiny_macho() -> Vec<u8> {
         let mut b = vec![0u8; 0x2100];
@@ -1005,11 +1026,11 @@ pub(crate) mod tests {
         let o = |info_plist| super::SignOpts { ident: "com.example.app", ents: None, ents_der: None, info_plist, resources: None, linker_signed: false, reqs: None, platform: 0 };
         let h = super::sha256(b"the bundle's Info.plist");
         let signed = super::sign(img.clone(), &o(Some(h))).unwrap();
-        let id = super::read_identity(&signed);
+        let id = read_identity(&signed);
         assert_eq!((id.ident.as_deref(), id.info_plist), (Some("com.example.app"), Some(h)));
         let again = super::sign(signed.clone(), &o(id.info_plist)).unwrap();
-        assert_eq!(super::read_identity(&again).info_plist, Some(h));
-        assert_eq!(super::read_identity(&super::sign(img, &o(None)).unwrap()).info_plist, None);
+        assert_eq!(read_identity(&again).info_plist, Some(h));
+        assert_eq!(read_identity(&super::sign(img, &o(None)).unwrap()).info_plist, None);
     }
 
     /// The bundle's seal (slot 3) comes back out of the signature it went into, with and without entitlements, and moves
@@ -1194,7 +1215,7 @@ pub(crate) mod tests {
     fn an_index_that_can_be_read_two_ways_is_refused() {
         let good = include_bytes!("../tests/applesig/system.bin");
         let mine = blob(MAGIC_ENTS, b"<plist><dict><key>application-identifier</key><string>x</string></dict></plist>");
-        let read = |f: &[u8]| { let id = read_identity(f); (id.ident, id.ents_xml, id.reqs, id.platform) };
+        let read = |f: &[u8]| super::read_identity(f).map(|id| (id.ident, id.ents_xml, id.reqs, id.platform));
         let filler = |v: &mut Vec<(u32, Vec<u8>)>, n: u32| while (v.len() as u32) < n { v.push((0x200 + v.len() as u32, blob(0xfade_0b02, &[]))) };
         // 64 entries are fine, whatever the others are for
         let f = with_blobs(good, |v| filler(v, 64));
@@ -1203,12 +1224,12 @@ pub(crate) mod tests {
         // the 65th, with entitlements nobody signed
         let f = with_blobs(good, |v| { filler(v, 64); v.push((5, mine.clone())) });
         assert_eq!(super::apples_own_by(&f, ROOT), Err("more blobs than a signature has"));
-        assert_eq!(read(&f), (None, None, None, 0));
+        assert_eq!(read(&f), Err("it has 65 blobs".into()));
         // a slot twice: before the signed one and behind it
         for at in [2, 4] {
             let f = with_blobs(good, |v| v.insert(at, (5, mine.clone())));
             assert_eq!(super::apples_own_by(&f, ROOT), Err("a blob is empty or there twice"));
-            assert_eq!(read(&f), (None, None, None, 0));
+            assert_eq!(read(&f), Err("slot 0x5 is there twice".into()));
         }
     }
 
@@ -1224,6 +1245,11 @@ pub(crate) mod tests {
         other.ents_xml = None;
         assert!(!super::read_as_signed(&other, &s));
         assert!(!super::read_as_signed(&id, &Signed { ents: None, ..s }));
+        // and it is asked: with a reader that gets other entitlements out of the same file, the file isn't Apple's own
+        let (changed, unread) = (|f: &[u8]| super::read_identity(f).map(|id| Identity { ents_xml: other.ents_xml.clone(), ..id }), |_: &[u8]| Err(String::new()));
+        assert!(super::apples_own_as_read(good, ROOT, super::read_identity).is_ok());
+        assert_eq!(super::apples_own_as_read(good, ROOT, changed), Err("its entitlements are read in another way than Apple signed them"));
+        assert_eq!(super::apples_own_as_read(good, ROOT, unread), Err("its entitlements are read in another way than Apple signed them"));
     }
 
     /// From the question to the file that is signed: only a program that passes gets the long name.
@@ -1256,7 +1282,7 @@ pub(crate) mod tests {
         let mut f = good.to_vec();
         let o = 5000 + good[5000..].windows(4).position(|w| w == [0xfa, 0xde, 0x0b, 0x01]).unwrap();
         f[o + 4..o + 8].copy_from_slice(&8u32.to_be_bytes()); // an empty CMS blob, as `codesign -s -` leaves it
-        let id = super::read_identity(&f);
+        let id = read_identity(&f);
         assert_eq!((id.ident.as_deref(), id.platform, id.reqs.is_some()), (Some("com.apple.test.program"), 27, true));
         assert_eq!(super::apples_own_by(&f, include_bytes!("../tests/applesig/root.sha256")), Err("ad hoc: nobody signed it"));
         assert_eq!(super::apples_own(&f), Err("ad hoc: nobody signed it"));

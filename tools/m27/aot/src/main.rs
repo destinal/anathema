@@ -11,7 +11,7 @@
 //!   --rust-sign          sign with the built-in signer even on macOS
 //!   --linker-signed      ld64-style signature (flags 0x20002, CodeDirectory only)
 //!   --dump-ents FILE     print FILE's XML entitlements (as embedded in its signature) to stdout
-//!   --dump-ident FILE    print FILE's code signing identifier
+//!   --dump-ident FILE    print FILE's code signing identifier (both: exit 5 when its signature can't be read in full)
 //!   --check-apple FILE   is FILE signed by Apple as a program of the system (checked up to the Apple Root CA)? prints why not and
 //!                        fails; what --keep-requirements asks before it adds an entitlement
 //!   --arch FILE          print FILE's architecture: x86_64, arm64, arm64e, fat or other (instead of lipo -archs)
@@ -430,7 +430,7 @@ mod resign_tests {
         let p = std::env::temp_dir().join(format!("m27aot-resign-{}", std::process::id()));
         std::fs::write(&p, &signed).unwrap();
         super::rust_sign(p.to_str().unwrap(), "x", Some("com.apple.airport.airportd".into()), None, None, None, false, true, (None, p.to_str().unwrap())).unwrap();
-        let id = codesign::read_identity(&std::fs::read(&p).unwrap());
+        let id = codesign::read_identity(&std::fs::read(&p).unwrap()).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert_eq!(id.reqs.as_deref(), Some(&dr[..]));
         assert_eq!(id.platform, 27);
@@ -442,22 +442,22 @@ mod resign_tests {
     fn translation_takes_them_from_the_input() {
         let dr = cs::apple_dr();
         let input = codesign::sign(cs::tiny_macho(), &cs::opts(Some(&dr), 27)).unwrap();
-        let like = codesign::read_identity(&input);
+        let like = codesign::read_identity(&input).unwrap();
         let p = std::env::temp_dir().join(format!("m27aot-like-{}", std::process::id()));
         std::fs::write(&p, cs::tiny_macho()).unwrap();
         super::rust_sign(p.to_str().unwrap(), "x", None, None, Some(&like), None, false, true, (None, "")).unwrap();
-        let id = codesign::read_identity(&std::fs::read(&p).unwrap());
+        let id = codesign::read_identity(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!((id.reqs.as_deref(), id.platform), (Some(&dr[..]), 27));
         // an original without one (Automator Application Stub, which macOS copies into every app it saves) gets none made up
-        let bare = codesign::read_identity(&codesign::sign(cs::tiny_macho(), &cs::opts(None, 0)).unwrap());
+        let bare = codesign::read_identity(&codesign::sign(cs::tiny_macho(), &cs::opts(None, 0)).unwrap()).unwrap();
         assert!(bare.reqs.is_none());
         std::fs::write(&p, cs::tiny_macho()).unwrap();
         super::rust_sign(p.to_str().unwrap(), "x", None, None, Some(&bare), None, false, true, (None, "")).unwrap();
-        assert!(codesign::read_identity(&std::fs::read(&p).unwrap()).reqs.is_none());
+        assert!(codesign::read_identity(&std::fs::read(&p).unwrap()).unwrap().reqs.is_none());
         // without keep_reqs (no trust cache in this build): the platform byte still, but the empty requirements set
         std::fs::write(&p, cs::tiny_macho()).unwrap();
         super::rust_sign(p.to_str().unwrap(), "x", None, None, Some(&like), None, false, false, (None, "")).unwrap();
-        let id = codesign::read_identity(&std::fs::read(&p).unwrap());
+        let id = codesign::read_identity(&std::fs::read(&p).unwrap()).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert_eq!((id.reqs.as_deref(), id.platform), (None, 27), "no designated requirement in the output");
     }
@@ -482,9 +482,9 @@ mod resign_tests {
         let after = |file: &[u8], like: Option<&codesign::Identity>, keep: bool, given: Option<&str>| {
             std::fs::write(exe, file).unwrap();
             super::rust_sign(exe, "X", None, None, like, None, false, keep, (given, exe)).unwrap();
-            codesign::read_identity(&std::fs::read(exe).unwrap()).resources
+            codesign::read_identity(&std::fs::read(exe).unwrap()).unwrap().resources
         };
-        let like = codesign::read_identity(&sealed);
+        let like = codesign::read_identity(&sealed).unwrap();
         assert_eq!(after(&sealed, None, true, None), Some(seal), "--sign");
         assert_eq!(after(&cs::tiny_macho(), Some(&like), true, None), Some(seal), "translation");
         assert_eq!(after(&cs::tiny_macho(), Some(&like), false, None), None, "an app sealed anew by its installer");
@@ -516,6 +516,15 @@ mod set_executable_tests {
     }
 }
 
+/// read_identity of `file`, which lies at `path`. A signature that is there but can't be read in full ends everything, with an
+/// exit code of its own: anathema-translate then leaves the whole app as it is.
+fn identity_of(file: &[u8], path: &str) -> Result<codesign::Identity, String> {
+    codesign::read_identity(file).map_err(|e| {
+        EXIT_CLASS.store(5, std::sync::atomic::Ordering::SeqCst);
+        format!("{path}: its signature can't be read in full, and without all of it the program could lose its sandbox: {e}")
+    })
+}
+
 /// Did Apple sign this program (up to the certificate with the fingerprint `root`)? None: not asked. Only the few whose
 /// entitlements are to get a second name (with_long_id) are asked about; it takes some milliseconds.
 fn asked_of_apple(keep_reqs: bool, as_shipped: &codesign::Identity, file: &[u8], root: &[u8; 32]) -> Option<Result<applesig::Signed, &'static str>> {
@@ -545,7 +554,7 @@ fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&st
     let orig = match like {
         Some(l) => l,
         None => {
-            own = codesign::read_identity(&buf);
+            own = identity_of(&buf, path)?;
             &own
         }
     };
@@ -910,7 +919,7 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
     } else {
         macho::Macho::parse(data)?.data
     };
-    let id = codesign::read_identity(&data);
+    let id = identity_of(&data, path)?;
     if what == "--dump-ident" {
         println!("{}", id.ident.unwrap_or_default());
     } else if let Some(x) = id.ents_xml {
@@ -947,7 +956,8 @@ impl Timer {
 }
 
 /// Exit codes of a translation: 0 the output is complete; 2 the input is not something m27aot translates (not arm64,
-/// encrypted, an odd file type); 3 the translation failed; 4 out of memory or disk. Other modes exit 1 on error.
+/// encrypted, an odd file type); 3 the translation failed; 4 out of memory or disk; 5 the input has a signature that can't be read in full (identity_of).
+/// Other modes exit 1 on error, and 5 for the same reason.
 static EXIT_CLASS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 /// What `--report FILE` writes (JSON), filled in as the run goes
 #[derive(Default)]
@@ -1018,7 +1028,7 @@ fn main() {
             eprintln!("m27aot: error: {e}");
             let l = e.to_lowercase();
             let mut code = EXIT_CLASS.load(std::sync::atomic::Ordering::SeqCst);
-            if code != 1 && (l.contains("no space left") || l.contains("os error 28") || l.contains("cannot allocate memory") || l.contains("out of memory") || l.contains("disk quota")) {
+            if ![1, 5].contains(&code) && (l.contains("no space left") || l.contains("os error 28") || l.contains("cannot allocate memory") || l.contains("out of memory") || l.contains("disk quota")) {
                 code = 4;
             }
             if let Some(f) = report {
@@ -1189,7 +1199,7 @@ fn real_main() -> Result<(), String> {
         return Err(format!("{input}: encrypted (LC_ENCRYPTION_INFO_64 with cryptid set)"));
     }
     // asked of the input as it is, before anything is changed in it
-    let as_shipped = codesign::read_identity(&m.data);
+    let as_shipped = identity_of(&m.data, &input)?;
     let apples_own = asked_of_apple(keep_reqs, &as_shipped, &m.data, &applesig::APPLE_ROOT);
     match progfix::apply(as_shipped.ident.as_deref(), &mut m.data) {
         Ok(0) => {}
@@ -1746,7 +1756,7 @@ fn real_main() -> Result<(), String> {
         return Ok(());
     }
     if portable || rust_sign_flag {
-        let like = codesign::read_identity(&m.data);
+        let like = identity_of(&m.data, &input)?;
         rust_sign(&tmp_s, &out_name, ident_arg, ents.as_deref(), Some(&like), apples_own, linker_signed, keep_reqs, (code_resources.as_deref(), &input))?;
         tm.mark("sign");
         if qt_plugin(&m) {
