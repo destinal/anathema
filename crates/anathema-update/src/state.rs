@@ -205,12 +205,19 @@ pub struct Status {
     pub step: &'static str,
     pub progress: f64,
     pub at: String,
+    /// Bytes that have to be free before the preparation of an update can go on: only when it ended for lack of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<u64>,
 }
 
-pub fn write_status(paths: &Paths, s: &Status) {
-    if let Ok(data) = serde_json::to_vec_pretty(s) {
-        if let Err(e) = write_atomic(&paths.status(), &data, 0o644) {
+/// False when it could not be written.
+pub fn write_status(paths: &Paths, s: &Status) -> bool {
+    let Ok(data) = serde_json::to_vec_pretty(s) else { return false };
+    match write_atomic(&paths.status(), &data, 0o644) {
+        Ok(()) => true,
+        Err(e) => {
             log_line(paths, &format!("could not write status.json: {e}"));
+            false
         }
     }
 }

@@ -506,7 +506,7 @@ impl<'a> Updater<'a> {
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
         write_status(
             &self.paths,
-            &Status { state, action, version: version.into(), message: msg.into(), step, progress, at: now_rfc3339() },
+            &Status { state, action, version: version.into(), message: msg.into(), step, progress, at: now_rfc3339(), room: None },
         );
     }
 

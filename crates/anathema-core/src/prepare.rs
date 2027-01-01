@@ -174,14 +174,21 @@ fn say(phase: &str, done: u64, total: u64) {
     ev::emit(json!({"event": "prepare", "phase": phase, "done": done, "total": total}));
 }
 
-fn enough_room(dir: &Path, need: u64) -> Result<()> {
+/// `need` for the next step, `needs` for all that is left: what another start would ask for.
+fn enough_room(dir: &Path, need: u64, needs: u64) -> Result<()> {
     let free = crate::fetch::free_space(dir).context("the free space of the disk")?;
-    ev::emit(json!({"event": "room", "need": need, "free": free}));
+    ev::emit(json!({"event": "room", "need": need, "needs": needs, "free": free}));
     if free < need {
-        let gb = |n: u64| n.div_ceil(1_000_000_000);
-        return crate::fail("no-space", format!("This update needs {} GB of free space, and there are {} GB", gb(need), free / 1_000_000_000), "free some space and start the update again");
+        return crate::fail("no-space", too_little(needs.max(need) - free), "free some space and start the update again");
     }
     Ok(())
+}
+
+/// One number, rounded up: "needs 10 GB, and there are 8 GB" was said of 9.1 and 8.8.
+fn too_little(missing: u64) -> String {
+    let tenths = missing.div_ceil(100_000_000);
+    let gb = if tenths % 10 == 0 { (tenths / 10).to_string() } else { format!("{}.{}", tenths / 10, tenths % 10) };
+    format!("There is not enough free space for this update: free up {gb} GB more")
 }
 
 fn part_name(to: &Path) -> PathBuf {
@@ -321,7 +328,8 @@ pub fn kit_index(a: &crate::Args) -> Result<()> {
 }
 
 /// Apple's files that are missing or damaged in `dir`. The server or the line may fail for a while: what came is kept.
-fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: u64) -> Result<()> {
+/// `after`: the room that everything after them takes.
+fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: u64, after: u64) -> Result<()> {
     let total: u64 = paths.iter().map(|p| index.files.get(*p).map_or(0, |f| f.size)).sum();
     let mut left: Vec<&str> = Vec::new();
     for &p in paths {
@@ -332,7 +340,10 @@ fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: 
     }
     let size = |l: &[&str]| l.iter().map(|p| index.files[*p].size).sum::<u64>();
     // of the bytes the person was told about before it started
-    let say = |have: u64| say("fetch", (have as f64 / total.max(1) as f64 * download as f64) as u64, download);
+    let say = |have: u64| {
+        let done = (have as f64 / total.max(1) as f64 * download as f64) as u64;
+        ev::emit(json!({"event": "prepare", "phase": "fetch", "done": done, "total": download, "needs": total.saturating_sub(have) + after}));
+    };
     let mut failed = 0;
     while !left.is_empty() {
         let mut got = HashSet::new();
@@ -366,7 +377,7 @@ fn originals(source: &str, index: &Index, paths: &[&str], dir: &Path, download: 
         left.retain(|p| !got.contains(*p));
         let Err(e) = r else { break };
         // a full disk doesn't get better by waiting
-        enough_room(dir, size(&left) + GB / 4)?;
+        enough_room(dir, size(&left) + GB / 4, size(&left) + after)?;
         failed = if got.is_empty() { failed + 1 } else { 1 };
         if failed > 5 {
             return crate::fail("network", format!("Apple's files could not be downloaded ({e:#})"), "check the internet connection and start the update again: it goes on where it stopped");
@@ -430,9 +441,12 @@ pub fn run(a: &crate::Args) -> Result<()> {
     if !programs.is_empty() {
         translator(&kit.join("bin/m27aot"))?;
     }
-    enough_room(&out, fetch + made + recipe.spare)?;
+    // half-made files of a run that was stopped (over 1 GB): never used again, and in the way of the room asked for
+    let work = keep.join("work");
+    let _ = fs::remove_dir_all(&work);
+    enough_room(&out, fetch + made + recipe.spare, fetch + made + recipe.spare)?;
 
-    originals(&source, &index, &theirs, &keep.join("originals"), recipe.download)?;
+    originals(&source, &index, &theirs, &keep.join("originals"), recipe.download, made + recipe.spare)?;
 
     let tools = crate::root::Tools { m27aot: kit.join("bin/m27aot"), rt: kit.join("rt"), system: system.clone(), libraries: a.path("libraries").unwrap_or_else(|| system.clone()), absent: recipe.absent.clone() };
     // which imports count as there depends on all programs of the update, also those an earlier run made
@@ -452,7 +466,6 @@ pub fn run(a: &crate::Args) -> Result<()> {
         ev::emit(json!({"event": "prepare", "phase": "translate", "done": d.1, "total": total, "programs": d.0, "of": recipe.translate.len()}));
     };
     count(0, 0);
-    let work = keep.join("work");
     // as the finished system has it: the update's own file, else the one that stays
     let volume = |at: &str| {
         let p = format!("/{at}");
@@ -471,8 +484,10 @@ pub fn run(a: &crate::Args) -> Result<()> {
             n += 1;
         }
         let batch: Vec<(u64, &str)> = queue.drain(..n).collect();
-        enough_room(&out, batch.iter().map(|b| recipe.translate[b.1]).sum::<u64>() * 2 + GB / 2)?;
+        let size_of = |l: &[(u64, &str)]| l.iter().map(|b| recipe.translate[b.1]).sum::<u64>();
+        let needs = size_of(&batch) + size_of(&queue) + taken.iter().map(|p| size(p)).sum::<u64>() + recipe.spare;
         let _ = fs::remove_dir_all(&work);
+        enough_room(&out, size_of(&batch) * 2 + GB / 2, needs)?;
         let part: Vec<_> = batch.iter().map(|b| (b.1.to_string(), crate::inputs::Loc::whole(keep.join("originals").join(b.1)))).collect();
         let failed = crate::root::translate_part(&tools, &part, &all, jobs, &work, &|bytes| count(1, bytes), &volume)?;
         for (_, p) in &batch {
@@ -743,13 +758,27 @@ mod tests {
         let at = |n: &str| d.join(n).display().to_string();
         let args = [["--kit", &at("kit")], ["--out", &at("out")], ["--work", &at("work")], ["--parts", &at("parts.json")], ["--system", &at("")], ["--source", &at("none.pkg")], ["--collection-sha256", "cc"]];
         let args = crate::Args::parse(&args.concat().iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[]).unwrap();
+        fs::create_dir_all(d.join("work/work/usr")).unwrap();
         for (has, code) in [("c", "wrong-kit"), ("c\\ncranelift", "no-space")] {
             fs::write(&tool, format!("#!/bin/sh\n[ \"$1\" = --backends ] && printf '{has}\\n'\n")).unwrap();
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
             let e = run(&args).unwrap_err();
             assert_eq!(e.downcast_ref::<crate::Fail>().map(|f| f.code), Some(code), "{e:#}");
         }
+        // seen: Continue after Stop was refused for the room that the stopped run's own leftovers took
+        assert!(!d.join("work/work").exists());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Seen with 0.2.0: 9.1 GB needed and 8.8 there read "needs 10 GB, and there are 8 GB", right after the app had seen enough.
+    #[test]
+    fn missing_room_is_one_number_that_is_enough() {
+        for (missing, said) in [(1, "0.1 GB"), (360_000_000, "0.4 GB"), (1_900_000_001, "2 GB"), (4_110_000_000, "4.2 GB")] {
+            assert_eq!(too_little(missing), format!("There is not enough free space for this update: free up {said} more"));
+        }
+        // what another start asks for, not only the next step
+        let e = enough_room(&std::env::temp_dir(), 1 << 60, 1 << 61).unwrap_err();
+        assert!(e.to_string().contains("free up 23058"), "{e}");
     }
 
     #[test]

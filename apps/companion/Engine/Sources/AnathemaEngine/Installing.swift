@@ -102,6 +102,10 @@ public struct PCInstaller: Sendable {
             try await checker.clearance(for: found.version).write(into: staged.dir)
             if staged.manifest.whole { return try await make(staged, progress: progress) }
             return try await hand(HelperRequest(action: app ? .applyApp : .apply, staged: staged.dir.path), progress: progress)
+        } catch let e as HelperError {
+            // on a full drive neither side can write to the other. Under a gigabyte is not enough for any update of the system
+            if !app, let free, free < 1_000_000_000 { return .failed(Self.full(needs: nil, details: "\(e), \(free) bytes free")) }
+            return .failed(Self.problem(e))
         } catch {
             return .failed(Self.problem(error))
         }

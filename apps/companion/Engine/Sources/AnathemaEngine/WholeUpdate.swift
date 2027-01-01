@@ -27,6 +27,18 @@ public struct WholeNeeds: Sendable, Equatable {
         self.minutes = minutes; self.room = room; self.fromApple = fromApple
     }
 
+    /// The manifest says what making the files takes. Our own files are on the drive twice by then, the download and what the
+    /// helper unpacks, and the system goes on writing meanwhile. Without them the helper refused what the app had just offered.
+    static func room(_ making: Int, with download: Int64) -> Int64 {
+        making > 0 ? Int64(making) + 2 * max(0, download) + 250_000_000 : 0
+    }
+
+    /// Room to free or to have, rounded up to a tenth of a gigabyte: who makes exactly that much has enough.
+    public static func shown(_ room: Int64) -> String {
+        let tenth: Int64 = 100_000_000
+        return ((max(0, room) + tenth - 1) / tenth * tenth).formatted(.byteCount(style: .file))
+    }
+
     /// "about 40 minutes", "about 2 hours". Nil when it isn't known.
     public var time: String? {
         guard let minutes else { return nil }
@@ -37,12 +49,22 @@ public struct WholeNeeds: Sendable, Equatable {
 }
 
 extension PCInstaller {
-    /// How much has to be freed before a whole update can start. Nil: enough, not known, or partly done already, when the files
-    /// that are there count and only the helper knows them.
+    /// How much has to be freed before a whole update can start or go on. Nil: enough, or not known. Of one that is partly done the
+    /// files that are there count, and only the helper knows them: it says the number when it ends for lack of room.
     public func roomToFree(for update: Newer) -> Int64? {
-        guard let need = update.whole?.room, need > 0, begun.load() != update.version,
-              let free = freeSpace(FileManager.default.homeDirectoryForCurrentUser), Int64(free) < need else { return nil }
-        return need - Int64(free)
+        guard let whole = update.whole else { return nil }
+        let need = begun.load() == update.version ? prepared(update.version)?.room ?? 0 : whole.room
+        guard let free, free < need else { return nil }
+        return need - free
+    }
+
+    var free: Int64? { freeSpace(FileManager.default.homeDirectoryForCurrentUser).map { Int64($0) } }
+
+    /// What the helper said last, when that was about making `version`.
+    private func prepared(_ version: String) -> HelperStatus? {
+        guard let data = try? Data(contentsOf: channel.paths.status), let status = HelperStatus.parse(data), status.action == .prepare,
+              status.version == version else { return nil }
+        return status
     }
 
     /// Has the helper make the new files, with the update's own files staged.
@@ -110,6 +132,8 @@ extension PCInstaller {
             return .paused
         }
         switch status.state {
+        // that is not what stops it for good: with enough room it goes on
+        case .failed where status.room != nil: return .paused
         case .working:
             await progress(.making(status.message, status.progress))
             // no sign of life: the PC was switched off in the middle

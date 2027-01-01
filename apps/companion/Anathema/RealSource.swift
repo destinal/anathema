@@ -54,7 +54,7 @@ final class RealSource: PCSource {
     private lazy var graphics = GraphicsRecord.toShow(of: graphicsRecords, defaults: defaults)
     var graphicsRecords = GraphicsRecord.files
     /// What the last look found, so that reading the PC again doesn't forget it.
-    private var answer: UpdateAnswer?
+    private(set) var answer: UpdateAnswer?
     private var again: Task<Void, Never>?
 
     /// The tests give their own `ask` and settings.
@@ -126,7 +126,7 @@ final class RealSource: PCSource {
 
     private func show(_ answer: UpdateAnswer, on model: PCModel) {
         Self.apply(answer, to: &model.facts)
-        model.facts.roomToFree = answer.system.flatMap(installing.roomToFree)
+        measureRoom(model)
     }
 
     /// Only a look that may say something is worth starting while the app is closed.

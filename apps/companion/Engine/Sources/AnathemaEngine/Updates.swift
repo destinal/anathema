@@ -134,7 +134,9 @@ public struct PCUpdates: Sendable {
             newer.macOS = manifest.macos?.version
             if manifest.whole {
                 let needs = manifest.prepare
-                newer.whole = WholeNeeds(minutes: needs?.minutes, room: Int64(needs?.room ?? 0), fromApple: Int64(needs?.download ?? 0))
+                let fromApple = Int64(needs?.download ?? 0)
+                newer.whole = WholeNeeds(minutes: needs?.minutes, room: WholeNeeds.room(needs?.room ?? 0, with: newer.bytes - fromApple),
+                                         fromApple: fromApple)
             }
             return (newer, false, nil)
         }
