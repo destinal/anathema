@@ -87,7 +87,10 @@ impl Dir {
 fn inputs() -> Option<Dir> {
     let tool = |n: &str| Command::new(n).arg("--version").output().is_ok();
     if !tool("clang") || !tool("ld64.lld") {
-        eprintln!("no clang or ld64.lld: skipped");
+        assert!(std::env::var_os("CI").is_none(), "no clang or ld64.lld: in CI this test has to run");
+        // written to the stream itself: what eprintln! says in a passing test is not shown
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "SKIPPED, not passed: a test of unreadable_signature.rs, no clang or ld64.lld");
         return None;
     }
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
