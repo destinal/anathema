@@ -20,6 +20,8 @@ use crate::codesign::sha256;
 pub const APPLE_ROOT: [u8; 32] = [
     0xb0, 0xb1, 0x73, 0x0e, 0xcb, 0xc7, 0xff, 0x45, 0x05, 0x14, 0x2c, 0x49, 0xf1, 0x29, 0x5e, 0x6e, 0xda, 0x6b, 0xca, 0xed, 0x7e, 0x2c, 0x68, 0xc5, 0xbe, 0x91, 0xb5, 0xa1, 0x10, 0x01, 0xf0, 0x24,
 ];
+/// Apple's own have 3 to 7. codesign.rs reads the same index and has the same limit: neither may see an entry the other doesn't.
+pub const MOST_BLOBS: usize = 64;
 const INTERMEDIATE: (&[u8], &[u8]) = (b"Apple Code Signing Certification Authority", b"Apple Inc.");
 
 /// What a signature that holds says about its program.
@@ -62,7 +64,11 @@ pub fn verify(file: &[u8], root: &[u8; 32]) -> Result<Signed, &'static str> {
         return Err("no embedded signature");
     }
     let mut blobs: Vec<(usize, &[u8])> = vec![];
-    for i in 0..be32(sb, 8).ok_or("short signature")?.min(64) {
+    let count = be32(sb, 8).ok_or("short signature")?;
+    if count > MOST_BLOBS {
+        return Err("more blobs than a signature has");
+    }
+    for i in 0..count {
         let (kind, o) = (be32(sb, 12 + 8 * i).ok_or("short signature")?, be32(sb, 16 + 8 * i).ok_or("short signature")?);
         let n = be32(sb, o.saturating_add(4)).ok_or("a blob is outside the signature")?;
         let b = o.checked_add(n).and_then(|e| sb.get(o..e)).ok_or("a blob is outside the signature")?;

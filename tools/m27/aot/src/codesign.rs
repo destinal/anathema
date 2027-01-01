@@ -175,6 +175,12 @@ fn parse_superblob(sb: &[u8], id: &mut Identity) {
         return;
     }
     let count = be32(sb, 8).unwrap_or(0) as usize;
+    // An index with a slot twice says two things (the kernel takes the first, we took the last), and nothing of it is kept.
+    let slots: Vec<u32> = (0..count.min(crate::applesig::MOST_BLOBS)).map_while(|i| be32(sb, 12 + 8 * i)).collect();
+    if count > crate::applesig::MOST_BLOBS || slots.iter().enumerate().any(|(i, s)| slots[..i].contains(s)) {
+        eprintln!("m27aot: warning: the original's signature has {count} blobs, or two for one slot: nothing of it is kept");
+        return;
+    }
     for i in 0..count {
         let (Some(t), Some(o)) = (be32(sb, 12 + 8 * i), be32(sb, 16 + 8 * i)) else { return };
         let o = o as usize;
@@ -436,7 +442,15 @@ pub fn apples_own_by(file: &[u8], root: &[u8; 32]) -> Result<Signed, &'static st
     if s.platform == 0 || be32(&s.reqs, 8) != Some(1) || be32(&s.reqs, 12) != Some(3) || s.reqs.get(32..) != Some(&want[..]) {
         return Err("signed by Apple, but not as a program of the system");
     }
+    if !read_as_signed(&read_identity(file), &s) {
+        return Err("its entitlements are read in another way than Apple signed them");
+    }
     Ok(s)
+}
+
+/// Are the entitlements that go into our signature (`id`) byte for byte those that were checked (`s`)?
+fn read_as_signed(id: &Identity, s: &Signed) -> bool {
+    id.ents_xml.as_ref().and_then(|x| x.get(8..)) == s.ents.as_deref()
 }
 
 /// Where `key` and its value stand in the top dictionary of a property list.
@@ -1172,6 +1186,44 @@ pub(crate) mod tests {
             let f = with_blobs(good, |v| { v[0].1.truncate(n); v[0].1[4..8].copy_from_slice(&(n as u32).to_be_bytes()) });
             assert!(super::apples_own_by(&f, ROOT).is_err(), "{n} bytes");
         }
+    }
+
+    /// One signature, two readers: applesig.rs says whether it holds, read_identity what goes into ours. An index that they
+    /// could read differently is refused by both.
+    #[test]
+    fn an_index_that_can_be_read_two_ways_is_refused() {
+        let good = include_bytes!("../tests/applesig/system.bin");
+        let mine = blob(MAGIC_ENTS, b"<plist><dict><key>application-identifier</key><string>x</string></dict></plist>");
+        let read = |f: &[u8]| { let id = read_identity(f); (id.ident, id.ents_xml, id.reqs, id.platform) };
+        let filler = |v: &mut Vec<(u32, Vec<u8>)>, n: u32| while (v.len() as u32) < n { v.push((0x200 + v.len() as u32, blob(0xfade_0b02, &[]))) };
+        // 64 entries are fine, whatever the others are for
+        let f = with_blobs(good, |v| filler(v, 64));
+        assert_eq!(super::apples_own_by(&f, ROOT).unwrap().ident, "com.apple.test.program");
+        assert_eq!(read(&f), read(good));
+        // the 65th, with entitlements nobody signed
+        let f = with_blobs(good, |v| { filler(v, 64); v.push((5, mine.clone())) });
+        assert_eq!(super::apples_own_by(&f, ROOT), Err("more blobs than a signature has"));
+        assert_eq!(read(&f), (None, None, None, 0));
+        // a slot twice: before the signed one and behind it
+        for at in [2, 4] {
+            let f = with_blobs(good, |v| v.insert(at, (5, mine.clone())));
+            assert_eq!(super::apples_own_by(&f, ROOT), Err("a blob is empty or there twice"));
+            assert_eq!(read(&f), (None, None, None, 0));
+        }
+    }
+
+    /// The last word: what is signed anew must be what was checked.
+    #[test]
+    fn entitlements_other_than_the_checked_ones_are_refused() {
+        let good = include_bytes!("../tests/applesig/system.bin");
+        let (id, s) = (read_identity(good), crate::applesig::verify(good, ROOT).unwrap());
+        assert!(super::read_as_signed(&id, &s));
+        let mut other = read_identity(good);
+        *other.ents_xml.as_mut().unwrap().last_mut().unwrap() = b' ';
+        assert!(!super::read_as_signed(&other, &s));
+        other.ents_xml = None;
+        assert!(!super::read_as_signed(&other, &s));
+        assert!(!super::read_as_signed(&id, &Signed { ents: None, ..s }));
     }
 
     /// From the question to the file that is signed: only a program that passes gets the long name.
