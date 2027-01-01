@@ -16,7 +16,7 @@ import Testing
     private let newer = Newer(version: "0.3.0", page: URL(string: "https://github.com/summythq/anathema/releases")!, notes: [], bytes: 5)
 
     private func pc(_ answer: UpdateAnswer, end: InstallEnd = .relaunch, last: LastResult? = nil, earlier: String? = nil,
-                    ready: Bool = true, opens: Bool = true) -> (PCModel, RealSource, Log) {
+                    ready: Bool = true, opens: Bool = true, waitsForRoom: Bool = false) -> (PCModel, RealSource, Log) {
         let defaults = UserDefaults(suiteName: "install-\(UUID().uuidString)")!
         defaults.set(false, forKey: "tellAboutUpdates")
         defaults.set(false, forKey: "checkForUpdates")
@@ -30,6 +30,7 @@ import Testing
             },
             undo: { _ in await MainActor.run { log.undone += 1 }; return .restart },
             lastResult: { last }, earlier: { earlier })
+        installing.waitsForRoom = { waitsForRoom }
         installing.openNewApp = { log.opened += 1; return opens }
         installing.quit = { log.quit += 1 }
         installing.restart = { log.restarts += 1; return true }
@@ -124,6 +125,17 @@ import Testing
         model.facts.updateProblem = nil
         source.loaded(model)
         #expect(model.facts.updateProblem == nil)
+    }
+
+    /// Seen with 0.2.0 on a full drive: the banner said the update was not finished, and under it "Your PC is up to date".
+    @Test func anUpdateThatWaitsForRoomIsNotUpToDate() {
+        let said = "Your disk is almost full, so update 0.2.0 is not finished yet. Free up at least 2 GB of space, then restart your Mac."
+        let (model, _, _) = pc(UpdateAnswer(), last: .note(said, id: "w"), waitsForRoom: true)
+        model.lastCheck = .now
+        #expect(model.updatesTop == .unfinished && model.page == .updates)
+        // the top says it: no second box with the same words
+        #expect(model.facts.updateProblem == nil)
+        #expect(!model.canStart([]))
     }
 
     @Test func anUpdateThatWaitsForItsRestartIsStillWaitingAfterTheAppWasClosed() {

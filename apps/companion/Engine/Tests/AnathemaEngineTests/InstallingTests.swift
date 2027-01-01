@@ -147,6 +147,9 @@ final class InstallingTests: XCTestCase {
         }
         let unfinished = "Your disk is almost full, so update 0.3.1 is not finished yet."
         XCTAssertEqual(try said("failed", "apply", unfinished), .note(unfinished, id: at))
+        XCTAssertTrue(installer.waitsForRoom)
+        _ = try said("failed", "apply", "The files could not be copied.")
+        XCTAssertFalse(installer.waitsForRoom)
         XCTAssertNil(try said("failed", "apply", "The files could not be copied."), "that was said when it was clicked")
         XCTAssertEqual(try said("failed", "apply-app", ""), .note("The app was not updated.", id: at))
         XCTAssertEqual(try said("rolled-back", "rollback", "Went back to version 0.3.0. Restart to use it."), .restartWaiting)

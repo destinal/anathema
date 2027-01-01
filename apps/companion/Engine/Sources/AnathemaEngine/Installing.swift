@@ -168,6 +168,13 @@ public struct PCInstaller: Sendable {
         }
     }
 
+    /// An update stopped halfway for lack of room: the helper goes on with it at a later restart. Until then the system is
+    /// still the earlier one, so nothing may call this PC up to date.
+    public var waitsForRoom: Bool {
+        guard let data = try? Data(contentsOf: channel.paths.status), let status = HelperStatus.parse(data) else { return false }
+        return status.state == .failed && status.action == .apply && status.message.contains("is not finished yet")
+    }
+
     public func lastResult(since boot: Date) -> LastResult? {
         guard let data = try? Data(contentsOf: channel.paths.status), let status = HelperStatus.parse(data), let at = status.at else { return nil }
         let id = RFC3339.string(at), said = status.message

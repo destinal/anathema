@@ -123,6 +123,14 @@ struct UpdatesPage: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
+        case .unfinished:
+            top(model.restarting == nil ? "The update is not finished" : "Your PC is restarting",
+                model.restarting == nil ? "Free up at least 2 GB of space, then restart your PC." : restartText) {
+                AskButton(title: "Restart Now…", question: "Restart to finish?", about: "Save your work first.", yes: "Restart") {
+                    withAnimation { model.finishUpdate() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
         case .installing:
             if case .installing(let part) = model.updateStep {
                 let names = model.components.filter { model.updating.contains($0.name) }.map(\.name)

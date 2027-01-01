@@ -12,6 +12,7 @@ struct Installing {
     var earlier: () -> String?
     var earlierHasOwnPasswords: () -> Bool = { false }
     var needsAdministrator: () -> Bool = { false }
+    var waitsForRoom: () -> Bool = { false }
     /// The rest of an update of the whole system: its room, its last step, and finding one that was begun.
     var roomToFree: (Newer) -> Int64? = { _ in nil }
     var place: (String, String, @escaping @Sendable (InstallStep) async -> Void) async -> InstallEnd = { _, _, _ in .paused }
@@ -69,6 +70,7 @@ struct Installing {
                               earlier: { installer.earlier })
         real.earlierHasOwnPasswords = { installer.earlierHasOwnPasswords }
         real.needsAdministrator = { installer.needsAdministrator }
+        real.waitsForRoom = { installer.waitsForRoom }
         real.roomToFree = { installer.roomToFree(for: $0) }
         real.place = { await installer.finish($0, installed: $1, progress: $2) }
         real.resume = { await installer.resume($0, progress: $1) }
@@ -284,13 +286,15 @@ extension RealSource {
         model.facts.earlier = installing.ready() ? installing.earlier() : nil
         model.facts.earlierHasOwnPasswords = installing.earlierHasOwnPasswords()
         model.facts.needsAdministrator = installing.ready() && installing.needsAdministrator()
+        model.facts.waitsForRoom = installing.waitsForRoom()
         switch installing.lastResult() {
         case .restartWaiting:
             if model.updateStep == .waiting { model.updateStep = .ready }
         case .note(let text, let id):
             guard defaults.string(forKey: "toldResult") != id else { return }
             defaults.set(id, forKey: "toldResult")
-            model.facts.updateProblem = InstallProblem(text, details: "")
+            // the top of the page says this one itself, for as long as it lasts
+            if !model.facts.waitsForRoom { model.facts.updateProblem = InstallProblem(text, details: "") }
             model.go(.updates)
         case nil:
             break

@@ -104,6 +104,8 @@ struct PCFacts {
     var roomToFree: Int64?
     /// Only administrators can install, and this person isn't one.
     var needsAdministrator = false
+    /// An update stopped halfway for lack of room and goes on at a restart.
+    var waitsForRoom = false
     /// What a graphics driver wrote down when the card didn't work out.
     var graphics: GraphicsRecord?
     /// This PC has nothing that could add a driver.
@@ -356,7 +358,7 @@ final class PCModel {
     }
 
     /// What the top of Software Update shows.
-    enum UpdatesTop: Equatable { case offline, loading, restart, installing, making, paused, made, available, newer, upToDate, partly, failed, never }
+    enum UpdatesTop: Equatable { case offline, loading, restart, installing, making, paused, made, available, newer, upToDate, partly, failed, never, unfinished }
     var updatesTop: UpdatesTop {
         // what is already downloaded needs no internet and no new look
         switch updateStep {
@@ -367,6 +369,7 @@ final class PCModel {
         case .made: return .made
         case .waiting: break
         }
+        if facts.waitsForRoom { return .unfinished }
         if situation == .offline { return .offline }
         if situation == .loading || facts.checking { return .loading }
         if !updates.isEmpty { return .available }
@@ -479,7 +482,7 @@ final class PCModel {
 
     /// Whether these can be installed right now.
     func canStart(_ chosen: [Component]) -> Bool {
-        guard updateStep == .waiting || updateStep == .paused, !updatesHeld, !facts.needsAdministrator else { return false }
+        guard updateStep == .waiting || updateStep == .paused, !updatesHeld, !facts.needsAdministrator, !facts.waitsForRoom else { return false }
         // the app goes first, and it fits
         return facts.roomToFree == nil || chosen.contains { $0.name == "Anathema App" }
     }
