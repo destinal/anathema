@@ -444,7 +444,10 @@ pub fn run(a: &crate::Args) -> Result<()> {
     // half-made files of a run that was stopped (over 1 GB): never used again, and in the way of the room asked for
     let work = keep.join("work");
     let _ = fs::remove_dir_all(&work);
-    enough_room(&out, fetch + made + recipe.spare, fetch + made + recipe.spare)?;
+    // all made and linked already: nothing more is written here, and the exchange has the helper's own limit. Asking for the
+    // spare then refused a Continue with 2.7 GB free, right after "free up at least 2 GB"
+    let spare = if todo.is_empty() && !link { 0 } else { recipe.spare };
+    enough_room(&out, fetch + made + spare, fetch + made + spare)?;
 
     originals(&source, &index, &theirs, &keep.join("originals"), recipe.download, made + recipe.spare)?;
 
@@ -767,6 +770,31 @@ mod tests {
         }
         // seen: Continue after Stop was refused for the room that the stopped run's own leftovers took
         assert!(!d.join("work/work").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Seen with 0.2.0: everything prepared and 2.7 GB free, "Continue" asked for 4 GB, right after "free up at least 2 GB".
+    #[test]
+    fn an_update_that_is_all_made_asks_for_no_spare_room() {
+        let d = std::env::temp_dir().join(format!("prepare-made-{}", std::process::id()));
+        for f in ["kit", "out/usr/bin", "work/boot"] {
+            fs::create_dir_all(d.join(f)).unwrap();
+        }
+        fs::write(d.join("out/usr/bin/x"), "made").unwrap();
+        fs::write(d.join("work/boot/xkc.bin"), "linked").unwrap();
+        let sha = |p: &str| hash_of(&d.join(p)).unwrap().unwrap();
+        fs::write(d.join("kit/recipe.json"), RECIPE.replace(r#""spare":7"#, r#""spare":1000000000000000000"#)).unwrap();
+        fs::write(d.join("kit/files.txt"), format!("anathema file index 1\nbuild 26C62\nchunks 0\nfiles 1\n0\t7\t{}\tusr/bin/x\n", "00".repeat(32))).unwrap();
+        fs::write(d.join("parts.json"), json!({"files": [{"path": "/usr/bin/x", "new": sha("out/usr/bin/x")}]}).to_string()).unwrap();
+        let at = |n: &str| d.join(n).display().to_string();
+        let run_with = |collection: &str| {
+            let args = [["--kit", &at("kit")], ["--out", &at("out")], ["--work", &at("work")], ["--parts", &at("parts.json")], ["--system", &at("")], ["--source", &at("none.pkg")], ["--collection-sha256", collection]];
+            run(&crate::Args::parse(&args.concat().iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[]).unwrap())
+        };
+        run_with(&sha("work/boot/xkc.bin")).unwrap();
+        // another collection still has to be linked, and that writes: the spare is asked for
+        let e = run_with("cc").unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::Fail>().map(|f| f.code), Some("no-space"), "{e:#}");
         fs::remove_dir_all(&d).unwrap();
     }
 
