@@ -73,7 +73,7 @@ It also has one for Intel's Centrino Wireless-N 105 and 2230 and Advanced-N 6235
 
 | Chips | Driver | State | What we know |
 | --- | --- | --- | --- |
-| Sound on the mainboard (HD Audio, for example Realtek ALC1220) | AnathemaHDA | Works on a real PC | Playback reported on a Z390 board and an A520 board. Programs that record get silence. Sound over HDMI and DisplayPort was tried on a model only. |
+| Sound on the mainboard (HD Audio, for example Realtek ALC1220) | AnathemaHDA | Works on a real PC | Playback reported on a Z390 board and an A520 board. Recording has been tried on models only: Safari, Chrome and Voice Memos recorded a test tone. A laptop's microphone jack is offered only while something is plugged in, so macOS records from the built-in microphone otherwise. Sound over HDMI and DisplayPort was tried on a model only. |
 
 ### Laptop keyboards and touchpads
 
@@ -85,7 +85,7 @@ Keep a USB keyboard and mouse at hand. Gestures of touchpads on I2C are off: the
 | Touchpad over HID on I2C (Intel and AMD) | AnathemaI2CHID | Works on a real PC | One HP laptop, with an earlier version. Touch screens on a model only: a second tap on the same spot left the pointer behind; the click itself was right. Cured in 1.2.8. |
 | Interrupts of AMD laptops' touchpads | AnathemaAMDGPIO | Tried on a model only | AMD laptops have not been seen with it. |
 | Keyboard and trackpad of the 13-inch MacBook Air of 2015 and 2017 (USB) | AnathemaUSBTrackpad | Works on a real PC | One 2017 MacBook Air: typing, pointer, clicking and two-finger scrolling. The top row's keys have been seen on a model only. With Smart Zoom on, a two-finger tap zoomed there instead of opening the menu; the cure has been seen on a model only. The keyboard's own light has no driver. |
-| Battery, lid and brightness | AnathemaPlatform | Tried on a model only | QEMU models of the battery, the charger and the lid. |
+| Battery, lid and brightness | AnathemaPlatform | Tried on a model only | QEMU models of the battery, the charger and the lid. On a model of the 2017 MacBook Air, F1 and F2 change the panel's brightness and macOS shows its display. |
 | Faster AMD clocks | AnathemaCPPC | Not supported | |
 | Turbo speed of Intel processors | AnathemaIntelSpeed | Works on a real PC | On by itself up to about the 5th generation (Broadwell). Tested on one real processor (i7-5650U, Broadwell): 2.1 to 3.1 GHz. Newer ones, and all with HWP, are only simulated and left alone unless the boot argument `anspeed=1` is set. `anspeed=0` turns it off everywhere. A long full load is not measured yet. |
 
@@ -94,6 +94,7 @@ Keep a USB keyboard and mouse at hand. Gestures of touchpads on I2C are off: the
 | Parts | Driver | State | What we know |
 | --- | --- | --- | --- |
 | SD card readers: Realtek PCI Express readers (RTS5209, 5227, 5229, 522A, 5249, 525A, 5286, 5287, 5289) and standard ones (SDHCI) | AnathemaSD | Tried on a model only | Marked "New". Emulated readers only; of Realtek's, the RTS522A and RTS525A. |
+| The SD card slot of the 2017 MacBook Air (a USB reader, 05ac:8406) | Apple's own USB storage driver | Starts on a real PC | On the real one macOS takes the reader; no card has been tried in it. On a model, FAT32 and exFAT cards were read, written, ejected and pulled out. A card pulled out without ejecting is noticed only when a program next uses it. |
 | Screens of virtual machines (virtio-gpu and others) | AnathemaFB | Tried on a model only | Virtual machines only. |
 | Screen of VMware's virtual machines (SVGA II) | AnathemaFB | Tried on a model only | But in VMware Workstation 26 version 1.1.3 drew the desktop, also after a restart, and took 6 sizes asked for from inside, up to 3840x2160 (22 are offered). macOS refuses to sleep in VMware, only the screen goes dark. Following the size of VMware's window was only seen on QEMU's copy of this card. The processor draws, there's no 3D. The desktop is meant to take the size of VMware's window; while it does, System Settings lists only that size. The boot argument `anvmtools=0` turns this off, `anfb=0` the driver. |
 | Network card of VMware's virtual machines (vmxnet3) | AnathemaVMX | Tried on a model only | Marked "New". In VMware Workstation 26 it got its address by itself, also after a restart, and moved 600 MB each way without a wrong byte. It was not faster than the e1000e card there. |
@@ -219,7 +220,7 @@ The Dell used the firmware framebuffer with software compositing. Seeing the des
 
 ### Audio (HDA)
 
-Every installation carries the driver, and one user has reported sound on a Z390 board. Set `M27_HDA=1` in step 70 to include [AnathemaHDA](../tools/m27/kext/AnathemaHDA/README.md). Tests used a QEMU model of the Realtek ALC1220. The driver received input samples, but [applications recorded silence](../PROGRESS.md#2026-12-15). Report the codec, jack, audible output and application recording separately.
+Every installation carries the driver, and one user has reported sound on a Z390 board. Set `M27_HDA=1` in step 70 to include [AnathemaHDA](../tools/m27/kext/AnathemaHDA/README.md). Tests used a QEMU model of the Realtek ALC1220. An early build [recorded silence](../PROGRESS.md#2026-12-15); later ones recorded a test tone in Safari, Chrome and Voice Memos on a model. No recording on a real PC has been reported yet. Report the codec, jack, audible output and application recording separately.
 
 ### Wi-Fi and Bluetooth
 
