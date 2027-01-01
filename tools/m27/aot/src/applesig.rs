@@ -80,7 +80,7 @@ pub fn verify(file: &[u8], root: &[u8; 32]) -> Result<Signed, &'static str> {
     let cd = if is_sha256(first) { first } else { blob(0x1000, 0xfade_0c02).filter(|c| is_sha256(c)).ok_or("no CodeDirectory with SHA-256")? };
     let field = |o: usize| be32(cd, o).ok_or("short CodeDirectory");
     let (hashes, name, special, code, limit) = (field(16)?, field(20)?, field(24)?, field(28)?, field(32)?);
-    let page = 1usize.checked_shl(cd[39] as u32).filter(|p| (4096..=65536).contains(p)).ok_or("odd page size")?;
+    let page = cd.get(39).and_then(|&b| 1usize.checked_shl(b as u32)).filter(|p| (4096..=65536).contains(p)).ok_or("odd page size")?;
     let slot = |o: Option<usize>| o.and_then(|o| cd.get(o..o.checked_add(32)?));
     if limit != start || code != limit.div_ceil(page) {
         return Err("the CodeDirectory doesn't cover the whole file");

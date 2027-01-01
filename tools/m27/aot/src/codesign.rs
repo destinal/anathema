@@ -1164,6 +1164,16 @@ pub(crate) mod tests {
         assert_eq!(own(&with_blobs(include_bytes!("../tests/applesig/system.bin"), |v| v.insert(3, (7, more.clone())))), refused, "put in");
     }
 
+    /// The page size is byte 39: a CodeDirectory that ends before it is an error, not a panic.
+    #[test]
+    fn a_short_code_directory_is_an_error() {
+        let good = include_bytes!("../tests/applesig/system.bin");
+        for n in [8, 36, 37, 38, 39, 40, 43] {
+            let f = with_blobs(good, |v| { v[0].1.truncate(n); v[0].1[4..8].copy_from_slice(&(n as u32).to_be_bytes()) });
+            assert!(super::apples_own_by(&f, ROOT).is_err(), "{n} bytes");
+        }
+    }
+
     /// From the question to the file that is signed: only a program that passes gets the long name.
     #[test]
     fn a_failed_check_means_no_long_identifier() {
