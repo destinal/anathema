@@ -60,7 +60,7 @@ impl Run {
         assert_eq!(script.matches(path).count(), 1);
         // the clock moves on by as many seconds as $T/jump has bytes; a shorter wait after it, to see the end of it
         let mut script = script.replace(path, &format!("$ENV{{PATH}} = '{}';", dir.display()));
-        for (from, to) in [("sub now { time }", "sub now { time + (-s \"$ENV{T}/jump\" || 0) }"), ("my $HOLD = 30;", "my $HOLD = 4;")] {
+        for (from, to) in [("sub now { time }", "sub now { time + (-s \"$ENV{T}/jump\" || 0) }"), ("my $HOLD = 30;", "my $HOLD = 10;")] {
             assert_eq!(script.matches(from).count(), 1);
             script = script.replace(from, to);
         }
@@ -77,6 +77,10 @@ impl Run {
     }
 
     fn stopped(&self) -> bool {
+        // Linux without a program for it: on a full machine 60 of those took longer than what they look at lasts
+        if let Ok(s) = fs::read_to_string(format!("/proc/{}/stat", self.audiomxd.id())) {
+            return s.rsplit(") ").next().unwrap().starts_with('T');
+        }
         let o = Command::new("ps").args(["-o", "stat=", "-p", &self.audiomxd.id().to_string()]).output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim_start().starts_with('T')
     }
@@ -87,12 +91,20 @@ impl Run {
     }
 
     fn wait_stopped(&self) -> bool {
-        (0..1000).any(|_| { sleep(Duration::from_millis(10)); self.stopped() })
+        (0..3000).any(|_| { sleep(Duration::from_millis(10)); self.stopped() })
     }
 
     fn signal(&self, sig: &str) {
         send(&self.helper, sig);
-        sleep(Duration::from_millis(700));
+        give(700);
+    }
+}
+
+/// Gives the helper `ms` to act, in rounds of what it waits for itself: a shell that sleeps 50 ms and runs a program.
+/// That is `ms` on a free machine, and as much more on a full one as the helper needs more there.
+fn give(ms: u32) {
+    for _ in 0..ms / 50 {
+        assert!(Command::new("sh").args(["-c", "sleep 0.05; cat /dev/null"]).status().unwrap().success());
     }
 }
 
@@ -120,13 +132,14 @@ fn check(script: &str) -> Result<(), String> {
             return Err(format!("{name}: a spinning audiomxd is not slowed down"));
         }
         r.login(ADA);
-        sleep(Duration::from_millis(700));
+        give(700);
         match r.looks() {
             0 => {}
             n => return Err(format!("{name}: stopped in {n} of 60 looks after the login")),
         }
         r.login(LOGGED_OUT);
-        if !r.wait_stopped() {
+        // one stop is not enough: a script that is deaf to the login makes a burst of them on a full machine
+        if !r.wait_stopped() || r.looks() < 30 {
             return Err(format!("{name}: not slowed down after the logout"));
         }
     }
@@ -143,7 +156,7 @@ fn check(script: &str) -> Result<(), String> {
         return Err("wake: never slowed down".into());
     }
     fs::write(r.dir.join("jump"), [0; 100]).unwrap();
-    sleep(Duration::from_millis(500));
+    give(500);
     if r.looks() > 0 {
         return Err("wake: not let go".into());
     }
@@ -168,7 +181,7 @@ fn check(script: &str) -> Result<(), String> {
     sleep(Duration::from_millis(500));
     send(&r.audiomxd, "-STOP");
     let mut next = Command::new("perl").arg("-T").arg(r.dir.join("script")).env("T", &r.dir).stdout(Stdio::null()).spawn().unwrap();
-    sleep(Duration::from_millis(1500));
+    give(1500);
     let n = r.looks();
     let _ = next.kill();
     let _ = next.wait();
