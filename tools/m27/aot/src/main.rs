@@ -516,6 +516,13 @@ mod set_executable_tests {
     }
 }
 
+/// Did Apple sign this program (up to the certificate with the fingerprint `root`)? None: not asked. Only the few whose
+/// entitlements are to get a second name (with_long_id) are asked about; it takes some milliseconds.
+fn asked_of_apple(keep_reqs: bool, as_shipped: &codesign::Identity, file: &[u8], root: &[u8; 32]) -> Option<Result<applesig::Signed, &'static str>> {
+    let short_id_only = as_shipped.ents_xml.as_ref().filter(|x| x.len() > 8).is_some_and(|x| codesign::lacks_long_id(&x[8..]).unwrap_or(false));
+    (keep_reqs && short_id_only).then(|| codesign::apples_own_by(file, root))
+}
+
 /// Sign `path` with the built-in signer (ad hoc, no team id). `like` supplies identifier and entitlements to keep:
 /// the input's entitlements are carried over unless `ents` (a file) overrides them; the identifier is `ident`, else the
 /// input's, else `fallback` (the output's file name; for unsigned inputs only). The Info.plist the input's signature
@@ -1181,11 +1188,9 @@ fn real_main() -> Result<(), String> {
         EXIT_CLASS.store(2, std::sync::atomic::Ordering::SeqCst);
         return Err(format!("{input}: encrypted (LC_ENCRYPTION_INFO_64 with cryptid set)"));
     }
-    // Whether Apple signed this program is asked of the input as it is, before anything is changed in it. Only for the few
-    // whose entitlements are to get a second name (with_long_id); it takes some milliseconds.
+    // asked of the input as it is, before anything is changed in it
     let as_shipped = codesign::read_identity(&m.data);
-    let short_id_only = as_shipped.ents_xml.as_ref().filter(|x| x.len() > 8).is_some_and(|x| codesign::lacks_long_id(&x[8..]).unwrap_or(false));
-    let apples_own = (keep_reqs && short_id_only).then(|| codesign::apples_own(&m.data));
+    let apples_own = asked_of_apple(keep_reqs, &as_shipped, &m.data, &applesig::APPLE_ROOT);
     match progfix::apply(as_shipped.ident.as_deref(), &mut m.data) {
         Ok(0) => {}
         Ok(n) => eprintln!("m27aot: {name}: {n} change(s) to its code (progfix.rs)"),

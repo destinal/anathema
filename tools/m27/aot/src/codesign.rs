@@ -423,7 +423,7 @@ pub fn apples_own(file: &[u8]) -> Result<Signed, &'static str> {
     apples_own_by(file, &crate::applesig::APPLE_ROOT)
 }
 
-fn apples_own_by(file: &[u8], root: &[u8; 32]) -> Result<Signed, &'static str> {
+pub fn apples_own_by(file: &[u8], root: &[u8; 32]) -> Result<Signed, &'static str> {
     let s = crate::applesig::verify(file, root)?;
     // a set with the one requirement of type 3, then the expression: and, ident <length, padded text>, anchor apple
     let mut want = vec![];
@@ -1096,6 +1096,95 @@ pub(crate) mod tests {
             }
             assert!(super::apples_own_by(&good[..o], root).is_err(), "cut at {o}");
         }
+    }
+
+    /// `f` (a file of tests/applesig) with the signature's blobs as `change` leaves them: (slot, blob), in the index's order.
+    fn with_blobs(f: &[u8], change: impl Fn(&mut Vec<(u32, Vec<u8>)>)) -> Vec<u8> {
+        let (at, size) = (5000, f.len() - 5000);
+        let sb = &f[at..];
+        let mut v: Vec<(u32, Vec<u8>)> = (0..be32(sb, 8).unwrap() as usize).map(|i| {
+            let o = be32(sb, 16 + 8 * i).unwrap() as usize;
+            (be32(sb, 12 + 8 * i).unwrap(), sb[o..o + be32(sb, o + 4).unwrap() as usize].to_vec())
+        }).collect();
+        change(&mut v);
+        let (mut index, mut body) = ((v.len() as u32).to_be_bytes().to_vec(), vec![]);
+        for (slot, b) in &v {
+            index.extend_from_slice(&slot.to_be_bytes());
+            index.extend_from_slice(&((12 + 8 * v.len() + body.len()) as u32).to_be_bytes());
+            body.extend_from_slice(b);
+        }
+        let mut sb = blob(MAGIC_SUPERBLOB, &[index, body].concat());
+        assert!(sb.len() <= size, "{} bytes don't fit", sb.len());
+        sb.resize(size, 0);
+        [&f[..at], &sb].concat()
+    }
+
+    const ROOT: &[u8; 32] = include_bytes!("../tests/applesig/root.sha256");
+
+    /// What `codesign -s -` leaves: every blob as it was, and no CMS.
+    fn ad_hoc(f: &[u8]) -> Vec<u8> {
+        with_blobs(f, |v| v.last_mut().unwrap().1 = blob(0xfade_0b01, &[]))
+    }
+
+    /// Each of these is signed by the system's authority, and every hash in it fits.
+    #[test]
+    fn signed_by_apple_is_not_enough() {
+        let own = |f: &[u8]| super::apples_own_by(f, ROOT).map(|s| s.ident);
+        assert_eq!(own(include_bytes!("../tests/applesig/no-platform.bin")), Err("signed by Apple, but not as a program of the system"));
+        assert_eq!(own(include_bytes!("../tests/applesig/generic.bin")), Err("signed by Apple, but not as a program of the system"));
+        assert_eq!(own(include_bytes!("../tests/applesig/part.bin")), Err("the CodeDirectory doesn't cover the whole file"));
+    }
+
+    /// SHA-1 first and SHA-256 second: the second is believed only when its digest is among the signed attributes.
+    #[test]
+    fn a_second_code_directory_must_be_signed_too() {
+        let own = |f: &[u8]| super::apples_own_by(f, ROOT).map(|s| s.ident);
+        let two = include_bytes!("../tests/applesig/two.bin");
+        assert_eq!(own(two).as_deref(), Ok("com.apple.test.program"));
+        assert_eq!(own(include_bytes!("../tests/applesig/two-unsigned.bin")), Err("the signature is for another CodeDirectory"));
+        // somebody else's in its place, and none
+        let f = with_blobs(two, |v| v.iter_mut().find(|b| b.0 == 0x1000).unwrap().1[38] ^= 1);
+        assert_eq!(own(&f), Err("the signature is for another CodeDirectory"));
+        assert_eq!(own(&with_blobs(two, |v| v.retain(|b| b.0 != 0x1000))), Err("no CodeDirectory with SHA-256"));
+        // the signed one stays, another one is added behind it
+        let good = include_bytes!("../tests/applesig/system.bin");
+        let f = with_blobs(good, |v| { let mut cd = v[0].1.clone(); cd[38] = 1; v.push((0x1000, cd)) });
+        assert_eq!(super::apples_own_by(&f, ROOT).map(|s| s.platform), Ok(27));
+    }
+
+    #[test]
+    fn the_der_entitlements_are_checked_like_the_xml_ones() {
+        let own = |f: &[u8]| super::apples_own_by(f, ROOT).map(|s| s.ident);
+        let refused = Err("requirements or entitlements were changed after they were signed");
+        let der = include_bytes!("../tests/applesig/der.bin");
+        assert_eq!(own(der).as_deref(), Ok("com.apple.test.program"));
+        assert_eq!(own(&with_blobs(der, |v| *v.iter_mut().find(|b| b.0 == 7).unwrap().1.last_mut().unwrap() ^= 1)), refused, "changed");
+        assert_eq!(own(&with_blobs(der, |v| v.retain(|b| b.0 != 7))), refused, "taken out");
+        let more = read_identity(der).ents_der.unwrap();
+        assert_eq!(own(&with_blobs(include_bytes!("../tests/applesig/system.bin"), |v| v.insert(3, (7, more.clone())))), refused, "put in");
+    }
+
+    /// From the question to the file that is signed: only a program that passes gets the long name.
+    #[test]
+    fn a_failed_check_means_no_long_identifier() {
+        let good = include_bytes!("../tests/applesig/system.bin");
+        let out = std::env::temp_dir().join(format!("m27aot-long-id-{}", std::process::id()));
+        let signed = |f: &[u8], root: &[u8; 32], keep_reqs: bool| {
+            let like = read_identity(f);
+            let asked = crate::asked_of_apple(keep_reqs, &like, f, root);
+            std::fs::write(&out, tiny_macho()).unwrap();
+            crate::rust_sign(out.to_str().unwrap(), "x", None, None, Some(&like), asked, false, keep_reqs, (None, "x")).unwrap();
+            let ents = read_identity(&std::fs::read(&out).unwrap()).ents_xml.unwrap();
+            assert!(entry_range(&ents[8..], SHORT_ID).unwrap().is_some());
+            entry_range(&ents[8..], LONG_ID).unwrap().is_some()
+        };
+        assert!(signed(good, ROOT, true));
+        assert!(!signed(good, ROOT, false), "a user's own translation");
+        assert!(!signed(good, &crate::applesig::APPLE_ROOT, true), "not from Apple's root");
+        assert!(!signed(&ad_hoc(good), ROOT, true), "signed by nobody");
+        assert!(!signed(include_bytes!("../tests/applesig/developer.bin"), ROOT, true), "a developer's");
+        assert!(!signed(include_bytes!("../tests/applesig/generic.bin"), ROOT, true), "an app from the store");
+        std::fs::remove_file(&out).unwrap();
     }
 
     /// Signed ad hoc under a name of Apple's, with a platform byte and Apple's requirement: what anybody can write into a file.
