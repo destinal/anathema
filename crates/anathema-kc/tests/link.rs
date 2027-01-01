@@ -586,37 +586,60 @@ fn ehci_gets_its_memory_from_our_helper_and_nobody_else_does() {
     assert!(!out.report.to_string().contains("LEFT OUT"), "{}", out.report);
 }
 
-/// The same functions in AppleUSBEHCI's own class tables: its DMA command inherits prepare, complete and the copy buffer,
-/// and the direct parent's entries are Apple's. Filling in inherited slots must not take the helper out again.
+/// Every rebind, this one and any added later: a function bound to a helper of ours stays bound where a class of the kext
+/// inherits it, although the direct parent's table has Apple's. Both linkers, so that kcbuild.py's table can't lag behind.
 #[test]
-fn ehci_keeps_our_helper_in_its_class_tables() {
-    let (prepare, complete) = ("__ZN22AppleUSBHostDMACommand7prepareEyybb", "__ZN22AppleUSBHostDMACommand8completeEbb");
-    let (old, meta) = ("__ZN12IODMACommand4freeEv", "__ZN22AppleUSBHostDMACommand10gMetaClassE");
-    let cfg = ehci_set("ehci-tables", vec![], Some(5));
-    let ext = &cfg.ext[0];
-    let mut family = KextSpec { data: vec![0; 0x200], kmod_info_at: Some(0x4100), ..Default::default() };
-    family.exports = anathema_kc::rebind::RULES[0].binds.iter().enumerate().map(|(i, (from, _))| (*from, 0x1000 + 16 * i as u64)).collect();
-    family.exports.extend([(old, 0x1100), ("__ZTV22AppleUSBHostDMACommand", 0x4000), (meta, 0x4040)]);
-    // the parent's table: prepare, complete, its own free
-    for (at, v) in [(0x10, 0x1030u64), (0x18, 0x1040), (0x20, 0x1200)] {
-        family.data[at..at + 8].copy_from_slice(&v.to_le_bytes());
+fn a_rebound_import_wins_over_the_parents_method() {
+    const SLOTS: i32 = 0x4010;
+    let (free, meta) = ("__ZN10TestParent4freeEv", "__ZN10TestParent10gMetaClassE");
+    for rule in &anathema_kc::rebind::RULES {
+        let dir = temp_dir(&format!("rebind-{}", rule.helper));
+        let ext = dir.join("ext");
+        let binds = rule.binds;
+        assert!(binds.len() < 24, "more binds than this test has slots");
+        let last = SLOTS + 8 * binds.len() as i32;
+        let spec = || KextSpec { data: vec![0; 0x300], kmod_info_at: Some(0x4200), ..Default::default() };
+        // the parent's table: every rebound function, then free, which it overrides
+        let mut family = spec();
+        family.exports = binds.iter().enumerate().map(|(i, (from, _))| (*from, 0x1000 + 16 * i as u64)).collect();
+        family.exports.extend([(free, 0x1400), ("__ZTV10TestParent", 0x4000), (meta, 0x4100)]);
+        for i in 0..=binds.len() {
+            let (at, v) = (0x10 + 8 * i, if i < binds.len() { 0x1000 + 16 * i as u64 } else { 0x1500 });
+            family.data[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            family.local_relocs.push(0x4000 + at as i32);
+        }
+        bundle(&ext, "Family", "com.test.family", Some(&build_kext(&family)), &[], "");
+        let mut h = spec();
+        h.exports = binds.iter().enumerate().map(|(i, (_, to))| (*to, 0x1800 + 16 * i as u64)).collect();
+        bundle(&ext, "Helper", rule.helper, Some(&build_kext(&h)), &["com.test.family"], "");
+        let mut e = spec();
+        e.imports = binds.iter().map(|(from, _)| *from).chain([free, meta]).collect();
+        e.locals = vec![("__ZTV9TestChild", 0x4000), ("__ZN9TestChild10superClassE", 0x4100)];
+        e.ext_relocs = binds.iter().enumerate().map(|(i, (from, _))| (SLOTS + 8 * i as i32, *from)).chain([(last, free), (0x4100, meta)])
+            .map(|(a, n)| (a, e.import_index(n), 0, 3, false)).collect();
+        let e = build_kext(&e);
+        bundle(&ext, "Rebound", rule.kext, Some(&e), &["com.test.family"], "");
+        bundle(&ext, "Neighbour", "com.test.neighbour", Some(&e), &["com.test.family"], "");
+        let roots = ["com.test.neighbour", rule.kext];
+        let c = cfg(&dir, vec![ext.clone()], &roots);
+
+        let rust = link(&c).unwrap();
+        let out = dir.join("py.bin");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/kcbuild.py");
+        let r = std::process::Command::new("python3").arg(script).arg("--kernel").arg(&c.kernel).arg("--ext").arg(&ext)
+            .arg("--base").arg(format!("{BASE:#x}")).arg("--out").arg(&out).args(roots).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let python = (std::fs::read(&out).unwrap(), std::fs::read_to_string(dir.join("py.bin.map")).unwrap());
+        for (linker, xkc, map) in [("anathema-kc", &rust.xkc, &rust.map), ("kcbuild.py", &python.0, &python.1)] {
+            let slot = |id: &str, a: i32| rd64(xkc, at(map_load(map, id), a as u64));
+            for (i, (from, _)) in binds.iter().enumerate() {
+                let a = SLOTS + 8 * i as i32;
+                assert_eq!(slot(rule.kext, a), map_load(map, rule.helper) + 0x1800 + 16 * i as u64, "{linker}: {from} in {}", rule.kext);
+                assert_eq!(slot("com.test.neighbour", a), map_load(map, "com.test.family") + 0x1000 + 16 * i as u64, "{linker}: {from} in the neighbour");
+            }
+            assert_eq!(slot(rule.kext, last), map_load(map, "com.test.family") + 0x1500, "{linker}: a slot without a helper takes the parent's");
+        }
     }
-    family.local_relocs = vec![0x4010, 0x4018, 0x4020];
-    bundle(ext, "Family", "com.test.family", Some(&build_kext(&family)), &[], "");
-    let mut e = KextSpec { imports: ehci_imports(), data: vec![0; 0x200], kmod_info_at: Some(0x4100), ..Default::default() };
-    e.imports.extend([old, meta]);
-    e.locals = vec![("__ZTV22AppleUSBEHCIDMACommand", 0x4000), ("__ZN22AppleUSBEHCIDMACommand10superClassE", 0x4040)];
-    e.ext_relocs = [(0x4010, prepare), (0x4018, complete), (0x4020, old), (0x4040, meta)].iter().map(|(a, n)| (*a, e.import_index(n), 0, 3, false)).collect();
-    let e = build_kext(&e);
-    bundle(ext, "AppleUSBEHCI", EHCI, Some(&e), &["com.test.family"], "");
-    bundle(ext, "Neighbour", "com.test.neighbour", Some(&e), &["com.test.family"], "");
-    let out = link(&cfg).unwrap();
-    let load = |id: &str| map_load(&out.map, id);
-    let slot = |id: &str, a: u64| rd64(&out.xkc, at(load(id), a));
-    assert_eq!(slot(EHCI, 0x4010), load(USB2) + 0x1830, "prepare of AppleUSBEHCI's DMA command");
-    assert_eq!(slot(EHCI, 0x4018), load(USB2) + 0x1840, "complete of AppleUSBEHCI's DMA command");
-    assert_eq!(slot(EHCI, 0x4020), load("com.test.family") + 0x1200, "a slot without a helper still takes the parent's override");
-    assert_eq!(slot("com.test.neighbour", 0x4010), load("com.test.family") + 0x1030, "nobody else gets the helper");
 }
 
 #[test]
