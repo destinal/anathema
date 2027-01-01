@@ -209,8 +209,7 @@ mod uefi_app {
             let mut out = [0u8; 64];
             let mut rng = protocol::<Rng>(*boot::find_handles::<Rng>().ok()?.first()?)?;
             rng.get_rng(None, &mut out).ok()?;
-            // a firmware that says yes and writes nothing
-            out.iter().any(|&b| b != 0).then_some(out)
+            Some(out)
         };
         let saved = || {
             let mut buf = [0u8; 32];
@@ -221,7 +220,12 @@ mod uefi_app {
         if let Ok(t) = uefi::runtime::get_time() {
             machine.extend_from_slice(alloc::format!("{t:?}").as_bytes());
         }
-        let r = gather(processor, firmware, saved, || unsafe { core::arch::x86_64::_rdtsc() }, &machine);
+        // a port read takes a time of its own each round
+        let clock = || unsafe {
+            core::arch::asm!("in al, 0x61", out("al") _, options(nomem, nostack));
+            core::arch::x86_64::_rdtsc()
+        };
+        let r = gather(processor, firmware, saved, clock, &machine);
         let kept = r.keep.map(|k| {
             uefi::runtime::set_variable(name, &vendor, VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS, &k).is_ok()
         });

@@ -63,36 +63,9 @@ pub fn missing_cpu_features(needed: &str, leaf1_ecx: u32) -> alloc::vec::Vec<&st
         .collect()
 }
 
-/// 64 bits from the uneven times between 512 readings of `clock`, for a processor without rdrand. Weaker than a random
-/// generator, far better than the clock alone: every reading goes through the whole word (splitmix64's steps).
-pub fn jitter64(mut clock: impl FnMut() -> u64) -> u64 {
-    let mut x = 0u64;
-    for _ in 0..512 {
-        x = (x ^ clock()).wrapping_add(0x9e37_79b9_7f4a_7c15);
-        x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^= x >> 31;
-    }
-    x
-}
-
 #[cfg(test)]
 mod cpu_tests {
-    use super::{jitter64, missing_cpu_features};
-
-    #[test]
-    fn one_tick_of_jitter_changes_the_whole_word() {
-        let run = |late: u64| {
-            let mut n = 0;
-            jitter64(|| { n += 1; n * 1000 + (n == late) as u64 })
-        };
-        let base = run(0);
-        assert_eq!(base, run(0));
-        for late in [1, 100, 512] {
-            let differ = (base ^ run(late)).count_ones();
-            assert!((12..=52).contains(&differ), "tick {late}: {differ} bits");
-        }
-    }
+    use super::missing_cpu_features;
 
     #[test]
     fn fma_and_avx_against_cpuid() {

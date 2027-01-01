@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 pub enum Source {
     /// RDRAND
     Processor,
-    /// EFI_RNG_PROTOCOL
+    /// EFI_RNG_PROTOCOL, with the timing: nobody can say how good a firmware's numbers are
     Firmware,
     /// how long the same work takes, and the seed kept at an earlier start
     TimingAndSaved,
@@ -30,6 +30,13 @@ pub fn has_rdrand(leaf1_ecx: u32) -> bool {
     leaf1_ecx & 1 << 30 != 0
 }
 
+/// Bytes of a generator that hangs say the same word over and over (RDRAND of Ryzen 3000 before its firmware update and
+/// of older AMD processors after a sleep gives all ones and reports success), and some firmware says yes and writes
+/// nothing: both count as no generator.
+fn alive(b: &[u8; 64]) -> bool {
+    b.chunks(8).any(|w| w != &b[..8])
+}
+
 const SAMPLES: usize = 8192;
 
 /// `processor` and `firmware` give None when they aren't there or fail; `clock` is the time stamp counter; `machine` is
@@ -45,21 +52,21 @@ pub fn gather<const N: usize>(
     pool.update(clock().to_le_bytes());
     pool.update((machine.len() as u64).to_le_bytes());
     pool.update(machine);
-    let (source, bytes) = match processor() {
-        Some(b) => (Some(Source::Processor), b),
-        None => firmware().map_or((None, [0; 64]), |b| (Some(Source::Firmware), b)),
-    };
-    pool.update(bytes);
-    let source = source.unwrap_or_else(|| {
+    let source = if let Some(b) = processor().filter(alive) {
+        pool.update(b);
+        Source::Processor
+    } else {
         timing(&mut pool, &mut clock);
-        match saved() {
-            Some(s) => {
-                pool.update(s);
-                Source::TimingAndSaved
-            }
-            None => Source::Timing,
+        if let Some(b) = firmware().filter(alive) {
+            pool.update(b);
+            Source::Firmware
+        } else if let Some(s) = saved() {
+            pool.update(s);
+            Source::TimingAndSaved
+        } else {
+            Source::Timing
         }
-    });
+    };
     let key: [u8; 32] = pool.finalize().into();
     // one key, separate outputs: what is kept says nothing about what is used, and the other way round
     let derive = |use_: u8, n: u64| -> [u8; 32] { Sha256::new().chain_update([use_]).chain_update(key).chain_update(n.to_le_bytes()).finalize().into() };
