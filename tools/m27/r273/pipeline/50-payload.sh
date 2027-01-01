@@ -36,6 +36,7 @@ cp "$P/guest/anathema-bootfix.sh" "$P/guest/anathema-datavol.sh" "$P/guest/anath
 cp "$P/guest/anathema-battery-empty.sh" "$P/guest/net.summyt.anathema.battery-empty.plist" "$P/guest/anathema-sleep-switch.sh" "$P/guest/net.summyt.anathema.sleep-switch.plist" "$D/"
 cp "$P/guest/anathema-wifi-return" "$P/guest/net.summyt.anathema.wifi-return.plist" "$D/"
 cp "$P/guest/anathema-brightness" "$P/guest/net.summyt.anathema.brightness.plist" "$D/"
+cp "$P/guest/anathema-sharp-default" "$P/guest/net.summyt.anathema.sharp-default.plist" "$D/"
 cp "$P/guest/anathema-login-audio.pl" "$P/guest/net.summyt.anathema.login-audio.plist" "$D/"
 cp "$P/guest/libxldcpuengine.dylib" "$D/"
 cp "$P/guest/anathema-btstub" "$P/guest/com.anathema.btstub.plist" "$P/guest/com.anathema.bluetool.plist" "$D/"

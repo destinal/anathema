@@ -911,6 +911,9 @@ pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
     t.say("== a laptop keeps its brightness over a restart");
     t.put("Library/Anathema/anathema-brightness", anathema_rootapply::BRIGHTNESS, 0o755)?;
     t.put(&format!("{LD}/net.summyt.anathema.brightness.plist"), anathema_rootapply::BRIGHTNESS_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
+    t.say("== a small panel with many dots starts at 2x");
+    t.put("Library/Anathema/anathema-sharp-default", anathema_rootapply::SHARP_DEFAULT, 0o755)?;
+    t.put("System/Library/LaunchAgents/net.summyt.anathema.sharp-default.plist", anathema_rootapply::SHARP_DEFAULT_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.say("== a quiet login window: audiomxd spins while nobody is logged in");
     t.put("Library/Anathema/anathema-login-audio", LOGIN_AUDIO_PL.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist", LOGIN_AUDIO_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
@@ -2073,6 +2076,15 @@ mod tests {
         assert!(text.contains("<string>/Library/Anathema/anathema-wifi-return</string>"));
         assert_eq!(fs::read(r.join("Library/Anathema/anathema-wifi-return")).unwrap(), anathema_rootapply::WIFI_RETURN);
         assert_eq!(t.mode_of("Library/Anathema/anathema-wifi-return").unwrap(), 0o755);
+        assert_eq!(t.mode_of(f).unwrap(), 0o644);
+        // the 2x size on a dense panel: in every account and at the login window
+        let f = "System/Library/LaunchAgents/net.summyt.anathema.sharp-default.plist";
+        let s = pl(f);
+        assert!(s.get("KeepAlive").is_none() && s.get("StartInterval").is_none());
+        let text = fs::read_to_string(r.join(f)).unwrap();
+        assert!(text.contains("<string>LoginWindow</string>") && text.contains("<string>Aqua</string>"));
+        assert_eq!(fs::read(r.join("Library/Anathema/anathema-sharp-default")).unwrap(), anathema_rootapply::SHARP_DEFAULT);
+        assert_eq!(t.mode_of("Library/Anathema/anathema-sharp-default").unwrap(), 0o755);
         assert_eq!(t.mode_of(f).unwrap(), 0o644);
         // the kept brightness: started by our panel driver alone, so never on a PC without one
         let f = "System/Library/LaunchDaemons/net.summyt.anathema.brightness.plist";

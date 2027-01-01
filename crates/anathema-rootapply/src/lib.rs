@@ -50,6 +50,9 @@ pub const LOGIN_AUDIO_PLIST: &str = include_str!("../../../tools/m27/r273/pipeli
 pub const LOGIN_PICTURE: &str = "/System/Library/CoreServices/DefaultDesktop.heic";
 pub const LOGIN_HEIC: &str = "/System/Library/Wallpapers/.default/DefaultAerial.heic";
 pub const LOGIN_JPEG: &str = "/System/Library/Wallpapers/.default/DefaultAerial.jpg";
+// Chooses the 2x size once on a small panel with many dots, which macOS starts at 1x (tools/m27/r273/sharpdefault).
+pub const SHARP_DEFAULT: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-sharp-default");
+pub const SHARP_DEFAULT_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.sharp-default.plist");
 pub const WALLPAPER_JS: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-wallpaper.js");
 pub const WALLPAPER_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/net.summyt.anathema.wallpaper.plist");
 // OpenCL's CPU engine for Mac Catalyst programs (tools/m27/r273/clcat has the source and the build).
@@ -775,6 +778,13 @@ impl Applier {
         say(&format!("installed {}", rel(np)));
         let np = "/System/Library/LaunchDaemons/net.summyt.anathema.brightness.plist";
         self.t.write_bytes(np, BRIGHTNESS_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        say("== a small panel with many dots starts at 2x");
+        let np = "/Library/Anathema/anathema-sharp-default";
+        self.t.write_bytes(np, SHARP_DEFAULT, 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/System/Library/LaunchAgents/net.summyt.anathema.sharp-default.plist";
+        self.t.write_bytes(np, SHARP_DEFAULT_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
         say("== a quiet login window: audiomxd spins while nobody is logged in");
         let np = "/Library/Anathema/anathema-login-audio";

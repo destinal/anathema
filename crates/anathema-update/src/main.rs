@@ -263,6 +263,10 @@ fn every_start(root: &std::path::Path) {
             Ok(false) => {}
             Err(e) => eprintln!("writing the brightness job: {e}"),
         }
+        // the job that chooses the 2x size on a small panel with many dots (sharp_default.rs): from the next login window on
+        if let Err(e) = anathema_update::sharp_default::write_job(root) {
+            eprintln!("writing the job for the 2x size: {e}");
+        }
         // the login job that gives Settings the wallpaper's name and preview (wallpaper.rs): each account's next login runs it
         if let Err(e) = anathema_update::wallpaper::write_job(root) {
             eprintln!("writing the wallpaper's login job: {e}");

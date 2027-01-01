@@ -40,6 +40,7 @@ files/System/Library/LaunchDaemons/com.anathema.nosound.plist	repo tools/m27/r27
 files/System/Library/LaunchDaemons/com.anathema.sustub.plist	repo tools/m27/r273/pipeline/guest/com.anathema.sustub.plist
 files/System/Library/LaunchDaemons/net.summyt.anathema.battery-empty.plist	repo tools/m27/r273/pipeline/guest/net.summyt.anathema.battery-empty.plist
 files/System/Library/LaunchDaemons/net.summyt.anathema.brightness.plist	repo tools/m27/r273/pipeline/guest/net.summyt.anathema.brightness.plist
+files/System/Library/LaunchAgents/net.summyt.anathema.sharp-default.plist	repo tools/m27/r273/pipeline/guest/net.summyt.anathema.sharp-default.plist
 files/System/Library/LaunchDaemons/net.summyt.anathema.driver.plist	repo crates/anathema-rootapply/data/net.summyt.anathema.driver.plist
 files/System/Library/LaunchDaemons/net.summyt.anathema.login-audio.plist	repo tools/m27/r273/pipeline/guest/net.summyt.anathema.login-audio.plist
 files/System/Library/LaunchDaemons/net.summyt.anathema.updater.plist	repo crates/anathema-rootapply/data/net.summyt.anathema.updater.plist

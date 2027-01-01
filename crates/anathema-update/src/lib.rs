@@ -49,6 +49,8 @@ pub mod settings;
 #[cfg(unix)]
 pub mod share;
 #[cfg(unix)]
+pub mod sharp_default;
+#[cfg(unix)]
 pub mod sleep_switch;
 #[cfg(unix)]
 pub mod staging;
