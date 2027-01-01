@@ -140,8 +140,10 @@ fn daemon_translates_and_leaves_the_app_alone() {
     use std::os::unix::fs::PermissionsExt;
     let root = tmp("daemon");
     let app = app(&root);
+    // the setting for Apple's own programs, as whoever started the daemon may have it: it must not reach the translator
+    std::env::set_var("M27AOT_KEEP_REQS", "1");
     // a stand-in for m27aot: <input> -o <output>
-    let fake = put(&root, "m27aot", b"#!/bin/sh\n[ \"$1\" = --dump-ident ] && exit 0\necho \"$@\" >> \"$0.args\"\ncp \"$1\" \"$3\"\n");
+    let fake = put(&root, "m27aot", b"#!/bin/sh\n[ \"$1\" = --dump-ident ] && exit 0\necho \"$@\" >> \"$0.args\"\necho \"${M27AOT_KEEP_REQS-unset}\" > \"$0.keep\"\ncp \"$1\" \"$3\"\n");
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let exe = app.join("Contents/MacOS/demo");
     let before = std::fs::read(&exe).unwrap();
@@ -153,6 +155,7 @@ fn daemon_translates_and_leaves_the_app_alone() {
     assert!(std::fs::read_dir(root.join("state/staging")).unwrap().count() > 0);
     let args = std::fs::read_to_string(root.join("m27aot.args")).unwrap();
     assert!(args.contains("--backend cranelift") && args.contains("--ident demo") && args.contains("--name demo"), "{args}");
+    assert_eq!(std::fs::read_to_string(root.join("m27aot.keep")).unwrap().trim(), "unset");
     // a translator that fails is reported, and a new translator gets a new try
     std::fs::write(&fake, b"#!/bin/sh\necho nope >&2\nexit 1\n").unwrap();
     d.process(&app).unwrap();

@@ -125,6 +125,9 @@ impl Daemon {
         cmd.arg(input).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--report").arg(&report);
         // --name: the input is a blob named by hash, so logs and crash lines need the real name (m27aot #217)
         cmd.args(["--backend", "cranelift", "--name", name]);
+        // Apple's requirement and the second application identifier are for the system's own programs (root.rs), never for
+        // a user's app, whatever the environment this daemon was started in says
+        cmd.env_remove("M27AOT_KEEP_REQS");
         // only an unsigned input needs a name; otherwise m27aot keeps its identifier and entitlements
         if ident.stdout.trim_ascii().is_empty() {
             cmd.arg("--ident").arg(name);
