@@ -219,7 +219,9 @@ fn parse_superblob(sb: &[u8]) -> Result<Identity, String> {
         }
     }
     // the system reads the DER form, ours is made from the XML one
-    if id.ents_der.is_some() && id.ents_xml.is_none() {
+    // an empty XML blob says no more than a missing one; beside a DER blob that says nothing either, nothing is lost
+    let nothing = |d: &[u8]| d.len() == 8 || ents_der_blob(b"<plist><dict/></plist>").is_ok_and(|e| e == d);
+    if id.ents_der.as_ref().is_some_and(|d| id.ents_xml.as_ref().is_none_or(|x| x.len() == 8 && !nothing(d))) {
         return Err("it has entitlements in the DER form only".into());
     }
     Ok(id)
@@ -1310,5 +1312,44 @@ pub(crate) mod tests {
         assert_eq!(hex(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let long = vec![b'a'; 1000];
         assert_eq!(hex(sha256(&long)), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+    }
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+
+    /// A signature of these blobs, each in its slot.
+    fn superblob(blobs: &[(u32, &[u8])]) -> Vec<u8> {
+        let (mut index, mut body) = (vec![], vec![]);
+        for (slot, b) in blobs {
+            index.extend(slot.to_be_bytes());
+            index.extend(((12 + 8 * blobs.len() + body.len()) as u32).to_be_bytes());
+            body.extend_from_slice(b);
+        }
+        blob(MAGIC_SUPERBLOB, &[&(blobs.len() as u32).to_be_bytes()[..], &index, &body].concat())
+    }
+
+    fn read(blobs: &[(u32, &[u8])]) -> Result<(), String> {
+        parse_superblob(&superblob(blobs)).map(|_| ())
+    }
+
+    const SANDBOX: &[u8] = b"<plist version=\"1.0\"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>";
+
+    #[test]
+    fn an_empty_xml_blob_says_no_more_than_a_missing_one() {
+        let (xml, none) = (blob(MAGIC_ENTS, SANDBOX), blob(MAGIC_ENTS, b""));
+        let (der, no_der) = (ents_der_blob(SANDBOX).unwrap(), blob(MAGIC_DER, b""));
+        let empty_dict = ents_der_blob(b"<plist><dict/></plist>").unwrap();
+        let only = Err("it has entitlements in the DER form only".to_string());
+        assert_eq!(read(&[(5, &none), (7, &der)]), only);
+        assert_eq!(read(&[(7, &der)]), only);
+        // without an XML blob at all, even a DER one that says nothing is refused, as it was
+        assert_eq!(read(&[(7, &no_der)]), only);
+        assert_eq!(read(&[(7, &empty_dict)]), only);
+        // nothing is lost here
+        for blobs in [&[(5, &none[..])][..], &[(5, &none), (7, &no_der)], &[(5, &none), (7, &empty_dict)], &[(5, &xml), (7, &der)]] {
+            assert_eq!(read(blobs), Ok(()));
+        }
     }
 }
