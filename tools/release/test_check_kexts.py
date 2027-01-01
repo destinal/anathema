@@ -31,8 +31,10 @@ def with_class(name, defined=True):
 def linked(kexts):
     blob, infos = b"", []
     for name, version, code in kexts:
-        infos.append({"CFBundleIdentifier": "net.summyt.anathema.t", "CFBundleVersion": version, "_PrelinkExecutableLoadAddr": BASE + len(blob),
-                      "_PrelinkBundlePath": f"/System/Library/Extensions/{name}.kext"})
+        infos.append({"CFBundleIdentifier": "net.summyt.anathema.t", "CFBundleVersion": version, "_PrelinkBundlePath": f"/System/Library/Extensions/{name}.kext"})
+        if code is None:
+            continue
+        infos[-1]["_PrelinkExecutableLoadAddr"] = BASE + len(blob)
         blob += macho(code, moved=0x5000)[:4096]
     p = plistlib.dumps({"_PrelinkInfoDictionary": infos})
     return b"ANAXKC\0\0" + struct.pack("<7Q", BASE, len(blob), len(blob), len(p), 0, 0, len(blob) + len(p)) + blob + p
@@ -50,6 +52,10 @@ class T(unittest.TestCase):
 
     def test_the_one_just_built(self):
         self.assertEqual(self.run_check([("AnathemaT", "1.0.14", b"new")]), (1, []))
+
+    def test_the_list_made_while_linking(self):
+        self.assertEqual(self.run_check([("AnathemaT", "1.0.14", b"new"), ("AnathemaTrackpad", "1.0", None)]), (1, []))
+        self.assertIn("not built now", self.run_check([("AnathemaT", "1.0.14", b"new"), ("AnathemaTrackpad", "1.0", b"x")])[1][0])
 
     def test_old_version(self):
         self.assertIn("1.0.13", self.run_check([("AnathemaT", "1.0.13", b"new")])[1][0])

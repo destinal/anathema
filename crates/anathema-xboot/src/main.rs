@@ -1001,6 +1001,23 @@ mod uefi_app {
         st.is_success().then_some((seg, bus, dev, func))
     }
 
+    /// Number and class of every PCI function the firmware lists, through its own PciIo: no window, no ports.
+    fn pci_functions() -> Vec<(u32, u32)> {
+        let mut found = Vec::new();
+        for h in boot::find_handles::<PciIoLocation>().unwrap_or_default() {
+            let Some(mut pio) = protocol::<PciIoLocation>(h) else { continue };
+            let me: *mut PciIoLocation = &mut *pio;
+            let read = |at: u32| {
+                let mut v = u32::MAX;
+                unsafe { ((*me).pci_read)(me, 2, at, 1, &mut v) }.is_success().then_some(v)
+            };
+            if let Some(id) = read(0) {
+                found.push((id, read(8).unwrap_or(u32::MAX)));
+            }
+        }
+        found
+    }
+
     // a look at a protocol the firmware's own drivers keep using
     fn protocol<P: uefi::proto::ProtocolPointer + ?Sized>(handle: uefi::Handle) -> Option<boot::ScopedProtocol<P>> {
         let params = boot::OpenProtocolParams { handle, agent: boot::image_handle(), controller: None };
@@ -4053,6 +4070,20 @@ mod uefi_app {
             println!("this kernel is not the one the loader knows, left out: {}", p.why);
             let _ = writeln!(hw, "patch does not fit this kernel: {}", p.why);
         }
+        // decided here, where it still reaches the logs; a PC doesn't have the protocol and is asked nothing
+        let apple = anathema_xboot::mac_firmware::is_apple(&alloc::format!("{}", uefi::system::firmware_vendor()));
+        let mut pci_seen = 0;
+        let (announce, why) = anathema_xboot::mac_firmware::announce_macos(apple, &args, || {
+            checkpoint!("looking for a T2 and a second graphics chip");
+            let pci = pci_functions();
+            pci_seen = pci.len();
+            pci
+        });
+        if let Some(why) = why {
+            let line = alloc::format!("firmware: {why} ({pci_seen} pci functions)");
+            println!("{line}");
+            let _ = writeln!(hw, "{line}");
+        }
         // read here, masked after exit_boot_services (no MADT: no I/O APIC to touch)
         let ioapics = acpi_find(b"APIC").map(anathema_xboot::irq::madt_ioapics).unwrap_or_default();
         let irq_note = intc::state(&ioapics, acpi_find(b"FACP"));
@@ -4093,7 +4124,9 @@ mod uefi_app {
         );
         // Apple T2 firmware can fail the boot-services handoff unless the target OS is
         // advertised first. This is a no-op where the protocol does not exist.
-        crate::apple_set_os::set_os();
+        if announce {
+            crate::apple_set_os::set_os();
+        }
         let mmap = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
         probe(1);
         // before the kernel gets the memory the firmware's usb drivers used (xhci.rs, stop_and_reset)

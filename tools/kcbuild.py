@@ -412,7 +412,7 @@ def main():
     # (xor eax,eax; ret) sits at spare page 2 + 0x800. the plist length is not known yet, so the stub is
     # placed by a fixed offset from the kext block end instead: see PLIST_RESERVE below.
     STUB_VA = [0]
-    PLIST_RESERVE = 0xc0000
+    PLIST_RESERVE = 0xe0000
     STUB_VA[0] = cur + PLIST_RESERVE + 0x1000 + 0x800
     missing = {}
     counts = dict(ext64=0, branch=0, rebase=0)

@@ -130,7 +130,7 @@ fn unresolved_symbol_points_at_stub_and_is_reported() {
     bundle(&ext, "B", "com.test.b", Some(&build_kext(&b)), &[], "");
     let out = link(&cfg(&dir, vec![ext], &["com.test.b"])).unwrap();
     let total = rd64(&out.xkc, 16);
-    assert_eq!(rd64(&out.xkc, at(BASE, 0x4008)), BASE + total + 0xc0000 + 0x1800);
+    assert_eq!(rd64(&out.xkc, at(BASE, 0x4008)), BASE + total + 0xe0000 + 0x1800);
     let text = out.report.to_string();
     assert!(text.contains("UNRESOLVED symbols (1):\n   _nope ['com.test.b']\n"), "{text}");
 }
@@ -242,8 +242,8 @@ fn list_of(tag: &str, len: u64) -> [Option<u64>; 2] {
 /// the loader clears the last 8 KB of the reserve, so a list may end right before them and not one byte later
 #[test]
 fn the_list_stops_where_the_loaders_tables_begin() {
-    assert_eq!(list_of("listfits", 0xbe000), [Some(0), Some(0)]);
-    assert_eq!(list_of("listlong", 0xbe001), [None, None]);
+    assert_eq!(list_of("listfits", 0xde000), [Some(0), Some(0)]);
+    assert_eq!(list_of("listlong", 0xde001), [None, None]);
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn header_layout() {
         (rd64(x, 0), rd64(x, 8), rd64(x, 16), rd64(x, 24), rd64(x, 32), rd64(x, 40), rd64(x, 48), rd64(x, 56));
     assert_eq!((magic, base, total, poff), (0x434b_5841_4e41, BASE, 0x8000, 0x8000));
     assert_eq!((cc_start, cc_kmod), (0, 0));
-    assert_eq!(blen, poff + 0xc0000 + 0x2000);
+    assert_eq!(blen, poff + 0xe0000 + 0x2000);
     assert_eq!(x.len() as u64, 64 + blen);
     let p = &x[64 + poff as usize..64 + (poff + plen) as usize];
     assert!(p.starts_with(b"<?xml version=\"1.0\""));

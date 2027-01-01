@@ -76,14 +76,14 @@ It also has one for Intel's Centrino Wireless-N 105 and 2230 and Advanced-N 6235
 
 ### Laptop keyboards and touchpads
 
-Keep a USB keyboard and mouse at hand. Gestures have been seen on a simulated touchpad only and may not work on a real one; two-finger scrolling depends on the touchpad.
+Keep a USB keyboard and mouse at hand. Gestures of touchpads on I2C are off: they have been seen on a simulated touchpad only. `anpadgesture=1` in the boot arguments tries them. Two-finger scrolling depends on the touchpad.
 
 | Parts | Driver | State | What we know |
 | --- | --- | --- | --- |
 | Keyboard and touchpad over PS/2 | AnathemaPS2 | Works on a real PC | One HP laptop, with an earlier version. Two laptops reported dead keyboards with 0.1.2. |
 | Touchpad over HID on I2C (Intel and AMD) | AnathemaI2CHID | Works on a real PC | One HP laptop, with an earlier version. Touch screens on a model only: a second tap on the same spot left the pointer behind; the click itself was right. Cured in 1.2.8. |
 | Interrupts of AMD laptops' touchpads | AnathemaAMDGPIO | Tried on a model only | AMD laptops have not been seen with it. |
-| Built-in trackpad of the MacBookAir7,2 | AnathemaUSBTrackpad | Not supported | Written, but no real trackpad has met it yet. |
+| Keyboard and trackpad of the 13-inch MacBook Air of 2015 and 2017 (USB) | AnathemaUSBTrackpad | Works on a real PC | One 2017 MacBook Air: typing, pointer, clicking and two-finger scrolling. The top row's keys have been seen on a model only. With Smart Zoom on, a two-finger tap zoomed there instead of opening the menu; the cure has been seen on a model only. The keyboard's own light has no driver. |
 | Battery, lid and brightness | AnathemaPlatform | Tried on a model only | QEMU models of the battery, the charger and the lid. |
 | Faster AMD clocks | AnathemaCPPC | Not supported | |
 | Turbo speed of Intel processors | AnathemaIntelSpeed | Works on a real PC | On by itself up to about the 5th generation (Broadwell). Tested on one real processor (i7-5650U, Broadwell): 2.1 to 3.1 GHz. Newer ones, and all with HWP, are only simulated and left alone unless the boot argument `anspeed=1` is set. `anspeed=0` turns it off everywhere. A long full load is not measured yet. |
@@ -233,7 +233,7 @@ Intel's (USB vendor 8087), Realtek's, MediaTek's (MT7921, MT7922, MT7925) and Qu
 
 ### Laptops and sleep
 
-A laptop's own keyboard and touchpad have drivers, but have not been tried on every laptop: keep a USB keyboard and mouse at hand. The drivers cover PS/2 and HID over I2C (Intel, AMD). Two-finger scrolling depends on the touchpad's mouse mode; gestures have only been seen on a simulated touchpad. If one stays dead, send the lines of `ioreg -l -w0 | grep -E 'Anathema(PS2|I2CHID|AMDGPIO) state'`.
+A laptop's own keyboard and touchpad have drivers, but have not been tried on every laptop: keep a USB keyboard and mouse at hand. The drivers cover PS/2 and HID over I2C (Intel, AMD). Two-finger scrolling depends on the touchpad's mouse mode; gestures are off, as they have only been seen on a simulated touchpad. If one stays dead, send the lines of `ioreg -l -w0 | grep -E 'Anathema(PS2|I2CHID|AMDGPIO) state'`.
 
 Portable step 70 offers `M27_LAPTOP=1` for battery, lid and backlight. The [platform tests](../tools/m27/drivers/PLATFORM.md) used QEMU models for battery, AC power, lid events, PS/2 typing and I2C touchpad input. Record the display driver and wake source.
 

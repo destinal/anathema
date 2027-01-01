@@ -18,6 +18,7 @@ from pathlib import Path
 OURS = re.compile(r"^(Anathema|Anx|NVClean)")
 LIST = Path(__file__).resolve().parents[2] / "crates/anathema-core/data/kexts.json"
 SLOT = b"AnathemaTCSlot1\0"
+LISTS = {"AnathemaTrackpad"}     # made by anathema-core while it links: only Apple's entries under other numbers, no program and nothing that was built
 KMOD = 8 + 4 + 4 + 64 + 64 + 4 + 8 + 8 + 8 + 8 + 8 + 8      # xnu's kmod_info
 
 
@@ -86,6 +87,8 @@ def collection(b):
     r = {}
     for d in plistlib.loads(b[64 + at:64 + at + n].rstrip(b"\0"))["_PrelinkInfoDictionary"]:
         name = Path(d.get("_PrelinkBundlePath", "")).stem
+        if name in LISTS and "_PrelinkExecutableLoadAddr" not in d:
+            continue
         if OURS.match(name) or d["CFBundleIdentifier"].startswith("net.summyt."):
             r[name] = d["CFBundleIdentifier"], d.get("CFBundleVersion"), d["_PrelinkExecutableLoadAddr"] - base + 64
     return r

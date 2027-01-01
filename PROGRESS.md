@@ -145,7 +145,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
   - Installer and start: a driver that ends in a panic is tried again with room on the boot partition, and a start interrupted by a power cut keeps its records. Host tests, lean macOS in QEMU.
   - m27aot: Perl's own modules load, and an empty Swift enum case has its right number (ScreenSharingLiveActivityAgent crashed at every start, screen sharing was cut off). Journal, Voice Memos and sharingd, whose code changes with it, start in the full desktop in QEMU.
   - Wi-Fi: keys go in the order the cards need. Simulated cards only. Realtek USB sticks (`rtw88` family) are new and have met a simulated RTL8822BU only.
-  - Trackpads on I2C: gestures. In VMs only. AnathemaUSBTrackpad is in the tree and not shipped: it has never met a real one.
+  - Trackpads on I2C: gestures, in VMs only, so off unless `anpadgesture=1` is set. The keyboard and trackpad of the 13-inch MacBook Air of 2015 and 2017 (AnathemaUSBTrackpad) ship; one real 2017 Air had pointer, click and scrolling. Macs without a T2 and without an AMD or NVIDIA chip are no longer told that macOS starts: that Air moved its keyboard and trackpad off USB when told (`anxsetos=1` is the old way).
   - AnathemaPlatform 1.3.19: on Macs whose firmware only remembers the brightness (APP0002), the display driver sets the panel's light. Simulated firmware only.
   - Display colours (AnathemaFB 1.1.32) and `antrim=` for drives that are slow at trim: QEMU and host tests, no real Samsung drive.
 - [One-boot XTX preservation experiment](docs/gpu-development.md#one-boot-xtx-preservation-experiment) in a separate `xtx-bar32` build. Tested with synthetic PCI and display data. No native boot of this version.

@@ -80,6 +80,8 @@ assets/AnathemaHSW.kext/Contents/Info.plist	built tools/m27/kext/AnathemaHSW
 assets/AnathemaHSW.kext/Contents/MacOS/AnathemaHSW	built tools/m27/kext/AnathemaHSW
 assets/AnathemaI2CHID.kext/Contents/Info.plist	built tools/m27/kext/AnathemaI2CHID
 assets/AnathemaI2CHID.kext/Contents/MacOS/AnathemaI2CHID	built tools/m27/kext/AnathemaI2CHID
+assets/AnathemaUSBTrackpad.kext/Contents/Info.plist	built tools/m27/kext/AnathemaUSBTrackpad
+assets/AnathemaUSBTrackpad.kext/Contents/MacOS/AnathemaUSBTrackpad	built tools/m27/kext/AnathemaUSBTrackpad
 assets/AnathemaIGC.kext/Contents/Info.plist	built tools/m27/kext/AnathemaIGC
 assets/AnathemaIGC.kext/Contents/MacOS/AnathemaIGC	built tools/m27/kext/AnathemaIGC
 assets/AnathemaIX.kext/Contents/Info.plist	built tools/m27/kext/AnathemaIX

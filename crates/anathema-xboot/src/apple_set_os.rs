@@ -3,6 +3,7 @@
 //! Upstream Linux does this for MacBookPro16,1 and other T2 Macs. Without it,
 //! Apple firmware can fail to complete the boot-services handoff. The protocol
 //! only exists on Apple firmware, so non-Apple machines are unaffected.
+//! Which Macs are told, and which must not be: mac_firmware::announce_macos.
 use uefi::{boot, proto::unsafe_protocol, Status};
 
 #[repr(C)]

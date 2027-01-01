@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 pub const MAGIC: u64 = 0x434b_5841_4e41;
 pub const PAGE: u64 = 0x4000;
-pub const PLIST_RESERVE: u64 = 0xc0000;
+pub const PLIST_RESERVE: u64 = 0xe0000;
 /// The most the plist may take: the loader clears the reserve's last 8 KB and keeps the sandbox tables there
 /// (`sandbox_tables_va` in anathema-xboot). A longer plist would lose its end at boot.
 pub const PLIST_MAX: u64 = PLIST_RESERVE - 0x2000;
