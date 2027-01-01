@@ -120,6 +120,10 @@ fn x2apic_only_firmware_gets_local_apic_entries() {
     // an ID that a local APIC entry cannot hold stays an x2APIC entry
     let (big, n) = madt_with_local_apics(&madt(&[x2apic(4, 1), x2apic(300, 1)])).unwrap();
     assert_eq!((n, big[44], big[52]), (1, 0, 9));
+    // firmware numbers its processors as it likes: the ID and the UID keep their places
+    let mut other = x2apic(0x21, 1);
+    other[12] = 7;
+    assert_eq!(madt_with_local_apics(&madt(&[other])).unwrap().0[44..], [0, 8, 7, 0x21, 1, 0, 0, 0]);
     // local APIC entries only, or malformed: left alone
     assert!(madt_with_local_apics(&madt(&[lapic(0, 0, 1), lapic(1, 2, 1)])).is_none());
     assert!(madt_with_local_apics(&t[..t.len() - 1]).is_none());
