@@ -4,6 +4,10 @@
 # 27's mds takes / as the boot volume only when /System/Volumes/Data is another filesystem, and aborts otherwise. The
 # stand-in is an empty volume named AnxData in the root container, not the real System/Data volume group.
 #
+# It is mounted beside that path, and the path is a link to it. Mounted at the path itself, Finder takes it for the
+# volume the home folders are on, finds them on another one and offers only to delete files at once, not to move them to
+# the Trash. Through the link mds still sees another filesystem, and Finder uses ~/.Trash.
+#
 # Run twice per boot: with "early" from the init_featureflags wrapper, a launchd boot task, so before any daemon is
 # there to ask, and by anathema-bootfix in case that did not work.
 #
@@ -12,7 +16,9 @@
 # certain nothing is changed: no Spotlight is better than a change to somebody else's drive.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 say() { echo "anathema-datavol: $*" > /dev/console; }
-M=/System/Volumes/Data
+V=/System/Volumes
+L=$V/Data
+M=$V/AnxData
 vols() { # "disk1s5 UUID name", one line for each APFS volume of every drive
 	ioreg -r -d 1 -c AppleAPFSVolume -l -w 0 | awk '
 		function out() { if (d != "") print d, (u == "" ? "-" : u), n; d = u = "" }
@@ -37,17 +43,19 @@ done
 
 # older versions listed the volume in fstab. An install copied from a stick still names the stick's volume there, and
 # diskarbitrationd would mount that one here. Nothing needs the line: the mount below goes by device.
-if awk -v m=$M '$2 == m { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null; then
-	awk -v m=$M '$2 != m' /etc/fstab > /etc/fstab.new && mv -f /etc/fstab.new /etc/fstab && say "removed the fstab line for $M"
-fi
-at=$(mount | sed -n "s|^/dev/\(disk[0-9s]*\) on $M (.*|\1|p" | tail -1)
-case $at in
-'') ;;
-"${C}"s*) exit 0 ;;
-*)	# only such an fstab line puts it there
-	umount $M >/dev/null 2>&1 || { say "$at at $M is not in $C and is busy; gone after a restart"; exit 1; }
-	say "unmounted $at from $M: not in $C" ;;
-esac
+for P in $L $M; do
+	if awk -v m=$P '$2 == m { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null; then
+		awk -v m=$P '$2 != m' /etc/fstab > /etc/fstab.new && mv -f /etc/fstab.new /etc/fstab && say "removed the fstab line for $P"
+	fi
+	at=$(mount | sed -n "s|^/dev/\(disk[0-9s]*\) on $P (.*|\1|p" | tail -1)
+	case $at in
+	'') ;;
+	"${C}"s*) exit 0 ;;
+	*)	# only such an fstab line puts it there
+		umount $P >/dev/null 2>&1 || { say "$at at $P is not in $C and is busy; gone after a restart"; exit 1; }
+		say "unmounted $at from $P: not in $C" ;;
+	esac
+done
 
 # a slow drive's volume may not be listed yet: a second one added here would stop every later start at "more than one"
 n=0; while D=$(ours); [ -z "$D" ] && [ $n -lt 3 ]; do n=$((n+1)); sleep 1; done
@@ -62,7 +70,14 @@ fi
 [ "$(echo "$D" | wc -l)" -eq 1 ] || { say "more than one AnxData volume in $C: mounted none"; exit 1; }
 mount | grep -q "^/dev/$D on " && umount "/dev/$D" >/dev/null 2>&1
 mkdir -p $M
-mount_apfs "/dev/$D" $M
+# the path is a folder on a new system and where an older version mounted the volume. What a start without the volume
+# left in there is kept beside it. A folder that can't be moved gets the mount itself, as before.
+if [ ! -L $L ]; then
+	[ ! -d $L ] || rmdir $L 2>/dev/null || { K=$L.$(date +%s); mv $L $K && say "$L was not empty, kept as $K"; }
+	[ -e $L ] || ln -s AnxData $L
+fi
+[ "$(readlink $L)" = AnxData ] || { say "$L could not be made a link: the Trash will not work"; M=$L; }
+mount_apfs -o nobrowse "/dev/$D" $M
 mount | grep -q "^/dev/$D on $M (apfs" || { say "could not mount $D at $M"; exit 1; }
 say "mounted $D at $M${1:+ ($1)}"
 # an mds that is already there has asked too soon

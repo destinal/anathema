@@ -10,7 +10,9 @@ use std::process::Command;
 
 const BOOTFIX: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
 const DATAVOL: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
-const DATA: &str = "/System/Volumes/Data";
+/// Where it is mounted, and the path macOS looks at: a link to it.
+const DATA: &str = "/System/Volumes/AnxData";
+const PATH: &str = "/System/Volumes/Data";
 /// A Mac's drive and another Anathema, both listed before the drive `/` is on.
 const FOREIGN: &[(&str, &str, &str)] = &[
     ("disk1s1", "AAAA-1", "Macintosh HD"),
@@ -29,6 +31,10 @@ struct Ran {
     log: String,
     fstab: String,
     mounts: String,
+    /// what /System/Volumes/Data links to
+    link: Option<PathBuf>,
+    /// folders beside it that hold the file "x"
+    kept: usize,
 }
 
 impl Mac {
@@ -36,8 +42,10 @@ impl Mac {
         let dir = std::env::temp_dir().join(format!("anx-datavol-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("vol/Data")).unwrap();
+        let vol = dir.join("vol").display().to_string();
         for (f, s) in [("calls", ""), ("log", ""), ("fstab", fstab), ("mounts", mounts), ("bootuuid", bootuuid)] {
-            fs::write(dir.join(f), s).unwrap();
+            fs::write(dir.join(f), s.replace("/System/Volumes", &vol)).unwrap();
         }
         let m = Mac { dir };
         let all: String = vols.iter().map(|(d, u, n)| ioreg(d, u, n)).collect();
@@ -49,7 +57,7 @@ impl Mac {
             ("mount", format!("cat {d}/mounts")),
             ("sysctl", format!("cat {d}/bootuuid; [ -s {d}/bootuuid ]")),
             ("diskutil", format!("[ \"$1\" = list ] && exit 0; echo \"diskutil $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg")),
-            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
+            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; echo \"$3 on $4 (apfs, local, journaled)\" >> {d}/mounts")),
             ("newfs_apfs", format!("echo \"newfs_apfs $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg; [ ! -e {d}/hang ] || exec /bin/sleep 60")),
             (
                 "umount",
@@ -84,7 +92,7 @@ impl Mac {
                 .replace("/var/db/", &format!("{d}/"))
                 .replace("L=/System/", &format!("L={d}/System/"))
                 .replace("/Library/Anathema/anathema-datavol", &format!("/bin/sh {d}/datavol"))
-                .replace("mkdir -p $M", ":");
+                .replace("V=/System/Volumes", &format!("V={d}/vol"));
             fs::write(self.dir.join(name), sh).unwrap();
         }
         let mut c = Command::new("/bin/sh");
@@ -95,8 +103,16 @@ impl Mac {
     fn start(&self, script: &str, args: &[&str]) -> Ran {
         let st = self.command(script, args).status().unwrap();
         assert!(script != "bootfix" || st.success());
-        let get = |f: &str| fs::read_to_string(self.dir.join(f)).unwrap();
-        let r = Ran { calls: get("calls"), log: get("log"), fstab: get("fstab"), mounts: get("mounts") };
+        let vol = self.dir.join("vol");
+        let get = |f: &str| fs::read_to_string(self.dir.join(f)).unwrap().replace(vol.to_str().unwrap(), "/System/Volumes");
+        let r = Ran {
+            calls: get("calls"),
+            log: get("log"),
+            fstab: get("fstab"),
+            mounts: get("mounts"),
+            link: fs::read_link(vol.join("Data")).ok(),
+            kept: fs::read_dir(&vol).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("x").exists()).count(),
+        };
         fs::remove_dir_all(&self.dir).unwrap();
         r
     }
@@ -118,16 +134,16 @@ const ROOT: &str = "/dev/disk3s1 on / (apfs, local, journaled)\ndevfs on /dev (d
 #[test]
 fn adds_the_volume_to_the_root_container_only() {
     let r = Mac::new("add", &with_root(&[]), ROOT, "", "cccc-1").run();
-    assert_eq!(r.calls, format!("diskutil apfs addVolume disk3 APFS AnxData -nomount\nmount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(r.calls, format!("diskutil apfs addVolume disk3 APFS AnxData -nomount\nmount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
     assert!(r.log.contains("left disk2s4 alone"), "{}", r.log);
     assert_eq!(r.fstab, "");
 }
 
 #[test]
 fn mounts_its_own_volume_and_drops_a_line_for_another_drive() {
-    let fstab = format!("UUID=BBBB-4 {DATA} apfs rw,nobrowse\nUUID=DDDD-1 /Users/x/disk apfs rw\n");
+    let fstab = format!("UUID=BBBB-4 {PATH} apfs rw,nobrowse\nUUID=DDDD-1 /Users/x/disk apfs rw\n");
     let r = Mac::new("own", &with_root(&[("disk3s5", "CCCC-5", "AnxData")]), ROOT, &fstab, "CCCC-1").run();
-    assert_eq!(r.calls, format!("mount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(r.calls, format!("mount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
     assert_eq!(r.fstab, "UUID=DDDD-1 /Users/x/disk apfs rw\n");
 }
 
@@ -135,28 +151,28 @@ fn mounts_its_own_volume_and_drops_a_line_for_another_drive() {
 fn a_bit_for_bit_copy_of_this_install_is_not_taken_for_it() {
     let copy = [("disk1s1", "CCCC-1", "M27"), ("disk1s5", "CCCC-5", "AnxData"), ("disk3s1", "CCCC-1", "M27"), ("disk3s5", "CCCC-5", "AnxData")];
     let r = Mac::new("copy", &copy, ROOT, "", "CCCC-1").run();
-    assert_eq!(r.calls, format!("mount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(r.calls, format!("mount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
     // disk30 is not disk3
     let near = [("disk30s5", "EEEE-5", "AnxData"), ("disk3s1", "CCCC-1", "M27"), ("disk3s5", "CCCC-5", "AnxData")];
     let r = Mac::new("near", &near, ROOT, "", "CCCC-1").run();
-    assert_eq!(r.calls, format!("mount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(r.calls, format!("mount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
 }
 
 #[test]
 fn another_drives_volume_is_taken_off_our_mount_point() {
-    let mounts = format!("{ROOT}/dev/disk2s4 on {DATA} (apfs, local, journaled, nobrowse)\n");
+    let mounts = format!("{ROOT}/dev/disk2s4 on {PATH} (apfs, local, journaled, nobrowse)\n");
     let own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
     let r = Mac::new("off", &own, &mounts, "", "CCCC-1").run();
-    assert_eq!(r.calls, format!("umount {DATA}\nmount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(r.calls, format!("umount {PATH}\nmount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
     assert!(!r.mounts.contains("disk2s4"));
     let m = Mac::new("busy", &own, &mounts, "", "CCCC-1");
     fs::write(m.dir.join("busy"), "").unwrap();
-    assert_eq!(m.run().calls, format!("umount {DATA}\n"));
+    assert_eq!(m.run().calls, format!("umount {PATH}\n"));
 }
 
 #[test]
 fn changes_nothing_when_the_container_is_not_certain() {
-    let fstab = format!("UUID=BBBB-4 {DATA} apfs rw,nobrowse\n");
+    let fstab = format!("UUID=BBBB-4 {PATH} apfs rw,nobrowse\n");
     let own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
     let two_roots = format!("{ROOT}/dev/disk1s1 on / (apfs, local)\n");
     for (name, vols, mounts, bootuuid) in [
@@ -185,7 +201,7 @@ fn two_of_ours_mount_none() {
 #[test]
 fn early_needs_no_diskutil_and_bootfix_then_has_nothing_to_do() {
     let r = Mac::new("early", &with_root(&[]), ROOT, "", "CCCC-1").start("datavol", &["early"]);
-    assert_eq!(r.calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(r.calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
     let own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
     assert_eq!(Mac::new("again", &own, &r.mounts, "", "CCCC-1").run().calls, "");
 }
@@ -194,7 +210,7 @@ fn early_needs_no_diskutil_and_bootfix_then_has_nothing_to_do() {
 fn a_volume_that_shows_up_late_is_not_added_again() {
     let m = Mac::new("late", &with_root(&[]), ROOT, "", "CCCC-1");
     fs::write(m.dir.join("late"), "").unwrap();
-    assert_eq!(m.start("datavol", &["early"]).calls, format!("mount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(m.start("datavol", &["early"]).calls, format!("mount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
 }
 
 #[test]
@@ -209,7 +225,40 @@ fn bootfix_mounts_what_a_stopped_newfs_apfs_left() {
     }
     assert!(Command::new("/bin/kill").args(["-TERM", "--", &format!("-{}", c.id())]).status().unwrap().success());
     assert!(!c.wait().unwrap().success());
-    assert_eq!(m.run().calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(m.run().calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs -o nobrowse /dev/disk3s5 {DATA}\n"));
+}
+
+/// Finder moves nothing to the Trash while a volume is mounted at the path itself.
+#[test]
+fn the_path_macos_looks_at_is_a_link() {
+    let own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
+    let mounted = format!("mount_apfs -o nobrowse /dev/disk3s5 {DATA}\n");
+    let link = Some(PathBuf::from("AnxData"));
+    let r = Mac::new("link", &own, ROOT, "", "CCCC-1").start("datavol", &["early"]);
+    assert_eq!((r.calls, r.link, r.kept), (mounted.clone(), link.clone(), 0), "{}", r.log);
+
+    // the next start finds the link
+    let m = Mac::new("link2", &own, ROOT, "", "CCCC-1");
+    fs::remove_dir(m.dir.join("vol/Data")).unwrap();
+    std::os::unix::fs::symlink("AnxData", m.dir.join("vol/Data")).unwrap();
+    let r = m.start("datavol", &["early"]);
+    assert_eq!((r.calls, r.link), (mounted.clone(), link.clone()), "{}", r.log);
+
+    // what a start without the volume left in the folder is not lost
+    let m = Mac::new("full", &own, ROOT, "", "CCCC-1");
+    fs::write(m.dir.join("vol/Data/x"), "").unwrap();
+    let r = m.start("datavol", &["early"]);
+    assert_eq!((r.calls, r.link, r.kept), (mounted, link, 1), "{}", r.log);
+
+    // no link possible: mounted at the path, and the second run of that start leaves it there
+    let m = Mac::new("stuck", &own, ROOT, "", "CCCC-1");
+    fs::write(m.dir.join("vol/Data/x"), "").unwrap();
+    fs::create_dir(m.dir.join("vol/AnxData")).unwrap();
+    fs::write(m.dir.join("bin/mv"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(m.dir.join("bin/mv"), fs::Permissions::from_mode(0o755)).unwrap();
+    let r = m.start("datavol", &["early"]);
+    assert_eq!((&r.calls[..], r.link, r.kept), (&format!("mount_apfs -o nobrowse /dev/disk3s5 {PATH}\n")[..], None, 1), "{}", r.log);
+    assert_eq!(Mac::new("stuck2", &own, &r.mounts, "", "CCCC-1").run().calls, "");
 }
 
 /// apply.sh over a system that has an older wrapper: new text, and Apple's program stays what .real is.
