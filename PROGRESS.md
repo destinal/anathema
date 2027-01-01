@@ -86,6 +86,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 - NVIDIA (NVClean 0.2.11; for 0.2.0): a program with jobs of 30 to 100 ms no longer pays for another program's long ones. Tried against our model of the card only; without a card the driver stays out, as seen in that boot.
 - m27aot, tightened: entitlements without their signed blob, and an empty XML blob beside DER ones that say something, are refused instead of signed without. All 1136 programs of macOS get the same answers as before, so nothing had to be translated again.
 - Known, unchanged: an app with the app sandbox gets its container, but AnathemaSandbox only reports what its profile would refuse and lets it happen. Seen again with a translated app: it wrote and read in the home folder, and the kext listed both.
+- **Real sleep for 4 hours on a real PC (Dell OptiPlex 3040, 26C62).** S3 with one background wake of 12 s, woken by the clock on time; USB, Ethernet, sound back and the picture set up again (from the PC's logs), same session, no panic. Only with a boot argument that is not set by default, and with an earlier build of the display driver. The driver's log says the screen is set up again at background wakes, so it probably lights for about 10 s (nobody watched). Not tested: sleep by lid, menu or idle, waking by key or power button after a long sleep, a USB drive, more than 4 hours, other PCs.
 
 ### 2026-12-31
 

@@ -167,6 +167,7 @@ On top of that, each device class (storage, USB, network, graphics, audio, Wi-Fi
 | Ryzen 5 5500, BIOSTAR A520MHP, local partition-only installer | The 75 GB SATA partition matched the repaired 26C5056a image by SHA-256. After a UEFI console panic, the tester booted with a patched USB loader and reached [Finder, Dock, Terminal, Activity Monitor and Calculator](../PROGRESS.md#2026-12-17). | This run used `cpus=1` and a local backport of the console fallback from `4d5fa89` to the #134 loader. Multicore, Metal, macOS networking, audio and the 26C62 release remain unverified on this board. |
 | Ryzen 5 5500, B550, RTX 3050 | An early 27.2 run failed to spawn WindowServer. Later, WindowServer ran for about 90 seconds before exiting. The RTX 3050 test also logged a framebuffer registration failure (hub #534). | A desktop on the current 27-only image remains unverified. |
 | Ryzen 5 5500, Gigabyte B550 EAGLE WIFI6, beta1 USB | xboot detected 12 threads and three xHCI controllers, then panicked writing to the UEFI console while logging an SSDT (hub #787). | This run stopped before kernel handoff. It is separate from the earlier WindowServer report. |
+| Dell OptiPlex 3040 (real PC), i5-6500T, RTL8111/8168, ordered sleep, 26C62, 2026-12-31 | By the PC's own logs: slept 4 hours (S3), with one background wake after 2 hours (12 s, then asleep again), and was woken by the clock on time. The same session went on: clock right, USB keyboard and mouse, Ethernet and sound back, picture set up again, no panic. This needed a boot argument that is not set by default: as installed, macOS does not offer sleep on this PC. The display driver was an earlier build than the one in the installer. | Sleep from the menu, by closing a lid or when idle; waking by keyboard or power button after a long sleep; a USB drive plugged in; more than 4 hours; other PCs. The screen may come on for about 10 s at a background wake (driver log; nobody watched). |
 
 ### If xboot stops while printing ACPI tables
 
@@ -232,6 +233,16 @@ With `M27_NET=1`, choose `M27_WIFI=native` for a macOS Wi-Fi interface or `M27_W
 The [reported tests](../PROGRESS.md#2026-12-15) used emulated cards. Physical radios and 6 GHz require separate verification.
 
 Intel's (USB vendor 8087), Realtek's, MediaTek's (MT7921, MT7922, MT7925) and Qualcomm Atheros's (AR3012) Bluetooth controllers need a firmware file at every start. [AnathemaBTFirmware](../tools/m27/kext/README.md#anathemabtfirmware-firmware-for-usb-bluetooth-controllers) loads it and leaves a standard USB Bluetooth controller behind; it is no Bluetooth driver itself. Apple's service waits for an adapter with a certain product name before it uses any, so the driver shows that name until the service has noted it, for two minutes at most (`anx_off=btname` turns that off). Two real adapters were tried, in a virtual machine: a TP-Link UB500 is On, an Intel AX201 stays Off. The UB500 has since worked on a real PC (see the Bluetooth table above). All others only as simulated controllers. Newer Qualcomm chips (QCA6174, QCA9377, WCN6855, WCN785x) are taken with the boot argument `anx_btmore=1` only; Intel controllers on PCIe are not covered.
+
+### Game controllers
+
+**Tried with simulated controllers in virtual machines only. No real controller has been tried.**
+
+- PlayStation 4 (DualShock 4), PlayStation 5 (DualSense) and Logitech F310 (switch on D) on USB: macOS, Safari and Chrome see them, and a game (SuperTux) takes their input. Rumble reaches the PlayStation controllers. A program sets their light colour only while its window is in front. The DualSense's adaptive triggers have not been seen to work.
+- Xbox 360 (wired) and Xbox One S on a cable: buttons and sticks arrive, also in Safari and Chrome, and again after a sleep. Rumble reaches the Xbox 360 controller, not yet the Xbox One S.
+- Chrome lists a controller only after a button on it has been pressed.
+- Other USB game pads are seen only by programs that read them directly.
+- Controllers over Bluetooth are not tested.
 
 ### Laptops and sleep
 
