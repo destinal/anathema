@@ -2,6 +2,8 @@
 # Every host test of our kexts, with the address and undefined behaviour sanitizers. No kernel headers, no Apple
 # files. A sanitizer finding fails the run.
 #   tools/ci/kext-host-tests.sh      (CXX, CC: the compilers, default clang++ and cc)
+# GitHub runs it in parts side by side (ci.yml), each given PART: rest (all but AnathemaWiFi), wifi-tests (AnathemaWiFi without its lists of
+# planted faults), wifi-2of5 (the second fifth of those lists). Without PART: all of it. PARTS_LOG: see kext_parts_check.py.
 set -euo pipefail
 K=$(cd "$(dirname "$0")/../m27/kext" && pwd)
 [ -f "$K/README.md" ] || { echo "The drivers are missing (tools/m27/kext is empty). Run: git submodule update --init" >&2; exit 1; }
@@ -9,6 +11,9 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 CXX=${CXX:-clang++}
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
 export UBSAN_OPTIONS=print_stacktrace=1
+PART=${PART:-all}
+case $PART in all | rest) wifi= ;; wifi-tests) wifi=tests ;; wifi-[0-9]*of[0-9]*) wifi=${PART#wifi-}; wifi=${wifi/of/\/} ;;
+	*) echo "PART=$PART: rest, wifi-tests or wifi-KofN" >&2; exit 1 ;; esac
 
 # one file, one program: folder, source, more compiler flags
 one() {
@@ -16,6 +21,14 @@ one() {
   # started in its folder too: AnathemaAccel's reads the Info.plist beside it
   (cd "$K/$1" && $CXX -std=gnu++17 -Wall -Wextra -Werror "${@:3}" -pthread $SAN -o "$T/t" "$2" && "$T/t")
 }
+
+wifi_suite() {
+  echo "== AnathemaWiFi/test/run.sh"
+  PART=$wifi bash "$K/AnathemaWiFi/test/run.sh"
+}
+# a wifi part is that and nothing else
+case $PART in wifi-*) wifi_suite; echo "kext host tests, $PART: passed"; exit 0 ;; esac
+[ -z "${PARTS_LOG:-}" ] || [ "$PART" != rest ] || echo "part rest" >> "$PARTS_LOG"
 
 # the two copies of the display pipe's contract (AnathemaFB is built from its folder alone)
 cmp "$K/AnathemaAccel/AnaScanout.h" "$K/AnathemaFB/AnaScanout.h"
@@ -62,8 +75,8 @@ echo "== AnathemaHDA/test/run.sh"
 # clang: gcc does not take a cast as a case label, which OpenBSD's azalia has
 CC=clang bash "$K/AnathemaHDA/test/run.sh" >/dev/null
 echo "ok"
-echo "== AnathemaWiFi/test/run.sh"
-bash "$K/AnathemaWiFi/test/run.sh"
+[ "$PART" != rest ] || echo "NOT RUN here: AnathemaWiFi/test/run.sh (the wifi parts)"
+[ "$PART" = rest ] || wifi_suite
 echo "== AnathemaUSB1/tests/run.sh"
 LIMIT=600 bash "$K/AnathemaUSB1/tests/run.sh"
 echo "== AnathemaUSB2/tests/run.sh"
