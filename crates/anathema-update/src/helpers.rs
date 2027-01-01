@@ -32,12 +32,14 @@ const NAMING: [(&str, Option<&str>); 5] = [
 ];
 
 /// What 0.2.0's new jobs run: the notice for Apple's command line tools and the silent sound output. Their jobs come with
-/// the system update, which reaches no program here; without it nothing starts these.
+/// the system update, which reaches no program here; without it nothing starts these. And the program that mounts the
+/// stand-in Data volume: up to 0.1.5 it did so in a way that left Finder without a Trash. It takes effect at the next start.
 const HAL: &str = "Library/Audio/Plug-Ins/HAL/AnathemaNoSound.driver/Contents";
 pub fn put_programs(root: &Path) -> io::Result<()> {
     use anathema_rootapply::{CLTNOTE, NOSOUND, NOSOUNDD, NOSOUND_INFO};
     let info = NOSOUND_INFO.replace("\r\n", "\n");
     for (f, data, mode) in [
+        ("Library/Anathema/anathema-datavol".to_string(), HELPERS[1].1, 0o755),
         ("Library/Anathema/anathema-cltnote".to_string(), CLTNOTE, 0o755),
         ("Library/Anathema/anathema-nosoundd".to_string(), NOSOUNDD, 0o755),
         (format!("{HAL}/Info.plist"), info.as_bytes(), 0o644),
@@ -145,6 +147,10 @@ mod tests {
             let hal = t.path().join(HAL);
             assert_eq!(fs::metadata(&hal).unwrap().permissions().mode() & 0o7777, 0o755);
             assert_eq!(fs::read(hal.join("MacOS/AnathemaNoSound")).unwrap(), anathema_rootapply::NOSOUND);
+            // the program of 0.1.5 is replaced
+            let datavol = t.path().join("Library/Anathema/anathema-datavol");
+            assert_eq!(fs::read(&datavol).unwrap(), guest!("anathema-datavol.sh"));
+            fs::write(&datavol, "0.1.5").unwrap();
             // a damaged one is written again
             fs::write(hal.join("Info.plist"), "x").unwrap();
         }
