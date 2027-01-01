@@ -111,6 +111,13 @@ fn erase_on(disk1: &str, name: &str, target: &str, stores: Option<&[&[&str]]>, l
 
 /// `erase_on` from a stick whose EFI partition has `esp` bytes (0: unreadable), to a drive with blocks of `block` bytes.
 fn erase_from(esp: u64, block: u32, disk1: &str, name: &str, target: &str, stores: Option<&[&[&str]]>, later: Option<&[&[&str]]>) -> (String, String) {
+    run_script(None, esp, block, disk1, name, target, stores, later)
+}
+
+/// `erase_from`; with `new_volume` the stand-in also shows the volume the erase made, on disk1s2, and the script runs on
+/// until the `diskutil` call that starts with those words, which fails.
+#[allow(clippy::too_many_arguments)]
+fn run_script(new_volume: Option<&str>, esp: u64, block: u32, disk1: &str, name: &str, target: &str, stores: Option<&[&[&str]]>, later: Option<&[&[&str]]>) -> (String, String) {
     let d = scratch(name);
     let p = d.display().to_string();
     fs::create_dir_all(d.join("private/var/tmp")).unwrap();
@@ -141,11 +148,19 @@ fn erase_from(esp: u64, block: u32, disk1: &str, name: &str, target: &str, store
     ] {
         fs::write(d.join(f), t).unwrap();
     }
+    let mut fails = String::new();
+    if let Some(call) = new_volume {
+        let add = |f: &str, t: String| fs::write(d.join(f), fs::read_to_string(d.join(f)).unwrap_or_default() + &t).unwrap();
+        add("info-disk1s2", "APFSContainerReference=disk30\n".into());
+        add("list-disk30", "AllDisksAndPartitions.0.APFSVolumes.0.VolumeName=M27\nAllDisksAndPartitions.0.APFSVolumes.0.DeviceIdentifier=disk30s1\n".into());
+        add("info-disk30s1", format!("MountPoint={p}\nParentWholeDisk=disk30\nVolumeUUID=00000000-0000-0000-0000-000000000001\n"));
+        fails = format!("case \"$*\" in \"{call}\"*) echo \"$*\" >> {p}/calls; exit 1 ;; esac\n");
+    }
     let tools = [
         (
             "/usr/sbin/diskutil",
             format!(
-                "case \"$1 $2\" in\n'info -plist') cat \"{p}/info-$(echo \"${{3#/dev/}}\" | tr / _)\" 2>/dev/null ;;\n\
+                "{fails}case \"$1 $2\" in\n'info -plist') cat \"{p}/info-$(echo \"${{3#/dev/}}\" | tr / _)\" 2>/dev/null ;;\n\
                  'list -plist') cat \"{p}/list-$3\" 2>/dev/null ;;\n\
                  'apfs list') if [ -e {p}/asked ]; then cat {p}/apfs2; else : > {p}/asked; cat {p}/apfs1; fi ;;\n\
                  unmount*) ;;\n*) echo \"$*\" >> {p}/calls ;;\nesac"
@@ -242,4 +257,20 @@ fn a_whole_drive_is_not_erased_for_a_stick_whose_efi_partition_will_not_fit() {
         assert_eq!(calls, if fits { "eraseDisk APFS M27 GPT /dev/disk1\n" } else { "" }, "{esp} {block}: {out}");
         assert!(fits || out.to_lowercase().contains("nothing was erased") && !out.contains("erasing"), "{esp} {block}: {out}");
     }
+}
+
+/// Without a Preboot volume init_featureflags aborts at every start of the copy; apfs-mkfs makes one for the same reason.
+#[test]
+fn the_new_disk_gets_a_preboot_volume() {
+    // an earlier install on the target, which is what gets an Apple_APFS partition past the checks
+    let old: &[&[&str]] = &[&["disk9s2"], &["disk1s2"]];
+    let t = table("disk1", &["EFI", "Microsoft Basic Data"]);
+    let preboot = "apfs addVolume disk30 APFS Preboot -role B -nomount\n";
+    // the run goes on to the call after the volumes, which fails so that it ends there
+    let (calls, out) = run_script(Some("enableOwnership"), 100_000_000, 512, &t, "preboot", "disk1s2", Some(old), Some(old));
+    let vm = "apfs addVolume disk30 APFS VM -role V -nomount\n";
+    assert!(calls.contains(&format!("eraseVolume APFS M27 /dev/disk1s2\n{vm}{preboot}enableOwnership ")), "{calls}{out}");
+    // one that can't be made stops the installation, and says which command it was
+    let (calls, out) = run_script(Some("apfs addVolume disk30 APFS Preboot"), 100_000_000, 512, &t, "nopreboot", "disk1s2", Some(old), Some(old));
+    assert!(calls.ends_with(preboot) && out.contains("m27inst: FAIL command failed: ") && out.contains("APFS Preboot") && !out.contains("DONE"), "{calls}{out}");
 }

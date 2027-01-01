@@ -366,6 +366,9 @@ else
   # the stick container has a VM-role volume for /System/Volumes/VM; give the target one too
   /usr/sbin/diskutil apfs addVolume "$CONT" APFS VM -role V -nomount >/dev/null 2>&1 \
     && log "added VM volume to $CONT" || log "WARNING: could not add a VM volume (mount-phase-1 creates one at first boot)"
+  # and a Preboot volume, as apfs-mkfs makes one: without it /System/Volumes/Preboot is a folder of the system volume,
+  # and init_featureflags aborts on the two equal device ids at every start. Without it the copy is broken: fatal
+  run /usr/sbin/diskutil apfs addVolume "$CONT" APFS Preboot -role B -nomount
 fi
 log "new volume: $NEW_DEV at $DST uuid $NEW_UUID, ESP $TGT_ESP, container store on ${APFS_PART:-$TARGET}"
 run /usr/sbin/diskutil enableOwnership "$DST"
