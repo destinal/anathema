@@ -1042,7 +1042,8 @@ const SWIFT_BOOL: &[&str] = &[
 /// aot_targets.txt binaries (m27 26C60 host) and the last x86 write. Entries that also say "measured" or "read only" come
 /// from one pass over every C function those programs import (26C62): measured = called in a 26C62 VM and the whole of rax
 /// looked at, clean = no junk in the cases tried (another path of the function still writes al alone), read only = from the
-/// two sides' code. `M27AOT_NARROW_LOG=1` makes a running program name its candidates (those listed here too).
+/// two sides' code. "DriverKit (bool)" and the like: the return type in Apple's public DriverKit headers (11.3 and 15.5), "through a vtable only": no dext
+/// of 27.3 imports it, a call lands there by pointer. `M27AOT_NARROW_LOG=1` makes a running program name its candidates (those listed here too).
 const NARROW_RET: &[(&str, char)] = &[
     ("AFSetGlobalState", 'B'), // 4 calls: 0 cbz, 2 cmp/tbz, 2 saved; x86 mov al, byte; read only
     ("AKSIdentityGetSessionTimeWindows", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 setcc or and 1 to al; read only
@@ -1170,6 +1171,7 @@ const NARROW_RET: &[(&str, char)] = &[
     ("MobileGestalt_get_wapiCapability", 'B'), // 24 calls: 13 cbz, 3 cmp/tbz, 8 saved; x86 setcc or and 1 to al; measured: junk above a no
     ("ODSessionNodeNameIsLocal", 'B'), // 8 calls: 3 cbz, 0 cmp/tbz, 4 saved; x86 mov al, 0x1
     ("ODTrustInfoCopy", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 mov al, 0x1; read only
+    ("OSDictionarySetValue", 'B'), // DriverKit (bool), 3 of 15 dexts
     ("OctagonPlatformSupportsSOS", 'B'), // 11 calls: 9 cbz, 2 cmp/tbz, 0 saved; x86 mov al, byte; measured: junk above a yes
     ("PCSIdentityHaveiCloudIdentityLocally", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 setcc or and 1 to al; read only
     ("PCSServiceItemEscrowManateeIdentityByName", 'B'), // 3 calls: 3 cbz, 0 cmp/tbz, 0 saved; x86 mov al, byte ptr [mem]
@@ -1225,12 +1227,112 @@ const NARROW_RET: &[(&str, char)] = &[
     ("_NodeIconIsFetched", 'B'), // 2 calls: 0 cbz, 0 cmp/tbz, 2 saved; x86 setcc or and 1 to al; read only
     ("_PCSIdentityIsManatee", 'B'), // 2 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 mov al, 0x1; read only
     ("_PCSIdentityValidate", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 setcc or and 1 to al; read only
+    ("_ZN11IOEventLink4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN11IOMemoryMap4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN11IOPCIDevice4initEv", 'B'), // PCIDriverKit (bool), through a vtable only
+    ("_ZN11IOWorkGroup4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN12IODMACommand4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN12IOUserClient4initEv", 'B'), // DriverKit (bool), 4 of 15 dexts
+    ("_ZN12IOUserServer4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN12OSDictionary9setObjectEPK8OSObjectPK15OSMetaClassBase", 'B'), // DriverKit (bool), 3 of 15 dexts
+    ("_ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase", 'B'), // DriverKit (bool), 3 of 15 dexts
+    ("_ZN12OSMappedFile4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN12OSOrderedSet14setFirstObjectEPK15OSMetaClassBase", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZN12OSOrderedSet4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN13IOCommandPool13initWithQueueEP15IODispatchQueue", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN13IOCommandPool4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN14IOHIDInterface4initEv", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN15IODispatchQueue4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN15IODispatchQueue7OnQueueEv", 'B'), // DriverKit (bool), 3 of 15 dexts
+    ("_ZN15IOUserHIDDevice11handleStartEP9IOService", 'B'), // HIDDriverKit (bool), 1 of 15 dexts
     ("_ZN15OSMetaClassBase8IsRemoteEv", 'B'), // DriverKit, 11 of the 15 dexts; measured: eax dc500, al 0 (26C62)
+    ("_ZN16IODispatchSource4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN17OSObjectInterface4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN18IOMemoryDescriptor4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN19IOUserNetworkPacket4initEv", 'B'), // NetworkingDriverKit (bool), 2 of 15 dexts
+    ("_ZN20IOExtensiblePaniclog4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver13parseElementsEP7OSArray", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver15parseLEDElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver18parseScrollElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver19parsePointerElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver20parseKeyboardElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver21parseDigitizerElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver21parseProximityElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN20IOUserHIDEventDriver4initEv", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN21IOTimerDispatchSource4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN21IOUserHIDEventService10conformsToEjj", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN21IOUserHIDEventService11handleStartEP9IOService", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN21IOUserHIDEventService4initEv", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN21IOUserNetworkEthernet4initEv", 'B'), // NetworkingDriverKit (bool), 5 of 15 dexts
+    ("_ZN22IOCommandPoolInterface13initWithQueueEP15IODispatchQueue", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN22IOUserUSBHostHIDDevice11handleStartEP9IOService", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN22IOUserUSBHostHIDDevice4initEv", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN24IOBufferMemoryDescriptor4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN24IOUserHIDDeviceInterface11handleStartEP9IOService", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN24IOUserNetworkPacketQueue4initEv", 'B'), // NetworkingDriverKit (bool), through a vtable only
+    ("_ZN25IODataQueueDispatchSource15IsDataAvailableEv", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZN25IODataQueueDispatchSource4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN25IOInterruptDispatchSource4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN29IOUserHIDEventDriverInterface13parseElementsEP7OSArray", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN29IOUserHIDEventDriverInterface15parseLEDElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN29IOUserHIDEventDriverInterface18parseScrollElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN29IOUserHIDEventDriverInterface19parsePointerElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN29IOUserHIDEventDriverInterface20parseKeyboardElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN29IOUserHIDEventDriverInterface21parseDigitizerElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN29IOUserHIDEventDriverInterface21parseProximityElementEP12IOHIDElement", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN29IOUserNetworkPacketBufferPool4initEv", 'B'), // NetworkingDriverKit (bool), 2 of 15 dexts
     ("_ZN2PB6Reader9placeMarkERNS_10ReaderMarkE", 'B'), // 2 calls: 2 cbz, 0 cmp/tbz, 0 saved; x86 mov al, 0x1
+    ("_ZN30IOUserHIDEventServiceInterface10conformsToEjj", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN30IOUserHIDEventServiceInterface11handleStartEP9IOService", 'B'), // HIDDriverKit (bool), through a vtable only
+    ("_ZN30IOUserNetworkRxCompletionQueue4initEv", 'B'), // NetworkingDriverKit (bool), 1 of 15 dexts
+    ("_ZN30IOUserNetworkRxSubmissionQueue4initEv", 'B'), // NetworkingDriverKit (bool), 1 of 15 dexts
+    ("_ZN30IOUserNetworkTxCompletionQueue4initEv", 'B'), // NetworkingDriverKit (bool), 1 of 15 dexts
+    ("_ZN30IOUserNetworkTxSubmissionQueue4initEv", 'B'), // NetworkingDriverKit (bool), 1 of 15 dexts
+    ("_ZN35IOServiceNotificationDispatchSource4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN40IOServiceStateNotificationDispatchSource4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN5OSSet4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN5OSSet9setObjectEPK15OSMetaClassBase", 'B'), // DriverKit (bool), 2 of 15 dexts
+    ("_ZN6OSData11appendBytesEPKvm", 'B'), // DriverKit (bool), 2 of 15 dexts
+    ("_ZN7OSArray9setObjectEPK15OSMetaClassBase", 'B'), // DriverKit (bool), 3 of 15 dexts
+    ("_ZN7OSArray9setObjectEjPK15OSMetaClassBase", 'B'), // DriverKit (bool), 2 of 15 dexts
+    ("_ZN8OSBundle4initEv", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZN8OSObject4initEv", 'B'), // DriverKit (bool), 9 of 15 dexts
+    ("_ZN9IOCommand4initEv", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZN9IOService4initEv", 'B'), // DriverKit (bool), 10 of 15 dexts
+    ("_ZNK12OSCollection14iterateObjectsEU13block_pointerFbP8OSObjectE", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZNK12OSDictionary14iterateObjectsEU13block_pointerFbP8OSObjectE", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZNK12OSDictionary14iterateObjectsEU13block_pointerFbP8OSObjectS1_E", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZNK12OSDictionary9isEqualToEPK15OSMetaClassBase", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZNK15OSMetaClassBase9isEqualToEPKS_", 'B'), // DriverKit (bool), 12 of 15 dexts
+    ("_ZNK19IOUserNetworkPacket13getDataOffsetEv", 'S'), // NetworkingDriverKit (uint16_t), 2 of 15 dexts
+    ("_ZNK21OSCollectionInterface14iterateObjectsEU13block_pointerFbP8OSObjectE", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZNK28IOUserNetworkPacketInterface13getDataOffsetEv", 'S'), // NetworkingDriverKit (uint16_t), through a vtable only
     ("_ZNK32pxrInternal__aapl__pxrReserved__8Sdf_PoolINS_15Sdf_PathPrimTagELj24ELj8ELj16384EE6HandlecvbEv", 'B'), // 6 calls: 6 cbz, 0 cmp/tbz, 0 saved; x86 setne al
     ("_ZNK32pxrInternal__aapl__pxrReserved__8Sdf_PoolINS_15Sdf_PathPropTagELj24ELj8ELj16384EE6HandlecvbEv", 'B'), // 174 calls: 2 cbz, 0 cmp/tbz, 0 saved; x86 setne al
+    ("_ZNK6OSData9isEqualToEPK15OSMetaClassBase", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZNK7OSArray14iterateObjectsEU13block_pointerFbP8OSObjectE", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZNK7OSArray9isEqualToEPK15OSMetaClassBase", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZNK8OSNumber17unsigned8BitValueEv", 'C'), // DriverKit (uint8_t), 2 of 15 dexts
+    ("_ZNK8OSNumber18unsigned16BitValueEv", 'S'), // DriverKit (uint16_t), 1 of 15 dexts
+    ("_ZNK8OSNumber9isEqualToEPK15OSMetaClassBase", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZNK8OSNumber9isEqualToEPKS_", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZNK8OSString9isEqualToEPK15OSMetaClassBase", 'B'), // DriverKit (bool), through a vtable only
+    ("_ZNK8OSString9isEqualToEPKS_", 'B'), // DriverKit (bool), 1 of 15 dexts
+    ("_ZNK8OSString9isEqualToEPKc", 'B'), // DriverKit (bool), 3 of 15 dexts
     ("_ZNSt3__115recursive_mutex8try_lockEv", 'B'), // 3 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 sete al
     ("_ZNSt3__15mutex8try_lockEv", 'B'), // 3 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 sete al
+    ("_ZThn24_N19IOUserNetworkPacket4initEv", 'B'), // its thunk, 2 of 15 dexts
+    ("_ZThn24_N21IOUserNetworkEthernet4initEv", 'B'), // its thunk, 2 of 15 dexts
+    ("_ZThn24_N29IOUserNetworkPacketBufferPool4initEv", 'B'), // its thunk, 2 of 15 dexts
+    ("_ZThn24_N30IOUserNetworkRxCompletionQueue4initEv", 'B'), // its thunk, 1 of 15 dexts
+    ("_ZThn24_N30IOUserNetworkRxSubmissionQueue4initEv", 'B'), // its thunk, 1 of 15 dexts
+    ("_ZThn24_N30IOUserNetworkTxCompletionQueue4initEv", 'B'), // its thunk, 1 of 15 dexts
+    ("_ZThn24_N30IOUserNetworkTxSubmissionQueue4initEv", 'B'), // its thunk, 1 of 15 dexts
+    ("_ZThn24_N8OSObject4initEv", 'B'), // its thunk, 9 of 15 dexts
+    ("_ZThn24_N9IOCommand4initEv", 'B'), // its thunk, 1 of 15 dexts
+    ("_ZThn24_N9IOService4initEv", 'B'), // its thunk, 2 of 15 dexts
+    ("_ZThn40_NK19IOUserNetworkPacket13getDataOffsetEv", 'S'), // its thunk, 2 of 15 dexts
+    ("_ZThn48_NK12OSDictionary14iterateObjectsEU13block_pointerFbP8OSObjectE", 'B'), // its thunk, 1 of 15 dexts
     ("_availability_version_check", 'B'), // 72 calls: 0 cbz, 0 cmp/tbz, 72 saved; x86 setcc or and 1 to al; read only
     ("_chunk_support_convert_tracepoint", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 setcc or and 1 to al; read only
     ("_dispatch_is_multithreaded", 'B'), // 72 calls: 18 cbz, 0 cmp/tbz, 54 saved; x86 and al, 0x1
@@ -1786,6 +1888,14 @@ pub(crate) fn icsig_entries(m: &crate::macho::Macho) -> Vec<(String, String)> {
             out.insert(crate::x86names::x86_name(&i.name).get(1..).unwrap_or_default().into(), e); // as dladdr says it
         }
     }
+    // A dext calls most of DriverKit through vtables: the function it lands in is Apple's own, and the dext may not import it.
+    if m.is_driverkit() {
+        for (n, _) in NARROW_RET.iter().filter(|e| e.0.starts_with("_Z")) {
+            if let Some(e) = pointer_enc(&format!("_{n}")) {
+                out.entry((*n).into()).or_insert(e);
+            }
+        }
+    }
     if m.imports.iter().any(|i| matches!(i.name.as_str(), "_dlsym" | "_CFBundleGetFunctionPointerForName" | "_CFBundleGetFunctionPointersForNames")) {
         for sc in m.segs.iter().flat_map(|g| g.sects.iter()).filter(|s| s.ty() == 2 /* S_CSTRING_LITERALS */) {
             let Some(text) = m.off_of(sc.addr).and_then(|o| m.data.get(o..o + sc.size as usize)) else { continue };
@@ -2105,6 +2215,22 @@ mod csig_db_tests {
         // what iig generates asks it first for every message: a NO read with the rest of eax was a YES, the message was taken
         // for one to another process, and no finished transfer reached XboxGamepad.dext (a pad without a single press)
         assert!(matches!(super::classify("__ZN15OSMetaClassBase8IsRemoteEv"), super::Kind::RetExt('B')));
+        // the same answer in the same place, from Apple's public DriverKit headers (OSArray.h, OSNumber.h, IOService.h ...), and the thunks of a second base
+        for (f, t) in [
+            ("__ZNK15OSMetaClassBase9isEqualToEPKS_", 'B'),
+            ("__ZNK8OSString9isEqualToEPKc", 'B'),
+            ("__ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase", 'B'),
+            ("__ZN15IODispatchQueue7OnQueueEv", 'B'),
+            ("__ZN25IODataQueueDispatchSource15IsDataAvailableEv", 'B'),
+            ("__ZN9IOService4initEv", 'B'),
+            ("__ZThn24_N9IOService4initEv", 'B'),
+            ("_OSDictionarySetValue", 'B'),
+            ("__ZNK8OSNumber17unsigned8BitValueEv", 'C'),
+            ("__ZNK8OSNumber18unsigned16BitValueEv", 'S'),
+            ("__ZNK19IOUserNetworkPacket13getDataOffsetEv", 'S'),
+        ] {
+            assert!(matches!(super::classify(f), super::Kind::RetExt(c) if c == t), "{f}");
+        }
         // the bridge zero-extends the low byte into a clean 32-bit w0
         let c = super::emit(&[(0, "__ISProcessIsRoot".into())]).1;
         assert!(c.contains("aot_call_generic(c, (u64)t_0); c->x[0] = (u64)(u8)c->x[0];"), "{c}");
@@ -2796,6 +2922,14 @@ mod pointer_tests {
         assert_eq!(get(&m, "vfprintf_l"), None);
         m.imports.push(crate::macho::Import { name: "_vfprintf_l".into(), lib_ordinal: 1, weak: false });
         assert!(get(&m, "vfprintf_l").is_some());
+        // a dext lands in DriverKit's functions through vtables, without importing them
+        let eq = "_ZNK8OSNumber9isEqualToEPK15OSMetaClassBase";
+        assert_eq!(get(&m, eq), None);
+        let raw = [0x32u32, 24, 10, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.cmds.push(crate::macho::LoadCmd { cmd: 0x32, raw });
+        assert_eq!(get(&m, eq), pointer_enc(&format!("_{eq}")));
+        assert!(get(&m, eq).is_some_and(|e| e.starts_with("!r")));
+        m.cmds.pop();
         let text = b"printf\0stat\0write\0";
         m.data[0x4200..0x4200 + text.len()].copy_from_slice(text);
         let mut sc = m.segs[1].sects.first().cloned().unwrap_or_else(|| m.segs[0].sects[0].clone());
