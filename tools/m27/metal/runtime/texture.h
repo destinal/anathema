@@ -38,6 +38,7 @@ struct AnaImage {
 	AnaAlloc pages;
 	uint64_t pagesOff = 0;
 	bool pagesTried = false;
+	bool pagesTold = false;    // the log has said what surface this is
 	// a linear texture's image (gRecycle): goes back to texture.mm's pool instead of being destroyed
 	bool recycle = false;
 	uint32_t createFlags = 0;

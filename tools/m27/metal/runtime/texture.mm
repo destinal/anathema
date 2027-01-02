@@ -340,6 +340,21 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 	return true;
 }
 
+// Once per image: what surface it is whose every new picture goes into its pages, for the display does not show it or has no twin
+// for it. Its name (kIOSurfaceName, by whoever made it) and who else holds it tell what the copies are for.
+static void tellCopied(AnaImage *im, uint32_t twinState)
+{
+	std::lock_guard<std::mutex> g(im->surfaceLock);
+	if (im->pagesTold) return;
+	im->pagesTold = true;
+	const uint32_t f = IOSurfaceGetPixelFormat(im->surface);
+	char cc[5] = {(char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f, 0};
+	for (char &c : cc) if (c && (c < 32 || c > 126)) c = '.';
+	id name = CFBridgingRelease(IOSurfaceCopyValue(im->surface, kIOSurfaceName));
+	anaLog("surface %u: %ux%u '%s' \"%s\", used %d times: its pictures go into its pages (twin %u)", IOSurfaceGetID(im->surface), im->extent.width, im->extent.height, cc,
+	       [name isKindOfClass:[NSString class]] ? [name UTF8String] : "", (int)IOSurfaceGetUseCount(im->surface), twinState);
+}
+
 @implementation AnaTexture {
 	std::shared_ptr<AnaImage> _img;
 	MTLTextureType _type;
@@ -1143,6 +1158,8 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 			tellTwin = true;
 		}
 	}
+	const bool large = w >= 640 && h >= 480;
+	if (large && !tellTwin) tellCopied(im, twinState);
 	{
 		std::lock_guard<std::mutex> g(im->surfaceLock);
 		VkBufferImageCopy pc;
@@ -1154,6 +1171,7 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 				IOSurfaceLock(keep->surface, 0, nullptr);
 				IOSurfaceUnlock(keep->surface, 0, nullptr);
 				keep->lastSeed = IOSurfaceGetSeed(keep->surface);
+				if (large) anaSurfaceCopied(sid, w, h, 0);
 			};
 		}
 		if (!im->readback.buf && !vk->allocReadback(row * h, im->readback, nullptr, vk->wantsStaging)) {
@@ -1205,6 +1223,7 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
+		if (large) anaSurfaceCopied(sid, w, h, t3 - t0);
 		if (keep->twinLost && base) {
 			if (!keep->twinSet) anaTwinClear(sid);
 			keep->twinLost = false;

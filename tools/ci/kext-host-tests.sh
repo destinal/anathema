@@ -44,6 +44,7 @@ bash "$K/../metal/tests/mark.sh"
 bash "$K/../metal/tests/sdk_default.sh"
 "${CC:-cc}" -I"$K/../metal/runtime" -o "$T/t" "$K/../metal/tests/filmpolicy.c" && "$T/t"
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -I"$K/../metal/runtime" -o "$T/t" "$K/../metal/tests/twinkeep.cpp" && "$T/t"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -I"$K/../metal/runtime" -o "$T/t" "$K/../metal/tests/surfacetally.cpp" && "$T/t"
 one AnathemaAMDGPIO test.cpp
 one AnathemaCPPC test.cpp
 echo "== AnathemaIntelSpeed"; bash "$K/AnathemaIntelSpeed/test_driver.sh"; python3 "$K/AnathemaIntelSpeed/test_mutants.py"

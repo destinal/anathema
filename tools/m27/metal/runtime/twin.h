@@ -16,3 +16,5 @@ void anaTwinClear(uint32_t sid);
 // not 0; a frame waits only for marks with lower or equal numbers). false from Busy(.., true): the caller waits as before.
 bool anaSurfaceBusyUsable();
 bool anaSurfaceBusy(uint32_t sid, uint64_t seq, bool start);
+// a picture went into a surface's pages (took: the processor's ns, 0: the GPU did it): one log line a minute (surfacetally.h)
+void anaSurfaceCopied(uint32_t sid, uint32_t w, uint32_t h, uint64_t took);

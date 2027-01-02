@@ -5,6 +5,7 @@
 #include "agpu.h"
 #include "anvgpu.h"
 #include "twin.h"
+#include "surfacetally.h"
 #include <IOKit/IOKitLib.h>
 #include <atomic>
 
@@ -78,6 +79,14 @@ static io_connect_t twinConn()
 	return conn;
 }
 
+static AnaSurfaceTally &anaSurfaceTally()
+{
+	static AnaSurfaceTally t;
+	return t;
+}
+static void tell(const std::string &line) { if (!line.empty()) anaLog("%s", line.c_str()); }
+void anaSurfaceCopied(uint32_t sid, uint32_t w, uint32_t h, uint64_t took) { tell(anaSurfaceTally().copy(sid, w, h, took, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))); }
+
 static uint32_t call(uint32_t op, uint32_t sid, uint64_t va, uint64_t size, uint32_t pitch)
 {
 	io_connect_t c = twinConn();
@@ -88,6 +97,7 @@ static uint32_t call(uint32_t op, uint32_t sid, uint64_t va, uint64_t size, uint
 	kern_return_t kr = IOConnectCallMethod(c, gVirtio ? (uint32_t)ANVGPU_SURFACE_TWIN : (uint32_t)AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
 	static int said;
 	if (kr && said++ < 4) anaLog("surface twins: op %u for surface %u -> 0x%x", op, sid, kr);
+	if (kr && op == AGPU_TWIN_SET) tell(anaSurfaceTally().refusedTwin(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)));
 	return kr ? 0 : (uint32_t)state;
 }
 
@@ -148,6 +158,7 @@ bool anaSurfaceBusy(uint32_t sid, uint64_t seq, bool start)
 	kern_return_t kr = IOConnectCallMethod(c, gVirtio || marks ? (uint32_t)ANVGPU_SURFACE_TWIN : (uint32_t)AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
 	static int said;
 	if (kr && said++ < 4) anaLog("display surface %u: %s -> 0x%x", sid, start ? "busy" : "idle", kr);
+	if (kr && start) tell(anaSurfaceTally().refusedMark(sid, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)));
 	if (start && (kr == kIOReturnBadArgument || kr == kIOReturnUnsupported) && !gBusyRefused.exchange(true))
 		anaLog("the display driver does not know busy marks: \"scheduled\" comes once the GPU work is done from here on");
 	return !kr;
