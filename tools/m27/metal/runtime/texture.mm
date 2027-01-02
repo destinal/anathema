@@ -8,6 +8,7 @@
 #include "astc.h"
 #import "encoders.h"
 #include "twin.h"
+#include "twinkeep.h"
 #include "calltimes.h"
 #include <algorithm>
 
@@ -169,11 +170,10 @@ void anaSweepLater() // an idle process gives its memory back
 }
 
 // ---- surfaces the display shows from video memory (twin.h) ----
-// Their images are kept: the pages no longer have the picture, so a texture made later must find the image. At most
-// kTwinMax; the one written longest ago gives way, after its picture went back into the pages.
-static const size_t kTwinMax = 4;
-static std::mutex gTwinLock;
-static std::vector<std::shared_ptr<AnaImage>> gTwinned;
+// Their images are kept: the pages no longer have the picture, so a texture made later must find the image. The
+// one that gives way (twinkeep.h) does so after its picture went back into the pages.
+static std::mutex gTwinLock; // taken inside an image's surfaceLock, never the other way round
+static AnaTwinKeep<std::shared_ptr<AnaImage>> gTwinned;
 
 // WB-cached readback memory needs no movntdqa/mfence per row: plain memcpy runs at full DDR bandwidth.
 static void copyReadback(uint8_t *base, size_t pitch, const AnaAlloc &rb, size_t row, uint32_t h)
@@ -218,26 +218,6 @@ static void untwin(AnaImage *im, const char *why)
 	anaTwinClear(IOSurfaceGetID(im->surface));
 	im->twinSet = false;
 	anaLog("surface %u: no longer shown from video memory (%s)", IOSurfaceGetID(im->surface), why);
-}
-
-// the image has a twin now: keep it, and let the oldest go when there are too many
-static void keepTwinned(const std::shared_ptr<AnaImage> &im)
-{
-	std::shared_ptr<AnaImage> old;
-	{
-		std::lock_guard<std::mutex> g(gTwinLock);
-		auto it = std::find(gTwinned.begin(), gTwinned.end(), im);
-		if (it != gTwinned.end()) gTwinned.erase(it);
-		gTwinned.push_back(im);
-		if (gTwinned.size() > kTwinMax) {
-			old = gTwinned.front();
-			gTwinned.erase(gTwinned.begin());
-		}
-	}
-	if (old) {
-		std::lock_guard<std::mutex> g(old->surfaceLock);
-		untwin(old.get(), "others are shown");
-	}
 }
 
 // the format shaders write `f` through: itself, or one of the same size the device can store to, with what the shader
@@ -1146,6 +1126,11 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 		twinState = anaTwinState(sid);
 		std::lock_guard<std::mutex> g(im->surfaceLock);
 		if (im->twinSet && !(twinState & kTwinSet)) im->twinSet = false, im->twinLost = true; // the driver gave it up: the pages again
+		if (twinState) {
+			std::lock_guard<std::mutex> t(gTwinLock);
+			if (im->twinSet) gTwinned.wrote(keep, anaNow());
+			else if (!gTwinned.room(keep, anaNow())) twinState = 0; // all twins are on the screen: from the pages
+		}
 		if (!im->noTwin && twinState && (im->twin.buf || vk->alloc(twinSize, anaTwinMapped(), im->twin)) &&
 		    (anaTwinMapped() || !(im->twin.addr & 4095))) {
 			VkBufferImageCopy t{};
@@ -1184,14 +1169,20 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 	return ^{
 		if (tellTwin) {
 			bool first = false;
+			std::shared_ptr<AnaImage> old;
 			{
 				std::lock_guard<std::mutex> g(keep->surfaceLock);
-				if (!keep->twinSet && !keep->noTwin && (anaTwinSet(sid, anaTwinMapped() ? (uint64_t)keep->twin.map : keep->twin.addr, twinSize, (uint32_t)twinRow) & kTwinSet))
+				std::lock_guard<std::mutex> t(gTwinLock);
+				const uint64_t now = anaNow();
+				if (!keep->twinSet && !keep->noTwin && gTwinned.room(keep, now) && (anaTwinSet(sid, anaTwinMapped() ? (uint64_t)keep->twin.map : keep->twin.addr, twinSize, (uint32_t)twinRow) & kTwinSet)) {
 					keep->twinSet = first = true;
+					old = gTwinned.add(keep, now);
+				}
 			}
-			if (first) {
-				anaLog("surface %u: shown from video memory from now on (pitch %zu)", sid, twinRow);
-				keepTwinned(keep);
+			if (first) anaLog("surface %u: shown from video memory from now on (pitch %zu)", sid, twinRow);
+			if (old) {
+				std::lock_guard<std::mutex> g(old->surfaceLock);
+				untwin(old.get(), "others are shown");
 			}
 		}
 		// WindowServer draws a frame in several command buffers into one surface. The display shows it when the last of
