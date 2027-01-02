@@ -6,6 +6,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <algorithm>
 #include <mutex>
 #include <string>
@@ -13,17 +14,19 @@
 
 class AnaSurfaceTally {
 	static const uint64_t kEvery = 60000000000; // ns
-	static const size_t kNamed = 6;
+	static const size_t kNamed = 6, kKept = 64;  // a program that makes a new surface for every picture: only their count
+	static const uint32_t kTold = 12;
 	struct One { uint32_t sid, w, h; uint64_t n; };
 	std::mutex lock;
-	std::vector<One> copied, unmarked;
-	static void count(std::vector<One> &v, uint32_t sid, uint32_t w, uint32_t h)
+	struct List : std::vector<One> { uint64_t more = 0; } copied, unmarked; // more: pictures of surfaces beyond kKept
+	static void count(List &v, uint32_t sid, uint32_t w, uint32_t h)
 	{
 		auto it = std::find_if(v.begin(), v.end(), [&](const One &o) { return o.sid == sid && o.w == w && o.h == h; });
 		if (it != v.end()) it->n++;
-		else v.push_back({sid, w, h, 1});
+		else if (v.size() < kKept) v.push_back({sid, w, h, 1});
+		else v.more++;
 	}
-	static std::string names(std::vector<One> &v)   // the busiest first, the rest as a count; v is empty afterwards
+	static std::string names(List &v)   // the busiest first, the rest as a count; v is empty afterwards
 	{
 		std::string s;
 		char b[96];
@@ -34,10 +37,14 @@ class AnaSurfaceTally {
 			s += b;
 		}
 		if (v.size() > kNamed) s += ", " + std::to_string(v.size() - kNamed) + " others";
+		if (v.more) s += ", and " + std::to_string(v.more) + " times further ones";
 		v.clear();
+		v.more = 0;
 		return s;
 	}
 	uint64_t start = 0, cpu = 0, ns = 0, longest = 0, gpu = 0, twins = 0, marks = 0;
+	uint64_t toldFrom = 0;
+	uint32_t told = 0;
 
 	std::string due(uint64_t now)   // with the lock held, after counting
 	{
@@ -56,6 +63,13 @@ class AnaSurfaceTally {
 	}
 
 public:
+	// whether another surface may still get its own line: kTold a minute
+	bool mayTell(uint64_t now)
+	{
+		std::lock_guard<std::mutex> g(lock);
+		if (!toldFrom || now - toldFrom >= kEvery) toldFrom = now, told = 0;
+		return told < kTold && ++told;
+	}
 	// each returns the line to log, mostly an empty one. took: the processor's time, 0 for a copy by the GPU
 	std::string copy(uint32_t sid, uint32_t w, uint32_t h, uint64_t took, uint64_t now)
 	{
@@ -79,3 +93,24 @@ public:
 		return due(now);
 	}
 };
+
+// The one of this program. It stays: GPU work may still finish while the program ends.
+inline AnaSurfaceTally &anaSurfaceTally()
+{
+	static AnaSurfaceTally &t = *new AnaSurfaceTally;
+	return t;
+}
+
+// What the log may say about a surface's name. Programs choose it, so it can be a window's title or a file's name: only the
+// window server's own two are written out ("SL.205:CaptureSurface": the number is anything).
+static inline const char *anaSurfaceNameForLog(const char *name)
+{
+	if (!name || !*name) return "no name";
+	if (!strcmp(name, "CoreDisplay Scanout")) return "CoreDisplay Scanout";
+	if (!strncmp(name, "SL.", 3)) {
+		const char *p = name + 3;
+		while (*p >= '0' && *p <= '9') p++;
+		if (p > name + 3 && !strcmp(p, ":CaptureSurface")) return "CaptureSurface";
+	}
+	return "another name";
+}

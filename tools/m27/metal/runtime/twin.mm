@@ -79,11 +79,6 @@ static io_connect_t twinConn()
 	return conn;
 }
 
-static AnaSurfaceTally &anaSurfaceTally()
-{
-	static AnaSurfaceTally t;
-	return t;
-}
 static void tell(const std::string &line) { if (!line.empty()) anaLog("%s", line.c_str()); }
 void anaSurfaceCopied(uint32_t sid, uint32_t w, uint32_t h, uint64_t took) { tell(anaSurfaceTally().copy(sid, w, h, took, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))); }
 

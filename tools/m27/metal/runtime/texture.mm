@@ -9,6 +9,7 @@
 #import "encoders.h"
 #include "twin.h"
 #include "twinkeep.h"
+#include "surfacetally.h"
 #include "calltimes.h"
 #include <algorithm>
 
@@ -341,18 +342,19 @@ static bool surfacePages(AnaImage *im, VkBufferImageCopy *c)
 }
 
 // Once per image: what surface it is whose every new picture goes into its pages, for the display does not show it or has no twin
-// for it. Its name (kIOSurfaceName, by whoever made it) and who else holds it tell what the copies are for.
+// for it. Its name (kIOSurfaceName; anaSurfaceNameForLog) and who else holds it tell what the copies are for.
 static void tellCopied(AnaImage *im, uint32_t twinState)
 {
 	std::lock_guard<std::mutex> g(im->surfaceLock);
 	if (im->pagesTold) return;
 	im->pagesTold = true;
+	if (!anaSurfaceTally().mayTell(anaNow())) return;
 	const uint32_t f = IOSurfaceGetPixelFormat(im->surface);
 	char cc[5] = {(char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f, 0};
 	for (char &c : cc) if (c && (c < 32 || c > 126)) c = '.';
 	id name = CFBridgingRelease(IOSurfaceCopyValue(im->surface, kIOSurfaceName));
-	anaLog("surface %u: %ux%u '%s' \"%s\", used %d times: its pictures go into its pages (twin %u)", IOSurfaceGetID(im->surface), im->extent.width, im->extent.height, cc,
-	       [name isKindOfClass:[NSString class]] ? [name UTF8String] : "", (int)IOSurfaceGetUseCount(im->surface), twinState);
+	anaLog("surface %u: %ux%u '%s' (%s), used %d times: its pictures go into its pages (twin %u)", IOSurfaceGetID(im->surface), im->extent.width, im->extent.height, cc,
+	       anaSurfaceNameForLog([name isKindOfClass:[NSString class]] ? [name UTF8String] : nullptr), (int)IOSurfaceGetUseCount(im->surface), twinState);
 }
 
 @implementation AnaTexture {
